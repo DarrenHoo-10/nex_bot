@@ -175,9 +175,10 @@ limits.
      1. Back up `/srv/nexbot-rust/cfg` to `/srv/nexbot-rust/backups/cfg-pre-<sha8>`
         (plus run `backup-pg.sh` before schema migrations) and record pre-switch
         row counts (`app.devices`, `app.cli_agent_sessions`, `app.message`).
-     2. Deploy only with 0 active tasks (`pgrep -f pi-runner/index.ts`, 0
-        `in_flight` rows in `app.model_invocations`, 0 `sent` rows in
-        `app.cli_agent_ops`).
+     2. Record active runners and the counts of `in_flight` model invocations
+        and `sent` CLI operations. Switch directly without waiting for zero
+        active tasks. Preserve the backup, lease, rollback and verification
+        steps and check for interrupted work after restart.
      3. Stop `nexbot-rust-unified.service`, wait for ports `26101..26105` to
         close and all active `control.lease` rows in both DBs to clear.
      4. Rotate `service.log`/`edge.log` to `.pre-<sha8>`, apply any migrations,

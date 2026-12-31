@@ -543,8 +543,8 @@ struct ContactsView: View {
                 if !isSplit && groups.pinned.isEmpty && groups.rest.isEmpty {
                     welcome.plainRow()
                 }
-                if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true) }
-                if !groups.rest.isEmpty { section("我的助手", groups.rest, showHeader: false) }
+                if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true, first: true) }
+                if !groups.rest.isEmpty { section("我的助手", groups.rest, showHeader: false, first: groups.pinned.isEmpty) }
             }
         }
         .listStyle(.plain)
@@ -554,7 +554,7 @@ struct ContactsView: View {
         .refreshable { await workspace.refresh() }
     }
 
-    @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool) -> some View {
+    @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool, first: Bool) -> some View {
         let selectedID = effectiveSelectedBotID
         if showHeader {
             Text(title).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
@@ -573,7 +573,7 @@ struct ContactsView: View {
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
             }
             Button(action: select) {
-                ContactRow(bot: bot, workspace: workspace)
+                ContactRow(bot: bot, workspace: workspace, firstInDirectory: first && bot.id == bots.first?.id)
                     .background {
                         if UIDevice.current.userInterfaceIdiom != .phone && selectedID == bot.id {
                             let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -609,10 +609,6 @@ struct ContactsView: View {
                     }
                 }
                 Button { nav.openAgentDetail(bot.id) } label: { Label("助手详情", systemImage: "info.circle") }
-            }
-            if !workspace.collaborations.open(.bot(bot.id)).isEmpty {
-                CollaborationJobs(workspace: workspace, scope: .bot(bot.id), select: select)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 2, trailing: 12)).plainRow()
             }
         }
     }
@@ -829,21 +825,19 @@ extension View {
 }
 
 struct ContactRow: View {
-    @Environment(Navigation.self) private var nav: Navigation?
     @Environment(\.dynamicTypeSize) private var typeSize
     let bot: Bot
     let workspace: WorkspaceStore
+    var firstInDirectory = false
 
     var body: some View {
-        let work = workspace.collaborationLine(.bot(bot.id))
-        let pending = pendingApproval
-        let phrase = pending ?? work ?? (workspace.collaborations.open(.bot(bot.id)).isEmpty ? workspace.state?.workingPhrase(botID: bot.id) ?? "" : "")
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: AgentSessionLayout.isPhone ? 40 : 46)
+                .authTarget(firstInDirectory ? .assistant : nil)
             if AgentSessionLayout.isPhone {
                 PhoneSessionSummary(title: bot.name, time: bot.lastMessageAt.map { TimeFormat.formatShortTime($0) } ?? "",
-                                    line: phrase.isEmpty ? Self.preview(bot) : phrase,
-                                    waiting: pending != nil || work != nil, history: false, children: bot.unreadCount > 0, menu: bot.row.int("memory_epoch") != nil)
+                                    line: Self.preview(bot),
+                                    waiting: false, history: false, children: bot.unreadCount > 0, menu: bot.row.int("memory_epoch") != nil)
                     .overlay(alignment: .bottomTrailing) {
                         if bot.unreadCount > 0 {
                             Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")
@@ -861,7 +855,7 @@ struct ContactRow: View {
                         if bot.row.int("memory_epoch") != nil { Spacer().frame(width: 28) }
                     }
                     HStack(alignment: .center) {
-                        Text(phrase.isEmpty ? Self.preview(bot) : phrase).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(pending != nil || work != nil ? Theme.approval : phrase.isEmpty ? Theme.muted : Theme.identityAccent).lineLimit(1)
+                        Text(Self.preview(bot)).font(typeSize >= .xxLarge ? .footnote : Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                         Spacer(minLength: 4)
                         if let date = bot.lastMessageAt {
                             Text(TimeFormat.formatShortTime(date)).font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted).fixedSize()
@@ -882,17 +876,12 @@ struct ContactRow: View {
         .contentShape(RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 
-    private var pendingApproval: String? {
-        guard AgentSessionLayout.isPhone else { return nil }
-        return nav?.inbox.line(for: "bot:" + bot.id)
-    }
-
     // A snapshot re-evaluates every row; the last message rarely changed and stripping its Markdown takes nine regexes.
     private static let previews = BoundedValueCache<UTF8StringKey, String>(
         countLimit: 128, maxEntryCost: 16_384, maxTotalCost: 256_000
     )
 
-    /// The last message, else the instructions, else 开始一段对话. A task phrase takes precedence.
+    /// The last message, else the instructions, else 开始一段对话.
     private static func preview(_ bot: Bot) -> String {
         if let last = bot.lastMessage, !last.isEmpty {
             let key = UTF8StringKey(last)

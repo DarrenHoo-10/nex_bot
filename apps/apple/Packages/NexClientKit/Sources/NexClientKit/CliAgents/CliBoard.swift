@@ -6,24 +6,46 @@ import Foundation
 
 public enum CliBoardDispatchStatus: String, Codable, Sendable, Hashable, CaseIterable {
     case running
-    case reviewing
+    case completed
+    case failed
     case needsUser = "needs_user"
-    case accepted
     case cancelled
+    // Older Cores sent these instead of a terminal result.
+    case accepted
+    case reviewing
 
     public var isOpen: Bool {
+        self == .running || self == .needsUser
+    }
+
+    func resolved(reason: String? = nil) -> Self {
         switch self {
-        case .running, .reviewing, .needsUser: true
-        case .accepted, .cancelled: false
+        case .reviewing where reason == "error": .failed
+        case .reviewing where reason == "interrupted": .cancelled
+        case .reviewing, .accepted: .completed
+        default: self
         }
+    }
+
+    private enum ReasonKeys: String, CodingKey {
+        case resultReason, reason
+        case legacyReason = "result_reason"
+    }
+
+    static func resultReason(from decoder: Decoder) -> String? {
+        guard let c = try? decoder.container(keyedBy: ReasonKeys.self) else { return nil }
+        for key in [ReasonKeys.resultReason, .legacyReason, .reason] {
+            if let value = try? c.decode(String.self, forKey: key), !value.isEmpty { return value }
+        }
+        return nil
     }
 
     public var label: String {
         switch self {
         case .running: "派活中"
-        case .reviewing: "待验收"
+        case .completed, .accepted, .reviewing: "已完成"
+        case .failed: "失败"
         case .needsUser: "待你决定"
-        case .accepted: "已验收"
         case .cancelled: "已取消"
         }
     }
@@ -126,7 +148,7 @@ public struct CliBoardWaitingItem: Sendable, Hashable, Identifiable, Decodable {
         case .error: "出错"
         case .request:
             switch requestKind {
-            case .permission: "待审批"
+            case .permission: tool == CliRequest.messageConfirmationTool ? CliRequest.messageConfirmationTitle : "待审批"
             case .question: "提问"
             case .secretFill, .secretReveal: "密钥"
             case nil: "等你处理"
@@ -266,7 +288,7 @@ public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
         self.botName = botName.isEmpty ? botId : botName
         self.sessionKey = sessionKey
         self.title = title
-        self.status = status
+        self.status = status.resolved()
         self.reworkCount = max(0, reworkCount)
         self.doneWhen = doneWhen
         self.checks = checks
@@ -289,7 +311,8 @@ public struct CliBoardDispatch: Sendable, Hashable, Identifiable, Decodable {
         guard !rawId.isEmpty, !rawBotId.isEmpty, rawKey.split(separator: ":").count == 3 else {
             throw DecodingError.dataCorruptedError(forKey: .id, in: c, debugDescription: "invalid board dispatch identity")
         }
-        status = try c.decode(CliBoardDispatchStatus.self, forKey: .status)
+        let rawStatus = try c.decode(CliBoardDispatchStatus.self, forKey: .status)
+        status = rawStatus.resolved(reason: CliBoardDispatchStatus.resultReason(from: decoder))
         id = String(rawId.prefix(128))
         botId = String(rawBotId.prefix(128))
         let rawBotName = (try? c.decodeIfPresent(String.self, forKey: .botName))?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -646,14 +669,9 @@ public struct CliBoard: Sendable, Equatable, Decodable {
 
     /// Sidebar badge count for the 「任务」 entry, calculated solely from already-loaded `attention` and `teams`
     /// without fetching `/api/cli-agents/board`.
-    /// = sessions with an open dispatch (`running` / `reviewing` / `needs_user`) + live runs (`active` / `paused`).
+    /// = sessions with an open dispatch (`running` / `needs_user`) + live runs (`active` / `paused`).
     public static func openBadgeCount(attention: CliAttentionSnapshot?, teams: [CliTeamRunView]) -> Int {
-        let openDispatches = attention?.byKey.values.filter { view in
-            guard let dispatch = view.dispatch else { return false }
-            switch dispatch.status {
-            case .running, .reviewing, .needsUser: return true
-            }
-        }.count ?? 0
+        let openDispatches = attention?.byKey.values.filter { $0.dispatch?.status.isOpen == true }.count ?? 0
         var seenRunIds = Set<String>()
         var liveRuns = 0
         for run in teams where run.status.isLive {

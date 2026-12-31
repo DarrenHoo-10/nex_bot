@@ -180,13 +180,11 @@ function GroupEditor({
   );
 }
 
-export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, state, initial, sidebar, overlay, menu, open, leave, dark, collapsed, wide, collaborations, openSession }: {
+export function GroupWorkspace({ id, focus, state, initial, sidebar, overlay, menu, open, leave, dark, collapsed, wide, collaborations, openSession }: {
   collaborations: { list: BotCollaboration[]; byId: ReadonlyMap<string, BotCollaboration>; reload(): void };
   openSession(key: CliSessionKey): void;
   id?: string;
   focus?: number;
-  jumpCollab?: { id: string; groupId: string; member: string; nonce: number } | null;
-  onConsumedJumpCollab?(): void;
   state: State;
   initial: string;
   sidebar: ReactNode;
@@ -306,8 +304,6 @@ export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, st
                 key={id}
                 work={work}
                 reply={reply}
-                jumpCollab={jumpCollab?.groupId === id ? jumpCollab : null}
-                onConsumedJumpCollab={onConsumedJumpCollab}
                 id={id}
                 focus={focus}
                 initial={initial}

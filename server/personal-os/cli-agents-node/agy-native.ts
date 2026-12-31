@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { CLI_LIMITS, MAX_SESSIONS, isCliModel, type CliItem } from "../../../shared/cli-agents.ts";
 import { buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, type LocalSession } from "./items.ts";
 import { getEnvVar } from "./account-env.ts";
+import { agyWorkerSummaries } from "./agy-worker.ts";
 import { defaultRunner, type CommandRunner } from "./liveness.ts";
 import { systemProxyEnvironment } from "./system-proxy.ts";
 
@@ -229,7 +230,8 @@ function parseAgyTimestamp(value: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, desktop = false, onError?: (error: unknown) => void): Promise<AgyNativeSession[]> {
+export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, desktop = false, onError?: (error: unknown) => void,
+  workerSpace = false): Promise<AgyNativeSession[]> {
   const [cached, last] = await Promise.all([
     agyJson(path.join(dir, "cache", "conversation_metadata.json"), onError),
     agyJson(path.join(dir, "cache", "last_conversations.json"), onError),
@@ -238,6 +240,13 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
   const cwdById = new Map(Object.entries(last).filter((pair): pair is [string, string] => isAgyId(pair[1])).map(([cwd, id]) => [id, cwd]));
   const { rows: summaryRows, hiddenIds } = nativeSummaries(dir, onError);
   const summaries = new Map(summaryRows.filter((row) => isAgyId(row.conversation_id)).map((row) => [row.conversation_id as string, row]));
+  if (workerSpace) {
+    try {
+      for (const row of agyWorkerSummaries(dir)) {
+        if (isAgyId(row.conversation_id) && !summaries.has(row.conversation_id)) summaries.set(row.conversation_id, row);
+      }
+    } catch (error) { onError?.(error); }
+  }
   const isInternalOrSubagent = (id: string) => {
     if (hiddenIds.has(id)) return true;
     const cachedRow = agyRecord(metadata[id]);
@@ -279,6 +288,7 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
       working,
       row: {
         engine: "agy", nativeId: id, cwd: cwd ?? "", configDir: dir, transcript, state: "stopped",
+        ...(workerSpace ? { workerSpace: true } : {}),
         title: clipUnits(agyString(summary?.title ?? fallback.Title) || path.basename(cwd ?? "") || "Antigravity", CLI_LIMITS.title),
         ...(createdAt > 0 ? { createdAt } : {}),
         lastActivityAt,

@@ -45,8 +45,8 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function claudeTranscript(id: string, text: string, ageMs = 60_000, cwd = workDir): string {
-  const folder = path.join(claudeDir, "projects", "proj");
+function claudeTranscript(id: string, text: string, ageMs = 60_000, cwd = workDir, home = claudeDir): string {
+  const folder = path.join(home, "projects", "proj");
   mkdirSync(folder, { recursive: true });
   const file = path.join(folder, `${id}.jsonl`);
   writeFileSync(
@@ -63,9 +63,9 @@ function claudeLive(pid: number, id: string, status: string): void {
   writeFileSync(path.join(claudeDir, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId: id, cwd: workDir, entrypoint: "cli", status, procStart: LSTART, updatedAt: Date.now() }));
 }
 
-function codexRollout(id: string, text: string, ageMs = 3_600_000, cwd = workDir, version = "0.99.0"): string {
+function codexRollout(id: string, text: string, ageMs = 3_600_000, cwd = workDir, version = "0.99.0", home = codexHome): string {
   const day = new Date(Date.now() - ageMs);
-  const folder = path.join(codexHome, "sessions", String(day.getUTCFullYear()), String(day.getUTCMonth() + 1).padStart(2, "0"), String(day.getUTCDate()).padStart(2, "0"));
+  const folder = path.join(home, "sessions", String(day.getUTCFullYear()), String(day.getUTCMonth() + 1).padStart(2, "0"), String(day.getUTCDate()).padStart(2, "0"));
   mkdirSync(folder, { recursive: true });
   const file = path.join(folder, `rollout-2026-11-15T10-00-00-${id}.jsonl`);
   const at = new Date(Date.now() - ageMs).toISOString();
@@ -148,7 +148,7 @@ function claudeWritesTranscript(): void {
   hc.onRun = (terminal) => {
     const index = terminal.argv.findIndex((arg) => arg === "--session-id" || arg === "--resume");
     const id = terminal.argv[index + 1];
-    if (terminal.argv.includes("--session-id")) claudeTranscript(id, "new session", 0, terminal.cwd);
+    if (terminal.argv.includes("--session-id")) claudeTranscript(id, "new session", 0, terminal.cwd, terminal.env.CLAUDE_CONFIG_DIR || claudeDir);
   };
 }
 
@@ -771,6 +771,85 @@ describe("start with forkFrom", () => {
     expect(result.ref).toBe(`codex:${XID(2)}`);
     expect(hc.terminals.get(result.terminal)!.argv).toEqual(["/fake/bin/codex", "fork", XID(1), "-c", "model_reasoning_effort=high", "--dangerously-bypass-approvals-and-sandbox", "-c", "check_for_update_on_startup=false"]);
     expect(hc.terminals.get(result.terminal)!.cwd).toBe(path.resolve(workDir));
+  });
+});
+
+describe("worker storage", () => {
+  it("prepares Codex threads in the same private home used by the terminal and the scanner", async () => {
+    const homes: string[] = [];
+    const t = setup({
+      prepareCodexThread: async ({ home, cwd }) => {
+        homes.push(home);
+        const id = XID(homes.length);
+        codexRollout(id, "new session", 0, cwd, "0.177.3", home);
+        return id;
+      },
+    });
+    await t.start();
+    for (const workerName of ["one", "two"]) {
+      const reply = await t.call("start", { engine: "codex", cwd: workDir, team: { runId: "r", workerName } });
+      expect(reply.ok).toBe(true);
+      expect(hc.last().env.CODEX_HOME).toBe(homes.at(-1));
+      expect(hc.last().env.CODEX_SQLITE_HOME).toBe(homes.at(-1));
+      expect(t.sessions().find(row => row.nativeId === XID(homes.length))).toMatchObject({ workerSpace: true, configDir: homes[0] });
+    }
+    expect(homes[0]).not.toBe(codexHome);
+    expect(homes[1]).toBe(homes[0]);
+    expect(existsSync(path.join(codexHome, "sessions"))).toBe(false);
+    expect((await t.call("start", { engine: "codex", cwd: workDir })).ok).toBe(true);
+    expect(homes[2]).toBe(codexHome);
+    expect(t.sessions().find(row => row.nativeId === XID(3))?.workerSpace).toBeUndefined();
+  });
+
+  it("discovers a Claude worker after restarting and resumes with its original private config", async () => {
+    claudeWritesTranscript();
+    const env = { CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexHome };
+    writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "fixture-value" } }));
+    const t = setup({ env });
+    await t.start();
+    const reply = await t.call("start", { engine: "claude", cwd: workDir, team: { runId: "r", workerName: "one" } });
+    expect(reply.ok).toBe(true);
+    const { ref } = reply.result as { ref: CliSessionRef };
+    const home = hc.last().env.CLAUDE_CONFIG_DIR;
+    expect(home).toBeTruthy();
+    expect(home).not.toBe(claudeDir);
+    expect(hc.last().env.ANTHROPIC_AUTH_TOKEN).toBe("fixture-value");
+    expect(hc.last().argv.join(" ")).not.toContain("fixture-value");
+    expect(readFileSync(path.join(home, "settings.json"), "utf8")).not.toContain("fixture-value");
+    const settings = hc.last().argv[hc.last().argv.indexOf("--settings") + 1];
+    expect(JSON.parse(readFileSync(settings, "utf8")).env).toEqual({ CLAUDE_CONFIG_DIR: home });
+    expect(existsSync(path.join(claudeDir, "projects"))).toBe(false);
+    await t.bridge.detach();
+    hc = new FakeHc();
+    const restarted = setup({ env, settleMs: 0 });
+    await restarted.start();
+    const row = restarted.sessions().find(r => `claude:${r.nativeId}` === ref)!;
+    expect(row).toMatchObject({ workerSpace: true, configDir: home, state: "stopped" });
+    // The operation ledger survives a restart. Reusing op-1 would replay the start receipt.
+    expect(await restarted.call("archive", { ref, archived: true, workerHistoryAt: row.lastActivityAt }, "archive-worker"))
+      .toMatchObject({ ok: false, error: { code: "conflict" } });
+    expect((await restarted.call("continue", { ref }, "resume-worker")).ok).toBe(true);
+    expect(hc.last().env.CLAUDE_CONFIG_DIR).toBe(home);
+    expect(hc.last().env.ANTHROPIC_AUTH_TOKEN).toBe("fixture-value");
+  });
+
+  it("refuses stale history cleanup and leaves live terminals alone, but allows stopped archive and restore", async () => {
+    const file = claudeTranscript(CID(1), "legacy worker");
+    const ref = `claude:${CID(1)}` as CliSessionRef;
+    const t = setup({ settleMs: 0 });
+    await t.start();
+    const archive = (archived: boolean, workerHistoryAt = t.sessions()[0].lastActivityAt) =>
+      t.call("archive", { ref, archived, workerHistoryAt });
+    expect((await archive(true, t.sessions()[0].lastActivityAt - 1)).ok).toBe(false);
+    expect(existsSync(file)).toBe(true);
+    expect((await archive(true)).ok).toBe(true);
+    expect(existsSync(file)).toBe(false);
+    expect((await archive(false)).ok).toBe(true);
+    expect(existsSync(file)).toBe(true);
+    expect((await t.call("continue", { ref })).ok).toBe(true);
+    expect((await archive(true)).ok).toBe(false);
+    expect(hc.last().state).toBe("live");
+    expect(existsSync(file)).toBe(true);
   });
 });
 
@@ -2488,7 +2567,7 @@ describe("launch options, search and attachments", () => {
   it("lists the features this executor has", async () => {
     const t = setup();
     await t.bridge.prepare();
-    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", ...(process.platform === "win32" ? [] : ["accountShell"])]);
+    expect(t.bridge.capability().features).toEqual(["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "workerHistoryV1", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", ...(process.platform === "win32" ? [] : ["accountShell"]), "agyPool"]);
   });
 
   it.each([["effort,xhigh_effort", "xhigh"], ["effort", "high"]])("reports the Claude launch flag after resolving %s", async (capabilities, expected) => {
@@ -4464,7 +4543,7 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
 });
 
 describe("Stage 3 draining active-ownership gate for callCoreTeam (S3.03 / R09)", () => {
-  it("allows active lead and active team run worker follow-ups during draining while rejecting idle lead and unrelated session writes with retryable error", async () => {
+  it("allows active lead and active team run worker follow-ups during draining but rejects unrelated writes and forbids retrying unbound sends", async () => {
     let acceptingNewWork = false;
     let continuingActiveTurn = true;
     const t = setup({
@@ -4519,19 +4598,23 @@ describe("Stage 3 draining active-ownership gate for callCoreTeam (S3.03 / R09)"
     resolveLatestTeamCall("汇报已提交");
     expect(await workerReportPromise).toMatchObject({ ok: true, text: "汇报已提交" });
 
-    // 3. Idle lead (no active run) AND unrelated session issuing ANY mutating command are ALL rejected with retryable draining error!
+    // 3. Both idle and unrelated sessions are rejected. Only a fully bound send is safe to retry.
     const allMutatingCommands = ["start", "send", "reply", "stop", "done", "ask", "report", "escalate", "note"] as const;
     const countBeforeRejects = teamCallCount();
     for (const ref of [idleLeadRef, unrelatedRef]) {
       for (const cmd of allMutatingCommands) {
         const reqId = `req-reject-${ref}-${cmd}`;
-        const res = await invokeTeamCall(ref, cmd, {}, reqId);
+        const args = cmd === "send" ? { runId: "run-1", workerId: "w-1", assignmentId: "a-1", body: "继续" } : {};
+        const res = await invokeTeamCall(ref, cmd, args, reqId);
         expect(res).toMatchObject({
           ok: false,
           data: { retryable: true },
           requestId: reqId,
         });
       }
+      const unboundId = `req-unbound-${ref}`;
+      expect(await invokeTeamCall(ref, "send", { worker: "codex-1", body: "继续" }, unboundId))
+        .toMatchObject({ ok: false, data: { retryable: false }, requestId: unboundId });
     }
     expect(teamCallCount()).toBe(countBeforeRejects);
 
@@ -4713,7 +4796,7 @@ describe("Claude collaboration injection and guard PATH", () => {
     expect(summary.stopped).toHaveLength(12);
     for (const addr of terminals) {
       expect(summary.stopped).toContain(addr);
-      expect(hc.terminals.get(addr)?.state).toBe("stopped");
+      expect(hc.terminals.get(addr)?.state).toBe("finished");
     }
     expect(peakInFlight).toBeGreaterThan(1);
     expect(peakInFlight).toBeLessThanOrEqual(8);

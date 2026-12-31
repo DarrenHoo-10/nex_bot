@@ -568,8 +568,11 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
         self.id = id; self.key = key; self.kind = kind; self.tool = tool; self.summary = summary; self.detail = detail; self.options = options
         self.questions = questions; self.always = always; self.secret = secret; self.createdAt = createdAt; self.expiresAt = expiresAt
     }
+    public static let messageConfirmationTool = "nexbot:message:confirm"
+    public static let messageConfirmationTitle = "发送会话消息"
+    public var isMessageConfirmation: Bool { kind == .permission && tool == Self.messageConfirmationTool }
     /// Offers "本会话总是允许".
-    public var offersAlways: Bool { kind == .permission && always == true }
+    public var offersAlways: Bool { kind == .permission && !isMessageConfirmation && always == true }
 }
 
 // MARK: Errors
@@ -676,14 +679,29 @@ public struct CliWorkbenchMeta: Sendable, Hashable {
     public var version: Int
     public var title: String
     public var parent: CliSessionKey?
+    /// The parent may not have a session key yet, or be absent from this snapshot.
+    public var parentId: String?
     public var kind: CliWorkbenchKind
     public var archived: Bool
     public var deleted: Bool
     public var activeAccountId: String?
     public var hasPendingHandoff: Bool
 
-    public init(id: String, version: Int, title: String, parent: CliSessionKey? = nil, kind: CliWorkbenchKind = .main, archived: Bool = false, deleted: Bool = false, activeAccountId: String? = nil, hasPendingHandoff: Bool = false) {
-        self.id = id; self.version = version; self.title = title; self.parent = parent; self.kind = kind; self.archived = archived; self.deleted = deleted; self.activeAccountId = activeAccountId; self.hasPendingHandoff = hasPendingHandoff
+    public init(
+        id: String, version: Int, title: String, parent: CliSessionKey? = nil, parentId: String? = nil,
+        kind: CliWorkbenchKind = .main, archived: Bool = false, deleted: Bool = false,
+        activeAccountId: String? = nil, hasPendingHandoff: Bool = false
+    ) {
+        self.id = id
+        self.version = version
+        self.title = title
+        self.parent = parent
+        self.parentId = parentId
+        self.kind = kind
+        self.archived = archived
+        self.deleted = deleted
+        self.activeAccountId = activeAccountId
+        self.hasPendingHandoff = hasPendingHandoff
     }
 }
 

@@ -1050,6 +1050,49 @@ extension CoreClient {
         return result.deletedKeys ?? []
     }
 
+    // MARK: Historical worker sessions
+
+    public func cliPreviewWorkerHistory() async throws -> [CliWorkerHistoryItem] {
+        struct Body: Encodable { let action: String }
+        struct Response: Decodable, Sendable { let items: LossyList<CliWorkerHistoryItem> }
+        let res: Response = try await post(Self.cliBase + "/sessions/worker-history", body: Body(action: "preview"), timeout: 60)
+        return CliWorkerHistory.normalizePreview(res.items.values)
+    }
+
+    public func cliMutateWorkerHistory(action: CliWorkerHistoryAction, items: [CliWorkerHistoryTarget]) async throws -> CliWorkerHistoryBatchResult {
+        guard !items.isEmpty else { return CliWorkerHistoryBatchResult(succeeded: [], failed: []) }
+        guard items.count <= CliWorkerHistory.maxBatchSize else {
+            throw CoreError(kind: .http, message: "参数不合法", status: 400, code: "invalid")
+        }
+        struct Body: Encodable {
+            let action: CliWorkerHistoryAction
+            let items: [CliWorkerHistoryTarget]
+        }
+        let timeout = TimeInterval(min(330, max(120, items.count * 10)))
+        let res: CliWorkerHistoryBatchResult = try await post(
+            Self.cliBase + "/sessions/worker-history",
+            body: Body(action: action, items: items),
+            timeout: timeout
+        )
+        return CliWorkerHistory.normalizeBatchResult(res, requestedKeys: items.map(\.key))
+    }
+
+    public func cliApplyWorkerHistory(
+        action: CliWorkerHistoryAction,
+        items: [CliWorkerHistoryTarget],
+        formatError: @Sendable (any Error) -> String = { CliErrorText.text(for: $0, fallback: "操作失败") },
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) async throws -> CliWorkerHistoryBatchOutcome {
+        try await CliWorkerHistory.applyInBatches(
+            action: action,
+            items: items,
+            formatError: formatError,
+            onProgress: onProgress
+        ) { batchAction, chunk in
+            try await self.cliMutateWorkerHistory(action: batchAction, items: chunk)
+        }
+    }
+
     public func cliGit(key: CliSessionKey) async throws -> CliGitInfo {
         try await get(Self.cliBase + "/sessions/git", query: [("key", key)], timeout: 30)
     }

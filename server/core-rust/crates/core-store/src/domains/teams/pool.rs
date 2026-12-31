@@ -9,7 +9,7 @@ use core_domain::{
     legacy_digest::hash,
 };
 
-const KEEP_MS: i64 = 7 * 86_400_000;
+pub(super) const KEEP_MS: i64 = 7 * 86_400_000;
 const CONFIRM_MS: i64 = 10 * 60_000;
 const LIMIT: usize = 12;
 

@@ -60,6 +60,7 @@ fun NexField(
     trailing: (@Composable () -> Unit)? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
+    fieldModifier: Modifier = Modifier,
 ) {
     Column(Modifier.fillMaxWidth()) {
         FieldLabel(label)
@@ -79,7 +80,7 @@ fun NexField(
                 BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
-                    modifier = Modifier
+                    modifier = fieldModifier
                         .weight(1f)
                         .padding(
                             start = if (leading != null) 12.dp else 14.dp,

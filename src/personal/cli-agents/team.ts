@@ -215,7 +215,7 @@ export function teamHistoryRuns(runs: readonly CliTeamRunView[]): CliTeamRunView
   return runs.flatMap(run => {
     if (isRunLive(run.status)) return [];
     const workers = run.workers.filter(worker => worker.runId === run.id && !worker.unused);
-    return workers.length || run.summary ? [{ ...run, workers }] : [];
+    return workers.length || run.summary?.trim() ? [{ ...run, workers }] : [];
   });
 }
 

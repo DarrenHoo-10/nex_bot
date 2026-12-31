@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -386,6 +386,27 @@ describe("SessionDiscovery project and fork fields", () => {
     const rows = discovery.snapshot();
     expect(rows.map((r) => r.nativeId)).toEqual([XID(2)]);
     expect("forkOf" in rows[0]).toBe(false);
+  });
+
+  it("keeps an organized archive discoverable at the cap without displacing a live session", async () => {
+    const file = codexRollout(XID(1), "worker", 60_000);
+    codexRollout(XID(2), "older", 3_600_000);
+    const hints = new Set<CliSessionRef>();
+    const { discovery } = make({
+      workerArchiveHints: () => hints, maxSessions: 1,
+      codex: { writer: () => "no", maxSessions: 1 },
+    });
+    await discovery.start();
+    expect(discovery.snapshot()[0].nativeId).toBe(XID(1));
+    hints.add(`codex:${XID(1)}`);
+    const archived = path.join(codexHome, "archived_sessions");
+    mkdirSync(archived);
+    renameSync(file, path.join(archived, path.basename(file)));
+    await discovery.refresh();
+    expect(discovery.snapshot()).toMatchObject([{ nativeId: XID(1), archived: true }]);
+    claudeLive(4712, CID(2), "idle");
+    await discovery.refresh();
+    expect(discovery.snapshot()).toMatchObject([{ nativeId: CID(2) }]);
   });
 });
 

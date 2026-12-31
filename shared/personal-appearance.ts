@@ -1,4 +1,6 @@
-export const plushIds = ["blue", "green", "apricot", "iris", "petal", "slate"] as const;
+// Keep the original hash slots and retired account portraits stable as the picker grows.
+const defaultPlushIds = ["blue", "green", "apricot", "iris", "petal", "slate"] as const;
+export const plushIds = [...defaultPlushIds, "gold", "lagoon", "berry"] as const;
 export type PlushId = typeof plushIds[number];
 /** Official marks of connected external bots; assigned when pairing, never offered as a choice. */
 export const externalAvatarIds = ["grok", "muse", "dot"] as const;
@@ -60,7 +62,7 @@ export function parseUserAppearance(value: unknown): UserAppearance {
 // Only persisted drafts may use retired IDs. Never accept them as a new choice.
 export function storedUserAppearance(value: unknown): UserAppearance {
   if (value && typeof value === "object" && "kind" in value && "id" in value && typeof value.id === "string") {
-    const previous: readonly string[] = value.kind === "plush" ? plushIds
+    const previous: readonly string[] = value.kind === "plush" ? defaultPlushIds
       : value.kind === "preset" ? ["star", "knot", "orbit", "bloom", "heart", "chrome", "fox", "frog", "shiba", "cat", "bunny", "bear"] : [];
     const index = previous.indexOf(value.id);
     if (index >= 0) return { kind: "preset", id: userPortraits[index % userPortraits.length].id };
@@ -80,7 +82,7 @@ export function defaultUserAppearance(coreId: string): UserAppearance {
 
 export function defaultAppearance(botId = "", firstId = ""): Appearance {
   if (!botId || botId === firstId) return { kind: "plush", id: "blue" };
-  return { kind: "plush", id: plushIds[stableSlot(botId, plushIds.length)] };
+  return { kind: "plush", id: defaultPlushIds[stableSlot(botId, defaultPlushIds.length)] };
 }
 
 /** Stable default-color anchor: earliest-created Bot, unaffected by main-Bot pinning at the top of the list. */

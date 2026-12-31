@@ -9,13 +9,11 @@ struct PhoneTaskList: View {
     let snoozed: [String: CliBoardWaitingSnooze.Entry]
     let busy: [String: String]
     let errors: [String: String]
-    let accepting: Set<String>
     let open: (CliSessionKey) -> Void
     let peek: ((CliSessionKey) -> Void)?
     let snooze: (CliBoardWaitingItem) -> Void
     let restore: (CliBoardWaitingItem) -> Void
-    let answer: (CliBoardWaitingItem, CliDecision, [String: String]?, String) -> Void
-    let accept: (CliBoardDispatch) -> Void
+    let answer: (CliBoardWaitingItem, CliDecision, [String: String]?, String, CliRequest?) -> Void
     let cancel: (CliBoardDispatch) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -143,7 +141,7 @@ struct PhoneTaskList: View {
                         dispatchDetails(current)
                         ForEach(rows.linkedRuns[current.id] ?? []) { linkedRun($0) }
                         dispatchActions(current)
-                            .disabled(armedDecision != current || accepting.contains(current.id))
+                            .disabled(armedDecision != current)
                             .task(id: current) {
                                 armedDecision = nil
                                 try? await Task.sleep(for: .milliseconds(500))
@@ -255,25 +253,30 @@ struct PhoneTaskList: View {
     }
 
     private func waitingRow(_ item: CliBoardWaitingItem, dispatch: CliBoardDispatch?, runs: [CliBoardRun]) -> some View {
-        let detail = item.requestId.flatMap { model.permissionDetail(item.sessionKey, $0) }
+        let permission = item.requestId.flatMap { model.permissionRequest(item.sessionKey, $0) }
+        let message = permission?.isMessageConfirmation == true
+        let detail = permission?.permissionDetail
         let tone = item.kind == .error ? Theme.danger : Theme.nexAgentWarn
         let symbol = item.kind == .error ? "exclamationmark.triangle" : item.isPermissionRequest ? "lock.shield" : "bubble.left"
         let title = [dispatch?.title, item.sessionTitle].compactMap { $0 }.first { !$0.isEmpty } ?? "会话"
-        let prompt = item.question ?? dispatch?.question ?? item.text
+        let prompt = message ? (permission?.summary ?? item.text) : (item.question ?? dispatch?.question ?? item.text)
         return PhoneTaskDisclosure {
-            taskLabel(item.kindLabel, symbol, tone, time: item.since)
-            Text(prompt.isEmpty ? item.text : prompt).font(.body.weight(.medium)).foregroundStyle(Theme.ink)
+            taskLabel(message ? CliRequest.messageConfirmationTitle : item.kindLabel, symbol, tone, time: item.since)
+            Text(verbatim: prompt.isEmpty ? item.text : prompt)
+                .font(.body.weight(.medium)).foregroundStyle(Theme.ink)
             Text(title).font(.subheadline).foregroundStyle(Theme.muted)
             if let run = highlightedRun(in: runs) { RunProgress(run: run) }
         } details: {
             // Display the entire current request before presenting any permission controls.
-            if item.isPermissionRequest, let detail {
+            if message, let permission {
+                SessionMessageReview(request: permission, showsSummary: false)
+            } else if item.isPermissionRequest, let detail {
                 Text(detail)
                     .font(.callout.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12).background(Theme.canvas, in: RoundedRectangle(cornerRadius: 12))
             }
-            if item.isPermissionRequest && detail == nil {
+            if item.isPermissionRequest && detail == nil && !message {
                 Text("打开会话查看完整请求后再审批。").font(.subheadline).foregroundStyle(Theme.muted)
             } else if item.isSecretRequest {
                 Text("请在会话里处理密钥请求。").font(.subheadline).foregroundStyle(Theme.muted)
@@ -289,19 +292,21 @@ struct PhoneTaskList: View {
             if let text = errors[item.id] {
                 Text(text).font(.footnote).foregroundStyle(Theme.danger)
             }
-            if item.isPermissionRequest, detail != nil {
+            if item.isPermissionRequest, message || detail != nil {
                 HStack(spacing: 10) {
                     action(busy[item.id] == "deny" ? "拒绝中…" : "拒绝", destructive: true) {
-                        answer(item, .deny, nil, "deny")
+                        answer(item, .deny, nil, "deny", permission)
                     }
-                    action(busy[item.id] == "allow" ? "允许中…" : "允许一次", primary: true) {
-                        answer(item, .allow, nil, "allow")
+                    if !message || permission?.permissionContent.canAllow(inConversation: false) == true {
+                        action(busy[item.id] == "allow" ? "允许中…" : (message ? "同意发送" : "允许一次"), primary: true) {
+                            answer(item, .allow, nil, "allow", permission)
+                        }
                     }
                 }
             } else if item.isSingleChoiceQuestion, let question = item.question {
                 ForEach(Array(item.options.enumerated()), id: \.offset) { _, option in
                     action(busy[item.id] == option ? "提交中…" : option) {
-                        answer(item, .allow, [question: option], option)
+                        answer(item, .allow, [question: option], option, nil)
                     }
                 }
             }
@@ -311,7 +316,7 @@ struct PhoneTaskList: View {
             } else if let dispatch { dispatchActions(dispatch) }
             sessionActions(item.sessionKey, deferItem: item)
         }
-        .disabled(busy[item.id] != nil || dispatch.map { accepting.contains($0.id) } == true)
+        .disabled(busy[item.id] != nil)
         // Never reuse the expanded confirmation if the underlying permission changed.
         .id(RequestIdentity(item: item, detail: detail))
         .padding(.horizontal, 14)
@@ -325,7 +330,12 @@ struct PhoneTaskList: View {
 
     private func dispatchRow(_ dispatch: CliBoardDispatch, runs: [CliBoardRun]) -> some View {
         let key = dispatch.sessionKey
-        let tone = dispatch.status == .needsUser ? Theme.nexAgentWarn : dispatch.status == .accepted ? Theme.success : Theme.muted
+        let tone = switch dispatch.status {
+        case .needsUser: Theme.nexAgentWarn
+        case .completed, .accepted, .reviewing: Theme.success
+        case .failed: Theme.danger
+        case .running, .cancelled: Theme.muted
+        }
         let title = dispatch.title.isEmpty ? dispatch.botName : dispatch.title
         return PhoneTaskDisclosure {
             taskLabel(dispatch.status.label, "paperplane", tone, time: dispatch.updatedAt)
@@ -347,7 +357,6 @@ struct PhoneTaskList: View {
             dispatchActions(dispatch)
             sessionActions(key)
         }
-        .disabled(accepting.contains(dispatch.id))
         .contextMenu {
             sessionMenu(key)
             if dispatch.isOpen { Button("取消派活", role: .destructive) { cancel(dispatch) } }
@@ -356,7 +365,7 @@ struct PhoneTaskList: View {
 
     @ViewBuilder private func dispatchDetails(_ dispatch: CliBoardDispatch) -> some View {
         if dispatch.reworkCount > 0 {
-            Text("已返工 \(dispatch.reworkCount) 次").foregroundStyle(Theme.muted).font(.footnote)
+            Text("续派 \(dispatch.reworkCount) 次").foregroundStyle(Theme.muted).font(.footnote)
         }
         if !dispatch.doneWhen.isEmpty || !dispatch.checks.isEmpty {
             Text("完成标准").font(.subheadline.weight(.semibold))
@@ -374,12 +383,7 @@ struct PhoneTaskList: View {
 
     @ViewBuilder private func dispatchActions(_ dispatch: CliBoardDispatch) -> some View {
         if dispatch.isOpen && (!phone || model.waitingReady) {
-            HStack(spacing: 10) {
-                action("取消派活", destructive: true) { cancel(dispatch) }
-                if dispatch.status == .needsUser {
-                    action(accepting.contains(dispatch.id) ? "处理中…" : "算完成", primary: true) { accept(dispatch) }
-                }
-            }
+            action("取消派活", destructive: true) { cancel(dispatch) }
         }
     }
 

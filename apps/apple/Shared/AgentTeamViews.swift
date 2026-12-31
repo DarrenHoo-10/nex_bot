@@ -155,7 +155,8 @@ struct AgentTeamPanel: View {
     private func pendingRow(_ request: CliTeamPendingRequest, key: CliSessionKey) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? request.tool : request.summary))
+                let fallback = request.tool == CliRequest.messageConfirmationTool ? CliRequest.messageConfirmationTitle : request.tool
+                Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? fallback : request.summary))
                     .lineLimit(1)
                 Spacer()
                 Button("去处理") {
@@ -168,7 +169,8 @@ struct AgentTeamPanel: View {
                     onOpenSession(key)
                 }
             }
-            if !AgentSessionLayout.isPhone, request.kind == .permission, let source = permissionRequest(key, request.id) {
+            if !AgentSessionLayout.isPhone, request.kind == .permission, request.tool != CliRequest.messageConfirmationTool,
+               let source = permissionRequest(key, request.id), !source.isMessageConfirmation {
                 DisclosureGroup("查看详情") {
                     Text(verbatim: [source.summary, source.detail].compactMap { $0 }.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     HStack {
@@ -356,8 +358,6 @@ struct AgentTeamHistory: View {
     var deviceName: ((String) -> String?)? = nil
     var searching = false
     @State private var expanded = false
-    @State private var openRuns = Set<String>()
-    @State private var openReports = Set<CliTeamWorkerID>()
 
     var body: some View {
         if !runs.isEmpty {
@@ -367,24 +367,8 @@ struct AgentTeamHistory: View {
                 }
                 if searching || expanded {
                     ForEach(runs) { run in
-                        let open = searching || openRuns.contains(run.id)
-                        let workers = run.workers.filter { !$0.unused }
-                        VStack(alignment: .leading, spacing: 6) {
-                            disclosure(run.title, count: "\(workers.count) 人 · \(run.status.label)", open: open) {
-                                if open { openRuns.remove(run.id) } else { openRuns.insert(run.id) }
-                            }
-                            if open {
-                                if let summary = run.summary, !summary.isEmpty {
-                                    Text(summary).font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                                }
-                                ForEach(workers, id: \.participation) { worker in
-                                    report(worker, in: run)
-                                }
-                            }
-                        }
-                        .padding(8)
-                        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        AgentSessionHistoryRun(run: run, searching: searching, deviceName: { deviceName?($0) },
+                                               collapsibleReports: true)
                     }
                 }
             }
@@ -410,12 +394,64 @@ struct AgentTeamHistory: View {
         .buttonStyle(.plain)
         .disabled(searching)
     }
+}
+
+/// The directory opens all reports with the run. The panel also lets users fold individual reports.
+struct AgentSessionHistoryRun: View {
+    let run: CliTeamRunView
+    let searching: Bool
+    let deviceName: (String) -> String?
+    var collapsibleReports = false
+    @State private var expanded = false
+    @State private var openReports = Set<CliTeamWorkerID>()
+
+    var body: some View {
+        let open = searching || expanded
+        let workers = run.workers.filter { !$0.unused }
+        let detail = "\(workers.count) 人 · \(run.status.label)"
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(run.title).font(Theme.font(12.5, weight: .semibold)).lineLimit(2)
+                    Spacer(minLength: 4)
+                    Text(detail).font(.caption).monospacedDigit().fixedSize()
+                }
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(Theme.nexAgentMuted)
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #else
+                .padding(.vertical, 4)
+                #endif
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(searching)
+            .accessibilityLabel("\(run.title)，\(detail)")
+            .accessibilityValue(open ? "已展开" : "已折叠")
+
+            if open {
+                if let summary = run.summary, !summary.isEmpty {
+                    Text(summary).font(.caption).foregroundStyle(Theme.nexAgentInk)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                ForEach(workers, id: \.participation) { worker in
+                    report(worker)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
 
     @ViewBuilder
-    private func report(_ worker: CliTeamWorkerView, in run: CliTeamRunView) -> some View {
+    private func report(_ worker: CliTeamWorkerView) -> some View {
         let id = worker.participation
-        let open = searching || openReports.contains(id)
-        let remote = run.remoteDeviceName(for: worker, deviceName: { deviceName?($0) })
+        let open = !collapsibleReports || searching || openReports.contains(id)
+        let remote = run.remoteDeviceName(for: worker, deviceName: deviceName)
         let findings = worker.findingsCount.flatMap { $0 > 0 ? "\($0) 个问题" : nil }
         let permission = CliPermissions.label(engine: worker.engine, mode: worker.permissions)
         let info = [worker.name, worker.role, permission, remote, findings].compactMap { $0 }.joined(separator: " · ")
@@ -424,27 +460,29 @@ struct AgentTeamHistory: View {
         let label = accepted ? (worker.gate?.state?.label ?? worker.status.label) : worker.status.label
         let hasReport = worker.summary?.isEmpty == false || !issues.isEmpty
         VStack(alignment: .leading, spacing: 5) {
-            Button {
-                if open { openReports.remove(id) } else { openReports.insert(id) }
-            } label: {
-                HStack(spacing: 6) {
-                    AgentEngineIcon(engine: worker.engine, tone: .idle, size: 18, showStatusDot: false)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(worker.title).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(2)
-                        Text(info).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    teamStatusPill(label, tone: accepted ? .reported : workerTone(worker.status))
-                    if hasReport {
-                        Image(systemName: open ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
-                    }
+            let row = HStack(spacing: 6) {
+                AgentEngineIcon(engine: worker.engine, tone: .idle, size: 18, showStatusDot: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(worker.title).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(2)
+                    Text(info).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
                 }
-                .multilineTextAlignment(.leading)
-                .contentShape(Rectangle())
+                Spacer(minLength: 4)
+                teamStatusPill(label, tone: accepted ? .reported : workerTone(worker.status))
+                if collapsibleReports && hasReport {
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted)
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(!hasReport || searching)
+            .multilineTextAlignment(.leading)
+            .contentShape(Rectangle())
+            if collapsibleReports && hasReport && !searching {
+                Button {
+                    if open { openReports.remove(id) } else { openReports.insert(id) }
+                } label: { row }
+                .buttonStyle(.plain)
+            } else {
+                row
+            }
             if open {
                 if let summary = worker.summary, !summary.isEmpty {
                     Text(summary).font(.caption).foregroundStyle(Theme.nexAgentInk)
@@ -625,7 +663,7 @@ struct AgentTeamSwitcher: View {
     private func row(_ peer: Peer) -> some View {
         let worker = peer.worker
         let selected = peer.key == selectedKey
-        let remoteDevice = run.remoteDeviceName(for: worker, deviceName: { model.device($0)?.name })
+        let remoteDevice = run.remoteDeviceName(for: worker, deviceName: { model.deviceDisplayName(for: $0) })
         let info = [worker.name, worker.role, remoteDevice].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                                           : AnyLayout(HStackLayout(spacing: 8))
@@ -1186,6 +1224,8 @@ struct AgentTeamMessageCard: View {
 struct AgentTeamSettingsView: View {
     let workspace: WorkspaceStore
     var active = true
+    var onSessionsChanged: (@MainActor @Sendable () async -> Void)? = nil
+    @Environment(\.locale) private var locale
     @State private var settings = CliTeamSettings.defaults
     @State private var scriptDraft = ""
     @State private var loaded = false
@@ -1195,6 +1235,7 @@ struct AgentTeamSettingsView: View {
     @State private var scriptSaved = false
     @State private var error = ""
     @State private var scriptError = ""
+    @State private var workerHistoryOpen = false
 
     private let workerCounts = Array(1...CliTeamSettings.maxWorkerLimit)
     private let supportedEngines: [CliEngine] = [.claude, .codex, .agy, .pi]
@@ -1319,6 +1360,24 @@ struct AgentTeamSettingsView: View {
                     .labelsHidden()
                     .disabled(saving)
                 }
+
+                Divider().overlay(Theme.border)
+
+                Button {
+                    workerHistoryOpen = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(CliWorkerHistoryLabels.forLocale(locale).entry)
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.foreground)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .padding(16)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1477,6 +1536,12 @@ struct AgentTeamSettingsView: View {
         .task(id: active) {
             guard active else { return }
             await load()
+        }
+        .sheet(isPresented: $workerHistoryOpen) {
+            AgentWorkerHistorySheet(
+                client: workspace.client,
+                onSessionsChanged: onSessionsChanged
+            )
         }
     }
 

@@ -72,6 +72,7 @@ struct Adapter {
     boundary: AtomicI64,
     starts: AtomicI64,
     recovered: AtomicI64,
+    dispatch_inputs: std::sync::Mutex<Vec<(String, String)>>,
 }
 impl<M: Send> Reader<PgTx<M>> for Adapter {
     fn bot<'a>(&'a self, _: &'a mut PgTx<M>, b: &'a str) -> Pending<'a, Bot> {
@@ -126,6 +127,12 @@ impl Runtime<PgWrite> for Adapter {
     fn start<'a>(&'a self, tx: &'a mut PgWrite, work: Delivery<'a>) -> Pending<'a, Admission> {
         Box::pin(async move {
             assert!(!work.content.is_empty());
+            if work.dispatch.is_some() {
+                self.dispatch_inputs
+                    .lock()
+                    .unwrap()
+                    .push((work.bot.into(), work.content.clone()));
+            }
             if work.message["content"] == "busy item" {
                 return Err(CoreError::Busy);
             }
@@ -166,12 +173,19 @@ impl Runtime<PgWrite> for Adapter {
     }
     fn dispatch<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
+        tx: &'a mut PgWrite,
+        group: &'a str,
         op: &'static str,
-        _: Value,
+        info: Value,
     ) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(matches!(op, "stop" | "transfer")) })
+        Box::pin(async move {
+            match op {
+                "claim-review" | "review-active" | "current-review" | "validate-followup" => {
+                    tx.team_group_dispatch(group, op, &info).await
+                }
+                _ => Ok(matches!(op, "stop" | "transfer")),
+            }
+        })
     }
     fn erase<'a>(&'a self, _: &'a mut PgWrite, g: &'a str, _: bool) -> Pending<'a, Vec<String>> {
         Box::pin(async move { Ok(vec![format!("cleanup:{g}")]) })

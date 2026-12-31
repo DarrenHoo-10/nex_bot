@@ -467,7 +467,7 @@ async fn bot_turn_restarts_fetches_only_matched_reply_and_screenshots_then_publi
         assert!(tx.team_due_result().await.unwrap().is_none());
         assert!(!tx.team_finish_result(&Inputs,&plan,"verified",None).await.unwrap());
         let state:(String,String,String,i64)=sqlx::query_as("SELECT status,result_text,shots_json,delivery_attempts FROM app.bot_cli_dispatches").fetch_one(&db.admin).await.unwrap();
-        assert_eq!((state.0.as_str(),state.1.as_str(),state.3),("reviewing","verified",1));
+        assert_eq!((state.0.as_str(),state.1.as_str(),state.3),("completed","verified",1));
         assert!(state.2.contains("image"));
     }).await;
 }

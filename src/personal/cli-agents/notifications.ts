@@ -2,6 +2,7 @@
 // the bell on; a notification is shown only while the page is hidden.
 import type { CliRequestView, CliSessionKey, CliSessionState, CliSessionView } from "../../../shared/cli-agents";
 import { sessionTitle } from "./session-model";
+import { MESSAGE_CONFIRM_TITLE, MESSAGE_CONFIRM_TOOL } from "./requests";
 
 const STORE_KEY = "nexbot.cliNotify";
 
@@ -157,7 +158,8 @@ const BODY_MAX = 80;
 
 /** What the notification says: the tool and what it wants, or the first question. */
 export function requestBody(request: CliRequestView): string {
-  const text = request.kind === "question" ? request.questions?.[0]?.question || request.summary : `${request.tool} ${request.summary}`.trim();
+  const tool = request.tool === MESSAGE_CONFIRM_TOOL ? MESSAGE_CONFIRM_TITLE : request.tool;
+  const text = request.kind === "question" ? request.questions?.[0]?.question || request.summary : `${tool} ${request.summary}`.trim();
   const line = text.replace(/\s+/g, " ").trim();
   return line.length > BODY_MAX ? `${line.slice(0, BODY_MAX - 1)}…` : line || "等你处理";
 }

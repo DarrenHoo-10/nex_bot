@@ -669,6 +669,7 @@ async fn check_runtime(store: &PgStore, ctx: &WorkspaceContext) {
         blocked_ranges: vec![],
         opening_gap: None,
         prepared_handover: None,
+        compaction_state: None,
         handover_idle_timeout_ms: None,
         handover_total_timeout_ms: None,
         handover_extended_timeout_ms: None,

@@ -797,7 +797,8 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Codable {
     public var finishedAt: Int?
     public var visibleWorkers: [CliTeamWorkerView] { workers.filter(\.isVisible) }
     public var hasHistory: Bool {
-        !status.isLive && (summary?.isEmpty == false || workers.contains { !$0.unused })
+        !status.isLive && (summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            || workers.contains { !$0.unused })
     }
 
     public func matchesHistory(_ query: String) -> Bool {
@@ -820,8 +821,9 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Codable {
         guard let workerDev = worker.resolvedDeviceId,
               let leadDev = leadDeviceId,
               workerDev != leadDev else { return nil }
-        let resolved = deviceName(workerDev)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return resolved?.isEmpty == false ? resolved : workerDev
+        let resolved = deviceName(workerDev)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !resolved.isEmpty && resolved != workerDev { return resolved }
+        return UUID(uuidString: workerDev) != nil ? CliDeviceCatalog.unknownDeviceName : workerDev
     }
 
     /// Copy with volatile live worker stats and `updatedAt` stripped while preserving run header status, alerts (`limitHit`/`heldCount`), empty-worker runs, and worker permissions/dispatch fields.
@@ -1010,6 +1012,7 @@ public struct CliTeamWorkerBinding: Sendable, Hashable {
 }
 
 public struct CliTeamIndex: Sendable {
+    /// Keep every assignment for directory exclusion, even when a malformed or superseded row has no live owner.
     public let runs: [CliTeamRunView]
     public let runsByLead: [CliSessionKey: [CliTeamRunView]]
     public let activeRunByLead: [CliSessionKey: CliTeamRunView]
@@ -1043,7 +1046,6 @@ public struct CliTeamIndex: Sendable {
             if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
             return a.id < b.id
         }
-        var indexed: [CliTeamRunView] = []
         for var run in ordered where !run.id.isEmpty {
             let lead = run.leadKey
             let current = run.status.isLive && activeByLead[lead] == nil
@@ -1055,11 +1057,10 @@ public struct CliTeamIndex: Sendable {
                 // During a lead rekey, two open snapshots may briefly reference
                 // one session. Only the selected owner can offer live controls.
                 run.workers.removeAll { worker in
-                    guard let key = worker.sessionKey else { return false }
-                    return workerBySession[key] != nil
+                    guard let key = worker.sessionKey, !key.isEmpty else { return false }
+                    return key == lead || workerBySession[key] != nil
                 }
             }
-            indexed.append(run)
             byLead[lead, default: []].append(run)
             if current { activeByLead[lead] = run }
             if run.hasHistory { history[lead, default: []].append(run) }
@@ -1071,7 +1072,7 @@ public struct CliTeamIndex: Sendable {
                 workerKeysByLead[lead, default: []].append(key)
             }
         }
-        return CliTeamIndex(runs: indexed, runsByLead: byLead, activeRunByLead: activeByLead, historyByLead: history, workerByID: byID,
+        return CliTeamIndex(runs: runs, runsByLead: byLead, activeRunByLead: activeByLead, historyByLead: history, workerByID: byID,
                             workerBySession: workerBySession, workerKeysByLead: workerKeysByLead)
     }
 
@@ -1112,14 +1113,33 @@ public struct CliTeamIndex: Sendable {
         }
     }
 
-    /// Place each lead's history after its last visible descendant, including
-    /// nested branches and leads that have no native worker rows left.
-    public func historyFooters(in outline: [CliSessionOutline]) -> [CliSessionKey: [CliSessionOutline]] {
+    /// A closed run normally contributes its report under the original lead.
+    /// A native row needed for interaction or as a parent keeps that same lineage.
+    public func nativeDirectoryRows(
+        _ sessions: [CliSession], parents: [CliSessionKey: CliSessionKey], query: String,
+        keepSession: (CliSessionKey) -> Bool
+    ) -> [CliSession] {
+        guard !historyByLead.isEmpty else { return sessions }
+        let hasChildren = Set(sessions.compactMap { parents[$0.key] })
+        return sessions.filter { session in
+            let key = session.key
+            guard let binding = workerBySession[key], !binding.isActiveRun,
+                  !hasChildren.contains(key), historyByLead[key] == nil, !keepSession(key),
+                  !session.online || (session.state != .waiting && session.state != .running) else { return true }
+            return !query.isEmpty && !binding.run.matchesHistory(query)
+        }
+    }
+
+    /// A lead's runs follow its last visible descendant. A history-only lead
+    /// still observes its own disclosure even though childCount is zero.
+    public func historyFooters(
+        in outline: [CliSessionOutline], closed: (CliSessionKey) -> Bool = { _ in false }
+    ) -> [CliSessionKey: [CliSessionOutline]] {
         guard !historyByLead.isEmpty else { return [:] }
         var result: [CliSessionKey: [CliSessionOutline]] = [:]
         var leads: [CliSessionOutline] = []
         for (index, node) in outline.enumerated() {
-            if historyByLead[node.id] != nil { leads.append(node) }
+            if historyByLead[node.id] != nil && !closed(node.id) { leads.append(node) }
             let nextDepth = index + 1 < outline.count ? outline[index + 1].depth : 0
             while let lead = leads.last, lead.depth >= nextDepth {
                 result[node.id, default: []].append(leads.removeLast())

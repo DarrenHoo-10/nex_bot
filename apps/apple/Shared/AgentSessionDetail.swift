@@ -2419,9 +2419,8 @@ struct AgentSessionDetail: View {
 
     #if os(iOS)
     private func stepDetailSession(_ delta: Int) {
-        let keys = model.visibleSessionKeys.isEmpty
-            ? model.displaySessions.filter { !model.isDeleted($0) && !model.isSideSession($0) && !model.isArchived($0) }.map(\.key)
-            : model.visibleSessionKeys
+        // An empty filtered directory has no navigation targets.
+        let keys = model.visibleSessionKeys
         guard let next = CliAttention.stepSession(visibleKeys: keys, selectedKey: key, delta: delta) else { return }
         onKeyChange(next)
     }
@@ -3304,7 +3303,7 @@ struct AgentSessionDetail: View {
             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
             permissionRequest: { model.permissionRequest($0, $1) },
             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
-            deviceName: { model.device($0)?.name },
+            deviceName: { model.deviceDisplayName(for: $0) },
             embedded: embedded
         )
     }
@@ -3545,7 +3544,7 @@ struct AgentSessionDetail: View {
                             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
                             permissionRequest: { model.permissionRequest($0, $1) },
                             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
-                            deviceName: { model.device($0)?.name }
+                            deviceName: { model.deviceDisplayName(for: $0) }
                         )
                         .frame(width: 360, height: 420)
                     }

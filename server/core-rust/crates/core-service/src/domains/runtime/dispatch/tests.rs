@@ -188,3 +188,104 @@ async fn recall_backpressure_is_separate_and_retry_ids_expire() {
     assert!(pool.cached("task-input-1").is_none());
     lane.reaper.shutdown().await;
 }
+
+#[tokio::test]
+async fn workspace_answer_concurrency_three_caps_auto_at_two_and_protects_user_priority() {
+    // Workspace answer concurrency = 3, auto max = 2, user can use all 3 slots.
+    let slots = Arc::new(Semaphore::new(3));
+    let lane = supervisor(&slots);
+    let pool = RecallPool::default();
+
+    // Two auto tasks can hold execution permits; a third auto task is blocked by AUTO_ANSWER_MAX_SLOTS.
+    let auto_exec_1 = pool.auto_exec_slots.clone().try_acquire_owned().unwrap();
+    let auto_exec_2 = pool.auto_exec_slots.clone().try_acquire_owned().unwrap();
+    assert!(pool.auto_exec_slots.clone().try_acquire_owned().is_err());
+
+    let chat_1 = lane.reserve(Mode::Answer).await.unwrap();
+    let chat_2 = lane.reserve(Mode::Answer).await.unwrap();
+    // Third slot remains available for an interactive user task.
+    let user_chat_3 = lane.reserve(Mode::Answer).now_or_never().unwrap().unwrap();
+    assert_eq!(slots.available_permits(), 0);
+
+    // Maintenance runs on its independent slot even when all 3 answer slots are busy.
+    let maint = lane.reserve(Mode::Maintain).now_or_never().unwrap().unwrap();
+    drop((chat_1, chat_2, user_chat_3, maint, auto_exec_1, auto_exec_2));
+
+    // User can use all 3 workspace answer slots simultaneously.
+    let u1 = lane.reserve(Mode::Answer).now_or_never().unwrap().unwrap();
+    let u2 = lane.reserve(Mode::Answer).now_or_never().unwrap().unwrap();
+    let u3 = lane.reserve(Mode::Answer).now_or_never().unwrap().unwrap();
+    assert_eq!(slots.available_permits(), 0);
+    drop((u1, u2, u3));
+
+    // Recall preparation caps auto tasks at 2 of 4 permits and yields whenever a user waiter is queued.
+    let r_auto_1 = pool.try_acquire_recall(false).expect("auto recall 1");
+    let r_auto_2 = pool.try_acquire_recall(false).expect("auto recall 2");
+    assert!(pool.try_acquire_recall(false).is_none(), "auto recall capped at 2");
+    let r_user_1 = pool.try_acquire_recall(true).expect("user recall 1");
+    let r_user_2 = pool.try_acquire_recall(true).expect("user recall 2");
+    drop((r_auto_1, r_auto_2, r_user_1, r_user_2));
+
+    // While a user waiter is active, auto cannot grab recall permits even when permits are free.
+    let waiter = UserWaiterGuard::enter(&pool.user_recall_waiters, &pool.user_recall_clear);
+    assert!(pool.try_acquire_recall(false).is_none());
+    drop(waiter);
+    assert!(pool.try_acquire_recall(false).is_some());
+
+    lane.reaper.shutdown().await;
+}
+
+#[test]
+fn dispatch_diagnostics_classify_every_error_and_stage_without_generic_other() {
+    let errors = [
+        CoreError::Unauthorized,
+        CoreError::Forbidden,
+        CoreError::NotFound,
+        CoreError::InputMismatch,
+        CoreError::Conflict,
+        CoreError::Invalid,
+        CoreError::MalformedBody,
+        CoreError::RateLimited,
+        CoreError::StaleFence,
+        CoreError::ServiceStopping,
+        CoreError::Busy,
+        CoreError::UnknownEffect,
+        CoreError::Internal,
+        CoreError::MissingService,
+        CoreError::Timeout,
+        CoreError::TooLarge,
+        CoreError::Legacy {
+            status: 502,
+            message: "upstream".into(),
+            code: None,
+        },
+    ];
+    for err in &errors {
+        let cat = err.diagnostic_category();
+        assert!(!cat.is_empty() && cat != "other", "unexpected category {cat}");
+    }
+    let stages = [
+        DispatchStage::Scan,
+        DispatchStage::SlotWait,
+        DispatchStage::Recall,
+        DispatchStage::WriteOpen,
+        DispatchStage::Claim,
+        DispatchStage::Register,
+        DispatchStage::Commit,
+        DispatchStage::Execute,
+    ];
+    for stage in stages {
+        assert!(!stage.as_str().is_empty());
+    }
+}
+
+#[test]
+fn pure_queue_ms_excludes_recall_ms_without_double_counting() {
+    // 50ms in queue + 120ms recall + 30ms slot wait = 200ms total pre-claim -> pure queue = 80ms.
+    assert_eq!(compute_pure_queue_ms(1_000, 1_200, Some(120)), 80);
+    // Without recall, pure queue equals total pre-claim wait.
+    assert_eq!(compute_pure_queue_ms(1_000, 1_250, None), 250);
+    // Clock skew or recall >= elapsed clamps cleanly at 0.
+    assert_eq!(compute_pure_queue_ms(1_000, 1_050, Some(90)), 0);
+    assert_eq!(compute_pure_queue_ms(2_000, 1_900, None), 0);
+}

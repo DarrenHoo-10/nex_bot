@@ -2,7 +2,7 @@ import { useState, type KeyboardEvent } from "react";
 import { X } from "lucide-react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { AgentAvatar } from "../components/AgentAvatar";
-import type { CliAttentionView } from "./attention";
+import { attentionBadge, type CliAttentionView } from "./attention";
 import type { CliBotChoice } from "./ForkDialog";
 
 export interface DispatchActions {
@@ -27,20 +27,9 @@ export function ResultDot() {
 }
 
 export function AttentionStatus({ view, asked }: { view: Pick<CliAttentionView, "phase"> & { dispatch?: { reworkCount?: number } }; asked: number }) {
-  const chip = (tone: string, label: string) => <span className="cli-chip cli-waiting-tag" data-tone={tone}>{label}</span>;
-  switch (view.phase) {
-    case "error": return chip("failed", "出错");
-    case "needs_you": return chip("waiting", asked > 1 ? `等你处理 ${asked}` : "等你处理");
-    case "decide": return chip("waiting", "待你决定");
-    case "asked": return chip("done", "在问你");
-    case "dispatched": {
-      const count = view.dispatch?.reworkCount ?? 0;
-      return chip("bot", count > 0 ? `返工 ${count}/2` : "派活中");
-    }
-    case "reviewing": return chip("muted", "待验收");
-    case "done": return <ResultDot/>;
-    default: return null;
-  }
+  if (view.phase === "done") return <ResultDot/>;
+  const badge = attentionBadge(view, asked);
+  return badge && <span className="cli-chip cli-waiting-tag" data-tone={badge.tone}>{badge.label}</span>;
 }
 
 export function focusMenuItem(event: KeyboardEvent<HTMLDivElement>) {

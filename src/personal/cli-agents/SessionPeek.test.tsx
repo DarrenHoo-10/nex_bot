@@ -195,7 +195,7 @@ describe("SessionPeek component", () => {
     expect(peek.textContent).toContain("待你决定");
     expect(peek.textContent).toContain("阿青");
     expect(peek.textContent).toContain("重构鉴权流程");
-    expect(peek.textContent).toContain("返工 1/2");
+    expect(peek.textContent).toContain("续派 1 次");
     expect(peek.textContent).toContain("是否保留旧 cookie 兼容？");
     expect(peek.textContent).toContain("Bash pnpm test");
     expect(peek.textContent).toContain("用哪个框架？");

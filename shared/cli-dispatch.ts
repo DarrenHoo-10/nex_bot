@@ -5,6 +5,29 @@ import { CLI_LIMITS, isCliEffort, isCliEngine, isCliModel, type CliEngine } from
 export const DISPATCH_DONE_WHEN_MAX = 6;
 export const DISPATCH_DONE_WHEN_ITEM_MAX = 200;
 
+export type CliOpenDispatchStatus = "running" | "needs_user";
+export type CliDispatchOutcome = "completed" | "failed" | "cancelled";
+export type CliDispatchStatus = CliOpenDispatchStatus | CliDispatchOutcome;
+export type CliDispatchWireStatus = CliDispatchStatus | "accepted" | "reviewing";
+
+/** Older Core versions left a returned turn in reviewing, sometimes without the reason. */
+export function dispatchOutcome(reason: unknown): CliDispatchOutcome {
+  return reason === "error" ? "failed" : reason === "interrupted" ? "cancelled" : "completed";
+}
+
+export function parseDispatchStatus(status: unknown, reason?: unknown): CliDispatchStatus | null {
+  switch (status) {
+    case "running": case "needs_user": case "completed": case "failed": case "cancelled": return status;
+    case "accepted": return "completed";
+    case "reviewing": return dispatchOutcome(reason);
+    default: return null;
+  }
+}
+
+export function isDispatchOpen(status: CliDispatchWireStatus): status is CliOpenDispatchStatus {
+  return status === "running" || status === "needs_user";
+}
+
 export interface DispatchCheck {
   item: string;
   /** null means the device could not check this item. Never count a skip as a failed check. */

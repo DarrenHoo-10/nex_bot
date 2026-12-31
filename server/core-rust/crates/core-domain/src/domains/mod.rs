@@ -1,10 +1,12 @@
 pub mod approvals;
 pub mod attachments;
+pub mod auto_events;
 pub mod board;
 pub mod bots;
 pub mod cli_environment;
 pub mod cli_sessions;
 pub mod connectors;
+pub mod constraints;
 pub mod conversations;
 pub mod devices;
 pub mod dictation;

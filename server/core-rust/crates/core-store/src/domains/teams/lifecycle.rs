@@ -159,7 +159,7 @@ impl PgWrite {
         }
         let cancelled=rows!(self,"UPDATE app.bot_cli_dispatches SET status='cancelled',send_uncertain=false,
             answer_ref=NULL,answer_text=NULL,answer_at=NULL,answered_id=NULL,shots_off=1,shots_json=NULL,updated_at=$2
-            WHERE wid=app.current_wid() AND session_key=ANY($1) AND status IN ('running','needs_user','reviewing')
+            WHERE wid=app.current_wid() AND session_key=ANY($1) AND status IN ('running','needs_user')
             RETURNING to_jsonb(id)",&keys,now);
         for id in &cancelled {
             let id = id.as_str().ok_or(CoreError::Invalid)?;

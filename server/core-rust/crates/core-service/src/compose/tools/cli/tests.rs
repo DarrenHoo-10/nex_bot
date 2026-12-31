@@ -1012,6 +1012,32 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
     .await;
 }
 
+#[test]
+fn cli_status_reads_current_and_legacy_terminal_results() {
+    use core_store::domains::teams::BotStatusItem;
+
+    for (status, lead, expected) in [
+        ("completed", "reported", "已完成"),
+        ("failed", "failed", "执行失败"),
+        ("cancelled", "stopped", "已取消"),
+        ("accepted", "reported", "已完成"),
+        ("reviewing", "reported", "已完成"),
+        ("reviewing", "failed", "执行失败"),
+        ("reviewing", "stopped", "已取消"),
+    ] {
+        let item = BotStatusItem {
+            card: json!({
+                "id": "d", "status": status,
+                "members": [{"name":"lead","sessionKey":"dev:pi:lead","status":lead,"activity":"本轮结果"}]
+            }),
+            source: String::new(),
+        };
+        let out = status::format_status(vec![item], &json!({}), false, 1000);
+        assert_eq!(out["dispatches"][0]["status"], expected);
+        assert_eq!(out["dispatches"][0]["conclusion"], "本轮结果");
+    }
+}
+
 #[tokio::test]
 async fn cli_status_enforces_ownership_cross_check_and_redaction() {
     isolated(|db| async move {
@@ -1281,6 +1307,89 @@ async fn reconnect_missing_is_not_proof_but_prewrite_rejection_releases_both_dom
 }
 
 #[tokio::test]
+async fn cli_send_only_resumes_an_addressed_or_callback_bound_result() {
+    isolated(|db| async move {
+        let h = Harness::new(db).await;
+        h.seed_bot("bot-a", "Alpha", "conv-a").await;
+        let cases = [
+            ("explicit", "已完成", true),
+            ("plain", "已完成", false),
+            ("callback", "执行失败", true),
+        ];
+        let mut sessions = vec![];
+        let mut turns = HashMap::new();
+        for (id, _, _) in cases {
+            sessions.push(json!({
+                "engine":"pi","nativeId":id,"cwd":"/repo","configDir":"",
+                "state":"idle","title":id,"lastActivityAt":500
+            }));
+            turns.insert(format!("dev-1:pi:{id}"), 1);
+        }
+        h.seed_sessions(Value::Array(sessions), turns).await;
+        h.seed(
+            "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,session_id,title,
+                status,sent_at,created_at,updated_at,result_turn,result_at,result_reason,delivery_task_id)
+             VALUES
+             (app.current_wid(),'explicit','bot-a','dev-1:pi:explicit','conv-a','owner-sess','a','completed',1,1,1,1,1,'end',NULL),
+             (app.current_wid(),'plain','bot-a','dev-1:pi:plain','conv-a','owner-sess','b','completed',1,1,1,1,1,'end',NULL),
+             (app.current_wid(),'callback','bot-a','dev-1:pi:callback','conv-a','owner-sess','c','failed',1,1,1,1,1,'error','task-1');",
+        ).await;
+        let wrong = h.seed_task_and_call(
+            "bot-a", "conv-a", "task-1", "owner-sess", "wrong", "cli.send",
+            &json!({"action":"cli.send","key":"dev-1:pi:plain","dispatchId":"explicit","text":"继续"}),
+            Some("owner"),
+        ).await;
+        assert!(matches!(h.registry.dispatch(&wrong, &call()).await.unwrap(),
+            Dispatch::Delivered(r) if r.outcome == ToolOutcome::Failed));
+        assert!(h.sender.frames().is_empty());
+
+        for (id, label, linked) in cases {
+            let key = format!("dev-1:pi:{id}");
+            let lookup = if id == "plain" {
+                json!({"action":"cli.status","key":key})
+            } else {
+                json!({"action":"cli.status","dispatchId":id})
+            };
+            let query = h.seed_task_and_call(
+                "bot-a", "conv-a", "task-1", "owner-sess", &format!("status-{id}"), "cli.status",
+                &lookup, Some("owner"),
+            ).await;
+            let out = h.run_local("bot-a", "conv-a", "owner-sess", &query).await.unwrap();
+            assert_eq!(out["dispatches"][0]["dispatchId"], id);
+            assert_eq!(out["dispatches"][0]["key"], key);
+            assert_eq!(out["dispatches"][0]["status"], label);
+
+            let mut args = json!({"action":"cli.send","key":key,"text":"继续"});
+            if id == "explicit" {
+                args["dispatchId"] = json!(id);
+            } else if id == "callback" {
+                h.seed(
+                    "INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,
+                        task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+                     VALUES(app.current_wid(),'input','personal','local-owner','bot-a','conv-a','task-1',
+                        'owner-sess','cli-dispatch:callback:1:r1',1,'start','{}',repeat('a',64),'accepted',1);",
+                ).await;
+            }
+            let send = h.seed_task_and_call(
+                "bot-a", "conv-a", "task-1", "owner-sess", &format!("send-{id}"), "cli.send",
+                &args, Some("owner"),
+            ).await;
+            h.sender.push(SendBehavior::ConfirmReply(
+                json!({"ok":true,"result":{"started":true,"turn":2,"delivery":"confirmed"}}),
+            ));
+            let Dispatch::Delivered(res) = h.registry.dispatch(&send, &call()).await.unwrap() else {
+                panic!("expected a confirmed send");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
+            assert_eq!(res.result["dispatchId"].as_str(), linked.then_some(id));
+            let after = h.run_local("bot-a", "conv-a", "owner-sess", &query).await.unwrap();
+            assert_eq!(after["dispatches"][0]["status"], if linked { "进行中" } else { label });
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn cli_send_review_approve_and_interrupt_end_to_end() {
     isolated(|db| async move {
         let h = Harness::new(db).await;
@@ -1431,9 +1540,10 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
 
         let idle=json!([{"engine":"pi","nativeId":"s1","cwd":"/repo/1","configDir":"","state":"idle","title":"Work","lastActivityAt":500}]);
         h.seed_sessions(idle.clone(), HashMap::from([("dev-1:pi:s1".into(),2)])).await;
-        // 3. cli.review: rework sends via cli_send_confirmed; accepted closes dispatch.
+        // Optional rework can continue an auto-closed dispatch past two rounds.
         h.seed(&format!(
-            "UPDATE app.bot_cli_dispatches SET status='reviewing' WHERE wid=app.current_wid() AND id='{dispatch_id}';
+            "UPDATE app.bot_cli_dispatches SET status='completed',result_reason='end',result_at=sent_at,rework_count=2
+             WHERE wid=app.current_wid() AND id='{dispatch_id}';
              UPDATE app.cli_agent_requests SET status='resolved' WHERE wid=app.current_wid() AND session_key='dev-1:pi:s1';"
         ))
         .await;
@@ -1448,7 +1558,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
                 "owner-sess",
                 "call-rev-rework",
                 "cli.review",
-                &json!({"action":"cli.review","key":"dev-1:pi:s1","verdict":"rework","text":"补测试"}),
+                &json!({"action":"cli.review","key":"dev-1:pi:s1","dispatchId":dispatch_id,"verdict":"rework","text":"补测试"}),
                 Some("owner"),
             )
             .await;
@@ -1456,11 +1566,14 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
             panic!("expected delivered");
         };
         assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
-        assert_eq!(res.result["reworks"], 1);
+        assert_eq!(res.result["dispatchId"], dispatch_id);
+        assert_eq!(res.result["reworks"], 3);
         h.seed_sessions(idle,HashMap::from([("dev-1:pi:s1".into(),3)])).await;
 
+        // An explicit acknowledgement leaves the legacy result unchanged.
         h.seed(&format!(
-            "UPDATE app.bot_cli_dispatches SET status='reviewing' WHERE wid=app.current_wid() AND id='{dispatch_id}';"
+            "UPDATE app.bot_cli_dispatches SET status='reviewing',result_reason='end',result_at=sent_at
+             WHERE wid=app.current_wid() AND id='{dispatch_id}';"
         ))
         .await;
         let accept_op = h
@@ -1471,7 +1584,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
                 "owner-sess",
                 "call-rev-acc",
                 "cli.review",
-                &json!({"action":"cli.review","key":"dev-1:pi:s1","verdict":"accepted"}),
+                &json!({"action":"cli.review","key":"dev-1:pi:s1","dispatchId":dispatch_id,"verdict":"accepted"}),
                 Some("owner"),
             )
             .await;
@@ -1479,7 +1592,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
             panic!("expected delivered");
         };
         assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
-        assert_eq!(res.result["status"], "accepted");
+        assert_eq!(res.result["status"], "completed");
 
         // 4. cli.send with UnknownEffect marks send_uncertain=true and blocks resend.
         h.sender.push(SendBehavior::Unknown);

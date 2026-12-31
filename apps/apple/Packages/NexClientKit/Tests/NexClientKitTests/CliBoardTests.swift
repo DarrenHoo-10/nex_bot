@@ -120,7 +120,7 @@ final class CliBoardTests: XCTestCase {
                     "id": "d2",
                     "botId": "b2",
                     "sessionKey": "d1:codex:s2",
-                    "title": "已验收派活",
+                    "title": "历史派活",
                     "status": "accepted",
                     "reworkCount": -3,
                 ],
@@ -200,7 +200,7 @@ final class CliBoardTests: XCTestCase {
 
         let d2 = board.dispatches[1]
         XCTAssertEqual(d2.botName, "b2")
-        XCTAssertEqual(d2.status, .accepted)
+        XCTAssertEqual(d2.status, .completed)
         XCTAssertEqual(d2.reworkCount, 0)
         XCTAssertEqual(d2.doneWhen, [])
         XCTAssertTrue(d2.checks.isEmpty)
@@ -227,11 +227,31 @@ final class CliBoardTests: XCTestCase {
 
     // MARK: Grouping, Dependencies & Linking
 
+    func testCurrentAndLegacyResultsGoToHistoryEvenAfterManyFollowUps() throws {
+        let rows: [[String: Any]] = [
+            ["id": "done", "status": "completed", "reworkCount": 6],
+            ["id": "failed", "status": "failed"],
+            ["id": "accepted", "status": "accepted", "resultReason": "error"],
+            ["id": "old", "status": "reviewing"],
+            ["id": "error", "status": "reviewing", "result_reason": "error"],
+            ["id": "stop", "status": "reviewing", "reason": "interrupted"],
+            ["id": "again", "status": "running", "reworkCount": 7],
+        ]
+        let dispatches = rows.map { $0.merging(["botId": "b", "sessionKey": "d:codex:s"]) { old, _ in old } }
+        let board = try decodeBoard(["dispatches": dispatches])
+        let history = CliBoardRows(board, tab: .ended, snoozed: [:], now: 0)
+        XCTAssertEqual(history.dispatches.map(\.status), [.completed, .failed, .completed, .completed, .failed, .cancelled])
+        XCTAssertEqual(history.dispatches.first?.reworkCount, 6)
+        XCTAssertEqual(board.section(for: .open).dispatches.map(\.id), ["again"])
+        XCTAssertEqual(board.section(for: .open).dispatches.first?.reworkCount, 7)
+        XCTAssertEqual(board.openCount, 1)
+    }
+
     func testGroupingOpenAndEndedDispatchesAndRuns() {
         let board = CliBoard(
             dispatches: [
                 CliBoardDispatch(id: "d-run", botId: "b1", botName: "甲", sessionKey: "d1:claude:s1", title: "进行", status: .running),
-                CliBoardDispatch(id: "d-rev", botId: "b1", botName: "甲", sessionKey: "d1:claude:s2", title: "验收", status: .reviewing),
+                CliBoardDispatch(id: "d-rev", botId: "b1", botName: "甲", sessionKey: "d1:claude:s2", title: "旧结果", status: .reviewing),
                 CliBoardDispatch(id: "d-usr", botId: "b1", botName: "甲", sessionKey: "d1:claude:s3", title: "决策", status: .needsUser),
                 CliBoardDispatch(id: "d-acc", botId: "b1", botName: "甲", sessionKey: "d1:claude:s4", title: "通过", status: .accepted),
                 CliBoardDispatch(id: "d-can", botId: "b1", botName: "甲", sessionKey: "d1:claude:s5", title: "取消", status: .cancelled),
@@ -246,20 +266,22 @@ final class CliBoardTests: XCTestCase {
         )
 
         let groups = board.grouped()
-        XCTAssertEqual(groups.open.dispatches.map(\.id), ["d-run", "d-rev", "d-usr"])
+        XCTAssertEqual(groups.open.dispatches.map(\.id), ["d-run", "d-usr"])
         XCTAssertEqual(groups.open.runs.map(\.id), ["r-act", "r-pau"])
-        XCTAssertEqual(groups.open.count, 5)
-        XCTAssertEqual(board.openCount, 5)
+        XCTAssertEqual(groups.open.count, 4)
+        XCTAssertEqual(board.openCount, 4)
 
-        XCTAssertEqual(groups.ended.dispatches.map(\.id), ["d-acc", "d-can"])
+        XCTAssertEqual(groups.ended.dispatches.map(\.id), ["d-rev", "d-acc", "d-can"])
         XCTAssertEqual(groups.ended.runs.map(\.id), ["r-fin", "r-can"])
-        XCTAssertEqual(groups.ended.count, 4)
+        XCTAssertEqual(groups.ended.count, 5)
 
         XCTAssertEqual(board.section(for: .open), groups.open)
         XCTAssertEqual(board.section(for: .ended), groups.ended)
         XCTAssertTrue(CliBoard.empty.section(for: .open).isEmpty)
         XCTAssertEqual(CliBoardDispatchStatus.running.label, "派活中")
-        XCTAssertEqual(CliBoardDispatchStatus.reviewing.label, "待验收")
+        XCTAssertEqual(CliBoardDispatchStatus.reviewing.label, "已完成")
+        XCTAssertEqual(CliBoardDispatchStatus.accepted.label, "已完成")
+        XCTAssertEqual(CliBoardDispatchStatus.failed.label, "失败")
     }
 
     func testTaskDependencyTitlesAndWaitingText() {
@@ -359,7 +381,7 @@ final class CliBoardTests: XCTestCase {
             CliTeamRunView(id: "r4", leadKey: "d1:claude:s4", status: .cancelled),
         ]
 
-        XCTAssertEqual(CliBoard.openBadgeCount(attention: attention, teams: teams), 5)
+        XCTAssertEqual(CliBoard.openBadgeCount(attention: attention, teams: teams), 4)
         XCTAssertEqual(CliBoard.openBadgeCount(attention: nil, teams: teams), 2)
         XCTAssertEqual(CliBoard.openBadgeCount(attention: nil, teams: []), 0)
 

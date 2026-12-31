@@ -28,7 +28,15 @@ struct SettingsView: View {
                     if let ws = model.workspace {
                         pane(.model) { scroll { SettingsModelPane(workspace: ws, active: category == .model) } }
                         pane(.library) { scroll { SettingsMemoryPane(workspace: ws, active: category == .library) } }
-                        pane(.team) { scroll { AgentTeamSettingsView(workspace: ws, active: category == .team) } }
+                        pane(.team) {
+                            scroll {
+                                AgentTeamSettingsView(
+                                    workspace: ws,
+                                    active: category == .team,
+                                    onSessionsChanged: { [ui] in await ui.activeAgents?.refresh() }
+                                )
+                            }
+                        }
                         pane(.stats) {
                             AgentStatsView(
                                 client: ws.client, devices: [], active: category == .stats,

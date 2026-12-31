@@ -55,6 +55,7 @@ pub const ROUTES: &[Route] = &[
         post(write)
     }),
     Route::new("/api/agents/read", Timeout::Normal, || post(write)),
+    Route::new("/api/agents/client-timing", Timeout::Normal, || post(write)),
     Route::new("/api/agents/retry", Timeout::Normal, || post(write)),
     Route::new("/api/agents/stop-all", Timeout::Normal, || post(write)),
     Route::new("/api/agents/topic", Timeout::Normal, || post(write)),
@@ -278,6 +279,22 @@ async fn write(
             )
             .await?;
             (200, json!({"ok":true}))
+        }
+        "/api/agents/client-timing" => {
+            let first_visible_ms = data["firstVisibleMs"]
+                .as_i64()
+                .or_else(|| data["firstVisibleMs"].as_f64().filter(|v| v.is_finite()).map(|v| v.round() as i64))
+                .ok_or_else(|| invalid("客户端耗时样本无效"))?;
+            let platform = data["platform"].as_str().unwrap_or("web");
+            let recorded = tx
+                .record_client_first_visible(
+                    bot()?,
+                    required(&data, "taskId", 100)?,
+                    first_visible_ms,
+                    platform,
+                )
+                .await?;
+            (200, json!({"ok": true, "recorded": recorded}))
         }
         "/api/agents/retry" => (
             202,

@@ -314,6 +314,12 @@ describe("constants and tables", () => {
 });
 
 describe("parseCliSessionWire", () => {
+  it("keeps worker storage separate from archive state", () => {
+    const item = wire({ workerSpace: true, archived: true });
+    expect(parseCliSessionWire(item)).toEqual(item);
+    expect(parseCliSessionWire(wire({ workerSpace: "true" }))).toBeNull();
+  });
+
   it("accepts a minimal row", () => {
     expect(parseCliSessionWire(wire())).toEqual(wire());
   });
@@ -544,6 +550,16 @@ describe("parseCliAgentsCapability", () => {
 });
 
 describe("parseCliOpArgs", () => {
+  it("keeps the bulk history guard across the wire without changing ordinary archives", () => {
+    const op = { ref: cliRef("claude", UUID), archived: true };
+    expect(parseCliOpArgs("archive", op)).toEqual(op);
+    const guarded = { ...op, workerHistoryAt: 123 };
+    expect(parseCliOpArgs("archive", guarded)).toEqual(guarded);
+    for (const invalid of [-1, "123", 1.5]) {
+      expect(parseCliOpArgs("archive", { ...op, workerHistoryAt: invalid })).toBeNull();
+    }
+  });
+
   it("restricts dispatch checks to session-scoped, read-only predicates", () => {
     const ref = `codex:${UUID}`;
     expect(CLI_OP_MUTATING.has("dispatch_checks")).toBe(false);
@@ -817,6 +833,24 @@ describe("parseDeviceCliMessage", () => {
     }
   });
 
+  it("requires a managed message request with exactly self or target and plain text", () => {
+    const msg = { type: "cli.team.call", callId: "m", requestId: "r", ref, command: "message" };
+    const send = { target: "workbench-1", text: "🙂".repeat(1000) };
+    for (const args of [{ self: true }, send, { target: "remote:pi:session-1", text: " 一\r\n二\t " }]) {
+      expect(parseDeviceCliMessage({ ...msg, args })).toEqual({ ...msg, args });
+    }
+    for (const args of [
+      {}, { self: false }, { self: true, target: send.target }, { ...send, self: true },
+      { ...send, sender: "me" }, { ...send, approved: true }, { ...send, ref }, { ...send, native: false },
+      { target: "codex:partial", text: "hi" }, { target: " ", text: "hi" }, { target: "a", text: 42 },
+      ...["", " \t\r\n", "\0", "\u001b[0m", "\ud800", send.text + "x"].map(text => ({ ...send, text })),
+    ]) expect(parseDeviceCliMessage({ ...msg, args })).toBeNull();
+    for (const override of [
+      { native: true }, { ref: null }, { approved: true }, { sender: "fake" },
+      ...[undefined, "", "  ", "r\0", "r".repeat(CLI_LIMITS.requestId + 1)].map(requestId => ({ requestId })),
+    ]) expect(parseDeviceCliMessage({ ...msg, args: { self: true }, ...override })).toBeNull();
+  });
+
   it("validates top-level native flag on cli.team.call, limits ref:null to legacy open refusal, and never promotes args.native", () => {
     expect(parseDeviceCliMessage({
       type: "cli.team.call", callId: "n-1", ref, command: "pull", args: {}, native: true,
@@ -983,6 +1017,7 @@ describe("parseCoreCliMessage", () => {
       account_probe: { includeQuota: true },
       account_shell_scan: {},
       account_shell_import: { ids: ["0123456789abcdef01234567"] },
+      account_pool_scan: {},
       auth_start: { flowId: "flow-1", accountId: "acc_1", method: "device" },
       auth_submit: { flowId: "flow-1", value: "code-123" },
       auth_cancel: { flowId: "flow-1" },
@@ -1239,6 +1274,27 @@ describe("parseServerMessage", () => {
       { type: "pong" },
     ];
     for (const message of messages) expect(parseServerMessage(message), message.type).toEqual(message);
+  });
+
+  it("closes legacy Bot dispatches without creating unread results or dropping session requests", () => {
+    const view = { key, phase: "reviewing", since: 123, rank: 32, counted: false };
+    const dispatch = { id: "d1", botId: "b1", title: "修复登录", status: "reviewing", reworkCount: 105, doneWhen: [] };
+    const parsed = parseServerMessage({ type: "attention", needsYou: 1, unread: 0, sessions: [
+      { ...view, dispatch },
+      { ...view, turnReason: "error" },
+      { ...view, dispatch: { ...dispatch, resultReason: "interrupted" } },
+      { ...view, phase: "dispatched", dispatch: { ...dispatch, status: "accepted" } },
+      { ...view, phase: "dispatched", dispatch: { ...dispatch, status: "failed" } },
+      { ...view, phase: "needs_you", rank: 10, counted: true, dispatch: { ...dispatch, status: "completed" } },
+      { ...view, phase: "dispatched", rank: 31, dispatch: { ...dispatch, status: "running" } },
+    ] });
+    expect(parsed?.type).toBe("attention");
+    if (parsed?.type !== "attention") return;
+    expect(parsed.sessions.map(s => s.phase)).toEqual(["completed", "failed", "cancelled", "completed", "failed", "needs_you", "dispatched"]);
+    expect(parsed.sessions.slice(0, 6).every(s => !s.dispatch)).toBe(true);
+    expect(parsed.sessions.slice(0, 5).every(s => !s.counted && s.rank === 40)).toBe(true);
+    expect(parsed.sessions[5].counted).toBe(true);
+    expect(parsed.sessions[6].dispatch?.reworkCount).toBe(105);
   });
 
   it("keeps a valid session permission mode and drops an unknown one without dropping the row", () => {
@@ -1639,6 +1695,7 @@ describe("regeneration target", () => {
     expect(cliRegenerationTarget([prompt, { ...prompt, id: "new" }], true)?.id).toBe("new");
     expect(cliRegenerationTarget([prompt, { ...prompt, id: "queued", queued: true }], true)).toBe(prompt);
     expect(cliRegenerationTarget([prompt, { ...prompt, id: "stop", text: "[Request interrupted by user]" }], true)).toBeUndefined();
+    expect(cliRegenerationTarget([{ ...prompt, text: "[NexAgent 主会话消息] 来自另一会话" }], true)).toBeUndefined();
   });
   it.each(["ended", "aborted", "failed"] as const)("honors %s before the session status catches up", state => {
     expect(cliRegenerationTarget([{ ...prompt, turnInfo: { ...prompt.turnInfo, state } }, reply], true)).toBeUndefined();

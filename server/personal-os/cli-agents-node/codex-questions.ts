@@ -14,7 +14,7 @@
 // Answering a card sends the same envelope the Codex app sends.
 import { createHash } from "node:crypto";
 import { open, type FileHandle } from "node:fs/promises";
-import { CLI_LIMITS, SUMMARY_MAX, type CliRequestQuestion, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, SUMMARY_MAX, isAgentMessagePrompt, type CliRequestQuestion, type CliSessionRef, type DeviceCliMessage } from "../../../shared/cli-agents.ts";
 
 export const CODEX_ASYNC_QUESTION_TOOL = "request_user_input_async";
 const REPLY_OPEN = "<send_user_message_question_reply>";
@@ -208,7 +208,7 @@ function userChange(text: string): QuestionChange | null {
   if (text.trimStart().startsWith("<turn_aborted>")) return "clear";
   const reply = parseCodexQuestionReply(text);
   if (reply) return { answered: reply.map(row => row.callId) };
-  return text.trim() && !NOT_THE_PERSON.test(text) ? "clear" : null;
+  return text.trim() && !isAgentMessagePrompt(text) && !NOT_THE_PERSON.test(text) ? "clear" : null;
 }
 
 function applyChanges(previous: CodexAsyncQuestion[], changes: (QuestionChange | null)[]) {

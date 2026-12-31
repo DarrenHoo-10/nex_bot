@@ -4,6 +4,7 @@
 import type { CliContextUsage, CliGitCounts, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
 import { formatCompactTokens } from "./token-count.ts";
 import { parseNexFindingsArg } from "./cli-findings-arg.mjs";
+import { nexMessageArgsError, parseNexMessageArgs } from "./cli-message-args.mjs";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
@@ -29,6 +30,7 @@ export const CLI_TEAM_COMMANDS = [
   "pool",
   "park",
   "inbox",
+  "message",
   "send",
   "reply",
   "approve",
@@ -1129,6 +1131,13 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       tokens,
       fileArgs: parsedKb.fileArgs,
     };
+  }
+  if (sub === "message") {
+    const parsed = parseNexMessageArgs(tokens.slice(2));
+    if (!parsed) return null;
+    // Only the CLI reads the file. Ask mode still checks its resolved workspace path.
+    if ("text" in parsed && nexMessageArgsError({ target: parsed.target, text: parsed.text })) return null;
+    return { bin, subcommand: sub, tokens, fileArgs: "file" in parsed ? [parsed.file] : [] };
   }
   if (sub === "board") {
     const parsedBoard = parseNexBoardArgs(tokens.slice(2));

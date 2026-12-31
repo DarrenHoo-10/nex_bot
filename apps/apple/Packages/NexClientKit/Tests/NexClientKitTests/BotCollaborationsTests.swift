@@ -118,7 +118,7 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertEqual(single.relay(showAll: true).steps.count, 1)
     }
 
-    func testMemberWithoutKnownIconAndFailedLastStep() throws {
+    func testDispatchResultTakesPrecedenceOverFailedWorkerStep() throws {
         let json = #"""
         {"id":"d","botId":"b","title":"限流","status":"cancelled","createdAt":1000,"endedAt":2100,
          "members":[{"name":"lead","lead":true,"role":"把关","sessionKey":"dev:codex:a","status":"stopped","activity":"","round":1},
@@ -129,7 +129,65 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertEqual(item.members.map(\.label), ["lead", "writer"])
         XCTAssertNil(item.members.last?.engine)
         XCTAssertEqual(item.activeMember?.name, "lead")
-        XCTAssertEqual(item.state.tone, .failed)
+        XCTAssertEqual(item.state.tone, .idle)
+        XCTAssertEqual(item.state.label, "已取消")
+    }
+
+    func testClosedCardWithoutEndTimeNeverOffersAnOldDecision() throws {
+        let cases: [(String, String, String, BotCollaboration.Tone)] = [
+            ("completed", "completed", "已完成", .done),
+            ("accepted", "completed", "已完成", .done),
+            ("reviewing", "completed", "已完成", .done),
+            ("failed", "failed", "失败", .failed),
+            ("cancelled", "cancelled", "已取消", .idle),
+        ]
+        for (raw, status, label, tone) in cases {
+            let item = try decode(#""endedAt":null,"question":"继续吗？","questionId":"q""#, status: raw)
+            XCTAssertFalse(item.open)
+            XCTAssertNil(item.decision)
+            XCTAssertNil(item.progressLine)
+            XCTAssertEqual(item.status, status)
+            XCTAssertEqual(item.currentStep, label)
+            XCTAssertEqual(item.state.tone, tone)
+            XCTAssertEqual(item.quoteText, item.title)
+        }
+    }
+
+    func testLegacyCardUsesExplicitReasonThenLeadResult() throws {
+        func card(_ lead: String, reason: String? = nil) throws -> BotCollaboration {
+            let json = #"""
+            {"id":"d","botId":"b","title":"限流","status":"reviewing","createdAt":1000,"endedAt":null,
+             "resultReason":"\#(reason ?? "")","members":[
+              {"name":"lead","lead":true,"role":"把关","status":"\#(lead)","activity":"","round":1,"seenAt":2500},
+              {"name":"writer","lead":false,"role":"实现","status":"failed","activity":"","round":1}]}
+            """#
+            return try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try card("failed").status, "failed")
+        XCTAssertEqual(try card("stopped").status, "cancelled")
+        XCTAssertEqual(try card("reported").status, "completed")
+        XCTAssertEqual(try card("failed", reason: "end").status, "completed")
+        XCTAssertEqual(try card("reported", reason: "error").status, "failed")
+        XCTAssertEqual(try card("reported", reason: "interrupted").status, "cancelled")
+        XCTAssertEqual(try card("reported").endedAt, 2500)
+        let stepOnly = #"""
+        {"id":"d","botId":"b","title":"限流","status":"reviewing","createdAt":1000,"members":[],
+         "steps":[{"id":"s","member":"lead","kind":"work","state":"failed","label":"失败","startedAt":1000,"endedAt":3000}]}
+        """#
+        let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(stepOnly.utf8))
+        XCTAssertEqual(item.status, "failed")
+        XCTAssertEqual(item.endedAt, 3000)
+    }
+
+    func testTeamReviewInsideAnOpenDispatchStillShowsItsRound() throws {
+        let json = #"""
+        {"id":"d","botId":"b","title":"限流","status":"running","createdAt":1000,"members":[
+         {"name":"writer","lead":false,"role":"实现","status":"reported","activity":"","round":2,"phase":"reviewing","reviewRound":2}]}
+        """#
+        let item = try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+        XCTAssertTrue(item.open)
+        XCTAssertEqual(item.state.label, "复查中")
+        XCTAssertEqual(item.state.tone, .running)
     }
 
     func testElapsedAndProgressLine() throws {
@@ -208,6 +266,8 @@ final class BotCollaborationsTests: XCTestCase {
     func testDispatchStatusLabels() {
         XCTAssertEqual(ToolLabels.label(for: "cli.status"), "查看派活进度")
         XCTAssertEqual(ToolLabels.phrase(for: "cli.status"), "正在查看派活进度")
+        XCTAssertEqual(ToolLabels.label(for: "cli.review"), "更新派活状态")
+        XCTAssertEqual(ToolLabels.phrase(for: "cli.review"), "正在更新派活状态")
     }
 
     func testTeamRolesAreReadButNotSentWithTargets() throws {

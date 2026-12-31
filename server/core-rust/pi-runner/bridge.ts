@@ -2,13 +2,18 @@ import { randomUUID } from "node:crypto";
 import type { FileEntry } from "@earendil-works/pi-coding-agent";
 import type { WorkerEvent } from "./contracts.ts";
 import { Refusal } from "./protocol.ts";
-import { Pipe, type Call, type Entry, type Input, type Media, type Part, type RecordBody, type Result, type Snapshot, type Start } from "./protocol.ts";
+import { Pipe, type Call, type Entry, type Input, type MaintenanceOutcome, type Media, type Part, type RecordBody, type Result, type Snapshot, type Start, type SummarySegment } from "./protocol.ts";
 
 type Image = { type: "image"; data: string; mimeType: string };
 type Text = { type: "text"; text: string };
 export type ProjectedInput = { id: string; hash: string; seq: number; content: (Text | Image)[] };
 type Config = Omit<Start, "inputs"> & { dir: string; entries: FileEntry[]; inputs: ProjectedInput[] };
 type Source = { call: Call; entryId: string };
+type Boundary = {
+  seq: number;
+  ms: number;
+  croppedSegments?: readonly Pick<SummarySegment, "firstEntry" | "lastEntry">[];
+};
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error("Invalid session");
@@ -23,9 +28,9 @@ function isKeptEntry(entry: Entry) {
 }
 
 export class Bridge {
-  private boundaries = new Map<string, { seq: number; ms: number }>();
+  private boundaries = new Map<string, Boundary>();
 
-  boundary(id: string) {
+  boundary(id: string): Boundary | undefined {
     const entry = this.events.get(this.id(id));
     return entry ? { seq: entry.seq, ms: entry.created_ms } : this.boundaries.get(id);
   }
@@ -65,6 +70,38 @@ export class Bridge {
       check(!this.events.has(entry.event_id) && entry.schema_version === 1 && entry.conversation_id === start.conversationId);
       this.events.set(entry.event_id, entry);
       if (entry.kind === "redaction") for (const id of entry.payload.event_ids) this.revoked.add(id);
+    }
+  }
+
+  // Core validated this chain before persistence. A cut removes the interior events, so
+  // retain their order for coverage checks without assigning them the outer from/through.
+  private indexCroppedSegments(p: Extract<Entry, { kind: "handover" }>["payload"]) {
+    const segments = p.segments;
+    if (p.episode || !segments?.length || segments[0].firstEntry !== p.source_first_id
+      || segments.at(-1)?.lastEntry !== p.source_last_id
+      || this.boundaries.get(p.source_first_id)?.seq !== p.from
+      || this.boundaries.get(p.source_last_id)?.seq !== p.through) return;
+    const ids = new Set<string>();
+    let previousIndex = 0;
+    let previousKnown: { seq: number; position: number } | undefined;
+    for (const seg of segments) {
+      if (!seg.id.trim() || !seg.body.trim() || !(seg.index > previousIndex)) return;
+      previousIndex = seg.index;
+      for (const id of new Set([seg.firstEntry, seg.lastEntry])) {
+        if (!id || ids.has(id) || this.events.has(id)) return;
+        ids.add(id);
+        // Older handovers may still provide exact intermediate boundaries.
+        const known = this.boundaries.get(id);
+        if (known) {
+          if (previousKnown && known.seq - previousKnown.seq < ids.size - previousKnown.position) return;
+          previousKnown = { seq: known.seq, position: ids.size };
+        }
+      }
+    }
+    const croppedSegments = segments.map(({ firstEntry, lastEntry }) => ({ firstEntry, lastEntry }));
+    for (const id of ids) {
+      const known = this.boundaries.get(id);
+      if (known) known.croppedSegments = croppedSegments;
     }
   }
 
@@ -132,7 +169,7 @@ export class Bridge {
     if (entry.kind === "branch") return;
     if (entry.kind === "redaction") {
       if (!entry.payload.event_ids.includes(id) || entry.payload.reason === "deleted") return;
-      return { ...base, type: "custom_message", customType: "nex.history", display: false,
+      return { ...base, type: "custom_message", customType: "nex.redaction", display: false,
         content: entry.payload.reason === "forgotten" ? "[已遗忘]" : "[已替换]" };
     }
     if (entry.kind === "notice") {
@@ -169,9 +206,15 @@ export class Bridge {
         toolName: source.call.name, content: await this.resultContent(result, !this.edits.has(id)), isError: result.outcome !== "succeeded" } };
     }
     if (entry.kind === "handover") {
-      const { source_first_id, source_last_id, keep_from, summary, checkpoint, episode } = entry.payload;
+      const { source_first_id, source_last_id, keep_from, summary, segments, checkpoint, episode } = entry.payload;
       return { ...base, type: "compaction", summary, firstKeptEntryId: this.id(keep_from), tokensBefore: 0,
-        details: { checkpoint, episode, sourceFirst: source_first_id, sourceLast: source_last_id } };
+        details: {
+          checkpoint,
+          episode,
+          sourceFirst: source_first_id,
+          sourceLast: source_last_id,
+          ...(Array.isArray(segments) && segments.length > 0 ? { segments } : {}),
+        } };
     }
     if (entry.kind === "excerpt") {
       if (this.edits.get(entry.payload.target_id) !== id) return;
@@ -211,6 +254,9 @@ export class Bridge {
       const keep = summary.payload.keep_from;
       begin = path.findIndex(e => e.event_id === keep);
       check(begin >= 0 && begin <= at);
+      if (anchor && summary.event_id === anchor.summary_id && summary.payload.through <= anchor.parent_seq) {
+        this.indexCroppedSegments(summary.payload);
+      }
     } else if (!anchor && summary?.kind === "summary") begin = path.findIndex(e => e.seq > summary.payload.through);
     const visible = path.filter((entry, index) => index >= begin || entry.kind === "session_start");
     if (summary?.kind === "handover") summary.payload.keep_from = visible.find(isKeptEntry)?.event_id ?? summary.event_id;
@@ -320,11 +366,25 @@ export class Bridge {
         cp.pending_call_ids = cp.pending_call_ids.filter(id => id !== callId);
         this.append(item.id, { kind: "tool_result", payload: result });
       } else if (item.type === "compaction") {
-        const details = item.details as { sourceFirst: string; sourceLast: string; checkpoint: string; episode?: string };
+        const details = item.details as {
+          sourceFirst: string;
+          sourceLast: string;
+          checkpoint: string;
+          episode?: string;
+          segments?: SummarySegment[];
+        };
         const first = this.boundary(details.sourceFirst), last = this.boundary(details.sourceLast);
         check(first && last && first.seq <= last.seq);
+        const mappedSegments = Array.isArray(details.segments) && details.segments.length > 0
+          ? details.segments.map((seg) => ({
+              ...seg,
+              firstEntry: this.id(seg.firstEntry),
+              lastEntry: this.id(seg.lastEntry),
+            }))
+          : undefined;
         this.append(item.id, { kind: "handover", payload: {
           from: first.seq, through: last.seq, summary: item.summary,
+          ...(mappedSegments ? { segments: mappedSegments } : {}),
           source_first_id: this.id(details.sourceFirst), source_first_ms: first.ms,
           source_last_id: this.id(details.sourceLast), source_last_ms: last.ms,
           checkpoint: details.checkpoint, episode: details.episode, keep_from: this.id(item.firstKeptEntryId) } });
@@ -349,9 +409,23 @@ export class Bridge {
   }
 
   private usage(event: WorkerEvent) {
-    const { invokeId, purpose = "answer", modelStatus: status, inputTokens, outputTokens, estimatedTokens,
-      cacheRead = 0, cacheWrite = 0 } = event;
-    return { invokeId, purpose, status, inputTokens, outputTokens, estimatedTokens, cacheRead, cacheWrite };
+    const {
+      invokeId, purpose = "answer", modelStatus: status, inputTokens, outputTokens, estimatedTokens,
+      cacheRead = 0, cacheWrite = 0, firstValidTextMs, contextPrepMs, emptyHeartbeatCount,
+    } = event;
+    return {
+      invokeId,
+      purpose,
+      status,
+      inputTokens,
+      outputTokens,
+      estimatedTokens,
+      cacheRead,
+      cacheWrite,
+      ...(firstValidTextMs !== undefined ? { firstValidTextMs } : {}),
+      ...(contextPrepMs !== undefined ? { contextPrepMs } : {}),
+      ...(emptyHeartbeatCount !== undefined ? { emptyHeartbeatCount } : {}),
+    };
   }
 
   private requireKnown(result: Result) {
@@ -362,9 +436,24 @@ export class Bridge {
     }
   }
 
-  private finish(output: Text[]) {
-    return this.pipe.request("Finish", { output, consumedInputIds: this.state.consumed_input_ids,
-      progressLength: this.state.progress_length }, "Ack");
+  private finish(
+    output: Text[],
+    meta?: {
+      maintenanceOutcome?: MaintenanceOutcome;
+      contextEstimate?: number;
+      contextWindow?: number;
+      preparedDeferredReason?: string;
+    },
+  ) {
+    return this.pipe.request("Finish", {
+      output,
+      consumedInputIds: this.state.consumed_input_ids,
+      progressLength: this.state.progress_length,
+      ...(meta?.maintenanceOutcome ? { maintenanceOutcome: meta.maintenanceOutcome } : {}),
+      ...(meta?.contextEstimate !== undefined ? { contextEstimate: meta.contextEstimate } : {}),
+      ...(meta?.contextWindow !== undefined ? { contextWindow: meta.contextWindow } : {}),
+      ...(meta?.preparedDeferredReason ? { preparedDeferredReason: meta.preparedDeferredReason } : {}),
+    }, "Ack");
   }
 
   async tool(providerId: string, entryId: string, entries: FileEntry[]) {
@@ -401,7 +490,12 @@ export class Bridge {
     switch (event.type) {
       case "request": return this.pipe.request("ModelPermitRequest", { purpose: event.purpose, model: this.config.model,
         maxTokens: this.config.maxOutputTokens }, "ModelPermit");
-      case "done": return this.finish(event.text ? [marker(event.text)] : []);
+      case "done": return this.finish(event.text ? [marker(event.text)] : [], {
+        maintenanceOutcome: event.maintenanceOutcome,
+        contextEstimate: event.contextEstimate,
+        contextWindow: event.contextWindow,
+        preparedDeferredReason: event.preparedDeferredReason,
+      });
       case "snapshot": return event.invokeId ? this.pipe.request("Usage", this.usage(event), "Ack") : { saved: true };
       case "handover_context": {
         const coveredIds = event.coveredIds?.map(id => this.id(id)) ?? [];
@@ -409,14 +503,41 @@ export class Bridge {
       }
       case "handover_discard": return this.pipe.request("HandoverDiscard", undefined, "Ack");
       case "compact": {
-        const { compactMode, firstEntry, lastEntry, startedAt, endedAt, gatheredAt, isEpisodeBoundary, contextTokens,
-          originalTokens, text, invokeId, notesSnapshot, durationMs } = event;
+        const {
+          compactMode, firstEntry, lastEntry, startedAt, endedAt, gatheredAt, isEpisodeBoundary, contextTokens,
+          originalTokens, text, invokeId, notesSnapshot, durationMs, checkpointId, strategy, savedTokens, batchScalePct,
+          segments, ruleRevision, decisionReason,
+        } = event;
         check(firstEntry && lastEntry);
-        return this.pipe.request("Compact", { compactMode, firstEntry: this.id(firstEntry), lastEntry: this.id(lastEntry),
-          startedAt: this.boundary(firstEntry)?.ms ?? startedAt, endedAt: this.boundary(lastEntry)?.ms ?? endedAt,
-          gatheredAt, isEpisodeBoundary, contextTokens, originalTokens,
-          ...(compactMode === "record_failure" ? { failure: text } : { text }), invokeId, notesSnapshot, durationMs },
-          compactMode === "activate" || compactMode === "activate_prepared" ? "Activated" : "Ack");
+        const mappedSegments = Array.isArray(segments) && segments.length > 0
+          ? segments.map((seg) => ({
+              ...seg,
+              firstEntry: this.id(seg.firstEntry),
+              lastEntry: this.id(seg.lastEntry),
+            }))
+          : undefined;
+        return this.pipe.request("Compact", {
+          compactMode,
+          firstEntry: this.id(firstEntry),
+          lastEntry: this.id(lastEntry),
+          startedAt: this.boundary(firstEntry)?.ms ?? startedAt,
+          endedAt: this.boundary(lastEntry)?.ms ?? endedAt,
+          gatheredAt,
+          isEpisodeBoundary,
+          contextTokens,
+          originalTokens,
+          ...(compactMode === "record_failure" ? { failure: text } : { text }),
+          invokeId,
+          notesSnapshot,
+          durationMs,
+          ...(checkpointId !== undefined ? { checkpointId } : {}),
+          ...(strategy !== undefined ? { strategy } : {}),
+          ...(savedTokens !== undefined ? { savedTokens } : {}),
+          ...(batchScalePct !== undefined ? { batchScalePct } : {}),
+          ...(mappedSegments ? { segments: mappedSegments } : {}),
+          ...(ruleRevision !== undefined ? { ruleRevision } : {}),
+          ...(decisionReason !== undefined ? { decisionReason } : {}),
+        }, compactMode === "activate" || compactMode === "activate_prepared" ? "Activated" : "Ack");
       }
       default: throw new Error("Invalid operation");
     }

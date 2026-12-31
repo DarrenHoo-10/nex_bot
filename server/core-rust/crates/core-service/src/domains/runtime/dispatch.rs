@@ -1,8 +1,13 @@
 use super::*;
-use core_store::domains::runtime::{RuntimeWatch, bridge::PromptCache};
+use core_domain::domains::conversations::now as epoch_now;
+use core_store::domains::runtime::{ClaimMetrics, RuntimeWatch, bridge::PromptCache};
 use futures_util::FutureExt;
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::{
-    sync::broadcast::error::RecvError,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast::error::RecvError},
     task::{Id, JoinError},
     time::sleep_until,
 };
@@ -13,6 +18,49 @@ mod tests;
 
 const RECHECK: Duration = Duration::from_secs(2);
 const MAX_DELAY: Duration = Duration::from_secs(30);
+/// Workspace answer concurrency = 3; automated tasks are capped at 2 so interactive users
+/// always have at least 1 reserved slot and may use all 3 slots.
+pub(crate) const AUTO_ANSWER_MAX_SLOTS: usize = 2;
+const RECALL_TOTAL_PERMITS: usize = 4;
+const RECALL_AUTO_MAX_PERMITS: usize = 2;
+
+/// Computes pure pre-claim queue wait time excluding memory recall duration so `queue_ms`
+/// and `recall_ms` stay strictly disjoint and never double-count recall time.
+pub(crate) fn compute_pure_queue_ms(
+    created_at_ms: i64,
+    claim_ready_ms: i64,
+    recall_ms: Option<i64>,
+) -> i64 {
+    let total_pre_claim = claim_ready_ms.saturating_sub(created_at_ms).max(0);
+    total_pre_claim.saturating_sub(recall_ms.unwrap_or(0).max(0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchStage {
+    Scan,
+    SlotWait,
+    Recall,
+    WriteOpen,
+    Claim,
+    Register,
+    Commit,
+    Execute,
+}
+
+impl DispatchStage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::SlotWait => "slot_wait",
+            Self::Recall => "recall",
+            Self::WriteOpen => "write_open",
+            Self::Claim => "claim",
+            Self::Register => "register",
+            Self::Commit => "commit",
+            Self::Execute => "execute",
+        }
+    }
+}
 
 struct Retry {
     at: Instant,
@@ -32,25 +80,123 @@ impl Retry {
 enum Completion {
     Done,
     Skipped,
+    #[allow(dead_code)]
     Topic(CoreError),
-    Store(CoreError),
+    TopicAt(DispatchStage, CoreError),
+    StoreAt(DispatchStage, CoreError),
+}
+
+struct RecallPermit {
+    _total: OwnedSemaphorePermit,
+    _auto: Option<OwnedSemaphorePermit>,
+}
+
+struct UserWaiterGuard<'a> {
+    counter: &'a AtomicUsize,
+    notify: &'a Notify,
+}
+
+impl<'a> UserWaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize, notify: &'a Notify) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter, notify }
+    }
+}
+
+impl Drop for UserWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
 }
 
 // A queue already excludes its in-flight conversations. Bound the number
-// preparing or waiting for admission separately from real runner resources.
+// preparing or waiting for admission separately from real runner resources,
+// while protecting interactive user priority in both recall and execution.
 struct RecallPool {
-    preparing: Arc<tokio::sync::Semaphore>,
+    preparing: Arc<Semaphore>,
+    auto_preparing: Arc<Semaphore>,
+    user_recall_waiters: AtomicUsize,
+    user_recall_clear: Notify,
+    auto_exec_slots: Arc<Semaphore>,
+    user_exec_waiters: AtomicUsize,
+    user_exec_clear: Notify,
     recent: std::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>,
 }
 impl Default for RecallPool {
     fn default() -> Self {
         Self {
-            preparing: Arc::new(tokio::sync::Semaphore::new(4)),
+            preparing: Arc::new(Semaphore::new(RECALL_TOTAL_PERMITS)),
+            auto_preparing: Arc::new(Semaphore::new(RECALL_AUTO_MAX_PERMITS)),
+            user_recall_waiters: AtomicUsize::new(0),
+            user_recall_clear: Notify::new(),
+            auto_exec_slots: Arc::new(Semaphore::new(AUTO_ANSWER_MAX_SLOTS)),
+            user_exec_waiters: AtomicUsize::new(0),
+            user_exec_clear: Notify::new(),
             recent: Default::default(),
         }
     }
 }
 impl RecallPool {
+    fn try_acquire_recall(&self, is_user: bool) -> Option<RecallPermit> {
+        if is_user {
+            let total = self.preparing.clone().try_acquire_owned().ok()?;
+            return Some(RecallPermit {
+                _total: total,
+                _auto: None,
+            });
+        }
+        // Interactive users waiting for recall always go ahead of automated tasks.
+        if self.user_recall_waiters.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        let auto = self.auto_preparing.clone().try_acquire_owned().ok()?;
+        let Ok(total) = self.preparing.clone().try_acquire_owned() else {
+            drop(auto);
+            return None;
+        };
+        Some(RecallPermit {
+            _total: total,
+            _auto: Some(auto),
+        })
+    }
+
+    async fn wait_for_recall_capacity(&self, is_user: bool) {
+        if is_user {
+            let _guard = UserWaiterGuard::enter(&self.user_recall_waiters, &self.user_recall_clear);
+            let _ = self.preparing.acquire().await;
+            return;
+        }
+        loop {
+            if self.user_recall_waiters.load(Ordering::Acquire) > 0 {
+                self.user_recall_clear.notified().await;
+                continue;
+            }
+            if let Ok(auto) = self.auto_preparing.acquire().await {
+                if self.user_recall_waiters.load(Ordering::Acquire) == 0
+                    && let Ok(total) = self.preparing.acquire().await
+                {
+                    drop((total, auto));
+                    return;
+                }
+                drop(auto);
+            } else {
+                return;
+            }
+        }
+    }
+
+    async fn wait_for_user_exec_priority(&self) {
+        while self.user_exec_waiters.load(Ordering::Acquire) > 0 {
+            let notified = self.user_exec_clear.notified();
+            if self.user_exec_waiters.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    }
+
     fn cached(&self, key: &str) -> Option<Vec<String>> {
         let mut entries = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|_, (expiry, _)| *expiry > Instant::now());
@@ -75,6 +221,7 @@ struct Queue {
     recall: Arc<RecallPool>,
     active: JoinSet<Completion>,
     running: HashMap<Id, String>,
+    running_auto: HashSet<Id>,
     retries: HashMap<String, Retry>,
     database: Option<Retry>,
     new_failures: usize,
@@ -95,22 +242,23 @@ impl Queue {
             .collect()
     }
 
-    fn warn(&mut self, error: &CoreError) {
+    fn warn(&mut self, stage: DispatchStage, error: &CoreError) {
         let now = Instant::now();
         if self.warn_after.is_none_or(|at| at <= now) {
-            let class = match error {
-                CoreError::Busy => "busy",
-                CoreError::Timeout => "timeout",
-                CoreError::Conflict => "conflict",
-                CoreError::UnknownEffect => "unknown effect",
-                _ => "other",
-            };
-            eprintln!("WARN: runtime dispatch attempt failed ({class})");
+            let category = error.diagnostic_category();
+            eprintln!(
+                "WARN: runtime dispatch failed stage={} category={category}",
+                stage.as_str()
+            );
             self.warn_after = Some(now + MAX_DELAY);
         }
     }
 
     fn unavailable(&mut self, error: CoreError) -> Result<()> {
+        self.unavailable_at(DispatchStage::Scan, error)
+    }
+
+    fn unavailable_at(&mut self, stage: DispatchStage, error: CoreError) -> Result<()> {
         if matches!(
             error,
             CoreError::StaleFence | CoreError::Unauthorized | CoreError::Forbidden
@@ -119,32 +267,22 @@ impl Queue {
             // With no work to drain the job controller owns store retries.
             return Err(error);
         }
-        self.warn(&error);
+        self.warn(stage, &error);
         self.database = Some(Retry::after(self.database.as_ref()));
         Ok(())
     }
 
     fn finished(&mut self, joined: std::result::Result<(Id, Completion), JoinError>) -> Result<()> {
-        let (id, result) =
-            joined.unwrap_or_else(|e| (e.id(), Completion::Topic(CoreError::Internal)));
+        let (id, result) = joined
+            .unwrap_or_else(|e| (e.id(), Completion::TopicAt(DispatchStage::Execute, CoreError::Internal)));
         let topic = self.running.remove(&id).ok_or(CoreError::Internal)?;
+        self.running_auto.remove(&id);
         match result {
-            Completion::Store(error) => return self.unavailable(error),
+            Completion::StoreAt(stage, error) => return self.unavailable_at(stage, error),
             Completion::Topic(error) => {
-                self.warn(&error);
-                // Never replay a failed write or external effect. After the
-                // delay only a fresh, still-eligible queue entry may start.
-                let retry = Retry::after(self.retries.get(&topic));
-                // Bound a burst of failing writes across different topics.
-                // A single persistent failure never trips this limit.
-                if self.retries.insert(topic, retry).is_none() {
-                    self.new_failures += 1;
-                }
-                if self.new_failures >= 8 {
-                    self.new_failures = 0;
-                    self.database = Some(Retry::after(self.database.as_ref()));
-                }
+                self.record_topic_failure(topic, DispatchStage::Execute, error)
             }
+            Completion::TopicAt(stage, error) => self.record_topic_failure(topic, stage, error),
             Completion::Skipped => {
                 // The transaction may have parked/denied/deferred the row,
                 // or lost an optimistic race. Don't repeatedly pick it up.
@@ -164,11 +302,30 @@ impl Queue {
         Ok(())
     }
 
+    fn record_topic_failure(&mut self, topic: String, stage: DispatchStage, error: CoreError) {
+        self.warn(stage, &error);
+        // Never replay a failed write or external effect. After the
+        // delay only a fresh, still-eligible queue entry may start.
+        let retry = Retry::after(self.retries.get(&topic));
+        // Bound a burst of failing writes across different topics.
+        // A single persistent failure never trips this limit.
+        if self.retries.insert(topic, retry).is_none() {
+            self.new_failures += 1;
+        }
+        if self.new_failures >= 8 {
+            self.new_failures = 0;
+            self.database = Some(Retry::after(self.database.as_ref()));
+        }
+    }
+
     async fn launch(&mut self, driver: &Driver, maintenance: bool) -> Result<Step> {
         let revoked = driver.store.revoked();
         let mut watch = RuntimeWatch::new(driver.ctx.wid());
         let scan = Instant::now();
         let excluded = self.excluded(scan);
+        let allow_auto = maintenance
+            || (self.running_auto.len() < AUTO_ANSWER_MAX_SLOTS
+                && self.recall.auto_exec_slots.available_permits() > 0);
         let (read, candidate) = {
             let job_name = if maintenance { MAINTAIN } else { DISPATCH };
             let _permit = if let Some(limit) = &driver.job_concurrency {
@@ -182,7 +339,9 @@ impl Queue {
                 return Ok(Step::Empty);
             }
             let mut read = driver.store.read(&driver.ctx).await?;
-            let candidate = read.due_run(maintenance, &excluded).await?;
+            let candidate = read
+                .due_run_scoped(maintenance, &excluded, allow_auto)
+                .await?;
             (read, candidate)
         };
         let Some(candidate) = candidate else {
@@ -201,24 +360,48 @@ impl Queue {
         } else {
             Mode::Answer
         };
+        let is_user = maintenance || candidate.is_user();
         let pool = self.recall.clone();
+        // Auto tasks acquire an auto execution cap permit before consuming recall or chat capacity
+        // so interactive users always keep at least 1 of the 3 workspace answer slots.
+        let auto_exec_permit = if !maintenance && !is_user {
+            let Ok(permit) = pool.auto_exec_slots.clone().try_acquire_owned() else {
+                drop(read);
+                return Ok(Step::Empty);
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let speculative = !maintenance && driver.memory.is_some() && driver.vault.is_some();
         let (ticket, read, permit) = if speculative {
-            let Ok(permit) = pool.preparing.clone().try_acquire_owned() else {
+            let Some(permit) = pool.try_acquire_recall(is_user) else {
                 drop(read);
+                drop(auto_exec_permit);
                 // Never keep a read snapshot waiting behind other lookups.
                 tokio::select! {
                     biased;
                     () = revoked.cancelled()=>return Err(CoreError::StaleFence),
                     () = driver.stop.cancelled()=>(),
                     Some(joined) = self.active.join_next_with_id()=> self.finished(joined)?,
-                    _ = pool.preparing.acquire()=>(),
+                    () = pool.wait_for_recall_capacity(is_user)=>(),
                 }
                 return Ok(Step::Rescan);
             };
             (None, Some(read), Some(permit))
         } else {
-            let waiting = driver.engine.supervisor.reserve(mode);
+            let waiting = async {
+                if !maintenance && is_user {
+                    let _guard =
+                        UserWaiterGuard::enter(&pool.user_exec_waiters, &pool.user_exec_clear);
+                    driver.engine.supervisor.reserve(mode).await
+                } else if !maintenance {
+                    pool.wait_for_user_exec_priority().await;
+                    driver.engine.supervisor.reserve(mode).await
+                } else {
+                    driver.engine.supervisor.reserve(mode).await
+                }
+            };
             tokio::pin!(waiting);
             if let Some(result) = waiting.as_mut().now_or_never() {
                 (Some(result?), Some(read), None)
@@ -228,24 +411,29 @@ impl Queue {
                     .wait_for_slot(waiting, &mut watch, &driver.stop, &revoked)
                     .await?
                 else {
+                    drop(auto_exec_permit);
                     return Ok(Step::Rescan);
                 };
                 (Some(ticket), None, None)
             }
         };
         let topic = candidate.conversation().to_owned();
+        let is_auto_task = !maintenance && !is_user;
         let lane = driver.clone();
         let work = async move {
+            let _auto_exec = auto_exec_permit;
             if lane.stop.is_cancelled() || revoked.is_cancelled() {
                 return Completion::Done;
             }
+            let mut recall_ms: Option<i64> = None;
             if !maintenance && let Some(vault) = &lane.vault {
+                let recall_started = Instant::now();
                 // Speculation cannot fail a task or bypass the normal denial/defer path.
                 let mut read = match read {
                     Some(read) => read,
                     None => match lane.store.read(&lane.ctx).await {
                         Ok(read) => read,
-                        Err(e) => return Completion::Store(e),
+                        Err(e) => return Completion::StoreAt(DispatchStage::Recall, e),
                     },
                 };
                 let read = if candidate.prepare_prompt(&mut read, vault).await.is_err() {
@@ -293,36 +481,64 @@ impl Queue {
                         }
                     }
                 }
+                recall_ms = Some(recall_started.elapsed().as_millis().min(i64::MAX as u128) as i64);
             } else {
                 drop(read);
             }
             // No network lookup or read transaction after runner admission.
             let ticket = match ticket {
                 Some(ticket) => ticket,
-                None => tokio::select! {
-                    biased;
-                    ()=lane.stop.cancelled()=>return Completion::Done,
-                    ()=revoked.cancelled()=>return Completion::Done,
-                    ()=watch.changed()=>return Completion::Done,
-                    result=lane.engine.supervisor.reserve(mode)=> match result {
-                        Ok(ticket)=>ticket,
-                        Err(e)=>return Completion::Store(e),
+                None => {
+                    let reserve = async {
+                        if !maintenance && is_user {
+                            let _guard = UserWaiterGuard::enter(
+                                &pool.user_exec_waiters,
+                                &pool.user_exec_clear,
+                            );
+                            lane.engine.supervisor.reserve(mode).await
+                        } else if !maintenance {
+                            pool.wait_for_user_exec_priority().await;
+                            lane.engine.supervisor.reserve(mode).await
+                        } else {
+                            lane.engine.supervisor.reserve(mode).await
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        ()=lane.stop.cancelled()=>return Completion::Done,
+                        ()=revoked.cancelled()=>return Completion::Done,
+                        ()=watch.changed()=>return Completion::Done,
+                        result=reserve=> match result {
+                            Ok(ticket)=>ticket,
+                            Err(e)=>return Completion::StoreAt(DispatchStage::SlotWait, e),
+                        }
                     }
-                },
+                }
             };
             drop(permit);
             if lane.stop.is_cancelled() || revoked.is_cancelled() {
                 return Completion::Done;
             }
+            let queue_ms = (!maintenance)
+                .then(|| compute_pure_queue_ms(candidate.created_at(), epoch_now(), recall_ms));
+            let metrics = ClaimMetrics {
+                queue_ms,
+                recall_ms,
+            };
             let scope = lane.scope().await;
             let mut tx = match lane.store.write(&lane.ctx, &lane.fence).await {
                 Ok(tx) => tx,
-                Err(e) => return Completion::Store(e),
+                Err(e) => return Completion::StoreAt(DispatchStage::WriteOpen, e),
             };
-            let claim = match tx.claim_candidate(candidate, &*lane.engine.ports).await {
+            let claim = match tx
+                .claim_candidate_with_metrics(candidate, metrics, &*lane.engine.ports)
+                .await
+            {
                 Ok(claim) => claim,
-                Err(CoreError::StaleFence) => return Completion::Store(CoreError::StaleFence),
-                Err(e) => return Completion::Topic(e),
+                Err(CoreError::StaleFence) => {
+                    return Completion::StoreAt(DispatchStage::Claim, CoreError::StaleFence);
+                }
+                Err(e) => return Completion::TopicAt(DispatchStage::Claim, e),
             };
             if lane.stop.is_cancelled() || revoked.is_cancelled() {
                 return Completion::Done;
@@ -332,16 +548,16 @@ impl Queue {
             let claim = match claim {
                 Some((run, plan)) => match scope.claiming(run) {
                     Ok(worker) => Some((worker, plan)),
-                    Err(e) => return Completion::Topic(e),
+                    Err(e) => return Completion::TopicAt(DispatchStage::Register, e),
                 },
                 None => None,
             };
             if let Err(e) = tx.commit().await {
                 return match e {
                     CoreError::StaleFence | CoreError::Forbidden | CoreError::Unauthorized => {
-                        Completion::Store(e)
+                        Completion::StoreAt(DispatchStage::Commit, e)
                     }
-                    _ => Completion::Topic(e),
+                    _ => Completion::TopicAt(DispatchStage::Commit, e),
                 };
             }
             let Some((worker, plan)) = claim else {
@@ -349,12 +565,18 @@ impl Queue {
             };
             match lane.work_registered(worker, plan, ticket).await {
                 Ok(()) => Completion::Done,
-                Err(CoreError::StaleFence) => Completion::Store(CoreError::StaleFence),
-                Err(e) => Completion::Topic(e),
+                Err(CoreError::StaleFence) => {
+                    Completion::StoreAt(DispatchStage::Execute, CoreError::StaleFence)
+                }
+                Err(e) => Completion::TopicAt(DispatchStage::Execute, e),
             }
         };
         let handle = self.active.spawn(PromptCache::scope(work));
-        self.running.insert(handle.id(), topic);
+        let id = handle.id();
+        self.running.insert(id, topic);
+        if is_auto_task {
+            self.running_auto.insert(id);
+        }
         Ok(Step::Launched)
     }
 }
@@ -406,7 +628,7 @@ pub(super) async fn dispatch(job: jobs::Run, maintenance: bool) -> Result<Option
             Ok(Step::Launched | Step::Rescan) => continue,
             Ok(Step::Empty) => (),
             Err(e) => {
-                queue.unavailable(e)?;
+                queue.unavailable_at(DispatchStage::Scan, e)?;
                 continue;
             }
         }

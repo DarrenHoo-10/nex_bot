@@ -36,6 +36,8 @@ import {
   type LaunchDaemonRequest,
 } from "./update-coordinator.ts";
 import {
+  publicUpdateState,
+  handoffIssue,
   buildInstallerAfterExitPlan,
   buildUpdateRelaunchArgs,
   finalizeWindowsUpdateHandoffAfterBoot,
@@ -178,7 +180,17 @@ function makeMockIpc(overrides: Partial<CoordinatorIpcHandle> = {}): Coordinator
 }
 
 describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () => {
-  it.each(["finish", "race", "stop", "login", "package", "profiles", "unreachable"] as const)(
+  it("limits Windows update IPC to public state even on cross-profile failures", () => {
+    const secret = "C:\\Users\\other-account\\token?signature=private";
+    expect(publicUpdateState({ status: "ready", version: secret, notes: secret, error: secret, issue: secret,
+      current: "0.9.122", progress: 2, canCancel: true })).toEqual({ status: "ready", current: "0.9.122", progress: 1, issue: "network" });
+    expect(handoffIssue("profile_cleanup_pending")).toBe("cleanup");
+    expect(handoffIssue("profile_scope_unverified")).toBe("scope");
+    expect(handoffIssue("profile_ledger_corrupt")).toBe("profile");
+    expect(handoffIssue(secret)).toBe("handoff");
+  });
+
+  it.each(["finish", "race", "stop", "login", "package", "profiles", "unreachable", "cancel-drain", "release-failed", "quit", "prepare-failed"] as const)(
     "waits for Windows work outside draining and revalidates the original handoff: %s", async (scenario) => {
       const root = makeTempDir("nex-win-idle-");
       const profileDir = path.join(root, "working");
@@ -200,15 +212,18 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
           expect(busy).toBe(false);
           events.push("drain");
           draining = true;
+          if (scenario === "cancel-drain" || scenario === "release-failed") current = false;
           return { ok: true, daemonPid: process.pid };
         },
         cancelDraining: async () => {
           events.push("cancel");
+          if (scenario === "release-failed") return { ok: false };
           draining = false;
           return { ok: true };
         },
         prepareHandoff: async () => {
           events.push("prepare");
+          if (scenario === "prepare-failed") return { ok: false, reason: "busy" };
           if (scenario === "race" && !events.includes("wait")) return { ok: false, reason: "workload_not_drained" };
           lock.release();
           return { ok: true, handoffPrepared: true };
@@ -224,6 +239,7 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
         idleWait: {
           pollIntervalMs: 1,
           stillCurrent: () => current,
+          beforeCommit: async () => { if (scenario === "quit") current = false; },
           onWaiting: async () => {
             expect(draining).toBe(false);
             expect(events).not.toContain("wait");
@@ -246,8 +262,16 @@ describe("Stage 3 Update Coordinator & Handoff Journal (P0-04 / R08 / F03)", () 
         expect(result).toMatchObject({ ok: false, reason: {
           stop: "stop_intent_preempted", package: "installer_changed", login: "handoff_changed",
           profiles: "handoff_changed", unreachable: "handoff_status_unverified",
+          "cancel-drain": "handoff_changed", "release-failed": "drain_release_unverified", quit: "handoff_changed", "prepare-failed": "busy",
         }[scenario] });
-        expect(events).not.toContain("drain");
+        if (scenario === "release-failed") {
+          expect(result.status).toBe("blocked_unverified");
+          expect(events).not.toContain("prepare");
+        } else if (["cancel-drain", "quit", "prepare-failed"].includes(scenario)) {
+          expect(events.at(-1)).toBe("cancel");
+          expect(draining).toBe(false);
+          if (scenario !== "prepare-failed") expect(events).not.toContain("prepare");
+        } else expect(events).not.toContain("drain");
         expect(events).not.toContain("swap");
         expect(lock.isHeld()).toBe(true);
       }

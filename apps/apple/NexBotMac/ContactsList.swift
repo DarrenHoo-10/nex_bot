@@ -442,7 +442,6 @@ struct ContactsList: View {
                         DockRow(bot: bot, appearance: appearance, state: workspace.companionState(bot.id), selected: selected)
                     } else {
                         ContactRow(bot: bot, workspace: workspace, appearance: appearance, state: workspace.companionState(bot.id),
-                                   phrase: workspace.state?.workingPhrase(botID: bot.id) ?? "",
                                    selected: selected)
                     }
                 }
@@ -455,9 +454,6 @@ struct ContactsList: View {
                 .help(collapsed ? bot.name : "")
                 .accessibilityLabel(bot.name)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                if !collapsed {
-                    CollaborationJobs(workspace: workspace, scope: .bot(bot.id), select: select)
-                }
             }
         }
     }
@@ -921,7 +917,6 @@ struct ContactRow: View {
     let workspace: WorkspaceStore
     let appearance: AgentAppearance
     let state: CompanionState
-    let phrase: String
     let selected: Bool
     @Environment(ContactPreferences.self) private var preferences
     @State private var hovering = false
@@ -959,14 +954,7 @@ struct ContactRow: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    let work = workspace.collaborationLine(.bot(bot.id))
-                    if let work {
-                        Text(work).font(Theme.font(12.5)).foregroundStyle(Theme.approval).lineLimit(1)
-                    } else if !phrase.isEmpty && workspace.collaborations.open(.bot(bot.id)).isEmpty {
-                        Text(phrase).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
-                    } else {
-                        Text(Self.preview(bot)).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
-                    }
+                    Text(Self.preview(bot)).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(1)
                     Spacer(minLength: 4)
                     if bot.unreadCount > 0 {
                         Text(bot.unreadCount > 99 ? "99+" : "\(bot.unreadCount)")

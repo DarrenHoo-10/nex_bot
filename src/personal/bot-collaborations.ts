@@ -1,5 +1,4 @@
-// Collaborations Bots started: polled while any is open and shared by the chat rows, the side panel, the bar above
-// the composer and the contact list.
+// Collaborations Bots started, shared by chat cards, the side panel and the bar above the composer.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
   BotCollaboration,
@@ -8,7 +7,8 @@ import type {
   BotCollaborationMember,
   BotCollaborationStep,
 } from "../../shared/bot-collaboration";
-import { stripLeadingMemoryContext, unwrapPastedContent, type CliAnswerDecision, type CliEngine, type CliItem, type CliRequestView } from "../../shared/cli-agents";
+import { stripLeadingMemoryContext, unwrapPastedContent, type CliAnswerDecision, type CliItem, type CliRequestView } from "../../shared/cli-agents";
+import { isDispatchOpen, parseDispatchStatus } from "../../shared/cli-dispatch";
 import type { CliTeamPhase } from "../../shared/cli-team";
 import { isTeamPromptText } from "../../shared/cli-turn-text";
 import { httpErrorText, userErrorText } from "../lib/http-errors";
@@ -17,12 +17,13 @@ import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
 import { parseTeamCard } from "./cli-agents/team";
 import { permissionRequestResult } from "./cli-agents/waiting-queue";
+import { MESSAGE_CONFIRM_TOOL } from "./cli-agents/requests";
 import { isGateReviewer, reviewState } from "./review-phase";
 
 /** The names people use in a sentence. */
 export const MEMBER_LABEL: Record<string, string> = { ...ENGINE_LABEL, agy: "AGY" };
 export const memberLabel = (engine: string) => MEMBER_LABEL[engine] ?? engine;
-export const collaborationOpen = (item: BotCollaboration) => item.endedAt === null;
+export const collaborationOpen = (item: BotCollaboration) => item.endedAt === null && isDispatchOpen(item.status);
 
 export interface CollaborationStore {
   byId: ReadonlyMap<string, BotCollaboration>;
@@ -84,6 +85,7 @@ export function useBotCollaborations(enabled: boolean, scope: { botId?: string; 
 }
 
 export async function answerCollaboration(request: CliRequestView, decision: CliAnswerDecision, answers?: Record<string, string>) {
+  if (request.tool === MESSAGE_CONFIRM_TOOL) throw new Error("请打开来源会话确认发送");
   if (request.kind === "permission" && decision === "allow" && permissionRequestResult(request) !== "full") {
     throw new Error("未收到完整操作内容，请打开会话确认");
   }
@@ -104,6 +106,7 @@ export const stopCollaboration = (id: string) => api<{ stopped: boolean }>("bots
 export interface RequestChoice { label: string; hint?: string; decision: CliAnswerDecision; answers?: Record<string, string>; primary?: boolean }
 /** The choices a request offers in place, or undefined when it needs its own session (free text, several questions, secrets). */
 export function requestChoices(request: CliRequestView): RequestChoice[] | undefined {
+  if (request.tool === MESSAGE_CONFIRM_TOOL) return;
   if (request.kind === "secret-fill" || request.kind === "secret-reveal") return;
   if (request.kind === "question") {
     const [question] = request.questions ?? [];
@@ -157,24 +160,27 @@ export function isWaitingForUser(item: BotCollaboration): boolean {
   return item.requests.length > 0 || (item.status === "needs_user" && !item.answer?.pending);
 }
 
-export function isCollaborationFailed(item: BotCollaboration): boolean {
-  if (item.steps?.length) {
-    const last = item.steps.at(-1);
-    if (last?.state === "failed") return true;
+function collaborationStatus(item: BotCollaboration) {
+  let reason = item.resultReason ?? item.result_reason ?? item.reason;
+  if (item.status === "reviewing" && !reason) {
+    // Old Core projected the reason onto the lead. A worker's failure can be resolved in a later round.
+    const lead = item.members.find(member => member.lead);
+    const last = item.steps?.at(-1);
+    const state = lead?.status ?? (last?.member === "lead" ? last.state : undefined);
+    if (state === "failed") reason = "error";
+    if (state === "stopped") reason = "interrupted";
   }
-  return item.members.length > 0 && item.members.some((member) => member.status === "failed")
-    && !item.members.some((member) => member.status === "running" || member.status === "waiting");
+  return parseDispatchStatus(item.status, reason);
 }
 
 export function collaborationState(item: BotCollaboration): CollaborationState {
+  const status = collaborationStatus(item);
+  if (status === "completed") return { label: "已完成", tone: "done" };
+  if (status === "failed") return { label: "失败", tone: "fail" };
+  if (status === "cancelled") return { label: "已取消", tone: "idle" };
   if (item.requests.length) return { label: "等你定", tone: "wait" };
-  if (item.status === "accepted") return { label: "做完了", tone: "done" };
-  if (item.status === "cancelled") {
-    return isCollaborationFailed(item) ? { label: "失败", tone: "fail" } : { label: "已停止", tone: "idle" };
-  }
   if (item.answer?.pending) return { label: "继续做", tone: "run" };
-  if (item.status === "needs_user") return { label: "等你定", tone: "wait" };
-  if (item.status === "reviewing") return { label: "验收中", tone: "run" };
+  if (status === "needs_user") return { label: "等你定", tone: "wait" };
   // With one piece under review the card can say exactly where it is. Several at once are just a collaboration.
   const gates = item.members.filter((member) => member.phase && !isGateReviewer(member));
   if (gates.length === 1) {
@@ -202,6 +208,7 @@ export function collaborationState(item: BotCollaboration): CollaborationState {
 
 /** Who is moving the work right now, for one line outside the card: the last worker still running, else the lead. */
 export function currentStep(item: BotCollaboration): string {
+  if (!collaborationOpen(item)) return collaborationState(item).label;
   const [request] = item.requests;
   if (request) return requestTitle(request);
   if (item.status === "needs_user" && !item.answer?.pending && item.question) return item.question;
@@ -313,35 +320,7 @@ export function openCollaborations(list: readonly BotCollaboration[], botId?: st
     .sort((a, b) => waits(b) - waits(a) || b.createdAt - a.createdAt);
 }
 
-/** Open collaborations grouped by Bot id or `group:<id>`, sorted waiting-first then newest. */
-export function contactJobs(list: readonly BotCollaboration[]): Map<string, BotCollaboration[]> {
-  const grouped = new Map<string, BotCollaboration[]>();
-  for (const item of openCollaborations(list)) {
-    const owner = item.group ? `group:${item.group.id}` : item.botId;
-    const bucket = grouped.get(owner);
-    if (bucket) bucket.push(item);
-    else grouped.set(owner, [item]);
-  }
-  return grouped;
-}
-
-/** Up to `max` distinct engines for a compact job row in the contact list. */
-export function jobEngines(item: BotCollaboration, max = 2): CliEngine[] {
-  const out: CliEngine[] = [];
-  if (item.steps?.length) {
-    for (let i = item.steps.length - 1; i >= 0 && out.length < max; i -= 1) {
-      const engine = item.steps[i].engine;
-      if (!out.includes(engine)) out.unshift(engine);
-    }
-  }
-  for (const member of item.members) {
-    if (out.length >= max) break;
-    if (!out.includes(member.engine)) out.push(member.engine);
-  }
-  return out;
-}
-
-/** Picks the member whose panel should open when clicking a job row or dock bar. */
+/** Picks the member to open from the collaboration bar in a chat. */
 export function activeMemberName(item: BotCollaboration): string {
   const waitingKey = item.requests[0]?.key;
   if (waitingKey) {
@@ -362,16 +341,6 @@ export function activeMemberName(item: BotCollaboration): string {
   if (active) return active.name;
   const withSession = item.members.find((member) => member.sessionKey);
   return withSession?.name ?? item.members[0]?.name ?? "lead";
-}
-
-/** One line per Bot or group for the contact list, so whoever waits for the user is found without opening each chat. */
-export function contactLines(list: readonly BotCollaboration[]) {
-  const lines = new Map<string, { text: string; wait: boolean }>();
-  for (const item of openCollaborations(list)) {
-    const owner = item.group ? `group:${item.group.id}` : item.botId;
-    if (!lines.has(owner)) lines.set(owner, { text: currentStep(item), wait: isWaitingForUser(item) });
-  }
-  return lines;
 }
 
 /** Human duration for collaboration headers: "刚开始", "18 分钟", "1 小时 20 分". Never "18:42". */

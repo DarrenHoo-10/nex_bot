@@ -1,4 +1,4 @@
-//! Build the bot contact list from explicit links only. One read per table
+//! Build Bot collaboration cards from explicit links only. One read per table
 //! for all visible dispatches. No reverse lookup by lead session or time.
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -7,11 +7,15 @@ fn n(v: &V, k: &str) -> i64 {
 }
 
 fn ended(v: &V) -> bool {
-    matches!(s(v, "status"), "accepted" | "cancelled")
+    matches!(
+        s(v, "status"),
+        "completed" | "failed" | "cancelled" | "accepted"
+    )
 }
 fn lead_status(status: &str, reason: &str, waiting: bool) -> &'static str {
     match status {
         "cancelled" => "stopped",
+        "failed" => "failed",
         "reviewing" if reason == "error" => "failed",
         _ if waiting || status == "needs_user" => "waiting",
         "running" => "running",
@@ -60,12 +64,13 @@ fn finish(steps: &mut Vec<V>, d: &V, engine: &str, waiting: bool, assigned: &Has
         steps.is_empty() && (d["status"] == "running" || d["result_at"].is_number() || ended(d));
     let first = json!({"round":0,"at":d["created_at"]});
     let start = solo && (d["rework_count"] == 0 || old.first().is_some_and(|v| v["round"] == 1));
+    let by_round: HashMap<_, _> = old.iter().map(|turn| (n(turn, "round"), turn)).collect();
     for turn in start.then_some(&first).into_iter().chain(old) {
         let round = n(turn, "round");
         if round > 0 && assigned.contains(&round) {
             continue;
         }
-        let next = old.iter().find(|v| v["round"] == round + 1);
+        let next = by_round.get(&(round + 1)).copied();
         let (reason, at) = if let Some(next) = next {
             (s(next, "reason"), next["previous"].as_i64())
         } else {
@@ -76,20 +81,23 @@ fn finish(steps: &mut Vec<V>, d: &V, engine: &str, waiting: bool, assigned: &Has
                     .filter(|at| d["status"] != "running" && *at >= n(d, "sent_at")),
             )
         };
-        let state = if at.is_some() && reason == "error" {
-            "failed"
-        } else if d["status"] == "cancelled" && next.is_none()
-            || at.is_some() && reason == "interrupted"
-        {
-            "stopped"
-        } else if next.is_some() || at.is_some() || d["status"] == "accepted" {
-            "done"
-        } else if waiting {
-            "waiting"
-        } else {
-            "active"
-        };
-        let (kind, active, done) = if round > 0 {
+        let state =
+            if at.is_some() && reason == "error" || next.is_none() && d["status"] == "failed" {
+                "failed"
+            } else if d["status"] == "cancelled" && next.is_none()
+                || at.is_some() && reason == "interrupted"
+            {
+                "stopped"
+            } else if next.is_some() || at.is_some() || ended(d) {
+                "done"
+            } else if waiting {
+                "waiting"
+            } else {
+                "active"
+            };
+        let (kind, active, done) = if turn["followup"] == true {
+            ("work", "继续处理", "已完成")
+        } else if round > 0 {
             ("fix", "在返工", "返工好了")
         } else {
             ("work", "在做", "做完了")

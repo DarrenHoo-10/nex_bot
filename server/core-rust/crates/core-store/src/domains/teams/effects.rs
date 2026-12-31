@@ -1070,7 +1070,7 @@ impl PgWrite {
                 } else {
                     exec!(
                         self,
-                        "UPDATE app.bot_cli_dispatches SET send_uncertain=false,status=CASE WHEN $3 THEN 'running' ELSE 'cancelled' END,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running'",
+                        "UPDATE app.bot_cli_dispatches SET send_uncertain=false,status=CASE WHEN $3 THEN 'running' ELSE 'failed' END,updated_at=$4 WHERE wid=app.current_wid() AND id=$1 AND sent_at=$2 AND status='running'",
                         s(op, "dispatchId"),
                         op["sentAt"].as_i64(),
                         ok,

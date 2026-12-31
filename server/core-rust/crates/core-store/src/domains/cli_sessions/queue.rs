@@ -269,6 +269,14 @@ impl PgWrite {
         }
         let req = field(b, "requestId")?;
         let client = field(b, "clientMessageId")?;
+        let agent = messages::is_agent(b);
+        if agent != req.starts_with(messages::ID_PREFIX)
+            || agent != client.starts_with(messages::ID_PREFIX)
+            || agent
+                && (req != client || b["delivery"] != "queue" || !b["messageBinding"].is_object())
+        {
+            return Err(CoreError::Invalid);
+        }
         if ![req, client]
             .iter()
             .all(|s| (1..=128).contains(&s.encode_utf16().count()))
@@ -349,7 +357,7 @@ impl PgWrite {
             return Err(device_busy());
         }
         let now = now_ms();
-        let id = uid();
+        let id = if agent { req.to_owned() } else { uid() };
         let seq:i64=sqlx::query_scalar("INSERT INTO app.cli_agent_queue_state AS q(wid,workbench_id,session_key,next_seq,updated_at) VALUES(app.current_wid(),$1,$2,2,$3)
  ON CONFLICT(wid,workbench_id) DO UPDATE SET next_seq=q.next_seq+1,updated_at=$3 RETURNING next_seq-1")
  .bind(&wb).bind(key).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -427,6 +435,10 @@ impl PgWrite {
             let Some(entry) = first else {
                 return Ok((None, ClaimAutoContext::Disqualified));
             };
+            if entry.starts_with(messages::ID_PREFIX) {
+                self.withdraw_stale_message(&entry).await?;
+                return Ok((None, ClaimAutoContext::Disqualified));
+            }
             if let Some(start) = self
                 .cli_launch_handoff(&board, socket, cipher, Some(&entry))
                 .await?
@@ -463,6 +475,15 @@ impl PgWrite {
                 || b["text"] != check.candidate.raw_text)
         {
             return Ok((None, ClaimAutoContext::QueueChanged));
+        }
+        if entry.starts_with(messages::ID_PREFIX) || messages::is_agent(&b) {
+            if self.cli_paused().await? {
+                return Ok((None, ClaimAutoContext::Preserve));
+            }
+            if !self.message_claim_allowed(&row, &b, via).await? {
+                self.withdraw_stale_message(entry).await?;
+                return Ok((None, ClaimAutoContext::Preserve));
+            }
         }
         if handoff {
             if row["seq"] == 0 {
@@ -558,7 +579,8 @@ impl PgWrite {
         } else {
             let raw_text = text(&b)?;
             let request_id = field(&row, "request_id")?;
-            if rules::is_skippable_control_input(raw_text)
+            if messages::is_agent(&b)
+                || rules::is_skippable_control_input(raw_text)
                 || !rules::is_plain_human_send_request_id(request_id)
             {
                 ClaimAutoContext::Preserve
@@ -710,6 +732,16 @@ impl PgWrite {
         data: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
+        self.cli_edit_with_instruction(action, data, cipher, |_, _| None)
+            .await
+    }
+    pub async fn cli_edit_with_instruction(
+        &mut self,
+        action: &str,
+        data: &Value,
+        cipher: &WorkspaceCipher,
+        instruction: impl FnOnce(&str, &Value) -> Option<String>,
+    ) -> Result<Value> {
         self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         if action == "queue/resume" {
             if data.get("closeUnknownOpId").is_some() {
@@ -758,6 +790,7 @@ impl PgWrite {
         let mut b: Value = cipher.decrypt_json(field(&row, "body")?)?;
         if action != "queue/withdraw"
             && (recovery::strict(&row, &b)
+                || messages::is_agent(&b)
                 || b["actor"].as_str().is_some_and(|a| a.starts_with("bot:")))
         {
             return Err(CoreError::Invalid);
@@ -802,6 +835,13 @@ impl PgWrite {
             let mut edited = steering::edit_body(&b, text(data)?);
             if let Some(actor) = b.get("actor") {
                 edited["actor"] = actor.clone();
+            }
+            // Re-evaluate the final edited text and retained paste ranges under
+            // the entry lock. Never keep or accept a proof from the old body.
+            if edited["actor"] == "user"
+                && let Some(proof) = instruction(field(&row, "session_key")?, &edited)
+            {
+                edited["ownerMessage"] = json!(proof);
             }
             b = edited;
         }

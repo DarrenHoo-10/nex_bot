@@ -280,7 +280,7 @@ impl PgWrite {
         let now = self.team_time().await?;
         let open = rows!(
             self,
-            "SELECT to_jsonb(id) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND bot_id=$1 AND status IN ('running','reviewing','needs_user') ORDER BY id FOR UPDATE",
+            "SELECT to_jsonb(id) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND bot_id=$1 AND status IN ('running','needs_user') ORDER BY id FOR UPDATE",
             bot
         );
         for row in open {

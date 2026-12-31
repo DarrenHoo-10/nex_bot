@@ -33,6 +33,8 @@ import {
   answersFor,
   CARD_STATE_TEXT,
   cardState,
+  MESSAGE_CONFIRM_TITLE,
+  MESSAGE_CONFIRM_TOOL,
   OTHER_CHOICE,
   questionAnswered,
   toggleChoice,
@@ -144,6 +146,16 @@ export function PermissionDetailBody({
     setOtherParamsOpen(false);
     setCwdExpanded(false);
   }, [resetKey]);
+
+  if (parsed.mode === "message") {
+    return (
+      <div className="na-perm-body na-message-confirm">
+        <strong>{parsed.metaLines[0]}</strong>
+        <div className="na-message-confirm-text">{parsed.rawText}</div>
+        {parsed.result !== "full" && <div className="na-sheet-trunc-note" role="status">未收到完整消息，无法发送</div>}
+      </div>
+    );
+  }
 
   const editAnalysis = parsed.editAnalysis;
   const effectiveDiffs = editAnalysis ? editAnalysis.diffs : diffs;
@@ -520,6 +532,9 @@ export function RequestCard({
   const state = cardState(record, now);
   const pending = state === "pending";
   const question = view.kind === "question";
+  const message = view.kind === "permission" && view.tool === MESSAGE_CONFIRM_TOOL;
+  const toolLabel = message ? MESSAGE_CONFIRM_TITLE : view.tool;
+  const permissionTitle = message ? MESSAGE_CONFIRM_TITLE : `${view.tool} · ${toolVerb(view.tool)}`;
   const secret = (view.kind === "secret-fill" || view.kind === "secret-reveal") && !!view.secret;
   const sheetVisible = sheetContext?.paneVisible !== false && pending && !minimized && (!secret || !!sheetContext?.fullViewport);
   const saved = keepDraft && pending && question ? drafts.get(record) : undefined;
@@ -623,6 +638,10 @@ export function RequestCard({
 
   const run = async (decision: CliAnswerDecision, always = false, overrideAnswers?: Record<string, string>) => {
     if (busy || sheetContext?.locked || guidanceFailed) return;
+    if (message) {
+      if (always || overrideAnswers || (decision !== "allow" && decision !== "deny")) return;
+      if (decision === "allow" && !canAllowPermission) return;
+    }
     window.clearTimeout(advanceTimer.current);
     setBusy(always ? "always" : decision);
     setError("");
@@ -695,9 +714,10 @@ export function RequestCard({
   const parsedDetail = !question ? parsePermissionDetail(view.tool, view.summary, view.detail, requestEngine) : null;
   const permResult = parsedDetail?.result ?? "full";
   const outsideSession = Boolean(sheetContext?.fullViewport);
-  const canAllowPermission = outsideSession ? permResult === "full" : permResult !== "none";
-  const canAlwaysPermission = !outsideSession && !question && view.always === true && permResult === "full";
-  const primary = !pending || secret || guidanceFailed ? undefined
+  const canAllowPermission = outsideSession || message ? permResult === "full" : permResult !== "none";
+  const canAlwaysPermission = !outsideSession && !question && !message && view.always === true && permResult === "full";
+  // A message needs an explicit choice, never an Enter meant for the composer.
+  const primary = !pending || secret || message || guidanceFailed ? undefined
     : !question ? (canAllowPermission ? () => void run("allow") : undefined)
     : multiQ && !isLast ? (canAdvance ? () => goTo(currentStep + 1) : undefined)
     : complete ? () => void run("allow") : undefined;
@@ -801,10 +821,10 @@ export function RequestCard({
   }
 
   if (state === "expired" && onRetry) {
-    const title = question ? (view.questions?.map((item) => item.question).join(" / ") || view.summary || "Agent 的提问") : `${view.tool} · ${toolVerb(view.tool)}`;
+    const title = question ? (view.questions?.map((item) => item.question).join(" / ") || view.summary || "Agent 的提问") : permissionTitle;
     return (
       <article className="cli-request na-island is-lapsed" data-kind={view.kind} data-state={state}
-        aria-label={question ? "已过期的提问" : `${view.tool} 的权限请求已过期`}>
+        aria-label={question ? "已过期的提问" : `${toolLabel} 的权限请求已过期`}>
         <div className="lapsed-strip"><Clock3 size={13} aria-hidden="true"/>已过期 · Agent 没等到你的回复</div>
         <div className="lapsed-body">
           <strong>{title}</strong>
@@ -820,14 +840,14 @@ export function RequestCard({
 
   if (!pending) {
     const tone = state === "denied" ? "deny" : state === "allowed" || state === "always" || state === "answered" || state === "delivered" ? "ok" : "idle";
-    const resolvedLabel = question ? (view.questions?.map((item) => item.question).join(" / ") || view.summary || "提问") : view.tool;
+    const resolvedLabel = question ? (view.questions?.map((item) => item.question).join(" / ") || view.summary || "提问") : toolLabel;
     return (
       <article
         className="cli-request na-island is-resolved"
         data-kind={view.kind}
         data-state={state}
         data-tone={tone}
-        aria-label={question ? "Agent 的提问" : `${view.tool} 的权限请求`}
+        aria-label={question ? "Agent 的提问" : `${toolLabel} 的权限请求`}
       >
         <span className="na-island-dot" aria-hidden="true">
           {tone === "ok" ? <Check size={11} strokeWidth={3}/> : tone === "deny" ? <X size={11} strokeWidth={3}/> : null}
@@ -843,7 +863,7 @@ export function RequestCard({
   if (minimized && onExpand) {
     const summaryLabel = question
       ? `Agent 提问${multiQ ? ` (${currentStep + 1}/${questions.length})` : ""}：${entry?.question || view.summary || "等你回复"}`
-      : `待审批 · ${view.tool} ${toolVerb(view.tool)}${view.summary ? `：${view.summary}` : ""}`;
+      : `待审批 · ${message ? toolLabel : `${view.tool} ${toolVerb(view.tool)}`}${view.summary ? `：${view.summary}` : ""}`;
     return (
       <button
         type="button"
@@ -929,7 +949,7 @@ export function RequestCard({
     </div>
   ) : null;
 
-  const secondaryActions = <>
+  const secondaryActions = message ? null : <>
     <ConversationActionButton tone="dark" {...approvalButton(!!busy || locked)} onClick={() => void run("discuss")}>先聊两句</ConversationActionButton>
     {question && <ConversationActionButton tone="dark" title="跳过，按你的判断继续" {...approvalButton(!!busy || locked)} onClick={() => void run("skip")}>跳过</ConversationActionButton>}
   </>;
@@ -937,14 +957,14 @@ export function RequestCard({
   const remainingText = sheetContext?.remainingLabel ?? (showQueue ? `还有 ${queueCount - 1} 件` : "");
 
   if (!question) {
-    const diffs = permissionDiffs(view.tool, view.detail);
+    const diffs = message ? undefined : permissionDiffs(view.tool, view.detail);
 
     if (phone && parsedDetail) {
-      const heading = sheetContext?.heading ?? formatAgentSheetTitle(
+      const heading = message ? MESSAGE_CONFIRM_TITLE : sheetContext?.heading ?? formatAgentSheetTitle(
         { kind: "request", requestKind: "permission", tool: view.tool, text: view.summary },
         view,
       );
-      const whoName = sheetContext?.who || view.tool;
+      const whoName = sheetContext?.who || (message ? "Agent 会话" : view.tool);
       return (
         <>
           <div
@@ -964,7 +984,7 @@ export function RequestCard({
               aria-modal="true"
               data-kind={view.kind}
               data-state={state}
-              aria-label={`${view.tool} 的权限请求`}
+              aria-label={`${toolLabel} 的权限请求`}
               style={swipe.sheetStyle}
             >
               <div className="na-sheet-drag" {...swipe.dragHandlers}>
@@ -1037,7 +1057,7 @@ export function RequestCard({
                     {sheetContext?.onSnooze ? (
                       <button type="button" {...approvalButton(!!busy)} onClick={sheetContext.onSnooze}>稍后</button>
                     ) : null}
-                    <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void run("discuss")}>先聊两句</button>
+                    {!message && <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void run("discuss")}>先聊两句</button>}
                   </div>
                 </>
               ) : (
@@ -1057,7 +1077,7 @@ export function RequestCard({
                       {...approvalButton(!!busy || locked)}
                       onClick={() => void run("allow")}
                     >
-                      {busy === "allow" ? "允许中…" : "允许一次"}
+                      {busy === "allow" ? "允许中…" : message ? "同意发送" : "允许一次"}
                     </button>
                   </div>
 
@@ -1068,7 +1088,7 @@ export function RequestCard({
                     {sheetContext?.onOpenSession ? (
                       <button type="button" onClick={sheetContext.onOpenSession}>打开会话</button>
                     ) : null}
-                    <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void run("discuss")}>先聊两句</button>
+                    {!message && <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void run("discuss")}>先聊两句</button>}
                     {canAlwaysPermission ? (
                       <button
                         type="button"
@@ -1106,13 +1126,13 @@ export function RequestCard({
             aria-modal="true"
             data-kind={view.kind}
             data-state={state}
-            aria-label={`${view.tool} 的权限请求`}
+            aria-label={`${toolLabel} 的权限请求`}
           >
             <span className="na-request-grabber" aria-hidden="true" />
             <div className="na-request-modal-head">
               <div className="na-request-modal-head-left">
                 <span className="na-island-q-tag">权限审批</span>
-                <span className="na-request-modal-title">{view.tool} · {toolVerb(view.tool)}</span>
+                <span className="na-request-modal-title">{permissionTitle}</span>
                 {showQueue ? <span className="na-island-queue-badge">待审 1 / {queueCount}</span> : null}
               </div>
               {collapse}
@@ -1126,7 +1146,7 @@ export function RequestCard({
             </div>
 
             <div className="na-request-modal-foot">
-              <span className="na-request-modal-foot-hint">授权前不会执行</span>
+              <span className="na-request-modal-foot-hint">{message ? "仅限本条消息" : "授权前不会执行"}</span>
               <div className="cli-request-actions na-island-pill">
                 {secondaryActions}
                 <ConversationActionButton tone="dark" {...approvalButton(!!busy || locked)} onClick={() => void run("deny")}>
@@ -1144,8 +1164,8 @@ export function RequestCard({
                   </ConversationActionButton>
                 ) : null}
                 {canAllowPermission ? (
-                  <ConversationActionButton {...approvalButton(!!busy || locked)} data-key={onMinimize ? "↩" : undefined} onClick={() => void run("allow")}>
-                    {busy === "allow" ? "允许中…" : "允许"}
+                  <ConversationActionButton {...approvalButton(!!busy || locked)} data-key={onMinimize && !message ? "↩" : undefined} onClick={() => void run("allow")}>
+                    {busy === "allow" ? "允许中…" : message ? "同意发送" : "允许"}
                   </ConversationActionButton>
                 ) : null}
               </div>

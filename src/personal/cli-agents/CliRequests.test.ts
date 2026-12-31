@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliRequestView } from "../../../shared/cli-agents";
 import { CliApiError } from "./api";
 import { device, permissionRequest, questionRequest, session } from "./fixtures";
+import { RequestCard } from "./RequestCard";
 import { CliStream, type SocketLike } from "./stream";
 
 const fixture = vi.hoisted(() => ({
@@ -57,7 +58,6 @@ vi.mock("@xterm/addon-search", () => ({
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 vi.mock("@xterm/addon-clipboard", () => ({ ClipboardAddon: class {} }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
-vi.mock("../AgentDesktop", () => ({ RichText: ({ value }: { value: string }) => createElement("p", null, value) }));
 
 import { CliAgentsWorkspace } from "./CliAgentsWorkspace";
 
@@ -80,27 +80,35 @@ let container: HTMLDivElement;
 let socket: FakeSocket;
 let stream: CliStream;
 
-const flush = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+const flush = () => act(async () => {
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  else await new Promise((resolve) => setTimeout(resolve, 0));
+});
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
 const button = (label: string) => [...container.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === label || entry.getAttribute("aria-label") === label) ?? null;
+const disabled = (label: string) => button(label)!.matches(':disabled, [aria-disabled="true"]');
 const push = (message: unknown) => act(async () => { socket.push(message); });
-/** A single choice shows its pick for a moment before the next question comes in. */
-const advance = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 480)); });
+// Approval controls unlock 500 ms after a card becomes visible, including after a restore.
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+// The stream's initial attention snapshot completes pending-request reconciliation.
+const syncAttention = () => push({ type: "attention", sessions: [], needsYou: 0, unread: 0 });
 
 interface Rows { devices: ReturnType<typeof device>[]; sessions: ReturnType<typeof session>[]; requests?: CliRequestView[] }
 
 async function open(rows: Rows = { devices: [device()], sessions: [session()] }, extra: Record<string, unknown> = {}) {
-  fixture.fetchSnapshot.mockResolvedValue(rows);
+  fixture.fetchSnapshot.mockResolvedValue({ teams: [], ...rows });
   localStorage.setItem("nexbot.cliSelected", KEY);
   await act(async () => {
     root.render(createElement(CliAgentsWorkspace, { sidebar: null, dark: false, collapsed: false, onSwitchMode: () => {}, stream, ...extra }));
   });
   await flush();
   await act(async () => { socket.open(); });
+  await syncAttention();
 }
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Offline fixture")));
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   localStorage.clear();
   localStorage.setItem("nexagent.timeSort", "0");
@@ -121,6 +129,58 @@ afterEach(async () => {
 });
 
 describe("request cards in the workspace", () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const queuedRequests = () => [
+    permissionRequest({ id: "r1" }),
+    permissionRequest({ id: "r2", tool: "Edit", summary: "a.ts", detail: JSON.stringify({ file_path: "a.ts", old_string: "before", new_string: "after" }) }),
+  ];
+
+  it.each(["desktop", "phone"])("requires one explicit choice for a session message on %s", async layout => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" && layout === "phone" ? "(min-width: 0px)" : query));
+    const view = permissionRequest({
+      tool: "nexbot:message:confirm", summary: "发给乙", always: true,
+      detail: "来源：甲 (wb-a)\n目标：乙 (wb-b)\n\n  <b>原文</b>\n" + "文".repeat(1900) + "\n末行  ",
+    });
+    try {
+      await act(async () => root.render(createElement(RequestCard, {
+        record: { view, closed: false }, now: Date.now(), onAnswer: fixture.answerRequest, onMinimize: vi.fn(),
+        sheetContext: { who: "甲", fullViewport: layout === "phone" },
+      })));
+      const card = container.querySelector('[role="dialog"]')!;
+      expect(card.textContent).toContain("发送会话消息");
+      expect(card.textContent).toContain(view.summary);
+      expect(card.textContent).not.toContain(view.tool);
+      expect(card.querySelector(".na-message-confirm-text")?.textContent).toBe(view.detail);
+      expect(card.querySelector("details, .na-sheet-code, .na-sheet-diff-wrap, .na-message-confirm-text b")).toBeNull();
+      expect([...card.querySelectorAll("button")].map(el => el.textContent).filter(Boolean)).toEqual(["拒绝", "同意发送"]);
+      await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      expect(fixture.answerRequest).not.toHaveBeenCalled();
+      const allow = layout === "desktop";
+      await click(button(allow ? "同意发送" : "拒绝"));
+      expect(fixture.answerRequest).toHaveBeenCalledExactlyOnceWith(view.id, allow ? "allow" : "deny", undefined, undefined);
+    } finally { match.mockRestore(); }
+  });
+
+  it("does not permit sending based on a target summary alone", async () => {
+    await open();
+    const view = permissionRequest({ tool: "nexbot:message:confirm", summary: "发给乙", always: true });
+    await push({ type: "requests", key: KEY, requests: [view] });
+    expect(container.querySelector(".cli-request")?.textContent).toContain("未收到完整消息");
+    expect(button("拒绝")).not.toBeNull();
+    expect(button("同意发送")).toBeNull();
+    expect(button("本会话总是允许")).toBeNull();
+    expect(button("先聊两句")).toBeNull();
+    const detail = "甲 (wb-a) → 乙 (wb-b)\n\n正文";
+    await push({ type: "requests", key: KEY, requests: [{ ...view, detail }] });
+    expect(container.querySelector(".na-message-confirm-text")?.textContent).toBe(detail);
+    expect(button("同意发送")).not.toBeNull();
+    expect(button("本会话总是允许")).toBeNull();
+  });
+
   it.each([true, false])("keeps the approval card in chat and the waiting tag on its session row (sidebar list: %s)", async (sidebarList) => {
     await open({ devices: [device()], sessions: [session(), session({ nativeId: "other", title: "另一条会话", lastActivityAt: Date.now() })] }, { sidebarList });
     await click(container.querySelector('.cli-list button[aria-current="true"]'));
@@ -139,7 +199,7 @@ describe("request cards in the workspace", () => {
   });
 
   it("takes the pending requests of the first HTTP read and shows strictly one pending card at a time", async () => {
-    await open({ devices: [device()], sessions: [session()], requests: [permissionRequest({ id: "r1" }), permissionRequest({ id: "r2", tool: "Edit", summary: "a.ts" })] });
+    await open({ devices: [device()], sessions: [session()], requests: queuedRequests() });
     expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
     expect(container.querySelector(".cli-request")?.textContent).toContain("rm -rf build");
     expect(container.querySelector(".na-island-queue-badge")?.textContent).toBe("待审 1 / 2");
@@ -148,10 +208,11 @@ describe("request cards in the workspace", () => {
   });
 
   it("advances serially to the next queued card once the first is answered", async () => {
-    await open({ devices: [device()], sessions: [session()], requests: [permissionRequest({ id: "r1" }), permissionRequest({ id: "r2", tool: "Edit", summary: "a.ts" })] });
+    await open({ devices: [device()], sessions: [session()], requests: queuedRequests() });
     expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
     expect(container.querySelector(".cli-request")?.textContent).toContain("rm -rf build");
 
+    await advance(500);
     await click(button("允许"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("r1", "allow", undefined, undefined);
@@ -169,8 +230,11 @@ describe("request cards in the workspace", () => {
     await open({ devices: [device()], sessions: [session(), other] });
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" }), permissionRequest({ id: "r2" })] });
     await push({ type: "requests", key: other.key, requests: [permissionRequest({ id: "r3", key: other.key })] });
-    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r2" })] });
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r2", summary: "pwd" })] });
+    // A removed request gives way to the next one after the "elsewhere" notice.
+    await advance(1_000);
     expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
+    expect(container.querySelector(".cli-request")?.textContent).toContain("pwd");
     expect([...container.querySelectorAll(".cli-device .cli-row .cli-waiting-tag")].map((entry) => entry.textContent)).toEqual(["等你处理", "等你处理"]);
   });
 
@@ -190,8 +254,14 @@ describe("request cards in the workspace", () => {
   it("drops what was pending when the list is sent again", async () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
+    await advance(500);
+    expect(disabled("允许")).toBe(false);
     await push({ type: "list", devices: [device()], sessions: [session()] });
+    // A partial reconnect must lock the old card until attention is authoritative.
+    expect(disabled("允许")).toBe(true);
+    await syncAttention();
     expect(container.querySelector(".cli-request")).toBeNull();
+    await advance(1_000);
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
     expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
   });
@@ -199,6 +269,7 @@ describe("request cards in the workspace", () => {
   it("answers allow and shows the card as allowed", async () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
+    await advance(500);
     await click(button("允许"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("r1", "allow", undefined, undefined);
@@ -216,6 +287,7 @@ describe("request cards in the workspace", () => {
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1", detail: JSON.stringify({ command: "rm -rf build" }, null, 2), always: true })] });
     const card = container.querySelector(".cli-request")!;
     expect(card.querySelector(".cli-request-detail")).toBeNull();
+    await advance(500);
     await click(button("本会话总是允许"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("r1", "allow", undefined, true);
@@ -237,6 +309,7 @@ describe("request cards in the workspace", () => {
     expect(button("先聊两句")?.hasAttribute("data-key")).toBe(false);
     expect(button("本会话总是允许")?.hasAttribute("data-key")).toBe(false);
     expect(button("允许")?.getAttribute("data-key")).toBe("↩");
+    await advance(500);
     await click(button("先聊两句"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("p", "discuss", undefined, undefined);
@@ -249,6 +322,7 @@ describe("request cards in the workspace", () => {
     await click(container.querySelector(".cli-request input"));
     expect(button("先聊两句")).not.toBeNull();
     expect(button("跳过")?.hasAttribute("data-key")).toBe(false);
+    await advance(500);
     await click(button(decision === "skip" ? "跳过" : "先聊两句"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("q", decision, undefined, undefined);
@@ -264,6 +338,7 @@ describe("request cards in the workspace", () => {
     await key("Escape");
     expect(fixture.answerRequest).not.toHaveBeenCalled();
     await click(container.querySelector(".na-request-minimized-pill"));
+    await advance(500);
     await key("Enter");
     expect(fixture.answerRequest).toHaveBeenCalledWith("p", "allow", undefined, undefined);
   });
@@ -271,6 +346,7 @@ describe("request cards in the workspace", () => {
   it("answers deny", async () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
+    await advance(500);
     await click(button("拒绝"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("r1", "deny", undefined, undefined);
@@ -283,6 +359,7 @@ describe("request cards in the workspace", () => {
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
     expect(container.querySelector(".na-request-modal-overlay")).not.toBeNull();
+    await advance(500);
     await click(button("允许"));
     // Immediately closed without waiting for HTTP round trip.
     expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
@@ -296,6 +373,7 @@ describe("request cards in the workspace", () => {
     fixture.answerRequest.mockRejectedValueOnce(new CliApiError("x", "device_offline", 502));
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
+    await advance(500);
     await click(button("允许"));
     await flush();
     expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
@@ -307,6 +385,7 @@ describe("request cards in the workspace", () => {
     fixture.answerRequest.mockResolvedValueOnce({ outcome: "unknown" });
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
+    await advance(500);
     await click(button("允许"));
     await flush();
     expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
@@ -319,21 +398,21 @@ describe("request cards in the workspace", () => {
     // Step 1 of 2: only the first question is live; moving on waits for an answer
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
     expect(container.querySelector(".na-island-q-text")?.textContent).toBe("用哪个框架？");
-    expect(button("上一题")!.hasAttribute("disabled")).toBe(true);
+    expect(disabled("上一题")).toBe(true);
     expect(button("提交")).toBeNull();
-    expect(button("下一题")!.hasAttribute("disabled")).toBe(true);
-    expect(button("继续")!.hasAttribute("disabled")).toBe(true);
+    expect(disabled("下一题")).toBe(true);
+    expect(disabled("继续")).toBe(true);
 
     // Picking a single-choice preset shows the pick, then advances to Step 2 of 2
     const step1Inputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
     await click(step1Inputs[1]); // Vue
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("1 / 2");
     expect(step1Inputs[1].checked).toBe(true);
-    await advance();
+    await advance(500);
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
     expect(container.querySelector(".na-island-q-text")?.textContent).toBe("要哪些功能？");
-    expect(button("上一题")!.hasAttribute("disabled")).toBe(false);
-    expect(button("提交")!.hasAttribute("disabled")).toBe(true);
+    expect(disabled("上一题")).toBe(false);
+    expect(disabled("提交")).toBe(true);
 
     // Going back preserves the previous answer and changing it auto-advances again
     await click(button("上一题"));
@@ -341,14 +420,14 @@ describe("request cards in the workspace", () => {
     const backInputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
     expect(backInputs[1].checked).toBe(true);
     await click(backInputs[0]); // React -> auto-advances back to step 2
-    await advance();
+    await advance(500);
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 2");
 
     // Step 2 is multi-select: select both checkboxes and submit
     const step2Inputs = [...container.querySelectorAll<HTMLInputElement>(".cli-request input")];
     await click(step2Inputs[0]); // 路由
     await click(step2Inputs[1]); // 测试
-    expect(button("提交")!.hasAttribute("disabled")).toBe(false);
+    expect(disabled("提交")).toBe(false);
     await click(button("提交"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("q1", "allow", { "用哪个框架？": "React", "要哪些功能？": "路由, 测试" }, undefined);
@@ -373,22 +452,22 @@ describe("request cards in the workspace", () => {
     });
     expect(container.querySelector(".na-island-other-input")).toBeNull();
     await click(container.querySelectorAll<HTMLInputElement>(".cli-request input")[0]);
-    await advance();
+    await advance(500);
     // The primary action skips just this optional step. "跳过" dismisses the entire request.
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("2 / 3");
     expect(container.querySelector<HTMLInputElement>(".na-island-other-input")).not.toBeNull();
-    expect(button("跳过本题")!.hasAttribute("disabled")).toBe(false);
+    expect(disabled("跳过本题")).toBe(false);
     await click(button("跳过本题"));
     expect(fixture.answerRequest).not.toHaveBeenCalled();
     // Step 3: required 0-option question
     expect(container.querySelector(".na-island-q-step")?.textContent).toBe("3 / 3");
-    expect(button("提交")!.hasAttribute("disabled")).toBe(true);
+    expect(disabled("提交")).toBe(true);
     const freeInput = container.querySelector<HTMLInputElement>(".na-island-other-input")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(freeInput, "完成");
       freeInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    expect(button("提交")!.hasAttribute("disabled")).toBe(false);
+    expect(disabled("提交")).toBe(false);
     await click(button("提交"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("q-strict", "allow", { "严格单选？": "是", "必填文本？": "完成" }, undefined);
@@ -415,7 +494,8 @@ describe("request cards in the workspace", () => {
         }),
       ],
     });
-    expect(button("提交")!.hasAttribute("disabled")).toBe(true);
+    await advance(500);
+    expect(disabled("提交")).toBe(true);
     const radios = [...container.querySelectorAll<HTMLInputElement>('.cli-request input[type="radio"]')];
     await click(radios[0]); // React, then typing replaces it
     const customInput = container.querySelector<HTMLInputElement>(".na-island-other-input")!;
@@ -425,7 +505,7 @@ describe("request cards in the workspace", () => {
       customInput.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(radios[0].checked).toBe(false);
-    expect(button("提交")!.hasAttribute("disabled")).toBe(false);
+    expect(disabled("提交")).toBe(false);
     await click(button("提交"));
     await flush();
     expect(fixture.answerRequest).toHaveBeenCalledWith("q-other", "allow", { "用哪个框架？": "SolidJS" }, undefined);
@@ -463,6 +543,7 @@ describe("request cards in the workspace", () => {
     // Single close button in detail header.
     expect(detailOverlay.querySelectorAll('button[aria-label^="关闭"]')).toHaveLength(1);
 
+    await advance(500);
     await click(button("选择此项"));
     expect(container.querySelector(".na-request-detail-overlay")).toBeNull();
     expect(container.querySelector<HTMLInputElement>(".cli-request input")!.checked).toBe(true);
@@ -491,18 +572,13 @@ describe("request cards in the workspace", () => {
   });
 
   it("expires a card whose time ran out", async () => {
+    vi.setSystemTime(10_000);
     await open();
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    try {
-      vi.setSystemTime(10_000);
-      await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1", expiresAt: 12_000 })] });
-      expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("pending");
-      await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
-      expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("expired");
-      expect(container.querySelector(".cli-waiting-tag")).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1", expiresAt: 12_000 })] });
+    expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("pending");
+    await advance(8_000);
+    expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("expired");
+    expect(container.querySelector(".cli-waiting-tag")).toBeNull();
   });
 });
 
@@ -636,8 +712,8 @@ describe("session reply actions", () => {
       { id: "a1", kind: "assistant", ts: 1, text: "已修改 `src/app.ts` 文件" },
     ] });
     await open();
-    await flush();
-    const paragraph = container.querySelector('[data-testid="cli-assistant"] p')!;
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const paragraph = container.querySelector('[data-testid="cli-assistant"] .markdown p')!;
     const fileRef = paragraph.querySelector<HTMLElement>(".file-ref")!;
     expect(fileRef).not.toBeNull();
     expect(fileRef.tagName).toBe("SPAN");

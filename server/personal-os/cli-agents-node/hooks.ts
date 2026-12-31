@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import {
   CLI_LIMITS,
   cliRef,
+  isAgentMessageRequestId,
   parseCliRef,
   type CliOpArgs,
   type CliRequestQuestion,
@@ -28,6 +29,7 @@ import {
   type CliTurnReason,
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
+import { nexMessageArgsError } from "../../../shared/cli-message-args.mjs";
 import { nexPoolArgsError } from "../../../shared/cli-pool-args.mjs";
 import { detectDirectAgentCliBypass, directAgentCliBypassError, isTeamBindingId, parsePureNexCommand } from "../../../shared/cli-team.ts";
 import { isAllowedNativeCommand, isNativeMutatingCommand, NATIVE_HOOK_TEAM_COMMANDS, parseNativeCallerEvidence, type NativeCallerEvidence } from "./native-identity.ts";
@@ -817,6 +819,16 @@ export class HookServer {
     return caller.binding || this.hasTeamBinding(alias) ? null : { ref: alias };
   }
 
+  /** A message needs a verified NEX_SESSION, never a native launcher or legacy Claude hook.
+   * Check the original envelope before other team commands' requestId trimming/truncation. */
+  private validMessageEnvelope(payload: Record<string, unknown>, token: unknown, caller: ManagedCaller | null): boolean {
+    return caller !== null && !caller.binding && !this.hookCaller(token) && !this.isWorker(caller.ref) &&
+      (payload.token === undefined || payload.token === token) &&
+      (payload.kind === undefined || payload.kind === "team") &&
+      isAgentMessageRequestId(payload.requestId) && !nexMessageArgsError(payload.args) &&
+      Object.keys(payload).every((key) => ["v", "kind", "token", "requestId", "command", "args"].includes(key));
+  }
+
   // -- listening ------------------------------------------------------------------
 
   start(): Promise<void> {
@@ -1133,6 +1145,11 @@ export class HookServer {
     }
     if (!isRec(parsed) || typeof parsed.command !== "string" || !isRec(parsed.args)) {
       send(400, { ok: false, error: "缺少 command 或 args" });
+      return;
+    }
+    if (route === "/team" && parsed.command === "message" && !this.validMessageEnvelope(parsed, token, caller)) {
+      this.refused += 1;
+      send(400, { ok: false, error: "主会话身份或消息请求无效" });
       return;
     }
     const requestId =
@@ -1473,6 +1490,11 @@ export class HookServer {
       socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
     const caller = this.managedCaller(message.token);
+    if (message.command === "message" && !this.validMessageEnvelope(message, message.token, caller)) {
+      this.refused += 1;
+      replyTeam({ ok: false, error: "主会话身份或消息请求无效" });
+      return;
+    }
     if (caller) {
       if (!(this.options.isTeamLive ?? this.options.isLive)(caller.ref)) {
         this.refused += 1;

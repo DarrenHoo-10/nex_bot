@@ -209,7 +209,7 @@ struct AgentPinnedSessionsPane: View {
             case .needsYou, .decide: return Theme.approval
             case .asked, .done: return Theme.attentionDone
             case .working, .dispatched: return Theme.nexAgentAccent
-            case .reviewing, .idle: return nil
+            case .reviewing, .completed, .failed, .cancelled, .idle: return nil
             }
         }
         if (model.pendingCounts[key] ?? 0) > 0 || session?.state == .waiting {

@@ -5,6 +5,7 @@ import { inferClientPlatform, isNexBotUpgradeActive, type ManagedDevicePlatform,
 import { userErrorText } from "../lib/http-errors";
 import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
+import { isVisibleDevice, notifyDevicesChanged } from "./managed-devices";
 import {
   isAndroidCliNotifyEnabled,
   setAndroidNotificationsEnabled,
@@ -164,7 +165,7 @@ export function stabilizeOnlineDevices(
   previousIds: readonly string[],
   localDeviceId?: string,
 ): ManagedDeviceView[] {
-  const visible = incoming.filter((device) => device.online || device.wakeable || isNexBotUpgradeActive(device.nexbot?.upgrade?.phase));
+  const visible = incoming.filter(isVisibleDevice);
   const byId = new Map<string, ManagedDeviceView>();
   for (const device of visible) {
     if (!byId.has(device.id)) byId.set(device.id, device);
@@ -371,7 +372,7 @@ export function Devices({
   }, [active, fetchDevices, refreshNotificationState]);
 
   const effectiveDevices = devices
-    .filter((device) => device.online || device.wakeable || isNexBotUpgradeActive(device.nexbot?.upgrade?.phase))
+    .filter(isVisibleDevice)
     .map((device) => {
       const isCurrent = device.isCurrent || (Boolean(local?.deviceId) && device.deviceId === local?.deviceId);
       const isHost = Boolean(device.isHost) || (Boolean(state.hostDeviceId) && device.deviceId === state.hostDeviceId);
@@ -430,6 +431,7 @@ export function Devices({
         name: trimmed,
       });
       setDevices((prev) => prev.map((d) => (d.id === device.id ? { ...d, name: res.name } : d)));
+      notifyDevicesChanged();
       setRenamingId(null);
       setRenameDraft("");
       await fetchDevices();
@@ -451,6 +453,7 @@ export function Devices({
       });
       await fetchDevices();
       if (res && res.ok === false && !res.online) setError(res.detail || "唤醒失败");
+      else notifyDevicesChanged();
     } catch (e) {
       await fetchDevices().catch(() => {});
       setError(userErrorText(e, "唤醒失败"));
@@ -465,6 +468,7 @@ export function Devices({
     setError("");
     try {
       await api("external-bots/sleep", { deviceId: device.deviceId });
+      notifyDevicesChanged();
       await fetchDevices();
     } catch (e) {
       setError(userErrorText(e, "休眠失败"));
@@ -488,6 +492,7 @@ export function Devices({
         }
         throw err;
       });
+      notifyDevicesChanged();
       await fetchDevices();
     } catch (e) {
       setError(userErrorText(e, "删除设备失败"));

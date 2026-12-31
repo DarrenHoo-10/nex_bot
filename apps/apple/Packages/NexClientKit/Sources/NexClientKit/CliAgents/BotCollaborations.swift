@@ -101,7 +101,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         id = try c.decode(String.self, forKey: .id)
         botId = try c.decode(String.self, forKey: .botId)
         title = try c.decode(String.self, forKey: .title)
-        status = try c.decode(String.self, forKey: .status)
+        let rawStatus = try c.decode(String.self, forKey: .status)
         members = try c.decode(LossyList<Member>.self, forKey: .members).values
         requests = (try? c.decode(LossyList<CliRequest>.self, forKey: .requests))?.values ?? []
         question = try c.decodeIfPresent(String.self, forKey: .question)
@@ -109,11 +109,24 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         next = try? c.decode(String.self, forKey: .next)
         options = (try? c.decode(LossyList<Option>.self, forKey: .options))?.values ?? []
         steps = (try? c.decode(LossyList<Step>.self, forKey: .steps))?.values ?? []
+        let lead = members.first(where: \.lead)
+        let last = steps.last
+        var reason = CliBoardDispatchStatus.resultReason(from: decoder)
+        if rawStatus == "reviewing", reason == nil {
+            // Legacy feeds projected the result onto the lead. A worker's failed
+            // attempt may already have been resolved by a later round.
+            let outcome = lead?.status ?? (last?.member == "lead" ? last?.state : nil)
+            if outcome == "failed" { reason = "error" }
+            if outcome == "stopped" { reason = "interrupted" }
+        }
+        let resolved = CliBoardDispatchStatus(rawValue: rawStatus)?.resolved(reason: reason)
+        status = resolved?.rawValue ?? rawStatus
         answer = try? c.decode(Answer.self, forKey: .answer)
         changes = try c.decodeIfPresent(Changes.self, forKey: .changes)
         shots = ((try? c.decode(LossyList<Shots>.self, forKey: .shots))?.values ?? []).filter { $0.before != nil || $0.after != nil }
         createdAt = try c.decode(Double.self, forKey: .createdAt)
-        endedAt = try c.decodeIfPresent(Double.self, forKey: .endedAt)
+        let end = try c.decodeIfPresent(Double.self, forKey: .endedAt)
+        endedAt = end ?? (resolved?.isOpen == false ? last?.endedAt ?? lead?.seenAt : nil)
         group = try? c.decodeIfPresent(Group.self, forKey: .group)
     }
 
@@ -155,12 +168,11 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         return currentStep + (upcoming.isEmpty ? "" : " · 接下来 " + upcoming)
     }
 
-    public var open: Bool { endedAt == nil }
+    public var open: Bool { endedAt == nil && CliBoardDispatchStatus(rawValue: status)?.isOpen == true }
 
     /// A dispatch can remain visible after its workers' native keys have moved on.
     public func liveSessionKey(for member: Member) -> String? {
-        guard open, !["accepted", "cancelled", "failed"].contains(status),
-              member.replaced != true, member.status != "stopped", member.status != "failed" else { return nil }
+        guard open, member.replaced != true, member.status != "stopped", member.status != "failed" else { return nil }
         return member.sessionKey
     }
 
@@ -170,18 +182,12 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     /// One Agent on its own: roles would say nothing.
     public var alone: Bool { members.count == 1 }
     public var state: (label: String, tone: Tone) {
-        if !requests.isEmpty || needsDecision { return ("等你定", .waiting) }
+        if open && (!requests.isEmpty || needsDecision) { return ("等你定", .waiting) }
         if open && answer?.pending == true { return ("继续做", .running) }
         switch status {
         case "failed": return ("失败", .failed)
-        case "accepted": return ("做完了", .done)
-        case "cancelled":
-            // 与网页端一致：取消时若最后一步失败，或有成员失败且无人运行或等待，就显示「失败」，其余显示「已停止」。
-            let failed = members.contains { $0.status == "failed" }
-            let working = members.contains { $0.status == "running" || $0.status == "waiting" }
-            if steps.last?.state == "failed" || (failed && !working) { return ("失败", .failed) }
-            return ("已停止", .idle)
-        case "reviewing": return ("验收中", .running)
+        case "completed": return ("已完成", .done)
+        case "cancelled": return ("已取消", .idle)
         default:
             // With one piece under review the card can say exactly where it is.
             let gates = members.compactMap(\.gate).filter { !$0.isReviewer }
@@ -222,6 +228,7 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     }
     /// Who is moving the work right now, for one line outside the card: the last worker still running, else the lead.
     public var currentStep: String {
+        guard open else { return state.label }
         if let request = requests.first { return request.inlineTitle }
         if needsDecision, let question { return question }
         let reviewers = members.filter { $0.gate?.isReviewer == true }
@@ -257,6 +264,7 @@ public extension CliRequest {
     struct Choice: Sendable, Equatable { public let label: String; public let decision: CliDecision; public let answers: [String: String]? }
     /// The choices offered in place, or nil when the request needs its own session.
     var inlineChoices: [Choice]? {
+        if isMessageConfirmation { return nil }
         switch kind {
         case .secretFill, .secretReveal: return nil
         case .permission: return [Choice(label: "允许", decision: .allow, answers: nil), Choice(label: "拒绝", decision: .deny, answers: nil)]
@@ -282,9 +290,13 @@ public extension CliRequest {
     private var questionLines: [String] {
         (questions?.first?.question ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
-    var inlineTitle: String { asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary) }
+    var inlineTitle: String {
+        if isMessageConfirmation { return permissionPreview }
+        return asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary)
+    }
     /// What the user should see before answering: the command, the folder, or the rest of a long question.
     var inlineDetail: String? {
+        if isMessageConfirmation { return detail }
         let text: String
         if kind == .permission { text = detail ?? "" }
         else if asksTrust { text = questionLines.first { $0.range(of: #"^(?:[\\/~]|[A-Za-z]:[\\/])"#, options: .regularExpression) != nil } ?? "" }
@@ -293,8 +305,8 @@ public extension CliRequest {
     }
 }
 
-/// Every Bot's open collaborations and the finished ones of the chats opened so far. Cards, the bar above the composer
-/// and the contact list read it; one loop refreshes it while any is open.
+/// Every Bot's open collaborations and the finished ones of the chats opened so far.
+/// One loop refreshes the chat cards while any collaboration is open.
 @MainActor @Observable public final class BotCollaborationFeed {
     private struct Page: Decodable, Sendable { let collaborations: [BotCollaboration] }
     public private(set) var byID: [String: BotCollaboration] = [:]

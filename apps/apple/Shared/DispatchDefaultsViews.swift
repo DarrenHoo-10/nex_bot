@@ -31,7 +31,7 @@ private func dispatchEngineLabel(_ engine: CliEngine) -> String {
 
 private func dispatchDeviceLabel(_ deviceID: String?, in devices: [CliDevice]) -> String? {
     guard let deviceID, !deviceID.isEmpty else { return nil }
-    return devices.first { $0.id == deviceID }?.name ?? deviceID
+    return devices.first { $0.id == deviceID }?.name ?? CliDeviceCatalog.unavailableDeviceName
 }
 
 private func dispatchTargetSummary(_ target: CliDispatchTarget?, devices: [CliDevice]) -> String {
@@ -96,11 +96,10 @@ private struct DispatchTargetEditor: View {
                     var list = [ToneSelectOption(value: "", title: deviceAutoLabel)]
                     for device in devices {
                         let engines = device.cliAgents?.engines ?? []
-                        let suffix = device.online ? (engines.isEmpty ? "在线" : engines.map(\.rawValue).joined(separator: "/")) : "离线"
+                        let suffix = device.online
+                            ? (engines.isEmpty ? "在线" : engines.map(\.rawValue).joined(separator: "/"))
+                            : (device.wakeable ? "休眠" : "离线")
                         list.append(ToneSelectOption(value: device.id, title: "\(device.name)（\(suffix)）"))
-                    }
-                    if let id = target.deviceId, !devices.contains(where: { $0.id == id }) {
-                        list.append(ToneSelectOption(value: id, title: id))
                     }
                     return list
                 }()
@@ -112,6 +111,7 @@ private struct DispatchTargetEditor: View {
                     ),
                     options: deviceOptions,
                     showsLabel: false,
+                    placeholder: CliDeviceCatalog.unavailableDeviceName,
                     disabled: disabled,
                     compact: true
                 )
@@ -153,7 +153,7 @@ private struct DispatchTargetEditor: View {
                             label: "选择默认模型",
                             value: target.model,
                             emptyLabel: catalogDevice == nil && catalog.isEmpty
-                                ? (chosenDevice.flatMap { $0.online ? nil : "\($0.name) 离线" } ?? "无在线设备")
+                                ? (chosenDevice.flatMap { $0.online ? nil : ($0.wakeable ? "\($0.name) 休眠" : "\($0.name) 离线") } ?? "无在线设备")
                                 : "跟随 CLI 默认",
                             models: modelIDs,
                             disabled: disabled,
@@ -338,12 +338,21 @@ private struct DispatchDefaultsLoader<Content: View>: View {
     @Binding var defaults: CliDispatchDefaults
     @Binding var devices: [CliDevice]
     var active = true
+    var editing = false
     var title: String? = nil
     @ViewBuilder let content: () -> Content
 
     private enum Phase { case loading, failed, ready }
     @State private var phase: Phase = .loading
     @State private var retry = 0
+    @State private var cliDevices: [CliDevice] = []
+    @State private var managedDevices: [ManagedDevice]?
+
+    private var loadKey: String { "\(active)|\(retry)" }
+
+    private func updateDevices() {
+        devices = CliDeviceCatalog.mergeDevices(cli: cliDevices, managed: managedDevices, purpose: .dispatch)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -367,10 +376,27 @@ private struct DispatchDefaultsLoader<Content: View>: View {
                 }.font(Theme.font(12))
             }
         }
-        .task(id: retry) {
+        .onChange(of: workspace.managedDevices, initial: true) { _, next in
+            guard next.contains(where: { $0.deviceId?.isEmpty == false }) else { return }
+            managedDevices = next
+            updateDevices()
+        }
+        // A slow or failed session snapshot must not delay device selection or reading defaults.
+        .task(id: "\(loadKey)|\(editing)") {
+            guard active, let clients = try? await workspace.client.clientSessions(),
+                  !Task.isCancelled, let rows = clients.devices else { return }
+            managedDevices = rows
+            updateDevices()
+        }
+        .task(id: loadKey) {
+            guard active, let snapshot = try? await workspace.client.cliSnapshot(), !Task.isCancelled else { return }
+            cliDevices = snapshot.devices
+            updateDevices()
+        }
+        .task(id: loadKey) {
             guard active else { return }
             phase = .loading
-            async let snapshot = try? workspace.client.cliSnapshot()
+            updateDevices()
             do {
                 let next = try await workspace.client.cliDispatchDefaults()
                 guard !Task.isCancelled else { return }
@@ -379,7 +405,6 @@ private struct DispatchDefaultsLoader<Content: View>: View {
                     defaults = next
                     phase = .ready
                 }
-                if let snapshot = await snapshot, !Task.isCancelled { devices = snapshot.devices }
             } catch {
                 if !Task.isCancelled, phase == .loading { phase = .failed }
             }
@@ -409,8 +434,8 @@ struct GlobalDispatchDefaultsSection: View {
 
     var body: some View {
         DispatchDefaultsLoader(workspace: workspace, defaults: $defaults, devices: $devices,
-                               active: active, title: "助手派发 NexAgent") { entry }
-            .id(active)
+                               active: active, editing: showingSheet, title: "助手派发 NexAgent") { entry }
+            .id(workspace.agentWorkspaceScope)
             .onDisappear { clearTask?.cancel() }
     }
 
@@ -509,8 +534,10 @@ struct BotDispatchDefaultsSection: View {
     private var displayed: CliDispatchConfig { overrideConfig ?? defaults.global }
 
     var body: some View {
-        DispatchDefaultsLoader(workspace: workspace, defaults: $defaults, devices: $devices) { entry }
+        DispatchDefaultsLoader(workspace: workspace, defaults: $defaults, devices: $devices,
+                               editing: sheetScope != nil) { entry }
             .id(botID)
+            .id(workspace.agentWorkspaceScope)
             .onDisappear { clearTask?.cancel() }
     }
 

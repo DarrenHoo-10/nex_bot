@@ -10,6 +10,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import "@fontsource-variable/inter";
 import "@luzixu/mi-sans";
 import "./theme.css";
+import "./mobile-onboarding.css";
 import { installFocusReturn } from "./ui/focus-return";
 import { installMenuGlide } from "./ui/glide";
 import { installKeepKeyboard } from "./ui/keep-keyboard";

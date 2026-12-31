@@ -19,7 +19,17 @@ import {
   type CliTeamWorkerView,
   type CliDispatchLink,
 } from "./cli-team.ts";
-import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem, type DispatchCheck } from "./cli-dispatch.ts";
+import { nexMessageArgsError } from "./cli-message-args.mjs";
+import {
+  DISPATCH_DONE_WHEN_MAX,
+  dispatchOutcome,
+  isDispatchCheckItem,
+  isDispatchOpen,
+  parseDispatchStatus,
+  type CliDispatchOutcome,
+  type CliOpenDispatchStatus,
+  type DispatchCheck,
+} from "./cli-dispatch.ts";
 import { parseCliOssDownload, type CliOssDownload } from "./cli-oss.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
@@ -30,6 +40,7 @@ import {
   parseCliAccountUpsertInput,
   parseCliAccountView,
   parseCliAccountViews,
+  parseCliAgyPoolLocalImport,
   parseCliAuthFlowView,
   parseCliAuthStartInput,
   parseCliAuthSubmitInput,
@@ -37,6 +48,7 @@ import {
   parseCliShellImports,
   type CliAccountUpsertInput,
   type CliAccountView,
+  type CliAgyPoolLocalImport,
   type CliAuthFlowView,
   type CliAuthStartInput,
   type CliAuthSubmitInput,
@@ -287,6 +299,8 @@ interface CliSessionFields {
   lastActivityAt: number;
   /** True when the native harness has archived this session. */
   archived?: boolean;
+  /** Stored in a dedicated worker space, independent of current team membership. */
+  workerSpace?: true;
   /** The device could not verify who writes the native session. */
   writerUnknown?: boolean;
   /** Resolved per-device account id on nodes with the `accounts` feature. */
@@ -376,6 +390,21 @@ export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
   | { kind: "turn"; id: string; ts: number; seq?: number; phase: CliTurnPhase }
 );
 
+/** A transcript marker for injected text, never proof of sender identity or permission. */
+export function isAgentMessagePrompt(text: string): boolean {
+  return stripLeadingMemoryContext(text).trimStart().startsWith("[NexAgent 主会话消息]");
+}
+
+/** Core reserves this outbox ID prefix for user-authorized session messages. */
+export function isAgentMessageDelivery(args: CliOpArgs["send"]): boolean {
+  return args.clientMessageId?.startsWith("agent-message:") === true;
+}
+
+export function isAgentMessageRequestId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= CLI_LIMITS.requestId &&
+    value.trim() === value && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+
 /** Only the newest delivered prompt of the live turn may be regenerated. A
  * projected turn can finish before discovery observes the idle transition. */
 export function cliRegenerationTarget(items: readonly CliItem[], active: boolean): Extract<CliItem, { kind: "user" }> | undefined {
@@ -390,7 +419,7 @@ export function cliRegenerationTarget(items: readonly CliItem[], active: boolean
     if (item.kind === "assistant" && item.replyPhase === "final") return;
     if (item.kind === "notice" && item.level === "error") return;
     if (item.kind !== "user" || item.queued || target) continue;
-    if (isInterruptRecord(item.text) || /^\s*<!--\s*nexagent-team:/.test(item.text)) return;
+    if (isInterruptRecord(item.text) || isAgentMessagePrompt(item.text) || /^\s*<!--\s*nexagent-team:/.test(item.text)) return;
     target = item;
     if (!turn) break;
   }
@@ -753,7 +782,7 @@ export type CliAnswerDecision = CliDeviceDecision | "discuss" | "skip";
 // Session attention (Agent area phase 2)
 
 /** What the Agent area shows about a session beyond its own state. */
-export type CliAttentionPhase = "error" | "needs_you" | "decide" | "asked" | "done" | "working" | "dispatched" | "reviewing" | "idle";
+export type CliAttentionPhase = "error" | "needs_you" | "decide" | "asked" | "done" | "working" | "dispatched" | CliDispatchOutcome | "idle";
 export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
   "error",
   "needs_you",
@@ -762,11 +791,13 @@ export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
   "done",
   "working",
   "dispatched",
-  "reviewing",
+  "completed",
+  "failed",
+  "cancelled",
   "idle",
 ];
-export type CliAttentionDispatchStatus = "running" | "reviewing" | "needs_user";
-export const CLI_ATTENTION_DISPATCH_STATUSES: readonly CliAttentionDispatchStatus[] = ["running", "reviewing", "needs_user"];
+export type CliAttentionDispatchStatus = CliOpenDispatchStatus;
+export const CLI_ATTENTION_DISPATCH_STATUSES: readonly CliAttentionDispatchStatus[] = ["running", "needs_user"];
 export interface CliAttentionDispatch {
   id: string;
   botId: string;
@@ -794,7 +825,7 @@ export interface CliAttentionView {
   workerCards?: { id: string; preview: string }[];
   key: CliSessionKey;
   phase: CliAttentionPhase;
-  /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
+  /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, idle or past dispatch 40 */
   rank: number;
   /** counted in the Agent badge: error, needs_you, decide */
   counted: boolean;
@@ -804,8 +835,9 @@ export interface CliAttentionView {
   pendingResult?: boolean;
   /** Mobile-only read receipt opportunity during the 20s grace after desktop auto-seen cleared desktop unread. */
   mobilePendingResult?: boolean;
+  /** Only active dispatches expose session actions. */
   dispatch?: CliAttentionDispatch;
-  /** the last turn's error text, only with phase "error" */
+  /** The last turn's error text, for a session error or failed dispatch. */
   error?: string;
 }
 
@@ -893,16 +925,17 @@ export interface CliError {
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
+ * `workerHistoryV1`: a bulk archive rechecks the stopped worker and its preview timestamp locally.
  * `teamResumeV1`: the executor verifies a Codex worker checkpoint and echoes the new team binding on start.
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up.
  * `accountApi`: an account can be a custom endpoint and key, kept on that computer (`account_upsert.api`).
- * `accountShell`: the executor reads such configurations from the user's shell aliases (`account_shell_scan`). */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "teamResumeV1" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell";
+ * `accountShell`: the executor reads such configurations from the user's shell aliases (`account_shell_scan`), and `agyPool` enables the AGY account-pool form. */
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "workerHistoryV1" | "team" | "teamResumeV1" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell" | "agyPool";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "teamResumeV1", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "workerHistoryV1", "team", "teamResumeV1", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell", "agyPool"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1237,6 +1270,7 @@ export const CLI_OPS = [
   "account_probe",
   "account_shell_scan",
   "account_shell_import",
+  "account_pool_scan",
   "auth_start",
   "auth_submit",
   "auth_cancel",
@@ -1342,7 +1376,7 @@ export interface CliOpArgs {
   /** local Git branches and working-tree cleanliness for `cwd` */
   branches: { cwd: string };
   /** natively archive or unarchive (restore) a session on the computer */
-  archive: { ref: CliSessionRef; archived: boolean };
+  archive: { ref: CliSessionRef; archived: boolean; workerHistoryAt?: number };
   /** permanently delete a native session on the computer */
   delete: { ref: CliSessionRef };
   /** read-only: the first `maxBytes` of a file. `path` is absolute or relative to the
@@ -1356,6 +1390,7 @@ export interface CliOpArgs {
   account_probe: { id?: string; includeQuota?: boolean };
   account_shell_scan: Record<string, never>;
   account_shell_import: { ids: string[] };
+  account_pool_scan: Record<string, never>;
   auth_start: CliAuthStartInput;
   auth_submit: CliAuthSubmitInput;
   auth_cancel: { flowId: string };
@@ -1557,6 +1592,7 @@ export interface CliOpResult {
   account_probe: { accounts: CliAccountView[] };
   account_shell_scan: { imports: CliShellImport[] };
   account_shell_import: { accounts: CliAccountView[] };
+  account_pool_scan: CliAgyPoolLocalImport;
   auth_start: { flow: CliAuthFlowView };
   auth_submit: { flow: CliAuthFlowView };
   auth_cancel: { ok: true };
@@ -1609,6 +1645,7 @@ export const CLI_OP_TIMEOUT_MS: Record<CliOp, number> = {
   account_probe: 30_000,
   account_shell_scan: 20_000,
   account_shell_import: 30_000,
+  account_pool_scan: 10_000,
   auth_start: 20_000,
   auth_submit: 20_000,
   auth_cancel: 10_000,
@@ -2028,6 +2065,7 @@ function sessionFields(o: Rec): CliSessionFields {
     createdAt: optInt(o, "createdAt", 0, COUNTER_MAX),
     lastActivityAt,
     archived: optBool(o, "archived") === true ? true : undefined,
+    workerSpace: optBool(o, "workerSpace") === true ? true as const : undefined,
     writerUnknown: optBool(o, "writerUnknown"),
     accountId: present(o, "accountId") && isCliAccountId(o.accountId) ? o.accountId : undefined,
   });
@@ -2427,14 +2465,13 @@ export function parseCliRequestView(value: unknown): CliRequestView | null {
   return guard(() => requestView(value));
 }
 
-function attentionDispatch(value: unknown): CliAttentionDispatch {
-  const o = rec(value);
+function attentionDispatch(o: Rec, status: CliAttentionDispatchStatus): CliAttentionDispatch {
   return pick({
     id: str(o.id, 128, 1),
     botId: str(o.botId, 128, 1),
     title: str(o.title, CLI_LIMITS.title),
-    status: oneOf(o.status, CLI_ATTENTION_DISPATCH_STATUSES),
-    reworkCount: int(o.reworkCount, 0, 100),
+    status,
+    reworkCount: int(o.reworkCount, 0, COUNTER_MAX),
     question: optStr(o, "question", CLI_LIMITS.requestQuestion),
     questionId: optStr(o, "questionId", 128),
     options: o.options === undefined ? undefined : arr(o.options, 4).map(entry => {
@@ -2447,14 +2484,25 @@ function attentionDispatch(value: unknown): CliAttentionDispatch {
 
 function attentionView(value: unknown): CliAttentionView {
   const o = rec(value);
-  const phase = oneOf(o.phase, CLI_ATTENTION_PHASES);
+  const raw = present(o, "dispatch") ? rec(o.dispatch) : undefined;
+  const reason = raw?.resultReason ?? raw?.result_reason ?? raw?.reason ?? o.turnReason;
+  const status = raw ? parseDispatchStatus(raw.status, reason) ?? fail() : undefined;
+  // A returned Bot turn is history. Keep independent session requests and unread results intact.
+  let phase: CliAttentionPhase = o.phase === "reviewing" ? dispatchOutcome(reason)
+    : o.phase === "accepted" ? "completed" : oneOf(o.phase, CLI_ATTENTION_PHASES);
+  if (status && !isDispatchOpen(status) && (phase === "dispatched" || phase === "decide" || o.phase === "reviewing")) {
+    phase = status;
+  }
+  const ended = phase === "completed" || phase === "failed" || phase === "cancelled";
+  const rank = int(o.rank, 0, 1000);
+  const counted = bool(o.counted);
   const error = optStr(o, "error", CLI_LIMITS.turnError);
-  if (error !== undefined && phase !== "error") fail();
+  if (error !== undefined && phase !== "error" && phase !== "failed") fail();
   return pick({
     key: key(o.key),
     phase,
-    rank: int(o.rank, 0, 1000),
-    counted: bool(o.counted),
+    rank: ended ? 40 : rank,
+    counted: ended ? false : counted,
     since: int(o.since, 0, COUNTER_MAX),
     pendingResult: optBool(o, "pendingResult"),
     mobilePendingResult: optBool(o, "mobilePendingResult"),
@@ -2467,7 +2515,7 @@ function attentionView(value: unknown): CliAttentionView {
       const card = rec(value);
       return { id: str(card.id, CLI_LIMITS.requestId, 1), preview: str(card.preview, 280, 1) };
     }) : undefined,
-    dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
+    dispatch: !ended && raw && status && isDispatchOpen(status) ? attentionDispatch(raw, status) : undefined,
     error,
   });
 }
@@ -2610,7 +2658,10 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (!isAbsoluteCwd(cwd)) fail();
     return { cwd };
   },
-  archive: (o) => ({ ref: ref(o.ref), archived: bool(o.archived) }),
+  archive: (o) => pick({
+    ref: ref(o.ref), archived: bool(o.archived),
+    workerHistoryAt: optInt(o, "workerHistoryAt", 0, COUNTER_MAX),
+  }),
   delete: (o) => ({ ref: ref(o.ref) }),
   file: (o) => {
     const path = str(o.path, CLI_LIMITS.cwd, 1);
@@ -2630,6 +2681,7 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
   auth_submit: (o) => parseCliAuthSubmitInput(o) ?? fail(),
   account_shell_scan: () => ({}),
   account_shell_import: (o) => ({ ids: parseCliShellImportIds(o.ids) ?? fail() }),
+  account_pool_scan: () => ({}),
   auth_cancel: (o) => ({ flowId: str(o.flowId, CLI_ACCOUNT_LIMITS.flowId, 1) }),
   stop_session: (o) => pick({ ref: ref(o.ref), force: optBool(o, "force") }),
   harness_status: (o) => pick({ refresh: optBool(o, "refresh") }),
@@ -2813,6 +2865,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
   account_probe: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
   account_shell_scan: (o) => ({ imports: parseCliShellImports(o.imports) ?? fail() }),
   account_shell_import: (o) => ({ accounts: parseCliAccountViews(o.accounts) ?? fail() }),
+  account_pool_scan: (o) => parseCliAgyPoolLocalImport(o) ?? fail(),
   auth_start: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_submit: (o) => ({ flow: parseCliAuthFlowView(o.flow) ?? fail() }),
   auth_cancel: () => ({ ok: true as const }),
@@ -3171,6 +3224,10 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         const callId = str(o.callId, CLI_LIMITS.opId, 1);
         const requestId = optRequestId(o);
         const args = plainJson(rec(o.args), 0) as Record<string, unknown>;
+        if (o.command === "message") {
+          if (!isAgentMessageRequestId(o.requestId) || nexMessageArgsError(args)) fail();
+          if (Object.keys(o).some((key) => !["type", "callId", "requestId", "ref", "command", "args"].includes(key))) fail();
+        }
         if (o.ref === null) {
           if (o.command !== "open" || present(o, "native")) fail();
           return pick({ type: "cli.team.call" as const, callId, requestId, ref: null, command: "open" as const, args });

@@ -149,8 +149,7 @@ struct AgentSessionInfoCard: View {
     }
 
     private var deviceName: String {
-        let name = (device?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? session.deviceId : name
+        model.deviceDisplayName(for: session.deviceId)
     }
 
     private var deviceOnline: Bool {

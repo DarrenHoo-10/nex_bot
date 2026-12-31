@@ -94,7 +94,7 @@ pub(super) async fn prompt(
             } else {
                 lines.push("用 group.work.update 更新工作状态。等待依赖用 waiting，目标确认达成后用 completed。查询进度不改变工作状态。".into());
             }
-            lines.push("你是负责 Bot，负责拆分任务和收尾。需要同伴时用 group.send 点名后结束本轮，成员回复后会再唤醒你。可用 group.update 邀请新成员。问进度当轮用 cli.status 查本群派活，不轮询。用 cli.list 查本群会话，cli.start 新建，cli.send 新派活带公开短标题 title，续派带 dispatchId 且不带 title。用 cli.read 核对、cli.review 验收或返工。等主人确认时结束本轮，不要重复派发。".into());
+            lines.push("你是负责 Bot，负责拆分任务和收尾。需要同伴时用 group.send 点名后结束本轮，成员回复后会再唤醒你。可用 group.update 邀请新成员。问进度当轮用 cli.status 查本群派活，不轮询。用 cli.list 查本群会话，cli.start 新建，cli.send 新派活带公开短标题 title。结果返回后本轮自动结单，无需 cli.review。根据结果向群里简短汇报，必要时用 cli.read 核对。完成或失败后要续派，用 cli.send 带原 key 和 dispatchId，不带 title。结果回调中可省略本单 dispatchId。需要主人决定时用 cli.review 的 needs_user，结束本轮，不要重复派发。".into());
             if let Some(instructions) = room["instructions"].as_str().filter(|s| !s.is_empty()) {
                 lines.push(format!("本群分工说明：{instructions}"));
             }

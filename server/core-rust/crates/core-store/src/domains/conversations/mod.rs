@@ -71,6 +71,47 @@ impl PgWrite {
         Ok(inbox.owner)
     }
 
+    /// Write-once foreground client E2E first-visible-character latency sample (metadata only).
+    /// Rejects out-of-range durations or unknown platforms; never fabricates samples when absent.
+    pub async fn record_client_first_visible(
+        &mut self,
+        bot: &str,
+        task_id: &str,
+        first_visible_ms: i64,
+        platform: &str,
+    ) -> Result<bool> {
+        let owner = user(self.context())?.to_owned();
+        if !(0..=600_000).contains(&first_visible_ms)
+            || !matches!(platform, "web" | "windows" | "android" | "macos" | "ios")
+        {
+            return Err(invalid("客户端耗时样本无效"));
+        }
+        let rows = exec!(
+            self,
+            "UPDATE app.task_runs r
+             SET client_first_visible_ms = $4,
+                 client_platform = $5
+             WHERE r.wid = app.current_wid()
+               AND r.id = (
+                 SELECT tr.id FROM app.task_runs tr
+                 JOIN app.tasks t ON (t.wid, t.id) = (tr.wid, tr.task_id)
+                 WHERE tr.wid = app.current_wid()
+                   AND tr.task_id = $1
+                   AND tr.bot_id = $2
+                   AND t.owner_user_id = $3
+                 ORDER BY tr.run_no DESC
+                 LIMIT 1
+               )
+               AND r.client_first_visible_ms IS NULL",
+            task_id,
+            bot,
+            owner,
+            first_visible_ms,
+            platform
+        );
+        Ok(rows == 1)
+    }
+
     pub async fn lock_inbox(&mut self, bot: &str) -> Result<String> {
         self.lock_for_delivery(bot, false)
             .await

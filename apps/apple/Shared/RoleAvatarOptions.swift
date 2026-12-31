@@ -44,7 +44,7 @@ struct NewAgentAvatarField: View {
     }
 }
 
-/// The same six avatars and custom image picker on both Apple clients.
+/// Shared companion catalog and custom image picker on both Apple clients.
 struct RoleAvatarOptions: View {
     @Binding var choice: AgentAppearance
     var onUploadingChange: ((Bool) -> Void)? = nil

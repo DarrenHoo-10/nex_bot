@@ -2,6 +2,8 @@ import { userErrorText } from "../lib/http-errors";
 import { NICKNAME_MAX_LENGTH, parseNicknameInput, type UserNicknameQuota, type UserProfile } from "../../shared/user-profile";
 import { BrandMark, LaunchMascot } from "./components/BrandMark";
 import { LogOut, UserX } from "lucide-react";
+import { isMobileAuthViewport, useMobileAuth } from "./components/auth-handoff";
+import { DuoAuthStage } from "./components/DuoAuthStage";
 import { NicknameField } from "./components/NicknameField";
 import { UserAvatar, useEditUserAvatar } from "./components/UserAvatar";
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -31,6 +33,7 @@ const SESSION_CHECK_INTERVAL = 5 * 60_000;
 const FOREGROUND_CHECK_MIN_INTERVAL = 60_000;
 
 interface AccountContextValue {
+  openDefaultChat?: boolean;
   status?: IdentityStatus;
   logout(): Promise<void>;
   deleteAccount(): Promise<void>;
@@ -174,6 +177,7 @@ function NicknameOnboardingCard({ suggestedNickname, onSubmit, onLogout }: {
   onSubmit(nickname: string): Promise<void>;
   onLogout(): Promise<boolean>;
 }) {
+  const mobile = useMobileAuth();
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
@@ -239,7 +243,7 @@ function NicknameOnboardingCard({ suggestedNickname, onSubmit, onLogout }: {
   }
 
   return (
-    <section className="login-card" aria-label="设置昵称">
+    <DuoAuthStage nickname saving={!!busy}>
       <div className="login-card-header"><BrandMark size={38} /><h1>怎么称呼你</h1></div>
       <form className="login-form" noValidate onSubmit={(event) => void submit(event)}>
         <div className="field">
@@ -254,11 +258,12 @@ function NicknameOnboardingCard({ suggestedNickname, onSubmit, onLogout }: {
               required
               maxLength={NICKNAME_MAX_LENGTH}
               autoComplete="nickname"
-              disabled={!!busy}
+              disabled={!mobile && !!busy}
               aria-invalid={error ? true : undefined}
               placeholder="输入你的昵称"
               value={draft}
               onChange={(event) => {
+                if (busy) return;
                 setDraft(event.target.value);
                 if (error) setError("");
               }}
@@ -273,7 +278,7 @@ function NicknameOnboardingCard({ suggestedNickname, onSubmit, onLogout }: {
           {busy === "logout" ? "正在退出…" : "退出登录"}
         </button>
       </div>
-    </section>
+    </DuoAuthStage>
   );
 }
 
@@ -319,6 +324,8 @@ function isHomeRoute() {
 }
 
 export function LoginGate({ children, initialStatus }: { children: ReactNode; initialStatus?: Promise<IdentityStatus | undefined> }) {
+  const mobile = useMobileAuth();
+  const [firstChat, setFirstChat] = useState<string>();
   const startup = useRef(initialStatus);
   const [home, setHome] = useState(isHomeRoute);
   useEffect(() => {
@@ -771,6 +778,9 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
         return profile;
       }
       syncUserProfile(profile, expectedSession);
+      if (isMobileAuthViewport() && live?.account?.needsNickname && checkedStatus.current?.account?.needsNickname === false) {
+        setFirstChat(JSON.stringify([live.coreId, live.sessionId]));
+      }
       return profile;
     } catch (e) {
       const quota = (e as { quota?: unknown })?.quota;
@@ -783,7 +793,12 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
       }
       throw e;
     }
-  }, [syncUserProfile, syncNicknameQuota]);
+  }, [mobile, syncUserProfile, syncNicknameQuota]);
+
+  // Only the first workspace mount after this session's successful nickname save.
+  useEffect(() => {
+    if (firstChat && !status?.account?.needsNickname) setFirstChat(undefined);
+  }, [firstChat, status]);
 
   if (status?.authenticated) {
     const providerKey = JSON.stringify([status.coreId, status.sessionId]);
@@ -812,9 +827,9 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
         </Account.Provider>
       );
     }
-    return <Account.Provider key={providerKey} value={{ status, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); }, updateNickname, syncUserProfile }}>
+    return <Account.Provider key={providerKey} value={{ status, openDefaultChat: mobile && firstChat === providerKey, logout: async () => { setConfirmExit("logout"); }, deleteAccount: async () => { setConfirmExit("delete"); }, updateNickname, syncUserProfile }}>
       {/* Keep the workspace mounted so returning home preserves drafts and the selected conversation. */}
-      <div inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
+      <div data-auth-workspace={mobile || undefined} inert={verifying} style={{ display: home || (verifying && failedChecks > 0) ? "none" : "contents" }}>{children}</div>
       {!home && verifying && failedChecks > 0 && <main className="boot"><p role="alert">{error}</p><button onClick={() => void refresh()}>重新检查</button></main>}
       {!home && !verifying && failedChecks > 0 && error && (
         <div className="auth-transient-banner" role="status" aria-live="polite">
@@ -830,7 +845,7 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
   if (loading && !status) return splash;
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
   const card = (
-    <section className="login-card">
+    <DuoAuthStage>
       {loading ? (
         <>
           <div className="login-card-header"><BrandMark size={38} /><h1>登录或注册 NexBot</h1></div>
@@ -849,7 +864,7 @@ export function LoginGate({ children, initialStatus }: { children: ReactNode; in
       ) : (
         <LoginMethods passwordOnly={!status?.initialized} error={error} setError={setError} finish={finish} />
       )}
-    </section>
+    </DuoAuthStage>
   );
   // Browsers get the public homepage; desktop and Android shells keep the bare login screen.
   if (!desktop) return <Suspense fallback={splash}><HomePage login={card} hasAuthError={Boolean(error)} onAuthClose={clearAuthError}/></Suspense>;

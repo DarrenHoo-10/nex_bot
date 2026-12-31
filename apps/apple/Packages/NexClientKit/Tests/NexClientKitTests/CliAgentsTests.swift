@@ -647,6 +647,31 @@ final class CliAgentsTests: XCTestCase {
         XCTAssertEqual(CliSessions.title(cliSession(title: " 修复 ")), "修复")
     }
 
+    func testDispatchComputersAndSessionNamesUseManagedDeviceIDs() {
+        let id = "00000000-0000-4000-8000-000000000001"
+        let windows = ManagedDevice(id: "card-1", kind: "computer", deviceId: id, name: "Windows",
+                                    platform: "windows", online: true, isCurrent: true)
+        var mac = ManagedDevice(id: "card-2", kind: "computer", deviceId: "mac", name: "MacBook",
+                                platform: "macos", online: false, isCurrent: false, wakeable: true)
+        let phone = ManagedDevice(id: "card-3", kind: "client", deviceId: "phone", name: "Phone",
+                                  platform: "mobile", online: true, isCurrent: false)
+        let cards = [windows, mac, phone, windows]
+        let targets = CliDeviceCatalog.mergeDevices(cli: [], managed: cards, purpose: .dispatch)
+        XCTAssertEqual(targets.map(\.id), [id, "mac"])
+        XCTAssertEqual(targets.map(\.name), ["Windows", "MacBook"])
+        XCTAssertTrue(targets[1].wakeable)
+        let cli = [CliDevice(id: id, name: id, online: false)]
+        let sessions = CliDeviceCatalog.mergeDevices(cli: cli, managed: cards, purpose: .sessions)
+        XCTAssertEqual(sessions.first?.name, "Windows")
+        XCTAssertEqual(sessions.first?.online, false)
+        XCTAssertEqual(CliDeviceCatalog.deviceDisplayName(cli.first), "未知设备")
+        mac.wakeable = false
+        XCTAssertTrue(CliDeviceCatalog.mergeDevices(cli: cli, managed: [mac], purpose: .dispatch).isEmpty)
+        let names = CliDeviceCatalog.managedComputerNames(from: [mac])
+        let history = CliSessions.group(devices: [], sessions: [cliSession("mac:claude:z", device: "mac")], deviceNames: names)
+        XCTAssertEqual(history.first?.device.name, "MacBook")
+    }
+
     func testGrouping() {
         let devices = [CliDevice(id: "d2", name: "Dorm", online: false), CliDevice(id: "d1", name: "Office", online: true), CliDevice(id: "d3", name: "Spare", online: true)]
         let sessions = [

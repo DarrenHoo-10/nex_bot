@@ -5,6 +5,7 @@
 import { StringDecoder } from "node:string_decoder";
 import { killCliTree, spawnCli } from "../../procs.ts";
 import { agyRecord, agyString, type AgyRecord } from "./agy-native.ts";
+import type { AgyPoolSessionProxy } from "./agy-pool.ts";
 import type { ProxiedProcess, StdioProxyClient } from "./stdio-proxy.ts";
 import type { StdioProxyProcSummary } from "./stdio-proxy-protocol.ts";
 
@@ -49,10 +50,13 @@ interface InternalProxiedInit {
 }
 
 export class AgyAcp {
+  /** Dispose process-local files only after confirmed exit, never on detach. */
+  onClosed?: () => Promise<void>;
   private readonly child?: ReturnType<typeof spawnCli>;
   private proc?: ProxiedProcess;
   private readonly proxyClient?: StdioProxyClient;
   private readonly attachSummary?: StdioProxyProcSummary;
+  private readonly ownedPoolProxy?: AgyPoolSessionProxy;
   private readonly decoder = new StringDecoder("utf8");
   private readonly pending = new Map<number, Pending>();
   private readonly exited: Promise<void>;
@@ -109,6 +113,7 @@ export class AgyAcp {
     private readonly inbound: Inbound,
     private readonly disconnected: () => void,
     profileArgs: string[] = [],
+    poolProxy?: AgyPoolSessionProxy,
   ) {
     if (typeof executable !== "string") {
       this.proxyClient = executable.proxy;
@@ -130,6 +135,7 @@ export class AgyAcp {
       this.fail("Antigravity CLI 已断开");
       resolve();
     }));
+    this.ownedPoolProxy = poolProxy;
   }
 
   static async spawnProxied(
@@ -145,23 +151,45 @@ export class AgyAcp {
       inbound,
       disconnected,
     );
-    const env: Record<string, string | undefined> = {
-      ...options.env,
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-    };
-    const proc = await proxy.spawn(
-      {
-        engine: "agy",
-        command: options.executable,
-        args: ["acp", ...(options.profileArgs ?? [])],
-        cwd: options.cwd,
-        env,
-        metadata: options.metadata,
-      },
-      instance.proxiedCallbacks(),
-    );
-    instance.proc = proc;
-    return instance;
+    try {
+      const env: Record<string, string | undefined> = {
+        ...options.env,
+        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      };
+      const proc = await proxy.spawn(
+        {
+          engine: "agy",
+          command: options.executable,
+          args: ["acp", ...(options.profileArgs ?? [])],
+          cwd: options.cwd,
+          env,
+          metadata: options.metadata,
+        },
+        instance.proxiedCallbacks(),
+      );
+      instance.proc = proc;
+      return instance;
+    } catch (error) {
+      await instance.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  static spawnDirect(
+    executable: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    inbound: Inbound,
+    disconnected: () => void,
+    profileArgs: string[] = [],
+    poolProxy?: AgyPoolSessionProxy,
+  ): AgyAcp {
+    try {
+      return new AgyAcp(executable, cwd, env, inbound, disconnected, profileArgs, poolProxy);
+    } catch (error) {
+      if (poolProxy) void poolProxy.close().catch(() => {});
+      throw error;
+    }
   }
 
   /**
@@ -260,6 +288,10 @@ export class AgyAcp {
     return this.pending.size > 0;
   }
 
+  get poolProxy(): AgyPoolSessionProxy | undefined {
+    return this.ownedPoolProxy;
+  }
+
   async updateMetadata(metadata: Record<string, unknown>): Promise<void> {
     if (this.closed || this.transportLost || !this.proc) return;
     await this.proc.updateMetadata(metadata).catch(() => {});
@@ -345,27 +377,38 @@ export class AgyAcp {
   }
 
   close(): Promise<void> {
-    this.stopped ??= this.stop();
+    if (!this.stopped) {
+      const attempt = this.stop().then(() => this.onClosed?.());
+      let result!: Promise<void>;
+      result = attempt.catch((error) => {
+        if (this.stopped === result) this.stopped = undefined;
+        throw error;
+      });
+      this.stopped = result;
+    }
     return this.stopped;
   }
 
   private async stop(): Promise<void> {
     this.fail("Antigravity CLI 已断开");
-    if (this.proc) {
-      const exited = this.proc.isExited || await this.proc.kill(750);
-      this.resolveExited?.();
-      if (!exited) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
-      return;
+    try {
+      if (this.proc) {
+        const exited = this.proc.isExited || await this.proc.kill(750);
+        this.resolveExited?.();
+        if (!exited) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
+      } else if (this.child) {
+        this.child.stdin.end();
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([this.exited, new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 750);
+          timer.unref();
+        })]);
+        clearTimeout(timer);
+        if (!await killCliTree(this.child, 1000)) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
+      }
+    } finally {
+      await this.ownedPoolProxy?.close().catch(() => {});
     }
-    if (!this.child) return;
-    this.child.stdin.end();
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([this.exited, new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, 750);
-      timer.unref();
-    })]);
-    clearTimeout(timer);
-    if (!await killCliTree(this.child, 1000)) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
   }
 
   private write(message: AgyRecord): Promise<void> {

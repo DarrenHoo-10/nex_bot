@@ -123,7 +123,11 @@ function createEmptyWorkspace(coreId, ownerId, displayName, email, nicknameRequi
     connectionSecrets: {},
     devices: [],
     deviceSecrets: {},
-    memorySettings: { enabled: 1, model: "", modelConnectionId: null, fallbackModel: "", fallbackConnectionId: null, version: 1, totalTokens: 0, incomplete: false },
+    memorySettings: {
+      enabled: 1, memoryModelSource: "custom", organizerBotId: null, organizers: [],
+      model: "", modelConnectionId: null, fallbackModel: "", fallbackConnectionId: null,
+      version: 1, totalTokens: 0, incomplete: false,
+    },
     shelfComposeEnabled: false,
   };
 }
@@ -1011,12 +1015,18 @@ export async function createMockCore(options = {}) {
 
     if (url.pathname === "/api/memory/settings" && method === "POST") {
       const data = await readBody(req);
-      ws.memorySettings = {
-        ...ws.memorySettings,
-        ...(data.enabled !== undefined ? { enabled: data.enabled ? 1 : 0 } : {}),
-        ...(data.model !== undefined ? { model: String(data.model) } : {}),
-        version: ws.memorySettings.version + 1,
-      };
+      const next = { ...ws.memorySettings, version: ws.memorySettings.version + 1 };
+      if (data.enabled !== undefined) next.enabled = data.enabled ? 1 : 0;
+      if (data.organizerBotId !== undefined) next.organizerBotId = data.organizerBotId || null;
+      if (data.memoryModelSource !== undefined) next.memoryModelSource = data.memoryModelSource;
+      if (next.memoryModelSource !== "platform") {
+        for (const [model, connection] of [["model", "modelConnectionId"], ["fallbackModel", "fallbackConnectionId"]]) {
+          if (data[model] === undefined) continue;
+          next[model] = String(data[model]);
+          next[connection] = next[model] ? data[connection] ?? null : null;
+        }
+      }
+      ws.memorySettings = next;
       saveState();
       sendJson(res, 200, ws.memorySettings);
       return;

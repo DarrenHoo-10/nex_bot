@@ -216,6 +216,22 @@ describe("agy-memory-pressure classification & LRU selection", () => {
     expect(selectPressureEvictionCandidates(onlyRecent, "critical", now, policy).map((c) => c.id)).toEqual(["warm-2m"]);
   });
 
+  it("prioritizes idle workers and counts very recent conversations in the two warm slots", () => {
+    const now = 60 * 60_000;
+    const policy = { highMinIdleMs: 300_000, criticalMinIdleMs: 30_000, highMaxEvictPerSweep: 4, criticalMaxEvictPerSweep: 4 };
+    const at = (id: string, age: number, isWorker = false) => ({
+      id, isWorker, idleSince: now - age, lastActivityAt: now - age,
+    });
+    const candidates = [
+      at("old", 900_000), at("recent", 600_000), at("new", 5_000),
+      at("worker", 350_000, true), at("active-recently", 15_000, true),
+    ];
+    expect(selectPressureEvictionCandidates(candidates, "high", now, policy).map(c => c.id))
+      .toEqual(["worker", "old"]);
+    expect(selectPressureEvictionCandidates(candidates, "critical", now, policy).map(c => c.id))
+      .toEqual(["worker", "old", "recent"]);
+  });
+
   it("resolves defaults and disables monitoring cleanly when configured with false", () => {
     expect(resolveMemoryPressureConfig(false)).toBeNull();
     const defaults = resolveMemoryPressureConfig();

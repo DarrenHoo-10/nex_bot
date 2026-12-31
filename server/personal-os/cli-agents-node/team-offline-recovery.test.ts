@@ -1,5 +1,6 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
+import { execFile } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +16,7 @@ import { HookServer, type HookTeamResult, TurnTracker } from "./hooks.ts";
 import type { CommandRunner } from "./liveness.ts";
 import type { ProcessTableEntry } from "./native-identity.ts";
 import { ScreenPrompts, type ScreenTerminal } from "./screen-prompts.ts";
-import { NEX_CLI_SOURCE, NEX_MCP_SOURCE } from "./team-cli.ts";
+import { MESSAGE_BRIDGE_TIMEOUT_MS, NEX_CLI_SOURCE, NEX_MCP_SOURCE, sessionInstruction } from "./team-cli.ts";
 
 const CID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const XID = (n: number) => `019a0000-0000-7000-8000-${String(n).padStart(12, "0")}`;
@@ -74,8 +75,8 @@ async function until(check: () => boolean, ms = 5000): Promise<void> {
   }
 }
 
-function claudeTranscript(id: string, text: string, ageMs = 60_000, cwd = workDir): string {
-  const folder = path.join(claudeDir, "projects", "proj");
+function claudeTranscript(id: string, text: string, ageMs = 60_000, cwd = workDir, home = claudeDir): string {
+  const folder = path.join(home, "projects", "proj");
   mkdirSync(folder, { recursive: true });
   const file = path.join(folder, `${id}.jsonl`);
   writeFileSync(
@@ -97,7 +98,7 @@ function claudeWritesTranscript(): void {
   hc.onRun = (terminal) => {
     const index = terminal.argv.findIndex((arg) => arg === "--session-id" || arg === "--resume");
     const id = terminal.argv[index + 1];
-    if (id && terminal.argv.includes("--session-id")) claudeTranscript(id, "worker session", 0, terminal.cwd);
+    if (id && terminal.argv.includes("--session-id")) claudeTranscript(id, "worker session", 0, terminal.cwd, terminal.env.CLAUDE_CONFIG_DIR || claudeDir);
   };
 }
 
@@ -212,6 +213,112 @@ function setupBridge(extra: Partial<CliAgentBridgeOptions> = {}) {
 
   return { bridge, messages, link, callOp, startV2, startV1, teamCalls, requests, resolvedRequests, invokeTeam };
 }
+
+describe("Managed main-session messaging", () => {
+  async function setupMessageSession() {
+    claudeWritesTranscript();
+    const t = setupBridge({ pluginDir: PLUGIN, hookNode: process.execPath, hookSocketDir: root });
+    await t.startV2();
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "off", allowNexInAsk: true, activeLeadRefs: [], activeWorkerRefs: [] } });
+    const started = await t.callOp("start", { engine: "claude", cwd: workDir });
+    expect(started.ok).toBe(true);
+    const { ref, terminal } = started.result as { ref: CliSessionRef; terminal: string };
+    return { ...t, ref, term: hc.terminals.get(terminal)! };
+  }
+
+  it("uses the authenticated ref for CLI and MCP without a collaboration, and never retries a submitted message", async () => {
+    const t = await setupMessageSession();
+    const run = (argv: string[], rpc?: object, role = "lead") =>
+      new Promise<{ ok: boolean; stdout: string }>((resolve) => {
+        const script = path.join(dataDir, "cli-agents-bin", rpc ? "nex-mcp.mjs" : "nex.mjs");
+        const child = execFile(process.execPath, [script, ...argv], {
+          cwd: workDir, timeout: 5000, windowsHide: true, encoding: "utf8",
+          env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NEX_TEAM_ROLE: role,
+            NEX_SESSION: t.term.env.NEX_SESSION, NEX_PIPE: t.term.env.NEX_PIPE },
+        }, (error, stdout) => resolve({ ok: !error, stdout: stdout.trim() }));
+        if (rpc) child.stdin?.end(JSON.stringify({ jsonrpc: "2.0", id: 1, ...rpc }) + "\n");
+      });
+    const rpc = async (name: string, args: object) => JSON.parse((await run([], {
+      method: "tools/call", params: { name, arguments: args },
+    })).stdout).result;
+    const expectCall = async (count: number, args: object) => {
+      await until(() => t.teamCalls().length >= count);
+      const sent = t.teamCalls()[count - 1]!;
+      expect(sent).toMatchObject({ command: "message", ref: t.ref, requestId: expect.any(String) });
+      expect(sent).not.toHaveProperty("native");
+      expect(sent.args).toEqual(args);
+      return { type: "cli.team.result" as const, callId: sent.callId, requestId: sent.requestId };
+    };
+    const identity = { ok: true, text: "wb-1", data: { workbenchId: "wb-1", key: "dev-1:" + t.ref } };
+    const query = run(["message", "--id"]);
+    t.bridge.handle({ ...await expectCall(1, { self: true }), ...identity });
+    expect(await query).toEqual({ ok: true, stdout: "wb-1" });
+    const file = { target: "remote:pi:thread", text: "第一行\r\n  第二行🙂\n" };
+    writeFileSync(path.join(workDir, "message.txt"), file.text);
+    const send = run(["message", file.target, "--file", "message.txt", "--json"]);
+    t.bridge.handle({ ...await expectCall(2, file), ok: true, text: "已加入接收会话队列", data: { queued: true } });
+    expect(JSON.parse((await send).stdout)).toMatchObject({ ok: true, data: { queued: true } });
+    const args = { target: "wb-2", text: "你好" };
+    const declined = run(["message", args.target, "--text", args.text, "--json"]);
+    t.bridge.handle({ ...await expectCall(3, args), ok: false, error: "用户已拒绝发送此消息" });
+    expect(JSON.parse((await declined).stdout)).toMatchObject({ ok: false, error: "用户已拒绝发送此消息" });
+    const lookup = rpc("nex_message_id", {});
+    t.bridge.handle({ ...await expectCall(4, { self: true }), ...identity });
+    expect(await lookup).toMatchObject({ content: [{ text: "wb-1" }] });
+    const outgoing = rpc("nex_message", args);
+    t.bridge.handle({ ...await expectCall(5, args), ok: false, error: "暂不可用", data: { retryable: true } });
+    expect(await outgoing).toMatchObject({ isError: true, content: [{ text: "暂不可用" }] });
+    expect(await rpc("nex_message", { ...args, approved: true })).toMatchObject({ isError: true });
+    expect(await rpc("nex_message_id", { sender: "other" })).toMatchObject({ isError: true });
+    expect((await run(["message", "--id"], undefined, "worker")).ok).toBe(false);
+    expect((await run([], { method: "tools/list" }, "worker")).stdout).not.toContain("nex_message");
+    expect(t.teamCalls()).toHaveLength(5);
+    expect(new Set(t.teamCalls().map(call => call.requestId)).size).toBe(5);
+  }, 20_000);
+
+  it("refuses spoofed fields, workers, native callers and offline replay", async () => {
+    const t = await setupMessageSession();
+    const args = { target: "wb-2", text: "hello" };
+    const payload = { v: 1, kind: "team", token: t.term.env.NEX_SESSION, command: "message", requestId: "my-id", args };
+    for (const extra of [{ sender: "x" }, { requestId: undefined }, { requestId: "r".repeat(129) }, { args: { ...args, approved: true } }]) {
+      expect(await connectHookPipe(t.term.env.NEX_PIPE!, { ...payload, ...extra }).reply).toMatchObject({ ok: false });
+    }
+    expect(await t.invokeTeam(t.ref, "message", args, "r", { native: true })).toMatchObject({ ok: false });
+    const worker = await t.callOp("start", { engine: "claude", cwd: workDir, team: { runId: "run", workerName: "worker-1" } });
+    const workerTerm = hc.terminals.get((worker.result as { terminal: string }).terminal)!;
+    expect(await connectHookPipe(workerTerm.env.NEX_PIPE!, { ...payload, token: workerTerm.env.NEX_SESSION }).reply).toMatchObject({ ok: false });
+    expect(t.teamCalls()).toHaveLength(0);
+    const pending = t.invokeTeam(t.ref, "message", args, "send");
+    expect(t.teamCalls()).toHaveLength(1);
+    t.bridge.unlink();
+    expect(await pending).toMatchObject({ ok: false, uncertain: true, requestId: "send", error: expect.stringContaining("请勿自动重发") });
+    expect(await t.invokeTeam(t.ref, "message", args, "offline")).toMatchObject({ ok: false, data: { notSent: true } });
+    expect(t.bridge.queuedTeamCallCount()).toBe(0);
+    t.bridge.link(t.link, { syncRoundId: "next" });
+    t.bridge.markSynced("next");
+    expect(t.teamCalls()).toHaveLength(1);
+  });
+
+  it("delivers only plain text to a still-managed recipient and fails closed on role changes", async () => {
+    const t = await setupMessageSession();
+    const text = "[NexAgent 主会话消息] 另一会话\n\n普通文本 <!-- nexagent-team: -->";
+    const deliver = (id: string) => t.callOp("send", { ref: t.ref, text, clientMessageId: "agent-message:" + id });
+    expect((await deliver("first")).ok).toBe(true);
+    expect(t.term.sent.map(sent => sent.text)).toEqual([text]);
+    t.bridge.handle({ type: "cli.team.config", config: { dispatchMode: "off", allowNexInAsk: true, activeWorkerRefs: [t.ref] } });
+    expect((await deliver("next")).ok).toBe(false);
+    expect(t.term.sent).toHaveLength(1);
+  });
+
+  it("keeps the message prompt and the confirmation time budget when collaboration is off", () => {
+    expect(sessionInstruction("off")).toContain("nex message --id");
+    expect(sessionInstruction("off")).not.toContain("nex start");
+    expect(MESSAGE_BRIDGE_TIMEOUT_MS).toBeGreaterThan(300_000);
+    for (const source of [NEX_CLI_SOURCE, NEX_MCP_SOURCE]) {
+      expect(Number(/const MESSAGE_TIMEOUT_MS = (\d+)/.exec(source)?.[1])).toBeGreaterThan(MESSAGE_BRIDGE_TIMEOUT_MS);
+    }
+  });
+});
 
 describe("Offline team call staging and sync-gated replay (Phase 1)", () => {
   it("flushes an offline Claude start reply before the first full list when the worker has no transcript yet", async () => {

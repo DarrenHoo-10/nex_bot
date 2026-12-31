@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import type { CliDeviceView, CliSeenSource, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import { desktop, getSessionAuthVersion, reportSuspectedAuthFailure } from "../api";
 import { archiveWorkbenchSession, cliErrorText, deleteWorkbenchSession, fetchSnapshot, fetchTeams, markSeen, parseWorkbenchRows, setAutomationPause, type CliWorkbenchSession, type WorkbenchRef } from "./api";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import type { CliTeamRunView } from "./team";
 import { localCacheScope } from "../local-content-cache";
+import { useManagedDevices } from "../managed-devices";
+import { managedComputerNames, mergeCliDevices } from "./device-directory";
 import { dropMissingTranscripts, flushDirectoryCache, flushQueuedDirectoryCache, forgetTranscript, persistDirectory, readDirectory, recordSessionActivity, updateProtectedSessions } from "./transcript-cache";
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
 import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
+import { CLI_SESSIONS_REFRESH_EVENT } from "./worker-history";
 
 const BACKGROUND_GRACE_MS = 120_000;
 
@@ -51,7 +54,7 @@ export function useSeen(view: CliAttentionView | undefined) {
 
 /** One directory per authenticated workspace. Only the visible pane watches a device transcript. */
 export function useWorkbench(stream: CliStream, active: boolean, keepAlive = false) {
-  const [devices, setDevices] = useState<CliDeviceView[]>([]);
+  const [cliDevices, setCliDevices] = useState<CliDeviceView[]>([]);
   const [sessions, setSessions] = useState<CliSessionView[]>([]);
   const [attention, setAttention] = useState<AttentionSnapshot>();
   const [tree, setTree] = useState<CliWorkbenchSession[]>([]);
@@ -66,6 +69,11 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
   const pauseInFlight = useRef(false);
   const [pendingRemoval, setPendingRemoval] = useState<ReadonlySet<CliSessionKey>>(() => new Set());
   const [status, setStatus] = useState(stream.status);
+  // A device rename or reconnect should refresh names. Session/telemetry updates should not.
+  const deviceKey = useMemo(() => JSON.stringify(cliDevices.map(({ id, name, online }) => [id, name, online])), [cliDevices]);
+  const managed = useManagedDevices(active, deviceKey);
+  const deviceNames = useMemo(() => managedComputerNames(managed), [managed]);
+  const devices = useMemo(() => mergeCliDevices(cliDevices, managed, "sessions"), [cliDevices, managed]);
   const requests = useCliRequests(stream);
   const reconcileRequests = requests.reconcile;
   const currentRead = useRef<AbortController | null>(null);
@@ -96,7 +104,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
       updateProtectedSessions(scope, cached.sessions);
       if (versions.current.tree === 0) setTree(cached.workbench);
       if (versions.current.teams === 0) updateRuns(cached.teams);
-      setDevices(cached.devices);
+      setCliDevices(cached.devices);
       setSessions(cached.sessions);
     });
     return () => { cancelled = true; };
@@ -191,7 +199,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
       }
       if (before.list === now.list) {
         versions.current.list++;
-        setDevices(snapshot.devices);
+        setCliDevices(snapshot.devices);
         setSessions(snapshot.sessions);
       }
       if (before.requests === now.requests && Array.isArray(snapshot.requests)) reconcileRequests(snapshot.requests);
@@ -329,7 +337,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
         }
         revision.list++;
         revision.requests++;
-        setDevices(message.devices);
+        setCliDevices(message.devices);
         setSessions(message.sessions);
         setLoaded(true);
         setServerLoaded(true);
@@ -345,7 +353,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
             return [...next.values()];
           });
         }
-        if (message.devices) setDevices(message.devices);
+        if (message.devices) setCliDevices(message.devices);
       } else if (message.type === "workbench") {
         revision.tree++;
         setTree(parseWorkbenchRows(message.sessions));
@@ -359,13 +367,15 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
           setPaused(message.paused);
         }
       } else if (message.type === "cli.accounts") {
-        setDevices((current) => current.map((device) => (
+        setCliDevices((current) => current.map((device) => (
           device.id === message.deviceId ? { ...device, accounts: message.accounts } : device
         )));
       } else if (message.type === "requests" || message.type === "request.resolved") {
         revision.requests++;
       }
     });
+    const onExternalRefresh = () => { void reload(); };
+    window.addEventListener(CLI_SESSIONS_REFRESH_EVENT, onExternalRefresh);
     const release = stream.subscribeList();
     setPendingRemoval(new Set());
     setActionError("");
@@ -374,6 +384,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
       changing.current = new Set();
       currentRead.current?.abort();
       window.removeEventListener("nex-session-rotated", onRotated);
+      window.removeEventListener(CLI_SESSIONS_REFRESH_EVENT, onExternalRefresh);
       off();
       release();
       stream.stop();
@@ -407,6 +418,6 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     };
   }, [online, stream, reload]);
 
-  return { devices, sessions, setSessions, attention, tree, teams, requests, paused, pauseBusy, togglePause, loaded, serverLoaded, error, setError, status, reload,
+  return { devices, deviceNames, sessions, setSessions, attention, tree, teams, requests, paused, pauseBusy, togglePause, loaded, serverLoaded, error, setError, status, reload,
     pendingRemoval, removeFromDirectory, actionError, setActionError };
 }

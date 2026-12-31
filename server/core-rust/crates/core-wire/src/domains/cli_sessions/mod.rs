@@ -15,6 +15,7 @@ pub const FEATURES: &[&str] = &[
     "skills",
     "gitBranch",
     "sessionManage",
+    "workerHistoryV1",
     "team",
     "teamResumeV1",
     "files",
@@ -33,6 +34,7 @@ pub const FEATURES: &[&str] = &[
     "harnessInstall",
     "accountApi",
     "accountShell",
+    "agyPool",
 ];
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

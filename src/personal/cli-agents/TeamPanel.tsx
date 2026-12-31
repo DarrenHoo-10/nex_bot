@@ -16,6 +16,7 @@ import { reviewState } from "../review-phase";
 import { useCliSessionActions } from "./session-actions";
 import { usePhoneWidth } from "./use-phone-width";
 import { permissionRequestResult } from "./waiting-queue";
+import { MESSAGE_CONFIRM_TOOL } from "./requests";
 import {
   isRunLive,
   isWorkerLive,
@@ -298,7 +299,7 @@ function WorkerRow({
               去处理
             </button>
           </div>
-          {!phone && detail && onAnswer ? (
+          {!phone && detail && onAnswer && (liveRequest?.tool ?? pendingRequest.tool) !== MESSAGE_CONFIRM_TOOL ? (
             <details key={pendingRequest.id}>
               <summary>查看详情</summary>
               <pre className="tb-approval-detail">{detail}</pre>

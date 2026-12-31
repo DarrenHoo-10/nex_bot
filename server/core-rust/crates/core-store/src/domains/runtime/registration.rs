@@ -236,12 +236,46 @@ impl PgWrite {
             ModelStatus::Failed => "failed",
             ModelStatus::Cancelled => "cancelled",
         };
-        if exec!(self,"WITH settled AS (UPDATE app.model_invocations SET input_tokens=$3,output_tokens=$4,cache_read=$5,cache_write=$6,status=$7,usage_known=1,finished_at=$8
+        let first_valid_text_ms = u
+            .first_valid_text_ms
+            .map(number)
+            .transpose()?
+            .map(|v| v.clamp(0, 600_000));
+        let context_prep_ms = u
+            .context_prep_ms
+            .map(number)
+            .transpose()?
+            .map(|v| v.clamp(0, 600_000));
+        let purpose_str = if u.purpose == Purpose::Answer {
+            "answer"
+        } else {
+            "compact"
+        };
+        if exec!(self,"WITH settled AS (UPDATE app.model_invocations
+          SET input_tokens=$3,output_tokens=$4,cache_read=$5,cache_write=$6,status=$7,usage_known=1,finished_at=$8,
+              first_valid_text_ms=$12,context_prep_ms=$13
           WHERE run_id=$1 AND id=$2 AND purpose=$9 AND status='in_flight' RETURNING wid,run_id,id)
           INSERT INTO app.runtime_receipt(wid,run_id,request_id,through,digest,kind)
           SELECT wid,run_id,id,$10,$11,'usage' FROM settled",
-          &run.id,&u.invoke_id,number(u.input_tokens)?,number(u.output_tokens)?,number(u.cache_read)?,number(u.cache_write)?,status,now(),if u.purpose==Purpose::Answer{"answer"}else{"compact"},through,digest)!=1{
+          &run.id,&u.invoke_id,number(u.input_tokens)?,number(u.output_tokens)?,number(u.cache_read)?,number(u.cache_write)?,
+          status,now(),purpose_str,through,digest,first_valid_text_ms,context_prep_ms)!=1{
             return Err(CoreError::Conflict)
+        }
+        // Record staged context preparation & model first-valid-text latency once per answer run.
+        if u.purpose == Purpose::Answer
+            && run.task.is_some()
+            && (context_prep_ms.is_some() || first_valid_text_ms.is_some())
+        {
+            exec!(
+                self,
+                "UPDATE app.task_runs
+                 SET context_ms = coalesce(context_ms, $2),
+                     model_first_text_ms = coalesce(model_first_text_ms, $3)
+                 WHERE id=$1 AND (context_ms IS NULL OR model_first_text_ms IS NULL)",
+                &run.id,
+                context_prep_ms,
+                first_valid_text_ms
+            );
         }
         Ok(through)
     }

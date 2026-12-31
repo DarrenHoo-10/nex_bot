@@ -4,6 +4,7 @@ import {
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useMobileAuth } from "./components/auth-handoff";
 import { BrandMark } from "./components/BrandMark";
 import { privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
 import { DownloadCompanions, HomeCompanions, ShowcasePortrait } from "./components/HomeCompanions";
@@ -48,7 +49,7 @@ const modes = [
     features: [
       { icon: FolderSearch, title: "新建或接手会话", text: "选好电脑和项目，开始新任务，或继续上次没做完的工作。" },
       { icon: Network, title: "让多个 Agent 协作", text: "每场协作最多可安排 20 个工人，共享每小时 1000 条协作消息的额度。" },
-      { icon: PanelsTopLeft, title: "在主会话里跟进", text: "按协作查看进度和汇报，下一轮还能让熟悉项目的工人接着做。" },
+      { icon: PanelsTopLeft, title: "让两个独立会话互发消息", text: "指定收件会话和消息原文就能直接发送。Agent 主动发信时，由你确认。" },
     ],
   },
 ];
@@ -208,8 +209,10 @@ function focusLoginField(dialog: HTMLDialogElement) {
 }
 
 function showLogin(dialog: HTMLDialogElement) {
+  dialog.autofocus = dialog.classList.contains("duo-dialog");
   if (!dialog.open) dialog.showModal();
-  focusLoginField(dialog);
+  if (dialog.classList.contains("duo-dialog")) dialog.focus({ preventScroll: true });
+  else focusLoginField(dialog);
 }
 
 type HomePageProps =
@@ -217,16 +220,25 @@ type HomePageProps =
   | { login?: never; hasAuthError?: never; onAuthClose?: never; signedIn: true };
 
 export function HomePage({ login, hasAuthError = false, onAuthClose, signedIn = false }: HomePageProps) {
+  const mobile = useMobileAuth();
   const downloads = useClientDownloads();
   const publishedClient = downloads && latestClientRelease(downloads);
   const published = releaseDate(publishedClient?.publishedAt);
   const dialog = useRef<HTMLDialogElement>(null);
+  const authHistoryEntry = useRef(false);
+  const suppressDialogClose = useRef(false);
   const [authOpen, setAuthOpen] = useState(() => !signedIn && (isAuthHash(location.hash) || hasAuthError));
   const [authGeneration, setAuthGeneration] = useState(0);
   const closeAuthDialog = useCallback(() => {
     setAuthOpen(false);
     onAuthClose?.();
-    if (isAuthHash(location.hash)) history.replaceState(history.state, "", "#home");
+    if (authHistoryEntry.current && isAuthHash(location.hash)) {
+      authHistoryEntry.current = false;
+      suppressDialogClose.current = true;
+      history.back();
+    } else if (isAuthHash(location.hash)) {
+      history.replaceState(history.state, "", "#home");
+    }
     if (dialog.current?.open) dialog.current.close();
   }, [onAuthClose]);
   useLayoutEffect(() => {
@@ -254,18 +266,27 @@ export function HomePage({ login, hasAuthError = false, onAuthClose, signedIn = 
         });
         if (dialog.current) showLogin(dialog.current);
       } else {
+        authHistoryEntry.current = false;
         setAuthOpen(false);
         onAuthClose?.();
         if (dialog.current?.open) dialog.current.close();
       }
     };
     window.addEventListener("hashchange", sync);
-    return () => window.removeEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      window.removeEventListener("popstate", sync);
+    };
   }, [signedIn, onAuthClose]);
   function toLogin(event: MouseEvent) {
     if (!dialog.current || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     if (!authOpen) {
+      if (mobile) {
+        history.pushState(null, "", event.currentTarget.getAttribute("href") ?? "#login");
+        authHistoryEntry.current = true;
+      }
       setAuthGeneration((n) => n + 1);
       setAuthOpen(true);
     }
@@ -314,17 +335,29 @@ export function HomePage({ login, hasAuthError = false, onAuthClose, signedIn = 
       <span><BrandMark size={26}/>NexBot · NexorAI</span>
       <nav aria-label="其他链接"><a href={links.releases} {...external(links.releases)}>版本发布</a>{!signedIn && <a {...registerLink}>注册</a>}<a href={privacyPolicyUrl()} target="_blank" rel="noopener noreferrer">隐私政策</a><a href={termsOfServiceUrl()} target="_blank" rel="noopener noreferrer">服务条款</a><a href={repo} {...external(repo)}>GitHub</a></nav>
     </footer>
-    {!signedIn && <dialog id="login" className="home-auth" ref={dialog} tabIndex={-1} aria-label="登录或注册 NexBot"
+    {!signedIn && <dialog id="login" className={mobile ? "home-auth duo-dialog" : "home-auth"} ref={dialog} tabIndex={-1} aria-label="登录或注册 NexBot"
       onCancel={event => {
         if (event.currentTarget.querySelector('[aria-haspopup="listbox"][aria-expanded="true"]')) {
           event.preventDefault();
+          return;
         }
+        event.preventDefault();
+        closeAuthDialog();
       }}
       onClick={event => { if (event.target === event.currentTarget) closeAuthDialog(); }}
       onClose={() => {
+        if (suppressDialogClose.current) {
+          suppressDialogClose.current = false;
+          return;
+        }
         setAuthOpen(false);
         onAuthClose?.();
-        if (isAuthHash(location.hash)) history.replaceState(history.state, "", "#home");
+        if (authHistoryEntry.current && isAuthHash(location.hash)) {
+          authHistoryEntry.current = false;
+          history.back();
+        } else if (isAuthHash(location.hash)) {
+          history.replaceState(history.state, "", "#home");
+        }
       }}>
       {authOpen && <div key={authGeneration} className="home-login login-screen">{login}</div>}
       <button type="button" className="home-close" aria-label="关闭登录" onClick={closeAuthDialog}><X size={20}/></button>

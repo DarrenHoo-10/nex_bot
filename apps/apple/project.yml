@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.2.112"
-    CURRENT_PROJECT_VERSION: "118"
+    MARKETING_VERSION: "0.2.113"
+    CURRENT_PROJECT_VERSION: "119"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
@@ -113,6 +113,10 @@ targets:
         buildPhase: resources
       - path: ../../public/companions
         type: folder
+        buildPhase: resources
+      - path: ../../src/personal/assets/home-command.webp
+        buildPhase: resources
+      - path: ../../src/personal/assets/home-prompt.webp
         buildPhase: resources
     dependencies:
       - package: NexClientKit
@@ -232,6 +236,12 @@ targets:
         buildPhase: resources
       - path: ../../public/companions/plush/slate.webp
         buildPhase: resources
+      - path: ../../public/companions/plush/gold.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/lagoon.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/berry.webp
+        buildPhase: resources
       - path: ../../public/companions/plush/blue-eyes.webp
         buildPhase: resources
       - path: ../../public/companions/plush/green-eyes.webp
@@ -279,6 +289,12 @@ targets:
       - path: ../../public/companions/plush/petal.webp
         buildPhase: resources
       - path: ../../public/companions/plush/slate.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/gold.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/lagoon.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/berry.webp
         buildPhase: resources
       - path: ../../public/companions/plush/blue-eyes.webp
         buildPhase: resources

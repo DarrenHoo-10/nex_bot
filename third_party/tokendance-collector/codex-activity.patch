@@ -1,0 +1,642 @@
+diff --git a/collector/apps/service/src/local_store/pipeline/adapters/codex.rs b/collector/apps/service/src/local_store/pipeline/adapters/codex.rs
+index 0e0d462..3127899 100644
+--- a/collector/apps/service/src/local_store/pipeline/adapters/codex.rs
++++ b/collector/apps/service/src/local_store/pipeline/adapters/codex.rs
+@@ -6,6 +6,7 @@
+ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ 
++use base64::Engine;
+ use serde_json::{json, Map, Value};
+ 
+ use super::common::{
+@@ -383,61 +384,87 @@ impl CodexStrategy {
+             }
+         }
+         if kind == "response_item" {
+-            if let Some(p) = nested {
+-                let ty = str_field(p, "type").unwrap_or_default();
+-                if ty == "custom_tool_call" {
+-                    if let (Some(call), Some(patch)) = (
+-                        str_field(p, "call_id"),
+-                        p.get("input").and_then(Value::as_str),
+-                    ) {
+-                        let name = str_field(p, "name").unwrap_or_default();
+-                        let wrapped = matches!(name.as_str(), "exec" | "functions.exec")
+-                            .then(|| literal_wrapped_patch(patch))
+-                            .flatten();
+-                        let patch = if name == "apply_patch" {
+-                            Some(patch)
+-                        } else {
+-                            wrapped.as_deref()
+-                        };
+-                        if let Some(code) = patch.and_then(super::common::patch_code_payload) {
+-                            if !state.json["pending_code"].is_object() {
+-                                state.json["pending_code"] = json!({});
+-                            }
+-                            // Persist only counts, never raw code or paths.
+-                            if state.json["pending_code"]
+-                                .as_object()
+-                                .map_or(0, |m| m.len())
+-                                < 128
+-                            {
+-                                state.json["pending_code"][call] = code;
+-                            }
+-                        }
++            let Some(p) = nested else {
++                return Ok(DecodeOutcome::ContextOnly);
++            };
++            let Some(call) = str_field(p, "call_id").filter(|id| !id.trim().is_empty()) else {
++                return Ok(DecodeOutcome::ContextOnly);
++            };
++            let ty = p.get("type").and_then(Value::as_str).unwrap_or_default();
++            if matches!(ty, "custom_tool_call" | "function_call") {
++                let name = p.get("name").and_then(Value::as_str).unwrap_or("").trim();
++                let name = name.strip_prefix("functions.").unwrap_or(name);
++                if matches!(
++                    name,
++                    "" | "wait" | "wait_agent" | "wait_for_agent" | "placeholder"
++                ) || matches!(
++                    p.get("status").and_then(Value::as_str),
++                    Some("waiting" | "pending" | "queued" | "placeholder")
++                ) || call == "placeholder"
++                {
++                    return Ok(DecodeOutcome::ContextOnly);
++                }
++                let Some(input) = p.get("input").or_else(|| p.get("arguments")) else {
++                    return Ok(DecodeOutcome::ContextOnly);
++                };
++                if input.is_null() || input.as_str().is_some_and(|s| s.trim().is_empty()) {
++                    return Ok(DecodeOutcome::ContextOnly);
++                }
++                // One attempted call, even if it fails or never returns. The native
++                // identity is independent of byte offset, call representation and output.
++                let scope = session.as_deref().unwrap_or(logical_scope);
++                let mut fact = super::common::emit_activity_fact(
++                    &self.identity_secret,
++                    HARNESS_ID,
++                    scope,
++                    TypedNativeKey::Str(call.clone()),
++                    "tool_invoked",
++                    occurred_at,
++                    time_source,
++                    scope,
++                    turn.as_deref(),
++                    json!({}),
++                );
++                if session.is_none() {
++                    fact.session_key = None;
++                    fact.turn_key = None;
++                }
++                if repeated_tool_call(state, &fact.event_id) {
++                    return Ok(DecodeOutcome::ContextOnly);
++                }
++                if let Some(code) = patch_counts(name, input, ty == "function_call") {
++                    if !state.json["pending_code"].is_object() {
++                        state.json["pending_code"] = json!({});
+                     }
+-                } else if ty == "custom_tool_call_output" {
+-                    if let Some(call) = str_field(p, "call_id") {
+-                        let code = state.json["pending_code"]
+-                            .as_object_mut()
+-                            .and_then(|m| m.remove(&call));
+-                        let success = p.get("output").is_some_and(successful_patch_output);
+-                        if success {
+-                            if let Some(code) = code {
+-                                let mut fact = super::common::emit_code_fact(
+-                                    &self.identity_secret,
+-                                    HARNESS_ID,
+-                                    logical_scope,
+-                                    TypedNativeKey::Str(call),
+-                                    occurred_at,
+-                                    time_source,
+-                                    session.as_deref(),
+-                                    0,
+-                                    0,
+-                                );
+-                                fact.payload_sections = json!({"code":code});
+-                                return Ok(DecodeOutcome::Emit(vec![fact]));
+-                            }
+-                        }
++                    // Only counts survive the checkpoint until a matching success.
++                    let pending = state.json["pending_code"].as_object_mut().unwrap();
++                    if pending.len() < 128 {
++                        pending.insert(call, code);
+                     }
+                 }
++                return Ok(DecodeOutcome::Emit(vec![fact]));
++            }
++            if matches!(ty, "custom_tool_call_output" | "function_call_output") {
++                let code = state.json["pending_code"]
++                    .as_object_mut()
++                    .and_then(|m| m.remove(&call));
++                if let Some(code) =
++                    code.filter(|_| p.get("output").is_some_and(successful_patch_output))
++                {
++                    let mut fact = super::common::emit_code_fact(
++                        &self.identity_secret,
++                        HARNESS_ID,
++                        logical_scope,
++                        TypedNativeKey::Str(call),
++                        occurred_at,
++                        time_source,
++                        session.as_deref(),
++                        0,
++                        0,
++                    );
++                    fact.payload_sections = json!({"code":code});
++                    return Ok(DecodeOutcome::Emit(vec![fact]));
++                }
+             }
+         }
+         let byte_native = TypedNativeKey::ByteOffset(record.byte_start.unwrap_or(record.ordinal));
+@@ -673,17 +700,112 @@ impl CodexStrategy {
+     }
+ }
+ 
++fn repeated_tool_call(state: &mut DecoderState, event_id: &[u8; 32]) -> bool {
++    // Suppress nearby duplicate starts with different timestamps across batches.
++    // Rescans use the same keyed event ID and the store's normal deduplication.
++    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(event_id);
++    let seen = &mut state.json["codex_recent_tools"];
++    if !seen.is_array() {
++        *seen = json!([]);
++    }
++    let seen = seen.as_array_mut().unwrap();
++    if seen.iter().any(|id| id.as_str() == Some(key.as_str())) {
++        return true;
++    }
++    if seen.len() >= 256 {
++        seen.remove(0);
++    }
++    seen.push(Value::String(key));
++    false
++}
++
++fn patch_counts(name: &str, argument: &Value, function_call: bool) -> Option<Value> {
++    if !matches!(name, "exec" | "apply_patch") {
++        return None;
++    }
++    // Function calls can encode the argument object as a JSON string.
++    let decoded = argument
++        .as_str()
++        .filter(|s| function_call && s.trim_start().starts_with('{'))
++        .and_then(|s| serde_json::from_str::<Value>(s).ok());
++    let args = decoded.as_ref().unwrap_or(argument);
++    let field = if name == "exec" { "code" } else { "patch" };
++    let input = args
++        .as_str()
++        .or_else(|| args.get(field).or_else(|| args.get("input"))?.as_str())?;
++    if name == "exec" {
++        super::common::patch_code_payload(literal_wrapped_patch(input)?.trim())
++    } else {
++        super::common::patch_code_payload(input)
++    }
++}
++
++// Consume exactly one literal and return its unparsed suffix. Raw templates still
++// recognize escaped delimiters and interpolation, but retain their backslashes.
++fn patch_literal(source: &str) -> Option<(String, &str)> {
++    let source = source.trim_start();
++    if source.starts_with('"') {
++        let mut values = serde_json::Deserializer::from_str(source).into_iter::<String>();
++        if let Some(Ok(value)) = values.next() {
++            return Some((value, &source[values.byte_offset()..]));
++        }
++    }
++    let raw = source.strip_prefix("String.raw");
++    let mut chars = raw.unwrap_or(source).trim_start().chars();
++    let quote = chars.next()?;
++    if quote != '`' && (raw.is_some() || !matches!(quote, '\'' | '"')) {
++        return None;
++    }
++    let mut value = String::new();
++    while let Some(ch) = chars.next() {
++        match ch {
++            c if c == quote => return Some((value, chars.as_str())),
++            '$' if quote == '`' && chars.as_str().starts_with('{') => return None,
++            '\n' | '\r' if quote != '`' => return None,
++            '\\' if raw.is_some() => {
++                value.push('\\');
++                value.push(chars.next()?);
++            }
++            '\\' => value.push(match chars.next()? {
++                '\n' => continue,
++                '\r' => {
++                    if chars.as_str().starts_with('\n') {
++                        chars.next();
++                    }
++                    continue;
++                }
++                'n' => '\n',
++                'r' => '\r',
++                't' => '\t',
++                'b' => '\u{8}',
++                'f' => '\u{c}',
++                'v' => '\u{b}',
++                '0' if !chars.as_str().starts_with(|c: char| c.is_ascii_digit()) => '\0',
++                c @ ('u' | 'x') => {
++                    let mut code = 0;
++                    let digits = if c == 'u' { 4 } else { 2 };
++                    for _ in 0..digits {
++                        code = 16 * code + chars.next()?.to_digit(16)?;
++                    }
++                    char::from_u32(code)?
++                }
++                c @ ('\\' | '`' | '"' | '\'' | '$' | '/') => c,
++                _ => return None,
++            }),
++            c => value.push(c),
++        }
++    }
++    None
++}
++
+ fn literal_wrapped_patch(input: &str) -> Option<String> {
++    const CALL: &str = "text(await tools.apply_patch(";
+     let source = input.trim();
+-    if let Some(argument) = source.strip_prefix("text(await tools.apply_patch(") {
+-        let mut values = serde_json::Deserializer::from_str(argument).into_iter::<String>();
+-        let patch = values.next()?.ok()?;
+-        return matches!(argument[values.byte_offset()..].trim(), "));" | "))")
+-            .then_some(patch);
++    if let Some(argument) = source.strip_prefix(CALL) {
++        let (patch, tail) = patch_literal(argument)?;
++        return matches!(tail.trim(), "));" | "))").then_some(patch);
+     }
+-    // Code-mode calls commonly assign a JSON string to a local variable and
+-    // pass it once to apply_patch. Keep this an exact, single-call grammar so
+-    // arbitrary JavaScript or shell commands cannot become inferred code edits.
++    // Only a local literal followed by one call using that exact binding.
+     let declaration = source
+         .strip_prefix("const ")
+         .or_else(|| source.strip_prefix("let "))?;
+@@ -705,14 +827,10 @@ fn literal_wrapped_patch(input: &str) -> Option<String> {
+         .trim_start()
+         .strip_prefix('=')?
+         .trim_start();
+-    if !argument.starts_with('"') {
+-        return None;
+-    }
+-    let mut values = serde_json::Deserializer::from_str(argument).into_iter::<String>();
+-    let patch = values.next()?.ok()?;
+-    let remainder = argument[values.byte_offset()..].trim_start();
+-    let remainder = remainder.strip_prefix(';').unwrap_or(remainder).trim_start();
+-    let call = remainder.strip_prefix("text(await tools.apply_patch(")?;
++    let (patch, remainder) = patch_literal(argument)?;
++    let remainder = remainder.trim_start_matches([' ', '\t']);
++    let remainder = remainder.strip_prefix([';', '\r', '\n'])?.trim_start();
++    let call = remainder.strip_prefix(CALL)?.trim_start();
+     let tail = call.strip_prefix(identifier)?.trim_start();
+     matches!(tail, "));" | "))").then_some(patch)
+ }
+@@ -753,12 +871,12 @@ mod patch_wrapper_tests {
+             serde_json::to_string(patch).unwrap()
+         );
+         assert_eq!(literal_wrapped_patch(&assigned).as_deref(), Some(patch));
+-        assert!(literal_wrapped_patch(&assigned.replace("(patch)", "(other)"))
+-            .is_none());
+-        assert!(literal_wrapped_patch(&format!("{assigned}; text('extra')"))
+-            .is_none());
+-        assert!(literal_wrapped_patch("const patch = `dynamic`; text(await tools.apply_patch(patch))")
+-            .is_none());
++        assert!(literal_wrapped_patch(&assigned.replace("(patch)", "(other)")).is_none());
++        assert!(literal_wrapped_patch(&format!("{assigned}; text('extra')")).is_none());
++        assert!(literal_wrapped_patch(
++            "const patch = `${dynamic}`; text(await tools.apply_patch(patch))"
++        )
++        .is_none());
+         assert!(literal_wrapped_patch("text(await tools.apply_patch(variable));").is_none());
+         assert!(literal_wrapped_patch(&format!("{input} text('extra');")).is_none());
+         assert!(successful_patch_output(&json!([
+@@ -770,6 +888,105 @@ mod patch_wrapper_tests {
+             {"type":"input_text","text":"{}"}
+         ])));
+     }
++
++    #[test]
++    fn decodes_escaped_and_raw_literals_without_evaluating_expressions() {
++        let cooked = r#"text(await tools.apply_patch(`a\n+\`\${x}\\\t\x41\u0042`));"#;
++        assert_eq!(
++            literal_wrapped_patch(cooked).as_deref(),
++            Some("a\n+`${x}\\\tAB")
++        );
++        let raw = r#"let p = String.raw`a\n+\`\${x}`; text(await tools.apply_patch(p))"#;
++        assert_eq!(
++            literal_wrapped_patch(raw).as_deref(),
++            Some(r#"a\n+\`\${x}"#)
++        );
++        for invalid in [
++            r#"text(await tools.apply_patch(`\xGG`))"#,
++            "text(await tools.apply_patch(String.raw`a${value}`))",
++            "text(await tools.apply_patch(`a` + suffix))",
++            "text(await tools.apply_patch(`unterminated))",
++            "if (ok) text(await tools.apply_patch(`a`))",
++            "text(await tools.apply_patch(`a`)); text(await tools.apply_patch(`b`))",
++        ] {
++            assert!(literal_wrapped_patch(invalid).is_none(), "{invalid}");
++        }
++    }
++
++    #[test]
++    fn tool_starts_are_stable_and_only_confirmed_patches_emit_counts() {
++        let strategy = CodexStrategy::new(vec![1], "fixture", SkillBook::new(), Arc::new(|_, _| 1));
++        let decode = |state: &mut DecoderState, offset: u64, payload: Value| {
++            let record = RawRecord {
++                ordinal: offset,
++                byte_start: Some(offset),
++                byte_end: None,
++                native_rowid: None,
++                file_mtime_ms: None,
++                payload: json!({
++                    "type":"response_item", "timestamp":1_800_000_000_000u64 + offset,
++                    "session_id":"session", "payload":payload
++                })
++                .to_string()
++                .into_bytes(),
++            };
++            let outcome = strategy.decode(&record, state, "fixture").unwrap();
++            let checkpoint = state.json.to_string();
++            assert!(!checkpoint.contains("PRIVATE"));
++            state.json = serde_json::from_str(&checkpoint).unwrap();
++            match outcome {
++                DecodeOutcome::Emit(facts) => {
++                    assert_eq!(facts.len(), 1);
++                    assert!(!facts[0].payload_sections.to_string().contains("PRIVATE"));
++                    facts.into_iter().next()
++                }
++                DecodeOutcome::ContextOnly => None,
++                _ => panic!("unexpected decode outcome"),
++            }
++        };
++        let mut state = DecoderState::default();
++        let patch =
++            "*** Begin Patch\n*** Update File: PRIVATE.rs\n@@\n-old\n+PRIVATE\n+two\n*** End Patch";
++        let start = json!({"type":"custom_tool_call","name":"exec","call_id":"a",
++            "input":format!("text(await tools.apply_patch(`{patch}`));")});
++        let tool = decode(&mut state, 1, start.clone()).unwrap();
++        assert_eq!(tool.event_type, "tool_invoked");
++        assert!(decode(&mut state, 2, start.clone()).is_none());
++        let replay = decode(&mut DecoderState::default(), 100, start).unwrap();
++        assert_eq!(tool.event_id, replay.event_id);
++        let done = json!({"type":"custom_tool_call_output","call_id":"a",
++            "output":[{"text":"Script completed\nOutput:"},{"text":"{}"}]});
++        let edit = decode(&mut state, 3, done.clone()).unwrap();
++        assert_eq!(edit.event_type, "code_changed");
++        assert_eq!(
++            edit.payload_sections["code"],
++            json!({"generated":2, "added":2, "removed":1, "file_touch_count":1})
++        );
++        assert!(decode(&mut state, 4, done).is_none());
++
++        let function = json!({"type":"function_call","name":"functions.apply_patch","call_id":"b",
++            "arguments":json!({"patch":patch}).to_string()});
++        let second = decode(&mut state, 5, function).unwrap();
++        assert_eq!(second.event_type, "tool_invoked");
++        assert_ne!(tool.event_id, second.event_id);
++        assert_eq!(state.json["pending_code"]["b"]["added"], 2);
++        for ignored in [
++            json!({"type":"function_call_output","call_id":"b","output":"Failed"}),
++            json!({"type":"function_call_output","call_id":"b","output":"Success. Updated the following files:"}),
++            json!({"type":"function_call","call_id":"c","name":"functions.wait","arguments":"{}"}),
++            json!({"type":"function_call","call_id":"c","name":"exec","status":"pending","arguments":"{}"}),
++            json!({"type":"custom_tool_call","call_id":"c","name":"exec","input":" "}),
++            json!({"type":"function_call","name":"exec_command","arguments":"{}"}),
++        ] {
++            assert!(decode(&mut state, 6, ignored).is_none());
++        }
++        let plain = json!({"type":"function_call","call_id":"c","name":"exec_command",
++            "arguments":json!({"cmd":"PRIVATE"}).to_string()});
++        assert_eq!(
++            decode(&mut state, 7, plain).unwrap().event_type,
++            "tool_invoked"
++        );
++    }
+ }
+ 
+ /// Decode a synthetic OTLP cumulative record for contract tests.
+diff --git a/collector/apps/service/src/local_store/pipeline/adapters/tests.rs b/collector/apps/service/src/local_store/pipeline/adapters/tests.rs
+index 9e7bf89..0dde150 100644
+--- a/collector/apps/service/src/local_store/pipeline/adapters/tests.rs
++++ b/collector/apps/service/src/local_store/pipeline/adapters/tests.rs
+@@ -2151,7 +2151,8 @@ fn codex_patch_requires_success_and_is_replay_idempotent() {
+             )
+             .unwrap();
+         }
+-        assert_eq!(store.event_count().unwrap(), 4);
++        // Session header, four tool attempts (one failed) and three successful edits.
++        assert_eq!(store.event_count().unwrap(), 8);
+         let generated: i64 = store.with_connection(|conn| {
+             conn.query_row(
+                 "SELECT COALESCE(SUM(json_extract(payload_json,'$.code.generated')),0) FROM events WHERE event_type='code_changed'",
+@@ -2164,6 +2165,94 @@ fn codex_patch_requires_success_and_is_replay_idempotent() {
+     }
+ }
+ 
++#[test]
++fn codex_activity_repair_resumes_across_batches_and_stops_at_old_cursor() {
++    let today = beijing_wall_to_utc_ms(2026, 9, 12, 12, 0, 0);
++    let old = today - 86_400_000;
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("history.jsonl");
++    let strategy = CodexStrategy::new(secret(), dir.path(), SkillBook::new(), Arc::new(|_, _| 1));
++    let mut store = open_store(old);
++    let id = register_source(
++        &mut store,
++        "codex",
++        path.to_str().unwrap(),
++        "sessions-jsonl",
++        SourceKind::Jsonl,
++        r#"{"offset":0}"#,
++        "{}",
++        old,
++    );
++    let scan = |store: &mut PipelineStore| {
++        run_source_once(
++            &StoreSinkMut::new(store),
++            &strategy,
++            id,
++            ReadBudget::new(1, 65536, 50),
++            DEFAULT_LEASE_MS,
++            &[],
++            None,
++        )
++        .unwrap();
++    };
++    let mut log = format!(
++        "{}\n",
++        json!({"type":"session_meta","timestamp":old,"payload":{"id":"s"}})
++    );
++    std::fs::write(&path, &log).unwrap();
++    scan(&mut store);
++    assert_eq!(store.event_count().unwrap(), 1);
++
++    for value in [
++        json!({"type":"response_item","timestamp":old-86_400_000,"payload":{"type":"function_call","name":"exec","call_id":"outside"}}),
++        json!({"type":"event_msg","timestamp":old+1,"payload":{"type":"task_started","turn_id":"old"}}),
++        json!({"type":"response_item","timestamp":old+2,"payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"edit","input":"*** Begin Patch\n*** Add File: x\n+line\n*** End Patch"}}),
++        json!({"type":"response_item","timestamp":old+3,"payload":{"type":"custom_tool_call_output","call_id":"edit","output":"Success. Updated the following files:"}}),
++    ] {
++        log.push_str(&format!("{value}\n"));
++    }
++    // Simulate the previous collector having passed those records without counting the edit.
++    store
++        .with_connection(|conn| {
++            conn.execute(
++                "UPDATE schema_meta SET extra=json_remove(extra,'$.codex_activity_repair')",
++                [],
++            )?;
++            conn.execute(
++                "UPDATE collection_sources SET cursor_json=json_object('offset',?1) WHERE id=?2",
++                rusqlite::params![log.len() as i64, id],
++            )?;
++            Ok(())
++        })
++        .unwrap();
++    log.push_str(&format!("{}\n", json!({"type":"event_msg","timestamp":today,"payload":{"type":"task_started","turn_id":"new"}})));
++    std::fs::write(&path, log).unwrap();
++    store.set_clock_ms(today);
++    for _ in 0..7 {
++        store.ensure_initialized().unwrap();
++        scan(&mut store);
++    }
++    store
++        .with_connection(|conn| {
++            let mut stmt =
++                conn.prepare("SELECT event_type,occurred_at FROM events ORDER BY occurred_at")?;
++            let rows = stmt
++                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
++                .collect::<Result<Vec<_>, _>>()?;
++            assert_eq!(
++                rows,
++                vec![
++                    ("session_started".into(), old),
++                    ("tool_invoked".into(), old + 2),
++                    ("code_changed".into(), old + 3),
++                    ("turn_started".into(), today),
++                ]
++            );
++            Ok(())
++        })
++        .unwrap();
++}
++
+ #[test]
+ fn codex_skill_read_checkpoint_privacy_and_replay() {
+     let now = beijing_wall_to_utc_ms(2026, 9, 12, 12, 0, 0);
+diff --git a/collector/apps/service/src/local_store/pipeline/runner/engine.rs b/collector/apps/service/src/local_store/pipeline/runner/engine.rs
+index ab365b5..7e75b7b 100644
+--- a/collector/apps/service/src/local_store/pipeline/runner/engine.rs
++++ b/collector/apps/service/src/local_store/pipeline/runner/engine.rs
+@@ -223,6 +223,12 @@ pub fn run_source_once(
+     };
+ 
+     let rebuilding = committed.observed_boundary_json["_rebuild_pending"].as_bool() == Some(true);
++    let repair_until = if snapshot.harness_id == "codex" && snapshot.stream_key == "sessions-jsonl" {
++        committed.observed_boundary_json["_codex_activity_until"].as_u64()
++    } else {
++        None
++    };
++    let repair_days = &committed.observed_boundary_json["_codex_activity_days"];
+ 
+     // Source I/O and decode: no writer / store write transaction held.
+     let batch = match strategy.read(
+@@ -323,8 +329,26 @@ pub fn run_source_once(
+             }
+             DecodeOutcome::Emit(facts) => {
+                 for fact in facts {
++                    // Decode the whole prefix to restore cumulative usage and pending
++                    // calls, but only submit previously missed tool and patch facts.
++                    let repairing = repair_until
++                        .zip(record.byte_start)
++                        .is_some_and(|(end, pos)| pos < end);
++                    if repairing {
++                        let day = fact
++                            .occurred_at
++                            .saturating_add(28_800_000)
++                            .div_euclid(86_400_000);
++                        if !matches!(fact.event_type.as_str(), "tool_invoked" | "code_changed")
++                            || !repair_days
++                                .as_array()
++                                .is_some_and(|days| days.iter().any(|d| d.as_i64() == Some(day)))
++                        {
++                            continue;
++                        }
++                    }
+                     let _native = strategy.native_identity(record, &fact);
+-                    match if rebuilding {
++                    match if rebuilding || repairing {
+                         AdmissionDecision::Admit
+                     } else {
+                         admit_occurred_at(fact.occurred_at, admission_now)
+@@ -398,6 +422,12 @@ pub fn run_source_once(
+     };
+ 
+     let mut next_boundary = batch.next_observed_boundary_json.clone();
++    if let Some(end) = repair_until {
++        if batch.next_cursor_json["offset"].as_u64().unwrap_or(0) < end {
++            next_boundary["_codex_activity_until"] = Value::from(end);
++            next_boundary["_codex_activity_days"] = repair_days.clone();
++        }
++    }
+     if rebuilding {
+         next_boundary["_rebuild_pending"] =
+             serde_json::json!(batch.has_more && !batch.ignored_incomplete_tail);
+diff --git a/collector/apps/service/src/local_store/pipeline/schema.rs b/collector/apps/service/src/local_store/pipeline/schema.rs
+index e104a43..924ce62 100644
+--- a/collector/apps/service/src/local_store/pipeline/schema.rs
++++ b/collector/apps/service/src/local_store/pipeline/schema.rs
+@@ -282,6 +282,41 @@ pub fn ensure_session_extents(conn: &Connection) -> Result<(), PipelineError> {
+     Ok(())
+ }
+ 
++/// Re-decode only Codex streams with retained activity in this owner's database.
++/// Keep the old byte frontier and admitted Beijing days so the runner can repair
++/// missing edit/tool facts without backfilling unrelated history or billing data.
++pub fn repair_codex_activity(conn: &Connection) -> Result<(), PipelineError> {
++    let tx = conn.unchecked_transaction()?;
++    let first = tx.execute(
++        "UPDATE schema_meta SET extra=json_set(extra,'$.codex_activity_repair',1)
++         WHERE id=1 AND json_extract(extra,'$.codex_activity_repair') IS NULL",
++        [],
++    )?;
++    if first != 0 {
++        tx.execute(
++            "UPDATE collection_sources AS s
++             SET observed_boundary_json=json_set(s.observed_boundary_json,
++                   '$._codex_activity_until',json_extract(s.cursor_json,'$.offset'),
++                   '$._codex_activity_days',json(history.days)),
++                 cursor_json='{}',decoder_state_json='{}',commit_seq=commit_seq+1,
++                 lease_token=NULL,lease_until=NULL,next_poll_at=0
++             FROM (
++                SELECT collection_source_id,
++                       json_group_array(DISTINCT ((occurred_at+28800000)/86400000)) AS days
++                FROM events WHERE harness_id='codex' AND delete_at IS NULL
++                GROUP BY collection_source_id
++             ) AS history
++             WHERE s.id=history.collection_source_id AND s.harness_id='codex'
++               AND s.stream_key='sessions-jsonl' AND s.enabled=1 AND s.delete_at IS NULL
++               AND json_extract(s.cursor_json,'$.offset')>0
++               AND coalesce(json_extract(s.observed_boundary_json,'$._rebuild_pending'),0)=0",
++            [],
++        )?;
++    }
++    tx.commit()?;
++    Ok(())
++}
++
+ /// Re-read existing WorkBuddy sources once to attach the native model to revision 2.
+ /// The transaction runs before the writer/workers start and never deletes events.
+ pub fn repair_workbuddy_models(conn: &Connection) -> Result<(), PipelineError> {
+diff --git a/collector/apps/service/src/local_store/pipeline/store.rs b/collector/apps/service/src/local_store/pipeline/store.rs
+index 9f546dc..d52619a 100644
+--- a/collector/apps/service/src/local_store/pipeline/store.rs
++++ b/collector/apps/service/src/local_store/pipeline/store.rs
+@@ -101,6 +101,7 @@ impl PipelineStore {
+         schema::ensure_usage_identity_columns(&self.conn)?;
+         schema::ensure_tps_columns(&self.conn)?;
+         schema::repair_workbuddy_models(&self.conn)?;
++        schema::repair_codex_activity(&self.conn)?;
+         // Match prior semantics: true when this call completed empty-DB init.
+         Ok(!before && status.pipeline_ready && status.phase == super::rollout::RolloutPhase::Ready)
+     }

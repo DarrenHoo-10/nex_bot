@@ -6,7 +6,8 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { parseCliAccountApi, type CliAccountApi } from "../../../shared/cli-accounts.ts";
+import { parseCliAccountApi, parseCliAgyPool, type CliAccountApi, type CliAgyPool } from "../../../shared/cli-accounts.ts";
+import { MAX_SESSIONS, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LaunchProvenance, TerminalOriginSource } from "./ownership.ts";
 
 /** Operation rows older than this are deleted. */
@@ -14,6 +15,9 @@ export const OPS_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS archived_sessions (ref TEXT PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS worker_archive_hints (
+  scope_key TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(scope_key, ref)
+) STRICT;
 CREATE TABLE IF NOT EXISTS scan_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL,
   engine TEXT NOT NULL, native_id TEXT NOT NULL, head_json TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS terminals (address TEXT PRIMARY KEY, engine TEXT NOT NULL, native_id TEXT NOT NULL,
@@ -36,6 +40,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   api_json TEXT,
+  pool_json TEXT,
   team INTEGER NOT NULL DEFAULT 0 CHECK (team IN (0,1))
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS accounts_engine_name ON accounts(engine, lower(name));
@@ -134,6 +139,8 @@ export interface StoredAccountRow {
   configDir: string;
   /** Endpoint and model of an API account. Its key is in a private file, never in this database. */
   api: CliAccountApi | null;
+  /** Non-secret AGY account-pool endpoint. The machine token is device-local. */
+  pool?: CliAgyPool | null;
   /** Lead agents may start workers with this account. */
   team: boolean;
   createdAt: number;
@@ -201,6 +208,7 @@ export class CliLocalStore {
     }
     const accountCols = new Set((this.db.prepare("PRAGMA table_info(accounts)").all() as Row[]).map((c) => String(c.name)));
     if (!accountCols.has("api_json")) this.db.exec("ALTER TABLE accounts ADD COLUMN api_json TEXT");
+    if (!accountCols.has("pool_json")) this.db.exec("ALTER TABLE accounts ADD COLUMN pool_json TEXT");
     if (!accountCols.has("team")) this.db.exec("ALTER TABLE accounts ADD COLUMN team INTEGER NOT NULL DEFAULT 0 CHECK (team IN (0,1))");
     // A row still `running` at open belongs to a process that no longer exists.
     const fail = JSON.stringify({ ok: false, error: { code: "unknown", message: "the device restarted during the operation" } });
@@ -656,6 +664,7 @@ export class CliLocalStore {
     mainDir?: string;
     configDir?: string;
     api?: CliAccountApi | null;
+    pool?: CliAgyPool | null;
     team?: boolean;
   }): StoredAccountRow {
     const at = this.clock();
@@ -663,7 +672,7 @@ export class CliLocalStore {
     if (existing) {
       this.db
         .prepare(
-          `UPDATE accounts SET name=?, shared_home=?, main_dir=?, config_dir=?, api_json=?, team=?, updated_at=? WHERE id=?`,
+          `UPDATE accounts SET name=?, shared_home=?, main_dir=?, config_dir=?, api_json=?, pool_json=?, team=?, updated_at=? WHERE id=?`,
         )
         .run(
           row.name,
@@ -671,6 +680,7 @@ export class CliLocalStore {
           existing.builtIn ? existing.mainDir : (row.mainDir ?? ""),
           existing.builtIn ? existing.configDir : (row.configDir ?? ""),
           row.api ? JSON.stringify(row.api) : null,
+          row.pool ? JSON.stringify(row.pool) : null,
           row.team ? 1 : 0,
           at,
           row.id,
@@ -685,8 +695,8 @@ export class CliLocalStore {
       }
       this.db
         .prepare(
-          `INSERT INTO accounts(id, engine, name, built_in, is_default, shared_home, main_dir, config_dir, api_json, team, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO accounts(id, engine, name, built_in, is_default, shared_home, main_dir, config_dir, api_json, pool_json, team, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           row.id,
@@ -698,6 +708,7 @@ export class CliLocalStore {
           row.mainDir ?? "",
           row.configDir ?? "",
           row.api ? JSON.stringify(row.api) : null,
+          row.pool ? JSON.stringify(row.pool) : null,
           row.team ? 1 : 0,
           at,
           at,
@@ -915,6 +926,25 @@ export class CliLocalStore {
     this.db.prepare(archived ? "INSERT OR IGNORE INTO archived_sessions(ref) VALUES (?)" : "DELETE FROM archived_sessions WHERE ref=?").run(ref);
   }
 
+  /** A bounded scan hint only. Native files remain authoritative for archive
+   * state, and Core independently verifies worker ownership on every action. */
+  workerArchiveHints(scope: string): Set<CliSessionRef> {
+    const rows = this.db.prepare("SELECT ref FROM worker_archive_hints WHERE scope_key=? ORDER BY rowid DESC LIMIT ?")
+      .all(scope, MAX_SESSIONS);
+    return new Set(rows.map(row => String(row.ref) as CliSessionRef));
+  }
+
+  hintWorkerArchive(scope: string, ref: CliSessionRef, retain: boolean): void {
+    if (retain) {
+      this.db.prepare("INSERT OR REPLACE INTO worker_archive_hints(scope_key,ref) VALUES(?,?)").run(scope, ref);
+      this.db.prepare(`DELETE FROM worker_archive_hints WHERE rowid IN (
+        SELECT rowid FROM worker_archive_hints WHERE scope_key=? ORDER BY rowid DESC LIMIT -1 OFFSET ?
+      )`).run(scope, MAX_SESSIONS);
+    } else {
+      this.db.prepare("DELETE FROM worker_archive_hints WHERE scope_key=? AND ref=?").run(scope, ref);
+    }
+  }
+
   putScanFile(row: ScanFileRow): void {
     this.db
       .prepare(
@@ -1021,6 +1051,11 @@ function parseStoredApiJson(raw: unknown): CliAccountApi | null {
   }
 }
 
+function parseStoredPoolJson(raw: unknown): CliAgyPool | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try { return parseCliAgyPool(JSON.parse(raw)); } catch { return null; }
+}
+
 function toAccount(row: Row): StoredAccountRow {
   return {
     id: String(row.id),
@@ -1032,6 +1067,7 @@ function toAccount(row: Row): StoredAccountRow {
     mainDir: String(row.main_dir ?? ""),
     configDir: String(row.config_dir ?? ""),
     api: parseStoredApiJson(row.api_json),
+    pool: parseStoredPoolJson(row.pool_json),
     team: Number(row.team) === 1,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),

@@ -282,14 +282,14 @@ impl PgWrite {
          SELECT app.current_wid(),c.id,greatest(last.ended_at+3000000,$1::bigint+15000+
              (row_number() OVER(ORDER BY last.ended_at DESC,c.id)-1)*30000),'digest',0
          FROM app.conversations c JOIN LATERAL (
-             SELECT id,ended_at FROM app.tasks WHERE conversation_id=c.id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1
-         ) last ON last.ended_at IS NOT NULL
+             SELECT id,status,ended_at FROM app.tasks WHERE conversation_id=c.id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1
+         ) last ON last.status='succeeded' AND last.ended_at >= $2
          JOIN app.agent_task_links a ON a.task_id=last.id AND a.origin='owner'
          WHERE c.status='open' AND EXISTS(SELECT FROM app.runtime_sessions r WHERE r.conversation_id=c.id AND r.status='active')
           AND NOT EXISTS(SELECT FROM app.runtime_maintenance_due WHERE conversation_id=c.id)
           AND NOT EXISTS(SELECT FROM app.agent_topic_children WHERE conversation_id=c.id)
           AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
-         ON CONFLICT DO NOTHING",at);
+         ON CONFLICT DO NOTHING",at,at.saturating_sub(3 * DAY));
         self.drain_stops(ports).await?;
         if pending {
             self.notify_on_commit("runtime.stop");
@@ -350,6 +350,21 @@ impl PgWrite {
         output: &[Content],
         ports: &Ports,
     ) -> Result<i64> {
+        self.finish_run_with_details(run, output, None, None, None, None, ports)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_run_with_details(
+        &mut self,
+        run: &Run,
+        output: &[Content],
+        maintenance_outcome: Option<&MaintenanceOutcome>,
+        context_estimate: Option<u64>,
+        context_window: Option<u32>,
+        prepared_deferred_reason: Option<&str>,
+        ports: &Ports,
+    ) -> Result<i64> {
         let through = self.assert_run(run).await?;
         if let Some(task) = &run.task {
             let unresolved:bool=val!(self,"SELECT EXISTS(SELECT FROM app.pending_tool WHERE conversation_id=$1 AND through=$2) OR
@@ -369,6 +384,33 @@ impl PgWrite {
                 .collect::<String>();
             let text = ports.visible(self, run, &text).await?;
             self.publish_result(run, task, "answer", &text).await?;
+            // Same-turn lock-free sync of explicit verified owner constraints (zero extra LLM calls).
+            // Invalidates stale prepared handovers immediately if any rule is added/superseded/revoked.
+            let _ = self
+                .sync_explicit_user_constraints(&run.bot, &run.conversation, task)
+                .await?;
+            if let Some(reason) = prepared_deferred_reason.and_then(|raw| {
+                let cleaned: String = raw
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .take(64)
+                    .collect();
+                (!cleaned.is_empty()).then_some(cleaned)
+            }) {
+                self.audit_run(
+                    "compaction.defer",
+                    "conversation",
+                    &run.conversation,
+                    json!({ "reason": reason }),
+                )
+                .await?;
+                let conv_hash = core_domain::access::RequestHash::of(run.conversation.as_bytes());
+                eprintln!(
+                    "D08 compaction_defer conv_hash={:02x?} reason={reason}",
+                    &conv_hash.bytes()[..6]
+                );
+            }
             // A steering input advances task.version before adding deliveries.
             // Re-read on a lost race so an accepted input is never stranded on
             // a succeeded task. Only the winning transition runs callbacks.
@@ -389,13 +431,20 @@ impl PgWrite {
                     self.notify_on_commit(DISPATCH);
                 } else {
                     self.on_terminated(task, "succeeded", ports).await?;
-                    self.schedule_maintenance(&run.conversation, false, 0)
-                        .await?;
+                    self.schedule_maintenance_with_pressure(
+                        &run.conversation,
+                        Some(&run.id),
+                        context_estimate,
+                        context_window,
+                    )
+                    .await?;
                 }
                 break;
             }
+            self.close_run(run, "ended").await?;
+        } else {
+            self.close_maintenance_run(run, maintenance_outcome).await?;
         }
-        self.close_run(run, "ended").await?;
         Ok(through)
     }
 
@@ -487,14 +536,191 @@ impl PgWrite {
         self.notify_on_commit(DUE);
         Ok(())
     }
+    async fn close_maintenance_run(
+        &mut self,
+        run: &Run,
+        outcome: Option<&MaintenanceOutcome>,
+    ) -> Result<()> {
+        let at = now();
+        let kind = outcome
+            .map(|o| o.status)
+            .unwrap_or(MaintenanceOutcomeKind::Succeeded);
+        let err_class = outcome
+            .and_then(|o| o.error_class.as_deref())
+            .map(|s| &s[..s.len().min(64)]);
+        let batch_in = outcome
+            .and_then(|o| o.batch_input_tokens)
+            .and_then(|v| i64::try_from(v).ok());
+        let batch_out = outcome
+            .and_then(|o| o.batch_output_tokens)
+            .and_then(|v| i64::try_from(v).ok());
+        let saved = outcome
+            .and_then(|o| o.saved_tokens)
+            .and_then(|v| i64::try_from(v).ok());
+        let has_more = outcome.is_some_and(|o| o.has_more);
+
+        // Enforce bounded retry via shared compaction cooldown so failures never loop infinitely.
+        let mut effective_kind = kind;
+        let mut retry_at: Option<i64> = None;
+        if kind == MaintenanceOutcomeKind::RetryableFailure {
+            let last_cp: Option<String> = get!(
+                self,
+                "SELECT id FROM app.context_checkpoints
+                 WHERE conversation_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                &run.conversation
+            )
+            .map(|(id,)| id);
+            let target = shared_cooldown_target(
+                &run.conversation,
+                last_cp.as_deref().unwrap_or("none"),
+                "incremental",
+            );
+            let cool: Option<(i64, i32, i64)> = get!(
+                self,
+                "SELECT attempts, max_attempts, next_at FROM app.compaction_failures
+                 WHERE conversation_id=$1 AND target=$2 ORDER BY updated_at DESC LIMIT 1",
+                &run.conversation,
+                &target
+            );
+            if let Some((attempts, max_attempts, next_at)) = cool {
+                if attempts >= i64::from(max_attempts.max(1)) {
+                    effective_kind = MaintenanceOutcomeKind::Failed;
+                } else {
+                    let requested = outcome.and_then(|o| o.retry_at).unwrap_or(next_at);
+                    retry_at = Some(requested.max(next_at).max(at.saturating_add(1_000)));
+                }
+            } else {
+                // Fall back to any active historical legacy `range:` cooldown on this runtime.
+                let legacy: Option<(i64, i64)> = get!(
+                    self,
+                    "SELECT attempts, next_at FROM app.compaction_failures
+                     WHERE runtime_id=$1 AND conversation_id IS NULL AND target LIKE 'range:%' AND next_at>$2
+                     ORDER BY next_at DESC LIMIT 1",
+                    &run.runtime,
+                    at
+                );
+                if let Some((attempts, next_at)) = legacy {
+                    if attempts >= 3 || attempts >= i64::from(COMPACTION_MAX_ATTEMPTS) {
+                        effective_kind = MaintenanceOutcomeKind::Failed;
+                    } else {
+                        let requested = outcome.and_then(|o| o.retry_at).unwrap_or(next_at);
+                        retry_at = Some(requested.max(next_at).max(at.saturating_add(1_000)));
+                    }
+                } else {
+                    let requested = outcome
+                        .and_then(|o| o.retry_at)
+                        .unwrap_or_else(|| shared_compaction_backoff(at, 1));
+                    retry_at = Some(requested.max(at.saturating_add(15_000)));
+                }
+            }
+        }
+
+        let (run_status, outcome_label) = match effective_kind {
+            MaintenanceOutcomeKind::Succeeded => ("ended", "succeeded"),
+            MaintenanceOutcomeKind::LocalOnly => ("ended", "local_only"),
+            MaintenanceOutcomeKind::NotNeeded => ("ended", "not_needed"),
+            MaintenanceOutcomeKind::Interrupted => ("interrupted", "interrupted"),
+            MaintenanceOutcomeKind::RetryableFailure => ("failed", "retryable_failure"),
+            MaintenanceOutcomeKind::Failed => ("failed", "failed"),
+        };
+
+        exec!(
+            self,
+            "UPDATE app.maintenance_runs
+             SET status=$2, outcome=$3, retry_at=$4, error_class=$5,
+                 batch_input_tokens=$6, batch_output_tokens=$7, saved_tokens=$8, ended_at=$9
+             WHERE id=$1",
+            &run.id,
+            run_status,
+            outcome_label,
+            retry_at,
+            err_class,
+            batch_in,
+            batch_out,
+            saved,
+            at
+        );
+
+        match effective_kind {
+            MaintenanceOutcomeKind::Succeeded if has_more => {
+                exec!(
+                    self,
+                    "UPDATE app.runtime_maintenance_due SET due_ms=$1 WHERE conversation_id=$2",
+                    at.saturating_add(10_000),
+                    &run.conversation
+                );
+                self.notify_on_commit(MAINTAIN);
+            }
+            MaintenanceOutcomeKind::LocalOnly if has_more => {
+                exec!(
+                    self,
+                    "UPDATE app.runtime_maintenance_due SET due_ms=$1 WHERE conversation_id=$2",
+                    at.saturating_add(30_000),
+                    &run.conversation
+                );
+                self.notify_on_commit(MAINTAIN);
+            }
+            MaintenanceOutcomeKind::Succeeded
+            | MaintenanceOutcomeKind::LocalOnly
+            | MaintenanceOutcomeKind::NotNeeded
+            | MaintenanceOutcomeKind::Failed => {
+                exec!(
+                    self,
+                    "DELETE FROM app.runtime_maintenance_due WHERE conversation_id=$1",
+                    &run.conversation
+                );
+            }
+            MaintenanceOutcomeKind::Interrupted => {
+                exec!(
+                    self,
+                    "UPDATE app.runtime_maintenance_due SET due_ms=greatest(due_ms,$1) WHERE conversation_id=$2",
+                    at.saturating_add(15_000),
+                    &run.conversation
+                );
+                self.notify_on_commit(MAINTAIN);
+            }
+            MaintenanceOutcomeKind::RetryableFailure => {
+                let next_due = retry_at.unwrap_or_else(|| at.saturating_add(60_000));
+                // Preserve or re-create due row so cooldown retries are never silently dropped.
+                exec!(
+                    self,
+                    "INSERT INTO app.runtime_maintenance_due(wid,conversation_id,due_ms,reason,estimate)
+                     VALUES(app.current_wid(),$2,$1,'prepare',0)
+                     ON CONFLICT(wid,conversation_id) DO UPDATE SET due_ms=greatest(runtime_maintenance_due.due_ms, excluded.due_ms)",
+                    next_due,
+                    &run.conversation
+                );
+                self.notify_on_commit(MAINTAIN);
+            }
+        }
+
+        let conv_hash = core_domain::access::RequestHash::of(run.conversation.as_bytes());
+        eprintln!(
+            "D08 maintenance_done conv_hash={:02x?} outcome={outcome_label} has_more={has_more} batch_in={} batch_out={} saved_tokens={} retry_in_ms={} error_class={}",
+            &conv_hash.bytes()[..6],
+            batch_in.unwrap_or(0),
+            batch_out.unwrap_or(0),
+            saved.unwrap_or(0),
+            retry_at.map_or(0, |r| r.saturating_sub(at).max(0)),
+            err_class.unwrap_or("none"),
+        );
+
+        self.release_run(run, run_status, None).await
+    }
+
     async fn close_run(&mut self, run: &Run, status: &str) -> Result<()> {
+        let at = now();
         if let Some(task) = &run.task {
             exec!(
                 self,
-                "UPDATE app.task_runs SET status=$2,ended_at=$3 WHERE id=$1 AND ended_at IS NULL",
+                "UPDATE app.task_runs r
+                 SET status=$2,
+                     ended_at=$3,
+                     total_ms=greatest(0, $3 - coalesce((SELECT t.created_at FROM app.tasks t WHERE t.id=r.task_id), r.started_at))
+                 WHERE r.id=$1 AND r.ended_at IS NULL",
                 &run.id,
                 status,
-                now()
+                at
             );
             exec!(
                 self,
@@ -502,23 +728,44 @@ impl PgWrite {
                 task
             );
         } else {
-            let failed = status != "ended";
+            let interrupted = status == "interrupted";
+            let failed = status != "ended" && !interrupted;
+            let (run_status, outcome, retry_at) = if interrupted {
+                ("interrupted", "interrupted", Some(at.saturating_add(15_000)))
+            } else if failed {
+                let twice: bool = val!(
+                    self,
+                    "SELECT count(*)=2 AND bool_and(status='failed') FROM (
+                        SELECT status FROM app.maintenance_runs
+                        WHERE conversation_id=$1 AND status IN ('failed','ended')
+                        ORDER BY started_at DESC, legacy_seq DESC LIMIT 2
+                    ) t",
+                    &run.conversation
+                );
+                let next_due = at.saturating_add(if twice { 900_000 } else { 120_000 });
+                ("failed", "retryable_failure", Some(next_due))
+            } else {
+                ("ended", "succeeded", None)
+            };
             exec!(
                 self,
-                "UPDATE app.maintenance_runs SET status=$2,ended_at=$3 WHERE id=$1",
+                "UPDATE app.maintenance_runs
+                 SET status=$2, outcome=coalesce(outcome,$3), retry_at=coalesce(retry_at,$4), ended_at=$5
+                 WHERE id=$1",
                 &run.id,
-                if failed { "failed" } else { "ended" },
-                now()
+                run_status,
+                outcome,
+                retry_at,
+                at
             );
-            if failed {
-                let twice:bool=val!(self,"SELECT count(*)=2 AND bool_and(status='failed') FROM (SELECT status FROM app.maintenance_runs
-                  WHERE conversation_id=$1 AND status IN ('failed','ended') ORDER BY started_at DESC,legacy_seq DESC LIMIT 2) t",&run.conversation);
+            if let Some(next_due) = retry_at {
                 exec!(
                     self,
                     "UPDATE app.runtime_maintenance_due SET due_ms=$1 WHERE conversation_id=$2",
-                    now() + if twice { 21_600_000 } else { 1_800_000 },
+                    next_due,
                     &run.conversation
                 );
+                self.notify_on_commit(MAINTAIN);
             } else {
                 exec!(
                     self,
@@ -770,6 +1017,15 @@ impl PgWrite {
                 .await?;
             }
         }
-        self.close_run(run, "interrupted").await
+        let close_status = if run.task.is_some()
+            || matches!(
+                completion,
+                Completion::Failure(FailureCode::Cancelled) | Completion::Shutdown
+            ) {
+            "interrupted"
+        } else {
+            "failed"
+        };
+        self.close_run(run, close_status).await
     }
 }

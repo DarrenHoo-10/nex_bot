@@ -43,26 +43,27 @@ function WorkerReport({ run, worker, remoteDeviceName }: {
   );
 }
 
-export function TeamHistory({ runs, deviceById, fallbackLeadDeviceId }: {
+export function TeamHistory({ runs, deviceById, fallbackLeadDeviceId, indent }: {
   runs: readonly CliTeamRunView[];
   deviceById: ReadonlyMap<string, Pick<CliDeviceView, "id" | "name">>;
   fallbackLeadDeviceId?: string;
+  indent?: number;
 }) {
   return (
-    <div className="na-team-history-runs">
+    <div className="na-team-history-runs" style={{ marginInlineStart: indent }}>
       {runs.map(run => (
         <details className="na-team-history-run" key={run.id}>
           <summary className="na-team-history-run-head">
             <ChevronRight size={13} className="na-team-history-run-chevron" aria-hidden="true" />
             <strong title={run.title}>{run.title}</strong>
-            <small className="na-team-history-run-count">{run.workers.length} 人</small>
+            {run.workers.length > 0 && <small className="na-team-history-run-count">{run.workers.length} 人</small>}
             <span className="na-team-status" data-tone={run.status === "finished" ? "reported" : "stopped"}>
               {TEAM_RUN_STATUS_LABEL[run.status]}
             </span>
           </summary>
           <div className="na-team-history-run-body">
-            {run.summary && <p className="na-team-history-summary">{run.summary}</p>}
-            <div className="na-team-worker-list">
+            {run.summary?.trim() && <p className="na-team-history-summary">{run.summary}</p>}
+            {run.workers.length > 0 && <div className="na-team-worker-list">
               {run.workers.map(worker => (
                 <WorkerReport
                   key={worker.id}
@@ -71,7 +72,7 @@ export function TeamHistory({ runs, deviceById, fallbackLeadDeviceId }: {
                   remoteDeviceName={remoteWorkerDeviceLabel(worker, run.leadKey, deviceById, fallbackLeadDeviceId)}
                 />
               ))}
-            </div>
+            </div>}
           </div>
         </details>
       ))}

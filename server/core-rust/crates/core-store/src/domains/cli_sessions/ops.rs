@@ -163,6 +163,34 @@ impl<M> PgTx<M> {
         }
     }
 }
+/// Build the non-sensitive `cli_agent_ops.args_json` metadata using an explicit key allowlist
+/// so credentials (e.g. `api.key`, `agyPool.accessCode`) can never be persisted to the database.
+fn op_args_meta(args: &Value, human: bool) -> Value {
+    let mut meta = json!({});
+    if human {
+        meta["human"] = json!(true);
+    }
+    for k in [
+        "ref",
+        "archived",
+        "workerHistoryAt",
+        "forkFrom",
+        "id",
+        "engine",
+        "permissions",
+        "model",
+        "effort",
+        "decision",
+        "always",
+        "claudeSettings",
+    ] {
+        if let Some(v) = args.get(k) {
+            meta[k] = v.clone();
+        }
+    }
+    meta
+}
+
 impl PgWrite {
     pub async fn cli_reserve(
         &mut self,
@@ -251,7 +279,9 @@ impl PgWrite {
             }
             key = Some(session);
         }
-        let mut meta = json!({});
+        let human = matches!(self.context().principal(), Principal::User(_))
+            && self.context().session().is_some_and(|s| s.id == req.actor);
+        let mut meta = op_args_meta(req.args, human);
         if let Some(resume) = &resume {
             let target = format!("{}:{}", req.device, resume.reference);
             if let Some(board) = self.cli_resume_board(&target).await? {
@@ -261,11 +291,6 @@ impl PgWrite {
             // receipt. Only a digest of the binding belongs in plaintext metadata.
             key = Some(target);
             meta["teamBindingHash"] = json!(hash(resume.binding_id));
-        }
-        if matches!(self.context().principal(), Principal::User(_))
-            && self.context().session().is_some_and(|s| s.id == req.actor)
-        {
-            meta["human"] = json!(true);
         }
         if req.op == "start"
             && let Some(parent) = req.args["parentId"].as_str()
@@ -284,23 +309,6 @@ impl PgWrite {
                 return Err(device_busy());
             }
             meta["parentId"] = json!(parent);
-        }
-        for k in [
-            "ref",
-            "archived",
-            "forkFrom",
-            "id",
-            "engine",
-            "permissions",
-            "model",
-            "effort",
-            "decision",
-            "always",
-            "claudeSettings",
-        ] {
-            if let Some(v) = req.args.get(k) {
-                meta[k] = v.clone()
-            }
         }
         // cli_submit writes the workbench queue without touching the session.
         // Pin only this board before checking automatic supervision eligibility.
@@ -428,6 +436,14 @@ impl PgWrite {
                     && !matches!(result["outcome"].as_str(), None | Some("ok" | "queued")))
         } else {
             serde_json::from_value::<CliErrorCode>(v["error"]["code"].clone()).is_ok()
+        };
+        // Never publish a successful history receipt without its guarded
+        // workbench update. A mismatched guard stays unresolved.
+        let valid = if valid && ok && op == "archive" && args.get("workerHistoryAt").is_some() {
+            self.cli_settle_worker_history(id, device, key.as_deref(), &args, result)
+                .await?
+        } else {
+            valid
         };
         let uncertain = !valid
             || (!ok && v["error"]["code"] == "unknown")
@@ -762,6 +778,43 @@ mod tests {
             &Value::Null
         ));
     }
+    #[test]
+    fn account_upsert_meta_omits_access_code_and_api_key() {
+        let pool_args = json!({
+            "id": "acc_pool_1",
+            "engine": "agy",
+            "name": "pool.example.test",
+            "team": true,
+            "agyPool": {
+                "gatewayUrl": "https://pool.example.test",
+                "accessCode": "pool-onetime-code-secret-123"
+            }
+        });
+        let pool_meta = op_args_meta(&pool_args, true);
+        let pool_json = pool_meta.to_string();
+        assert!(!pool_json.contains("pool-onetime-code-secret-123"));
+        assert!(!pool_json.contains("accessCode"));
+        assert_eq!(pool_meta["engine"], "agy");
+        assert_eq!(pool_meta["id"], "acc_pool_1");
+        assert_eq!(pool_meta["human"], true);
+
+        let api_args = json!({
+            "id": "acc_api_1",
+            "engine": "claude",
+            "name": "GLM",
+            "api": {
+                "baseUrl": "https://api.example.test",
+                "key": "sk-synthetic-secret-key-456",
+                "model": "glm-5"
+            }
+        });
+        let api_meta = op_args_meta(&api_args, true);
+        let api_json = api_meta.to_string();
+        assert!(!api_json.contains("sk-synthetic-secret-key-456"));
+        assert_eq!(api_meta["engine"], "claude");
+        assert_eq!(api_meta["id"], "acc_api_1");
+    }
+
 }
 
 #[test]

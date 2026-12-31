@@ -23,7 +23,7 @@ INSERT INTO app.chat_dispatch(wid,task_id,selection,due_ms)
 ";
 
 #[tokio::test]
-async fn owner_gets_a_bounded_head_start_and_exclusion_is_by_conversation() {
+async fn owner_keeps_priority_and_exclusion_is_by_conversation() {
     isolated(|db| async move {
         let store = db.store().await;
         let ctx = workspace(db.wid, 1).0;
@@ -54,7 +54,9 @@ async fn owner_gets_a_bounded_head_start_and_exclusion_is_by_conversation() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(due.conversation(), "two");
+        assert_eq!(due.conversation(), "one");
+        let next = store.read(&ctx).await.unwrap().due_run(false, &["one".into()]).await.unwrap().unwrap();
+        assert_eq!(next.conversation(), "two");
     })
     .await;
 }
@@ -250,6 +252,74 @@ async fn database_fence_failure_wins_even_if_the_task_is_also_withdrawn() {
             due.publish_denial(&mut tx, "denied").await,
             Err(CoreError::StaleFence)
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn expired_and_failed_idle_digests_are_removed_without_disturbing_budget_work() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        for (status, age, reason, discard) in [
+            ("failed", 1, "digest", true),
+            ("cancelled", 1, "digest", true),
+            ("succeeded", 4 * DAY, "digest", true),
+            ("succeeded", DAY, "digest", false),
+            ("succeeded", 4 * DAY, "budget", false),
+        ] {
+            let at = now();
+            db.seed(
+                &store, &ctx, &fence,
+                &format!("UPDATE app.tasks SET status='{status}',ended_at={} WHERE id='task-one';
+                    INSERT INTO app.runtime_maintenance_due(wid,conversation_id,due_ms,reason,estimate)
+                    VALUES(app.current_wid(),'one',0,'{reason}',0)
+                    ON CONFLICT(wid,conversation_id) DO UPDATE SET reason=excluded.reason", at - age),
+            ).await;
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let due = tx.next_due(true, &[]).await.unwrap().unwrap();
+            assert_eq!(due.discard_stale_digest(&mut tx, at).await.unwrap(), discard);
+            assert_eq!(tx.next_due(true, &[]).await.unwrap().is_none(), discard);
+            tx.commit().await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn paused_model_only_rechecks_the_affected_selection_and_fences_old_claims() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        db.seed(
+            &store, &ctx, &fence,
+            "UPDATE app.tasks SET status='succeeded', ended_at=101 WHERE id='task-one';
+             INSERT INTO app.runtime_maintenance_due(wid,conversation_id,due_ms,reason,estimate)
+             VALUES(app.current_wid(),'one',0,'budget',100)",
+        ).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let due = tx.next_due(true, &[]).await.unwrap().unwrap();
+        due.pause_model(&mut tx, Some("original")).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.next_due(true, &[]).await.unwrap().is_none());
+        tx.wake_model_maintenance(Some("other")).await.unwrap();
+        assert!(tx.next_due(true, &[]).await.unwrap().is_none());
+        tx.wake_model_maintenance(Some("original")).await.unwrap();
+        let next = tx.next_due(true, &[]).await.unwrap().unwrap();
+        assert_eq!(next.task, due.task);
+        assert_eq!(next.selection, due.selection);
+        assert_eq!(next.reason, due.reason);
+        assert!(next.generation > due.generation);
+        due.pause_model(&mut tx, Some("original")).await.unwrap();
+        assert!(next.current(&mut tx).await.unwrap());
+        next.defer(&mut tx, i64::MAX).await.unwrap();
+        tx.wake_model_maintenance(None).await.unwrap();
+        assert!(tx.next_due(true, &[]).await.unwrap().is_none());
     })
     .await;
 }

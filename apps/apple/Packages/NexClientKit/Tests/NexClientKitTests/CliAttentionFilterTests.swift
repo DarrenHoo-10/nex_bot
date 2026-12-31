@@ -27,11 +27,11 @@ final class CliAttentionFilterTests: XCTestCase {
         XCTAssertEqual(filtered.displayedActive.map(\.key), [reply.key, result.key])
     }
 
-    func testChipsMergeDispatchedAndReviewingAndOmitZeros() {
+    func testChipsExcludeLegacyReviewingAndOmitZeros() {
         let sErr = cliSession("d1:claude:err", title: "出错任务")
         let sNeeds = cliSession("d1:claude:needs", title: "等审批")
         let sDisp = cliSession("d1:claude:disp", title: "派活中")
-        let sRev = cliSession("d1:claude:rev", title: "验收中")
+        let sRev = cliSession("d1:claude:rev", title: "历史派活")
         let sWork = cliSession("d1:claude:work", state: .running, title: "运行中")
         let sIdle = cliSession("d1:claude:idle", title: "空闲")
 
@@ -51,7 +51,7 @@ final class CliAttentionFilterTests: XCTestCase {
         XCTAssertEqual(chips, [
             CliAttentionFilterChip(filter: .error, count: 1),
             CliAttentionFilterChip(filter: .needsYou, count: 1),
-            CliAttentionFilterChip(filter: .dispatched, count: 2),
+            CliAttentionFilterChip(filter: .dispatched, count: 1),
         ])
         XCTAssertEqual(chips.map(\.filter.label), ["出错", "等你处理", "派活中"])
     }
@@ -72,7 +72,7 @@ final class CliAttentionFilterTests: XCTestCase {
         let sDecide = cliSession("d1:claude:decide", title: "是否发布")
         let sDone = cliSession("d1:claude:done", title: "跑完单测")
         let sDisp = cliSession("d1:claude:disp", title: "派活开发")
-        let sRev = cliSession("d1:claude:rev", title: "Bot 验收")
+        let sRev = cliSession("d1:claude:rev", title: "历史派活")
 
         let snapshot = CliAttentionSnapshot(sessions: [
             view(sErr.key, phase: .error),
@@ -94,7 +94,7 @@ final class CliAttentionFilterTests: XCTestCase {
         )
         XCTAssertEqual(dispatched.effectiveFilter, .dispatched)
         XCTAssertTrue(dispatched.collapsesDirectory)
-        XCTAssertEqual(dispatched.displayedActive.map(\.key), [sDisp.key, sRev.key])
+        XCTAssertEqual(dispatched.displayedActive.map(\.key), [sDisp.key])
         // Chips still reflect all non-zero buckets so the user can switch filters directly.
         XCTAssertEqual(dispatched.chips.count, 4)
 

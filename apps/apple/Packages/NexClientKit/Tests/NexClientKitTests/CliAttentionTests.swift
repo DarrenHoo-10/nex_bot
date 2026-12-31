@@ -141,7 +141,7 @@ final class CliAttentionTests: XCTestCase {
         }
         XCTAssertEqual(sessions.count, 1)
         XCTAssertEqual(sessions[0].key, "d1:claude:ok")
-        XCTAssertNil(sessions[0].error, "error text is only kept for error phase")
+        XCTAssertNil(sessions[0].error, "normal replies do not carry error text")
     }
 
     // MARK: Sorting & selection pinning
@@ -203,7 +203,7 @@ final class CliAttentionTests: XCTestCase {
         XCTAssertEqual(r2.sessions.map(\.key), [a.key, b.key, e.key, c.key])
         XCTAssertEqual(r2.nextPin, CliAttentionPin(key: b.key, index: 1))
 
-        // Snapshot updates: "乙" drops to reviewing (rank 32), "丁" becomes error (rank 0).
+        // A legacy reviewing result drops "乙" to history (rank 40), "丁" becomes error (rank 0).
         // "乙" stays pinned at index 1 while still selected.
         let snap2 = CliAttentionSnapshot(sessions: [
             view(b.key, phase: .reviewing, since: 100),
@@ -279,15 +279,61 @@ final class CliAttentionTests: XCTestCase {
         XCTAssertEqual(CliAttention.badge(for: view("k", phase: .decide)), .tag(text: "待你决定", tone: .warn))
 
         let d0 = CliAttentionDispatch(id: "d0", botId: "b1", title: "任务", status: .running, reworkCount: 0)
-        let d1 = CliAttentionDispatch(id: "d1", botId: "b1", title: "任务", status: .running, reworkCount: 1)
+        let d1 = CliAttentionDispatch(id: "d1", botId: "b1", title: "任务", status: .running, reworkCount: 5)
         XCTAssertEqual(CliAttention.badge(for: view("k", phase: .dispatched, dispatch: d0)), .tag(text: "派活中", tone: .bot))
-        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .dispatched, dispatch: d1)), .tag(text: "返工 1/2", tone: .bot))
+        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .dispatched, dispatch: d1)), .tag(text: "续派 5 次", tone: .bot))
         XCTAssertEqual(CliAttention.badge(for: view("k", phase: .dispatched)), .tag(text: "派活中", tone: .bot))
 
-        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .reviewing)), .tag(text: "待验收", tone: .muted))
+        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .reviewing)), .tag(text: "已完成", tone: .success))
+        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .completed)), .tag(text: "已完成", tone: .success))
+        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .failed)), .tag(text: "失败", tone: .danger))
+        XCTAssertEqual(CliAttention.badge(for: view("k", phase: .cancelled)), .tag(text: "已取消", tone: .muted))
         XCTAssertEqual(CliAttention.badge(for: view("k", phase: .done)), .doneDot)
         XCTAssertNil(CliAttention.badge(for: view("k", phase: .working)))
         XCTAssertNil(CliAttention.badge(for: view("k", phase: .idle)))
+    }
+
+    func testEndedDispatchDoesNotKeepSessionActiveOrSuppressApproval() throws {
+        let cases: [(String, CliAttentionPhase)] = [
+            ("reviewing", .failed), ("accepted", .completed), ("completed", .completed),
+            ("failed", .failed), ("cancelled", .cancelled),
+        ]
+        for (status, expected) in cases {
+            func decode(_ phase: String) throws -> CliAttentionView {
+                let raw = #"""
+                {"key":"d:codex:s","phase":"\#(phase)","rank":11,"counted":true,"since":1,"turnReason":"interrupted",
+                 "dispatch":{"id":"d","botId":"b","status":"\#(status)","result_reason":"error"}}
+                """#
+                return try JSONDecoder().decode(CliAttentionView.self, from: Data(raw.utf8))
+            }
+            let result = try decode(status == "reviewing" ? "reviewing" : "dispatched")
+            XCTAssertNil(result.dispatch)
+            XCTAssertEqual(result.phase, expected)
+            XCTAssertEqual(result.rank, 40)
+            XCTAssertFalse(result.counted)
+            XCTAssertFalse(result.phase.isUnreadResult)
+            XCTAssertEqual(CliAttention.badge(for: result, asked: 2), .tag(text: "等你处理 2", tone: .warn))
+            let snapshot = CliAttentionSnapshot(sessions: [result], needsYou: 0, unread: 0)
+            XCTAssertFalse(CliAttention.needsAttention(result.key, in: snapshot))
+            XCTAssertEqual(try decode("decide").phase, expected)
+            XCTAssertEqual(try decode("done").phase, .done)
+            let pending = try decode("needs_you")
+            XCTAssertNil(pending.dispatch)
+            XCTAssertEqual(pending.phase, .needsYou)
+            XCTAssertTrue(pending.counted)
+            XCTAssertEqual(CliAttention.badge(for: pending), .tag(text: "等你处理", tone: .warn))
+        }
+    }
+
+    func testDispatchResultPhasesWithoutDispatchMetadata() throws {
+        let sessions: [[String: Any]] = ["completed", "failed", "cancelled", "accepted", "reviewing"].map { phase in
+            ["key": "d:codex:\(phase)", "phase": phase, "turnReason": "interrupted", "rank": 32, "counted": false, "since": 123]
+        }
+        guard case .attention(let views, _, _, _)? = try parse([
+            "type": "attention", "needsYou": 0, "unread": 0, "sessions": sessions,
+        ]) else { return XCTFail("missing snapshot") }
+        XCTAssertEqual(views.map(\.phase), [.completed, .failed, .cancelled, .completed, .cancelled])
+        XCTAssertTrue(views.allSatisfy { $0.rank == 40 && $0.dispatch == nil })
     }
 
     // MARK: Seen deduplication

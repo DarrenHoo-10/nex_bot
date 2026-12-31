@@ -90,7 +90,7 @@ impl PgWrite {
             NOT EXISTS(SELECT FROM app.cli_team_runs WHERE wid=app.current_wid()
               AND lead_key=$1 AND status IN ('active','paused'))
             AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid()
-              AND session_key=$1 AND status IN ('running','reviewing','needs_user'))
+              AND session_key=$1 AND status IN ('running','needs_user'))
             AND NOT EXISTS(SELECT FROM app.cli_team_workers w JOIN app.cli_team_runs r
               ON (r.wid,r.id)=(w.wid,w.run_id) WHERE w.wid=app.current_wid() AND w.session_key=$1
               AND r.status IN ('active','paused') AND w.status IN ('starting','active') AND NOT w.parked))",

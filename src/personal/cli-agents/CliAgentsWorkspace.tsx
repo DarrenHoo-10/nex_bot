@@ -28,7 +28,7 @@ import {
   type LiveWorkbenchEntry,
 } from "./waiting-queue";
 import type { LiveAgentWaitingFeed } from "./use-waiting-queue";
-import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { forkParentKey, groupSessions, isChildSession, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { localCacheScope } from "../local-content-cache";
 import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "../idle-gate";
@@ -489,7 +489,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
+  const { devices, deviceNames, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
     paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, keepAlive);
   const attention = review ? undefined : snapshot;
   const attentionRef = useRef(attention);
@@ -517,6 +517,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       map.set(row.sessionKey, {
         title: row.title,
         parent: parent?.sessionKey ?? null,
+        parentId: row.parentId,
         kind: row.kind === "side" ? "side" : row.kind === "fork" ? "fork" : row.kind === "worker" ? "worker" : undefined,
         archived: row.archived,
         id: row.id,
@@ -904,6 +905,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [active, listNeedsSync, launcher.launches, sessions, pendingRemoval]);
   const groupsCacheRef = useRef<{
     devices: typeof devices;
+    deviceNames: typeof deviceNames;
     listed: typeof listed;
     value: ReturnType<typeof groupSessions>;
   } | null>(null);
@@ -914,13 +916,13 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     }
     const cached = groupsCacheRef.current;
     if (!listNeedsSync) return cached?.value ?? EMPTY_GROUPS;
-    if (cached && cached.devices === devices && cached.listed === listed) {
+    if (cached && cached.devices === devices && cached.deviceNames === deviceNames && cached.listed === listed) {
       return cached.value;
     }
-    const value = groupSessions(devices, listed, true);
-    groupsCacheRef.current = { devices, listed, value };
+    const value = groupSessions(devices, listed, true, deviceNames);
+    groupsCacheRef.current = { devices, deviceNames, listed, value };
     return value;
-  }, [active, listNeedsSync, devices, listed]);
+  }, [active, listNeedsSync, devices, deviceNames, listed]);
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
@@ -1370,14 +1372,12 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       const meta = listMeta.get(session.key);
       if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
       if (meta?.archived || session.archived || session.hidden) return false;
-      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
-      const worker = teams.index.workerBySession.get(session.key);
-      if (worker && session.key !== selectedKey) return false;
-      return true;
+      return !isChildSession(session, review?.records[session.key] ?? meta)
+        && !teams.index.workerBySession.has(session.key);
     });
     rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
     return rows.slice(0, 24);
-  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession]);
 
   const readAll = useCallback(() => { void markSeen({ all: true }).catch(() => undefined); }, []);
   const recordVisibleOrder = useCallback((keys: CliSessionKey[]) => { visibleOrder.current = keys; }, []);

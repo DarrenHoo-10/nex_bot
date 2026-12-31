@@ -284,8 +284,9 @@ impl PgWrite {
 }
 mod environment;
 mod handoff;
+mod messages;
 mod nex;
-pub use nex::{NexApproval, NexSession};
+pub use nex::{NexApproval, NexSession, SESSION_MESSAGE_TOOL};
 mod change_recovery;
 mod lifecycle;
 mod ops;

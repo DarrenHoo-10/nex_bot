@@ -195,7 +195,7 @@ struct AgentSessionPeekView: View {
             }
             #endif
 
-            if let view, view.phase == .error,
+            if let view, view.phase == .error || view.phase == .failed,
                let err = view.error?.trimmingCharacters(in: .whitespacesAndNewlines),
                !err.isEmpty {
                 HStack(alignment: .top, spacing: 6) {
@@ -214,7 +214,7 @@ struct AgentSessionPeekView: View {
                 .background(Theme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            // Dispatch details (dispatching Bot, title, rework n/2, needs_user question)
+            // Dispatch details (dispatching Bot, title, follow-up count, needs_user question)
             if let dispatch = view?.dispatch {
                 dispatchBlock(dispatch: dispatch, phase: view?.phase)
             }
@@ -309,6 +309,8 @@ struct AgentSessionPeekView: View {
         let badge = view.flatMap { CliAttention.badge(for: $0, asked: asked) }
         let label: (String, Color) = switch badge {
         case .tag(let text, .danger): (text, Theme.danger)
+        case .tag(let text, .success): (text, Theme.success)
+        case .tag(let text, .muted): (text, Theme.nexAgentMuted)
         case .tag(let text, .warn), .tag(let text, .done): (text, Theme.nexAgentWarn)
         case .tag(let text, _): (text, Theme.nexAgentInk)
         case .doneDot: ("新结果", Theme.success)
@@ -365,7 +367,7 @@ struct AgentSessionPeekView: View {
                     .lineLimit(2)
                 Spacer(minLength: 4)
                 if dispatch.reworkCount > 0 {
-                    Text("返工 \(dispatch.reworkCount)/2")
+                    Text("续派 \(dispatch.reworkCount) 次")
                         .font(noteFont(10.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(Theme.nexAgentInk)

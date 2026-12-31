@@ -361,7 +361,7 @@ pub fn validate_cli_tool_args(action: &str, args: &Value) -> Result<()> {
             return Err(invalid("dispatchId 无效"));
         }
         if action == "cli.send" && present("title") {
-            return Err(invalid("新派活不能指定 dispatchId"));
+            return Err(invalid("新派活不能指定 dispatchId，续派请去掉 title"));
         }
     }
     match action {
@@ -452,7 +452,7 @@ pub fn validate_cli_tool_args(action: &str, args: &Value) -> Result<()> {
             if matches!(verdict, "rework" | "needs_user") {
                 let Some(text) = args["text"].as_str().filter(|s| !s.trim().is_empty()) else {
                     return Err(invalid(if verdict == "rework" {
-                        "rework 须在 text 写明差距"
+                        "rework 须在 text 写明续派内容"
                     } else {
                         "needs_user 须在 text 写一个需要用户决定的问题"
                     }));

@@ -1,66 +1,69 @@
 package com.nexorai.nexbot.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.key
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentType
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import com.nexorai.nexbot.R
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
@@ -74,7 +77,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nexorai.nexbot.core.CoreException
@@ -115,22 +117,10 @@ private enum class AuthMethod(val label: String) {
 
 private enum class EmailStep { Entry, Login, Register }
 
+private enum class SecretField { Login, New, Confirm, Bind }
+
 private enum class ChoicePage { Choose, Link }
 
-/**
- * Unified sign-in and registration card aligned with `docs/design/auth-flow-prototype.html`:
- *
- * - Step 1 (`登录或注册 NexBot`): in-app rounded method dropdown (hidden when only 1 method
- *   is offered) switching between email continue, SMS OTP (only when `"sms"` is enabled),
- *   Google, and Apple browser authorization.
- * - Step 2a (`输入密码`): password sign-in for an existing email.
- * - Step 2b (`创建账号`): 6-digit email verification code + password + confirm password,
- *   auto-signing in directly to the workspace (or falling back to Step 2a if auto-login fails).
- * - External auth wait: spinner + browser authorization message + cancel.
- * - Step 2c (`首次使用此...`): single-screen new-identity confirmation (create new account
- *   directly or go to Step 3 to bind an existing email account).
- * - Step 3 (`绑定已有邮箱账号`): email + password binding form.
- */
 @Composable
 fun ConnectScreen(
     state: Repository.UiState,
@@ -157,7 +147,6 @@ fun ConnectScreen(
     ) -> EmailRegisterResult = { _, _, _, _, _ -> error("Registration unavailable") },
     onResetAuthForm: (clearSms: Boolean) -> Unit = {},
 ) {
-    val extra = LocalNexExtra.current
     val uriHandler = LocalUriHandler.current
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val inputShape = RoundedCornerShape(12.dp)
@@ -189,7 +178,6 @@ fun ConnectScreen(
     var continueAttempt by remember(origin) { mutableLongStateOf(0L) }
 
     var selectedMethodOverride by remember(origin) { mutableStateOf<AuthMethod?>(null) }
-    var methodMenuExpanded by remember(origin, choice, waiting) { mutableStateOf(false) }
 
     var loginPasswordVisible by remember(origin, choice, waiting, emailStep) { mutableStateOf(false) }
     var regPasswordVisible by remember(origin, choice, waiting, emailStep) { mutableStateOf(false) }
@@ -218,7 +206,6 @@ fun ConnectScreen(
     LaunchedEffect(choice, waiting) {
         if (choice != null || waiting != null) {
             cancelContinue()
-            methodMenuExpanded = false
         }
     }
     LaunchedEffect(origin) {
@@ -227,6 +214,8 @@ fun ConnectScreen(
     LaunchedEffect(state.busy) {
         if (!state.busy) sendingSms = false
     }
+
+    if (LocalDuoIntro.current) return
 
     val methods = if (state.loginMethodsFor == origin) state.loginMethods else emptyList()
     val availableMethods = remember(methods) {
@@ -246,10 +235,6 @@ fun ConnectScreen(
     val draft = registration?.takeIf { emailStep == EmailStep.Register }
     val busy = state.busy || continuingEmail || draft?.busy == true
 
-    LaunchedEffect(busy) {
-        if (busy) methodMenuExpanded = false
-    }
-
     fun returnToEntry(clearSms: Boolean = false) {
         cancelContinue()
         registration?.close()
@@ -267,13 +252,6 @@ fun ConnectScreen(
         }
         emailStep = EmailStep.Entry
         onResetAuthForm(clearSms)
-    }
-
-    BackHandler(enabled = choice == null && !serverOpen && (waiting != null || emailStep != EmailStep.Entry)) {
-        when {
-            waiting != null -> onCancelBrowser()
-            !busy && emailStep != EmailStep.Entry -> returnToEntry(clearSms = false)
-        }
     }
 
     val sms = state.sms
@@ -464,550 +442,298 @@ fun ConnectScreen(
     val openTerms = { runCatching { uriHandler.openUri(legalUrl(origin, "/terms.html")) }; Unit }
     val openPrivacy = { runCatching { uriHandler.openUri(legalUrl(origin, "/privacy.html")) }; Unit }
 
-    val scroll = rememberScrollState()
-    LaunchedEffect(emailStep, choice, waiting, origin) { scroll.scrollTo(0) }
+    var choicePage by remember(choice) { mutableStateOf(ChoicePage.Choose) }
+    var linkEmail by remember(choice) { mutableStateOf(account) }
+    var linkPassword by remember(choice, choicePage) { mutableStateOf("") }
+    var linkVisible by remember(choice, choicePage) { mutableStateOf(false) }
+    var submitted by remember(choice, choicePage) { mutableStateOf(false) }
+    LaunchedEffect(submitted, busy) {
+        // Retain only the masked, frozen submission while the original request is in flight.
+        if (submitted && !busy) linkPassword = ""
+    }
+    val canLink = !busy && linkEmail.isNotBlank() && linkPassword.isNotEmpty()
+    fun submitLink() {
+        if (!canLink) return
+        linkVisible = false
+        submitted = true
+        onLinkAccount(linkEmail, linkPassword)
+    }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(extra.loginBackground)
-            .safeDrawingPadding()
-            .imePadding(),
-        contentAlignment = Alignment.Center,
+    val phoneStep = selectedMethod == AuthMethod.Phone && availableMethods.first() == AuthMethod.Email
+    val step = when {
+        choice != null -> if (choicePage == ChoicePage.Link) AuthStep.Bind else AuthStep.Identity
+        waiting != null -> AuthStep.Wait
+        emailStep == EmailStep.Login -> AuthStep.Password
+        draft != null -> AuthStep.Register
+        selectedMethod == AuthMethod.Phone -> AuthStep.Phone
+        availableMethods == listOf(AuthMethod.Email) -> AuthStep.Email
+        else -> AuthStep.Entry
+    }
+    val canGoBack = choice != null || waiting != null || phoneStep || emailStep != EmailStep.Entry
+    fun back() {
+        when {
+            waiting != null -> onCancelBrowser()
+            busy -> return
+            choice != null && choicePage == ChoicePage.Link -> choicePage = ChoicePage.Choose
+            choice != null -> onCancelChoice()
+            phoneStep -> {
+                selectedMethodOverride = null
+                phoneError = null
+                onResetAuthForm(false)
+            }
+            else -> returnToEntry()
+        }
+    }
+    BackHandler(enabled = canGoBack && !serverOpen) { back() }
+
+    val primary = availableMethods.first()
+    val alternatives = if (phoneStep) emptyList() else availableMethods.drop(1)
+    val cleanup = state.hasPendingCleanupRetry && choice == null && waiting == null && draft == null
+    val error = when {
+        choice != null -> state.error.takeIf { submitted }
+        waiting != null -> null
+        else -> draft?.error ?: continueError ?: phoneError ?: state.error ?: if (cleanup) "退出清理未完成，请重试" else null
+    }
+    val entry = step == AuthStep.Entry || step == AuthStep.Email || step == AuthStep.Phone
+    val title = when (step) {
+        AuthStep.Password -> "输入密码"
+        AuthStep.Register -> "创建账号"
+        AuthStep.Phone -> if (phoneStep) stringResource(R.string.auth_phone) else "登录或注册 NexBot"
+        AuthStep.Wait -> "${providerName(waiting.orEmpty())} 授权"
+        AuthStep.Identity -> if (choice == "phone") "首次使用此手机号" else "首次使用此 ${providerName(choice.orEmpty())} 账号"
+        AuthStep.Bind -> "绑定已有邮箱账号"
+        else -> "登录或注册 NexBot"
+    }
+    fun choose(method: AuthMethod) {
+        if (busy) return
+        continueError = null
+        phoneError = null
+        if (method != selectedMethod) onResetAuthForm(false)
+        when (method) {
+            AuthMethod.Phone, AuthMethod.Email -> selectedMethodOverride = method
+            AuthMethod.Google, AuthMethod.Apple -> {
+                sendingSms = false
+                onBrowserLogin(origin, if (method == AuthMethod.Google) "google" else "apple")
+            }
+        }
+    }
+
+    var focusedSecret by remember(step) { mutableStateOf<SecretField?>(null) }
+    val shy = when (focusedSecret) {
+        SecretField.Login -> !loginPasswordVisible
+        SecretField.New -> !regPasswordVisible
+        SecretField.Confirm -> !regPasswordConfirmVisible
+        SecretField.Bind -> !linkVisible
+        null -> false
+    }
+    AuthPanel(
+        step = step, busy = busy, error = error, shy = shy,
+        server = if (entry && !phoneStep) originLabel(origin) else null,
+        onServer = { serverDraft = origin; serverOpen = true },
     ) {
-        Column(
-            modifier = Modifier
-                .verticalScroll(scroll)
-                .padding(horizontal = 24.dp, vertical = 32.dp)
-                .widthIn(max = 410.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                shadowElevation = 8.dp,
-                modifier = Modifier.fillMaxWidth(),
+        val form = this
+        if (canGoBack && waiting == null) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.padding(horizontal = 24.dp, vertical = 26.dp)) card@{
-                    if (choice != null) {
-                        AccountChoiceForm(
-                            provider = choice,
-                            verifiedDisplay = state.choiceDisplay,
-                            initialEmail = account,
-                            busy = state.busy,
-                            error = state.error,
-                            isDark = isDark,
-                            serverOpen = serverOpen,
-                            inputShape = inputShape,
-                            inputBorder = inputBorder,
-                            inputBackground = inputBackground,
-                            onLink = onLinkAccount,
-                            onRegister = onRegisterAccount,
-                            onCancel = onCancelChoice,
-                        )
-                        return@card
-                    }
-
-                    if (waiting != null) {
-                        BrowserWait(
-                            provider = waiting,
-                            inputShape = inputShape,
-                            inputBorder = inputBorder,
-                            onCancel = onCancelBrowser,
-                        )
-                        return@card
-                    }
-
-                    when (emailStep) {
-                        EmailStep.Entry -> {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(11.dp),
-                            ) {
-                                NexMark(38.dp)
-                                Text(
-                                    "登录或注册 NexBot",
-                                    fontSize = 21.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                    modifier = Modifier.semantics { heading() },
-                                )
-                            }
-
-                            if (state.phase == Repository.Phase.Starting) {
-                                Spacer(Modifier.height(14.dp))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                                    Spacer(Modifier.size(8.dp))
-                                    Text(
-                                        "正在检查登录状态…",
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                            state.notice?.let { notice ->
-                                Spacer(Modifier.height(12.dp))
-                                AuthErrorBanner(notice, isDark)
-                            }
-
-                            Spacer(Modifier.height(18.dp))
-
-                            if (availableMethods.size > 1) {
-                                AuthMethodDropdown(
-                                    methods = availableMethods,
-                                    selected = selectedMethod,
-                                    expanded = methodMenuExpanded,
-                                    enabled = !busy,
-                                    isDark = isDark,
-                                    shape = inputShape,
-                                    borderColor = inputBorder,
-                                    containerColor = inputBackground,
-                                    onExpandedChange = { methodMenuExpanded = it },
-                                    onSelect = { next ->
-                                        methodMenuExpanded = false
-                                        if (next != selectedMethod) {
-                                            selectedMethodOverride = next
-                                            continueError = null
-                                            phoneError = null
-                                            onResetAuthForm(false)
-                                        }
-                                    },
-                                )
-                                Spacer(Modifier.height(14.dp))
-                            }
-
-                            val entryError = when (selectedMethod) {
-                                AuthMethod.Email -> continueError
-                                AuthMethod.Phone -> phoneError
-                                else -> null
-                            } ?: state.error
-                                ?: if (state.hasPendingCleanupRetry) "退出清理未完成，请重试" else null
-
-                            when (selectedMethod) {
-                                AuthMethod.Email -> {
-                                    NexField(
-                                        value = account,
-                                        onValueChange = {
-                                            account = it
-                                            continueError = null
-                                            autoLoginNotice = null
-                                            if (state.error != null) onResetAuthForm(false)
-                                        },
-                                        label = "邮箱",
-                                        placeholder = "输入邮箱地址",
-                                        enabled = !busy,
-                                        shape = inputShape,
-                                        borderColor = if (continueError != null) MaterialTheme.colorScheme.error else inputBorder,
-                                        containerColor = inputBackground,
-                                        keyboardOptions = KeyboardOptions(
-                                            keyboardType = KeyboardType.Email,
-                                            imeAction = ImeAction.Done,
-                                        ),
-                                        keyboardActions = KeyboardActions(onDone = { submitEmailContinue() }),
-                                    )
-                                    entryError?.let { error ->
-                                        Spacer(Modifier.height(14.dp))
-                                        AuthErrorBanner(error, isDark)
-                                    }
-                                    Spacer(Modifier.height(16.dp))
-                                    NexButton(
-                                        text = if (continuingEmail) "正在继续…" else "继续",
-                                        onClick = { submitEmailContinue() },
-                                        enabled = !busy,
-                                        shape = inputShape,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-
-                                AuthMethod.Phone -> {
-                                    NexField(
-                                        value = phone,
-                                        onValueChange = { value ->
-                                            val next = normalizeChinaPhone(value)
-                                            if (sms != null && normalizeChinaPhone(sms.account) != next) smsCode = ""
-                                            phone = next
-                                            phoneError = null
-                                            if (state.error != null) onResetAuthForm(false)
-                                        },
-                                        label = "手机号",
-                                        placeholder = "输入手机号",
-                                        enabled = !busy,
-                                        shape = inputShape,
-                                        borderColor = if (phoneError != null && !isValidChinaPhone(normalizeChinaPhone(phone))) {
-                                            MaterialTheme.colorScheme.error
-                                        } else {
-                                            inputBorder
-                                        },
-                                        containerColor = inputBackground,
-                                        leading = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(start = 14.dp),
-                                            ) {
-                                                Text(
-                                                    "+86",
-                                                    fontSize = 14.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = MaterialTheme.colorScheme.onSurface,
-                                                )
-                                                Spacer(Modifier.width(12.dp))
-                                                Box(
-                                                    Modifier
-                                                        .width(1.dp)
-                                                        .height(18.dp)
-                                                        .background(inputBorder),
-                                                )
-                                            }
-                                        },
-                                        keyboardOptions = KeyboardOptions(
-                                            keyboardType = KeyboardType.Phone,
-                                            imeAction = ImeAction.Next,
-                                        ),
-                                    )
-                                    Spacer(Modifier.height(14.dp))
-                                    NexField(
-                                        value = smsCode,
-                                        onValueChange = { value ->
-                                            smsCode = value.filter { it in '0'..'9' }.take(6)
-                                            phoneError = null
-                                            if (state.error != null) onResetAuthForm(false)
-                                        },
-                                        label = "短信验证码",
-                                        placeholder = "输入 6 位验证码",
-                                        enabled = !busy,
-                                        shape = inputShape,
-                                        borderColor = inputBorder,
-                                        containerColor = inputBackground,
-                                        trailing = {
-                                            CodeActionTrailing(
-                                                text = when {
-                                                    state.busy && sendingSms -> "正在发送…"
-                                                    smsCodeSent && resendIn > 0 -> "$resendIn 秒后重发"
-                                                    smsCodeSent -> "重新获取"
-                                                    else -> "获取验证码"
-                                                },
-                                                enabled = canSendSms,
-                                                dividerColor = inputBorder,
-                                                onClick = { sendSms() },
-                                            )
-                                        },
-                                        keyboardOptions = KeyboardOptions(
-                                            keyboardType = KeyboardType.NumberPassword,
-                                            imeAction = ImeAction.Done,
-                                        ),
-                                        keyboardActions = KeyboardActions(onDone = { submitPhone() }),
-                                    )
-                                    entryError?.let { error ->
-                                        Spacer(Modifier.height(14.dp))
-                                        AuthErrorBanner(error, isDark)
-                                    }
-                                    Spacer(Modifier.height(16.dp))
-                                    NexButton(
-                                        text = when {
-                                            state.busy && sendingSms -> "正在发送…"
-                                            state.busy -> "正在验证…"
-                                            else -> "继续"
-                                        },
-                                        onClick = { submitPhone() },
-                                        enabled = !busy,
-                                        shape = inputShape,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-
-                                AuthMethod.Google -> {
-                                    entryError?.let { error ->
-                                        AuthErrorBanner(error, isDark)
-                                        Spacer(Modifier.height(14.dp))
-                                    }
-                                    GoogleContinueButton(
-                                        enabled = !busy,
-                                        shape = inputShape,
-                                        borderColor = inputBorder,
-                                        onClick = {
-                                            sendingSms = false
-                                            continueError = null
-                                            onBrowserLogin(origin, "google")
-                                        },
-                                    )
-                                }
-
-                                AuthMethod.Apple -> {
-                                    entryError?.let { error ->
-                                        AuthErrorBanner(error, isDark)
-                                        Spacer(Modifier.height(14.dp))
-                                    }
-                                    AppleContinueButton(
-                                        isDark = isDark,
-                                        enabled = !busy,
-                                        shape = inputShape,
-                                        onClick = {
-                                            sendingSms = false
-                                            continueError = null
-                                            onBrowserLogin(origin, "apple")
-                                        },
-                                    )
-                                }
-                            }
-
-                            if (state.hasPendingCleanupRetry) {
-                                Spacer(Modifier.height(10.dp))
-                                NexOutlineButton(
-                                    text = "重试清理",
-                                    onClick = onRetryCleanup,
-                                    enabled = !busy,
-                                    shape = inputShape,
-                                    borderColor = inputBorder,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    height = 44.dp,
-                                )
-                            }
-
-                            Spacer(Modifier.height(18.dp))
-                            LegalFooter(onTerms = openTerms, onPrivacy = openPrivacy)
-                        }
-
-                        EmailStep.Login -> {
-                            CardBackButton(
-                                enabled = !busy,
-                                onClick = { returnToEntry(clearSms = false) },
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                "输入密码",
-                                fontSize = 21.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            IdentityPill(
-                                text = activeEmail.ifBlank { account.trim() },
-                                icon = { EmailGlyph(size = 17.dp, color = MaterialTheme.colorScheme.onSurfaceVariant) },
-                            )
-                            autoLoginNotice?.let { notice ->
-                                Spacer(Modifier.height(14.dp))
-                                AuthInfoBanner(notice)
-                            }
-                            Spacer(Modifier.height(16.dp))
-                            NexField(
-                                value = password,
-                                onValueChange = {
-                                    password = it
-                                    if (state.error != null && !state.hasPendingCleanupRetry) onResetAuthForm(false)
-                                },
-                                label = "密码",
-                                placeholder = "输入密码",
-                                enabled = !busy,
-                                password = !loginPasswordVisible,
-                                shape = inputShape,
-                                borderColor = if (state.error != null) MaterialTheme.colorScheme.error else inputBorder,
-                                containerColor = inputBackground,
-                                trailing = {
-                                    PasswordEyeButton(
-                                        visible = loginPasswordVisible,
-                                        enabled = !busy,
-                                        showDescription = "显示密码",
-                                        hideDescription = "隐藏密码",
-                                        onToggle = { loginPasswordVisible = !loginPasswordVisible },
-                                    )
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
-                                    imeAction = ImeAction.Done,
-                                ),
-                                keyboardActions = KeyboardActions(onDone = { submitEmailLogin() }),
-                            )
-                            val loginError = state.error ?: if (state.hasPendingCleanupRetry) "退出清理未完成，请重试" else null
-                            loginError?.let { error ->
-                                Spacer(Modifier.height(14.dp))
-                                AuthErrorBanner(error, isDark)
-                            }
-                            Spacer(Modifier.height(16.dp))
-                            NexButton(
-                                text = if (state.busy) "正在登录…" else "登录",
-                                onClick = { submitEmailLogin() },
-                                enabled = !busy && password.isNotEmpty(),
-                                shape = inputShape,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            if (state.hasPendingCleanupRetry) {
-                                Spacer(Modifier.height(10.dp))
-                                NexOutlineButton(
-                                    text = "重试清理",
-                                    onClick = onRetryCleanup,
-                                    enabled = !busy,
-                                    shape = inputShape,
-                                    borderColor = inputBorder,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    height = 44.dp,
-                                )
+                CardBackButton(!busy) { back() }
+                if (!short || step != AuthStep.Register || error == null) {
+                    when {
+                        choice != null && choicePage == ChoicePage.Choose -> IdentityPill(verifiedIdentityLabel(choice, state.choiceDisplay)) {
+                            when (choice) {
+                                "phone" -> PhoneGlyph(14.dp, muted)
+                                "google" -> GoogleGlyph(14.dp)
+                                "apple" -> AppleGlyph(14.dp, MaterialTheme.colorScheme.onSurface)
+                                else -> EmailGlyph(14.dp, muted)
                             }
                         }
-
-                        EmailStep.Register -> {
-                            val currentDraft = draft
-                            if (currentDraft == null) {
-                                LaunchedEffect(Unit) { emailStep = EmailStep.Entry }
-                                return@card
-                            }
-                            CardBackButton(
-                                enabled = !busy,
-                                onClick = { returnToEntry(clearSms = false) },
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                "创建账号",
-                                fontSize = 21.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            IdentityPill(
-                                text = currentDraft.email,
-                                icon = { EmailGlyph(size = 17.dp, color = MaterialTheme.colorScheme.onSurfaceVariant) },
-                            )
-                            Spacer(Modifier.height(16.dp))
-                            NexField(
-                                value = currentDraft.code,
-                                onValueChange = { value ->
-                                    currentDraft.code = value.filter { it in '0'..'9' }.take(6)
-                                    currentDraft.error = null
-                                },
-                                label = "邮箱验证码",
-                                placeholder = "输入 6 位验证码",
-                                enabled = !busy,
-                                shape = inputShape,
-                                borderColor = inputBorder,
-                                containerColor = inputBackground,
-                                trailing = {
-                                    CodeActionTrailing(
-                                        text = when {
-                                            currentDraft.operation == EmailRegistration.Operation.SendCode -> "正在发送…"
-                                            resendIn > 0 -> "$resendIn 秒后重发"
-                                            else -> "重新获取"
-                                        },
-                                        enabled = canResendEmail,
-                                        dividerColor = inputBorder,
-                                        onClick = { resendEmailCode() },
-                                    )
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.NumberPassword,
-                                    imeAction = ImeAction.Next,
-                                ),
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                "验证码已发送，10 分钟内有效",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            NexField(
-                                value = currentDraft.password,
-                                onValueChange = {
-                                    currentDraft.password = it
-                                    currentDraft.error = null
-                                },
-                                label = "设置密码",
-                                placeholder = "至少 8 个字符",
-                                enabled = !busy,
-                                password = !regPasswordVisible,
-                                shape = inputShape,
-                                borderColor = inputBorder,
-                                containerColor = inputBackground,
-                                trailing = {
-                                    PasswordEyeButton(
-                                        visible = regPasswordVisible,
-                                        enabled = !busy,
-                                        showDescription = "显示密码",
-                                        hideDescription = "隐藏密码",
-                                        onToggle = { regPasswordVisible = !regPasswordVisible },
-                                    )
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
-                                    imeAction = ImeAction.Next,
-                                ),
-                            )
-                            Spacer(Modifier.height(14.dp))
-                            NexField(
-                                value = currentDraft.passwordConfirm,
-                                onValueChange = {
-                                    currentDraft.passwordConfirm = it
-                                    currentDraft.error = null
-                                },
-                                label = "确认密码",
-                                placeholder = "再次输入密码",
-                                enabled = !busy,
-                                password = !regPasswordConfirmVisible,
-                                shape = inputShape,
-                                borderColor = inputBorder,
-                                containerColor = inputBackground,
-                                trailing = {
-                                    PasswordEyeButton(
-                                        visible = regPasswordConfirmVisible,
-                                        enabled = !busy,
-                                        showDescription = "显示确认密码",
-                                        hideDescription = "隐藏确认密码",
-                                        onToggle = { regPasswordConfirmVisible = !regPasswordConfirmVisible },
-                                    )
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
-                                    imeAction = ImeAction.Done,
-                                ),
-                                keyboardActions = KeyboardActions(onDone = {
-                                    if (currentDraft.canCreate && !busy) submitEmailRegister()
-                                }),
-                            )
-                            val regError = currentDraft.error ?: state.error
-                            regError?.let { error ->
-                                Spacer(Modifier.height(14.dp))
-                                AuthErrorBanner(error, isDark)
-                            }
-                            Spacer(Modifier.height(16.dp))
-                            NexButton(
-                                text = if (currentDraft.operation == EmailRegistration.Operation.Create) "正在创建…" else "创建账号",
-                                onClick = { submitEmailRegister() },
-                                enabled = !busy && currentDraft.canCreate,
-                                shape = inputShape,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Spacer(Modifier.height(18.dp))
-                            LegalFooter(onTerms = openTerms, onPrivacy = openPrivacy)
+                        !phoneStep && choice == null -> IdentityPill(activeEmail.ifBlank { account.trim() }) {
+                            EmailGlyph(14.dp, muted)
                         }
                     }
                 }
             }
-
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(if (compact) 0.dp else 2.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+            if (waiting == "google") GoogleGlyph(21.dp)
+            if (waiting == "apple") AppleGlyph(21.dp, MaterialTheme.colorScheme.onSurface)
             Text(
-                "服务器：${originLabel(origin)}",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .semantics { contentDescription = "服务器设置" }
-                    .clickable(enabled = !busy && waiting == null && choice == null) {
-                        serverDraft = origin
-                        serverOpen = true
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                title, fontSize = if (compact) 19.sp else 22.sp, lineHeight = if (compact) 24.sp else 27.5.sp,
+                letterSpacing = (-0.5).sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.semantics { heading() },
             )
+        }
+        Spacer(Modifier.height(if (compact) 8.dp else if (step == AuthStep.Identity) 12.dp else 18.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+            if (entry) state.notice?.let { AuthErrorBanner(it, isDark) }
+            if (step == AuthStep.Password) autoLoginNotice?.let { AuthInfoBanner(it) }
+
+            @Composable
+            fun Secret(
+                field: SecretField, value: String, label: String, placeholder: String, visible: Boolean, toggle: () -> Unit,
+                update: (String) -> Unit, submit: (() -> Unit)?,
+            ) {
+                val confirm = field == SecretField.Confirm
+                form.Field(
+                    value, update, label, placeholder,
+                    if (step == AuthStep.Register) ContentType.NewPassword else ContentType.Password,
+                    KeyboardType.Password, submit, autoFocus = step == AuthStep.Password, masked = !visible,
+                    onFocus = { if (it) focusedSecret = field else if (focusedSecret == field) focusedSecret = null },
+                    trailing = {
+                        PasswordEyeButton(
+                            visible, !busy, if (confirm) "显示确认密码" else "显示密码",
+                            if (confirm) "隐藏确认密码" else "隐藏密码", toggle,
+                        )
+                    },
+                )
+            }
+
+            when (step) {
+                AuthStep.Launch, AuthStep.Nickname -> Unit
+                AuthStep.Entry, AuthStep.Email -> if (primary == AuthMethod.Email) {
+                    form.Field(account, {
+                        account = it
+                        continueError = null
+                        autoLoginNotice = null
+                        if (state.error != null) onResetAuthForm(false)
+                    }, "邮箱", "输入邮箱地址", ContentType.Username + ContentType.EmailAddress, KeyboardType.Email, ::submitEmailContinue)
+                }
+                AuthStep.Phone -> {
+                    form.Field(phone, {
+                        val next = normalizeChinaPhone(it)
+                        if (sms != null && normalizeChinaPhone(sms.account) != next) smsCode = ""
+                        phone = next
+                        phoneError = null
+                        if (state.error != null) onResetAuthForm(false)
+                    }, "手机号", "输入手机号", ContentType.PhoneNumberNational, KeyboardType.Phone,
+                        autoFocus = phoneStep, leading = {
+                            Text("+86", Modifier.padding(start = 14.dp), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.width(12.dp))
+                            Box(Modifier.width(1.dp).height(18.dp).background(inputBorder))
+                        },
+                    )
+                    form.Field(smsCode, {
+                        smsCode = it.filter { digit -> digit in '0'..'9' }.take(6)
+                        phoneError = null
+                        if (state.error != null) onResetAuthForm(false)
+                    }, "短信验证码", "输入 6 位验证码", ContentType.SmsOtpCode, KeyboardType.NumberPassword,
+                        ::submitPhone, autoFocus = smsCodeSent, trailing = {
+                            CodeActionTrailing(
+                                when {
+                                    state.busy && sendingSms -> "正在发送…"
+                                    smsCodeSent && resendIn > 0 -> "$resendIn 秒后重发"
+                                    smsCodeSent -> "重新获取"
+                                    else -> "获取验证码"
+                                }, canSendSms, ::sendSms,
+                            )
+                        },
+                    )
+                }
+                AuthStep.Password -> Secret(SecretField.Login, password, "密码", "输入密码", loginPasswordVisible,
+                    { loginPasswordVisible = !loginPasswordVisible }, {
+                        password = it
+                        if (state.error != null && !state.hasPendingCleanupRetry) onResetAuthForm(false)
+                    }, ::submitEmailLogin)
+                AuthStep.Register -> if (draft != null) {
+                    Column {
+                        form.Field(draft.code, {
+                            draft.code = it.filter { digit -> digit in '0'..'9' }.take(6)
+                            draft.error = null
+                        }, "邮箱验证码", "输入 6 位验证码", ContentType.SmsOtpCode, KeyboardType.NumberPassword,
+                            autoFocus = true, trailing = {
+                                CodeActionTrailing(
+                                    when {
+                                        draft.operation == EmailRegistration.Operation.SendCode -> "正在发送…"
+                                        resendIn > 0 -> "$resendIn 秒后重发"
+                                        else -> "重新获取"
+                                    }, canResendEmail, ::resendEmailCode,
+                                )
+                            },
+                        )
+                        if (!compact) Text("验证码已发送，10 分钟内有效", Modifier.padding(top = 6.dp),
+                            fontSize = 12.sp, lineHeight = 18.sp, color = muted)
+                    }
+                    Secret(SecretField.New, draft.password, "设置密码", "至少 8 个字符", regPasswordVisible,
+                        { regPasswordVisible = !regPasswordVisible }, { draft.password = it; draft.error = null }, null)
+                    Secret(SecretField.Confirm, draft.passwordConfirm, "确认密码", "再次输入密码", regPasswordConfirmVisible,
+                        { regPasswordConfirmVisible = !regPasswordConfirmVisible },
+                        { draft.passwordConfirm = it; draft.error = null },
+                        { if (draft.canCreate && !busy) submitEmailRegister() })
+                }
+                AuthStep.Bind -> {
+                    form.Field(linkEmail, { linkEmail = it; submitted = false }, "原账号邮箱", "输入原账号邮箱",
+                        ContentType.Username + ContentType.EmailAddress, KeyboardType.Email, autoFocus = true)
+                    Secret(SecretField.Bind, linkPassword, "原账号密码", "输入原账号密码", linkVisible,
+                        { linkVisible = !linkVisible }, { linkPassword = it; submitted = false }, ::submitLink)
+                }
+                AuthStep.Identity -> Text("创建新账号会开启独立工作区，已有邮箱账号可选择绑定。",
+                    fontSize = 14.sp, lineHeight = 21.sp, color = muted)
+                AuthStep.Wait -> Row(
+                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, inputShape).padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AuthSpinner(18.dp, MaterialTheme.colorScheme.primary)
+                    Text("请在浏览器中完成 ${providerName(waiting.orEmpty())} 授权", fontSize = 14.sp, lineHeight = 20.sp)
+                }
+            }
+            error?.let { AuthErrorBanner(it, isDark) }
+            when (step) {
+                AuthStep.Launch, AuthStep.Nickname -> Unit
+                AuthStep.Entry, AuthStep.Email -> if (primary == AuthMethod.Email) {
+                    form.Action(if (continuingEmail) "正在继续…" else "继续", !busy, ::submitEmailContinue)
+                } else {
+                    form.Action(if (busy) "正在继续…" else "使用 ${primary.label} 继续", !busy, { choose(primary) },
+                        secondary = true, method = primary)
+                }
+                AuthStep.Phone -> form.Action(when {
+                    state.busy && sendingSms -> "正在发送…"
+                    state.busy -> "正在验证…"
+                    else -> "继续"
+                }, !busy, ::submitPhone)
+                AuthStep.Password -> form.Action(if (state.busy) "正在登录…" else "登录", !busy && password.isNotEmpty(), ::submitEmailLogin)
+                AuthStep.Register -> form.Action(
+                    if (draft?.operation == EmailRegistration.Operation.Create) "正在创建…" else "创建账号",
+                    !busy && draft?.canCreate == true, ::submitEmailRegister,
+                )
+                AuthStep.Bind -> form.Action(if (busy) "正在绑定…" else "验证并绑定", canLink, ::submitLink)
+                AuthStep.Identity -> {
+                    form.Action(if (busy) "正在创建…" else "创建新账号", !busy, { submitted = true; onRegisterAccount() })
+                    form.Action("绑定已有邮箱账号", !busy, { choicePage = ChoicePage.Link }, secondary = true)
+                }
+                AuthStep.Wait -> form.Action("取消", true, onCancelBrowser, secondary = true)
+            }
+            if (cleanup) form.Action("重试清理", !busy, onRetryCleanup, secondary = true)
+        }
+        if (entry && alternatives.isNotEmpty()) {
+            Spacer(Modifier.height(if (short) 6.dp else 16.dp))
+            Text(stringResource(R.string.auth_alternatives), Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+                color = muted, fontSize = 12.sp, lineHeight = 15.sp)
+            Spacer(Modifier.height(if (short) 6.dp else 10.dp))
+            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(if (narrow) 6.dp else 8.dp)) {
+                for (method in alternatives) {
+                    form.Action(method.label, !busy, { choose(method) }, secondary = true, method = method,
+                        modifier = Modifier.weight(1f).fillMaxHeight())
+                }
+            }
+        }
+        if ((entry || step == AuthStep.Register) && !(compact && step == AuthStep.Register) && !short) {
+            Spacer(Modifier.height(3.dp))
+            LegalFooter(openTerms, openPrivacy)
         }
     }
 
     if (serverOpen) {
+        val serverFocus = remember { FocusRequester() }
         AlertDialog(
             onDismissRequest = { serverOpen = false },
             title = { Text("服务器地址", fontSize = 16.sp) },
             text = {
+                LaunchedEffect(Unit) { serverFocus.requestFocus() }
                 NexField(
+                    fieldModifier = Modifier.focusRequester(serverFocus),
                     value = serverDraft,
                     onValueChange = { serverDraft = it },
                     label = "地址",
@@ -1024,7 +750,6 @@ fun ConnectScreen(
                     if (next != origin) {
                         returnToEntry(clearSms = true)
                         selectedMethodOverride = null
-                        methodMenuExpanded = false
                         origin = next
                     }
                     serverOpen = false
@@ -1034,437 +759,6 @@ fun ConnectScreen(
                 TextButton(onClick = { serverOpen = false }) { Text("取消") }
             },
         )
-    }
-}
-
-@Composable
-private fun AuthMethodDropdown(
-    methods: List<AuthMethod>,
-    selected: AuthMethod,
-    expanded: Boolean,
-    enabled: Boolean,
-    isDark: Boolean,
-    shape: RoundedCornerShape,
-    borderColor: Color,
-    containerColor: Color,
-    onExpandedChange: (Boolean) -> Unit,
-    onSelect: (AuthMethod) -> Unit,
-) {
-    val extra = LocalNexExtra.current
-    val density = LocalDensity.current
-    var triggerWidthPx by remember { mutableIntStateOf(0) }
-    val activeBorder = if (expanded) MaterialTheme.colorScheme.primary else borderColor
-    val popoverColor = if (isDark) Color(0xFF232327) else MaterialTheme.colorScheme.surface
-
-    Column(Modifier.fillMaxWidth()) {
-        FieldLabel("登录方式")
-        Spacer(Modifier.height(6.dp))
-        Box(Modifier.fillMaxWidth()) {
-            Surface(
-                shape = shape,
-                color = containerColor,
-                border = BorderStroke(1.dp, activeBorder),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-                    .onGloballyPositioned { triggerWidthPx = it.size.width }
-                    .clip(shape)
-                    .semantics {
-                        contentDescription = "登录方式"
-                        stateDescription = if (expanded) "已展开" else "已收起"
-                    }
-                    .clickable(enabled = enabled, role = Role.DropdownList) {
-                        onExpandedChange(!expanded)
-                    },
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = 13.dp, end = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                    ) {
-                        AuthMethodIcon(
-                            method = selected,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            size = 17.dp,
-                        )
-                        Text(
-                            text = selected.label,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                    Box(Modifier.graphicsLayer { rotationZ = if (expanded) 180f else 0f }) {
-                        ChevronDown(size = 15.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { onExpandedChange(false) },
-                offset = DpOffset(0.dp, 6.dp),
-                shape = shape,
-                containerColor = popoverColor,
-                tonalElevation = 0.dp,
-                shadowElevation = 8.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                modifier = if (triggerWidthPx > 0) {
-                    Modifier.width(with(density) { triggerWidthPx.toDp() })
-                } else {
-                    Modifier
-                },
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    methods.forEach { method ->
-                        val isSelected = method == selected
-                        val itemBg = if (isSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-                        val itemFg = if (isSelected) extra.link else MaterialTheme.colorScheme.onSurface
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 40.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(itemBg)
-                                .selectable(
-                                    selected = isSelected,
-                                    enabled = enabled,
-                                    role = Role.RadioButton,
-                                    onClick = { onSelect(method) },
-                                )
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            AuthMethodIcon(method = method, color = itemFg, size = 17.dp)
-                            Text(
-                                text = method.label,
-                                fontSize = 14.sp,
-                                fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
-                                color = itemFg,
-                                modifier = Modifier.weight(1f),
-                            )
-                            if (isSelected) {
-                                CheckGlyph(size = 16.dp, color = extra.link)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AccountChoiceForm(
-    provider: String,
-    verifiedDisplay: String?,
-    initialEmail: String,
-    busy: Boolean,
-    error: String?,
-    isDark: Boolean,
-    serverOpen: Boolean,
-    inputShape: RoundedCornerShape,
-    inputBorder: Color,
-    inputBackground: Color,
-    onLink: (String, String) -> Unit,
-    onRegister: () -> Unit,
-    onCancel: () -> Unit,
-) {
-    var page by remember(provider) { mutableStateOf(ChoicePage.Choose) }
-    var email by remember(provider) { mutableStateOf(initialEmail) }
-    var password by remember(provider, page) { mutableStateOf("") }
-    var passwordVisible by remember(provider, page) { mutableStateOf(false) }
-    var submitted by remember(provider, page) { mutableStateOf(false) }
-    val canLink = !busy && email.isNotBlank() && password.isNotEmpty()
-
-    val submitLink = {
-        if (canLink) {
-            passwordVisible = false
-            submitted = true
-            onLink(email, password)
-            password = ""
-        }
-    }
-
-    val handleBack: () -> Unit = {
-        if (!busy) {
-            when (page) {
-                ChoicePage.Link -> {
-                    passwordVisible = false
-                    password = ""
-                    submitted = false
-                    page = ChoicePage.Choose
-                }
-                ChoicePage.Choose -> onCancel()
-            }
-        }
-    }
-
-    BackHandler(enabled = !serverOpen) { handleBack() }
-
-    CardBackButton(enabled = !busy, onClick = handleBack)
-    Spacer(Modifier.height(10.dp))
-
-    when (page) {
-        ChoicePage.Choose -> {
-            val title = when (provider) {
-                "phone" -> "首次使用此手机号"
-                "google" -> "首次使用此 Google 账号"
-                "apple" -> "首次使用此 Apple 账号"
-                else -> "首次使用此 ${providerName(provider)} 账号"
-            }
-            Text(
-                title,
-                fontSize = 21.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.semantics { heading() },
-            )
-            Spacer(Modifier.height(14.dp))
-            IdentityPill(
-                text = verifiedIdentityLabel(provider, verifiedDisplay),
-                icon = {
-                    when (provider) {
-                        "phone" -> PhoneGlyph(size = 17.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        "google" -> GoogleGlyph(size = 17.dp)
-                        "apple" -> AppleGlyph(size = 17.dp, color = MaterialTheme.colorScheme.onSurface)
-                        else -> EmailGlyph(size = 17.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                },
-            )
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "创建新账号会开启独立工作区，已有邮箱账号可选择绑定。",
-                fontSize = 13.5.sp,
-                lineHeight = 20.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (submitted && error != null) {
-                Spacer(Modifier.height(14.dp))
-                AuthErrorBanner(error, isDark)
-            }
-            Spacer(Modifier.height(18.dp))
-            NexButton(
-                text = if (busy) "正在创建…" else "创建新账号",
-                onClick = {
-                    submitted = true
-                    onRegister()
-                },
-                enabled = !busy,
-                shape = inputShape,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(10.dp))
-            NexOutlineButton(
-                text = "绑定已有邮箱账号",
-                onClick = {
-                    submitted = false
-                    page = ChoicePage.Link
-                },
-                enabled = !busy,
-                height = 44.dp,
-                shape = inputShape,
-                borderColor = inputBorder,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        ChoicePage.Link -> {
-            Text(
-                "绑定已有邮箱账号",
-                fontSize = 21.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.semantics { heading() },
-            )
-            Spacer(Modifier.height(16.dp))
-            NexField(
-                value = email,
-                onValueChange = {
-                    email = it
-                    submitted = false
-                },
-                label = "原账号邮箱",
-                placeholder = "输入原账号邮箱",
-                enabled = !busy,
-                shape = inputShape,
-                borderColor = inputBorder,
-                containerColor = inputBackground,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
-            )
-            Spacer(Modifier.height(14.dp))
-            NexField(
-                value = password,
-                onValueChange = {
-                    password = it
-                    submitted = false
-                },
-                label = "原账号密码",
-                placeholder = "输入原账号密码",
-                enabled = !busy,
-                password = !passwordVisible,
-                shape = inputShape,
-                borderColor = inputBorder,
-                containerColor = inputBackground,
-                trailing = {
-                    PasswordEyeButton(
-                        visible = passwordVisible,
-                        enabled = !busy,
-                        showDescription = "显示密码",
-                        hideDescription = "隐藏密码",
-                        onToggle = { passwordVisible = !passwordVisible },
-                    )
-                },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submitLink() }),
-            )
-            if (submitted && error != null) {
-                Spacer(Modifier.height(14.dp))
-                AuthErrorBanner(error, isDark)
-            }
-            Spacer(Modifier.height(16.dp))
-            NexButton(
-                text = if (busy) "正在绑定…" else "验证并绑定",
-                onClick = submitLink,
-                enabled = canLink,
-                shape = inputShape,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
-}
-
-/** A browser login in progress: the app polls Core until it finishes, fails, or is cancelled. */
-@Composable
-private fun BrowserWait(
-    provider: String,
-    inputShape: RoundedCornerShape,
-    inputBorder: Color,
-    onCancel: () -> Unit,
-) {
-    val label = providerName(provider)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(11.dp),
-    ) {
-        NexMark(36.dp)
-        Text(
-            "$label 授权",
-            fontSize = 21.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onBackground,
-            modifier = Modifier.semantics { heading() },
-        )
-    }
-    Spacer(Modifier.height(22.dp))
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
-        Spacer(Modifier.height(14.dp))
-        Text(
-            "请在浏览器中完成 $label 授权",
-            fontSize = 13.5.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.height(22.dp))
-        NexOutlineButton(
-            text = "取消",
-            onClick = onCancel,
-            modifier = Modifier.fillMaxWidth(),
-            height = 44.dp,
-            shape = inputShape,
-            borderColor = inputBorder,
-        )
-    }
-}
-
-@Composable
-private fun CardBackButton(enabled: Boolean, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(end = 8.dp, top = 4.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        BackChevron(size = 16.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(
-            "返回",
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun IdentityPill(text: String, icon: @Composable () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        icon()
-        Text(
-            text = text,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-    }
-}
-
-@Composable
-private fun CodeActionTrailing(
-    text: String,
-    enabled: Boolean,
-    dividerColor: Color,
-    onClick: () -> Unit,
-) {
-    val extra = LocalNexExtra.current
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.height(44.dp),
-    ) {
-        Box(
-            Modifier
-                .width(1.dp)
-                .height(18.dp)
-                .background(dividerColor),
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-                .padding(horizontal = 13.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = text,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (enabled) extra.link else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
-        }
     }
 }
 
@@ -1488,75 +782,6 @@ private fun PasswordEyeButton(
 }
 
 @Composable
-private fun GoogleContinueButton(
-    enabled: Boolean,
-    shape: RoundedCornerShape,
-    borderColor: Color,
-    onClick: () -> Unit,
-) {
-    Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, borderColor),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(shape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            GoogleGlyph(size = 17.dp)
-            Spacer(Modifier.width(9.dp))
-            Text(
-                "使用 Google 继续",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun AppleContinueButton(
-    isDark: Boolean,
-    enabled: Boolean,
-    shape: RoundedCornerShape,
-    onClick: () -> Unit,
-) {
-    val container = if (isDark) Color(0xFFFFFFFF) else Color(0xFF131417)
-    val content = if (isDark) Color(0xFF131417) else Color(0xFFFFFFFF)
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(shape)
-            .background(if (enabled) container else container.copy(alpha = 0.45f))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            AppleGlyph(size = 17.dp, color = content)
-            Spacer(Modifier.width(9.dp))
-            Text(
-                "使用 Apple 继续",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = content,
-            )
-        }
-    }
-}
-
-@Composable
 private fun AuthErrorBanner(message: String, isDark: Boolean) {
     val bg = MaterialTheme.colorScheme.error.copy(alpha = if (isDark) 0.12f else 0.08f)
     Box(
@@ -1568,6 +793,7 @@ private fun AuthErrorBanner(message: String, isDark: Boolean) {
     ) {
         Text(
             text = message,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             fontSize = 13.sp,
             lineHeight = 19.sp,
             color = MaterialTheme.colorScheme.error,
@@ -1587,6 +813,7 @@ private fun AuthInfoBanner(message: String) {
     ) {
         Text(
             text = message,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             fontSize = 13.sp,
             lineHeight = 19.sp,
             color = extra.link,
@@ -1594,13 +821,14 @@ private fun AuthInfoBanner(message: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LegalFooter(onTerms: () -> Unit, onPrivacy: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
+    FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         Text("继续即同意 ", fontSize = 12.sp, color = muted)
         Text(
@@ -1610,7 +838,7 @@ private fun LegalFooter(onTerms: () -> Unit, onPrivacy: () -> Unit) {
             textDecoration = TextDecoration.Underline,
             modifier = Modifier
                 .clickable(role = Role.Button, onClick = onTerms)
-                .padding(vertical = 2.dp),
+                .heightIn(min = 44.dp).wrapContentHeight(),
         )
         Text(" 和 ", fontSize = 12.sp, color = muted)
         Text(
@@ -1620,7 +848,7 @@ private fun LegalFooter(onTerms: () -> Unit, onPrivacy: () -> Unit) {
             textDecoration = TextDecoration.Underline,
             modifier = Modifier
                 .clickable(role = Role.Button, onClick = onPrivacy)
-                .padding(vertical = 2.dp),
+                .heightIn(min = 44.dp).wrapContentHeight(),
         )
     }
 }
@@ -1676,24 +904,6 @@ private fun PhoneGlyph(size: Dp, color: Color) {
             end = Offset(w * 0.565f, h * 0.75f),
             strokeWidth = w * 0.08f,
             cap = StrokeCap.Round,
-        )
-    }
-}
-
-@Composable
-private fun CheckGlyph(size: Dp, color: Color) {
-    Canvas(Modifier.size(size)) {
-        val w = this.size.width
-        val h = this.size.height
-        val path = Path().apply {
-            moveTo(w * 0.17f, h * 0.52f)
-            lineTo(w * 0.39f, h * 0.73f)
-            lineTo(w * 0.83f, h * 0.27f)
-        }
-        drawPath(
-            path,
-            color,
-            style = Stroke(width = w * 0.1f, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
     }
 }
@@ -1766,4 +976,265 @@ private fun legalUrl(origin: String, path: String): String {
         is CoreOrigin.Result.Invalid -> DefaultOrigin
     }
     return "${base.trimEnd('/')}$path"
+}
+
+private data class AuthForm(
+    val step: AuthStep,
+    val busy: Boolean,
+    val error: String?,
+    val compact: Boolean,
+    val narrow: Boolean,
+    val short: Boolean,
+    val muted: Color,
+) {
+    val dense = short || (compact && step == AuthStep.Register)
+    val control = if (dense) 44.dp else 48.dp
+    val gap = when { short -> 6.dp; dense -> 8.dp; else -> 13.dp }
+}
+
+@Composable
+private fun AuthForm.Field(
+    value: String, update: (String) -> Unit, label: String, placeholder: String,
+    hint: ContentType, keyboard: KeyboardType, submit: (() -> Unit)? = null,
+    autoFocus: Boolean = false, masked: Boolean = false, onFocus: (Boolean) -> Unit = {},
+    leading: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null,
+) {
+    val requester = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(12.dp)
+    val invalid = error != null && when (step) {
+        AuthStep.Phone -> if (keyboard == KeyboardType.Phone) !isValidChinaPhone(value) else focused || autoFocus
+        AuthStep.Register, AuthStep.Bind -> focused
+        else -> true
+    }
+    val moving = motionEnabled()
+    val shake = remember { Animatable(1f) }
+    LaunchedEffect(error, moving) {
+        if (invalid && moving && (focused || autoFocus)) {
+            shake.snapTo(0f)
+            shake.animateTo(1f, tween(340, easing = LinearEasing))
+        } else shake.snapTo(1f)
+    }
+    val outline = when {
+        invalid -> colors.error
+        focused -> colors.primary
+        else -> Color.Transparent
+    }
+    Column {
+        if (!short || step !in listOf(AuthStep.Register, AuthStep.Phone, AuthStep.Bind)) {
+            Text(label, fontSize = 13.sp, lineHeight = 17.sp,
+                fontWeight = FontWeight.Medium, color = colors.onSurface)
+            Spacer(Modifier.height(if (compact) 4.dp else 6.dp))
+        }
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = control)
+                .graphicsLayer {
+                    val f = shake.value
+                    translationX = if (f < 1f) -6f * density * (1 - f) * kotlin.math.sin(f * 5 * kotlin.math.PI).toFloat() else 0f
+                }
+                .drawBehind {
+                    if (focused && !invalid) {
+                        val glow = 3.dp.toPx()
+                        drawRoundRect(
+                            color = colors.primary.copy(alpha = .32f),
+                            topLeft = Offset(-glow, -glow),
+                            size = Size(size.width + glow * 2, size.height + glow * 2),
+                            cornerRadius = CornerRadius(15.dp.toPx()),
+                        )
+                    }
+                }
+                .background(if (focused || invalid) colors.background else colors.surfaceVariant, shape)
+                .border(1.5.dp, outline, shape),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            leading?.invoke()
+            BasicTextField(
+                value = value,
+                onValueChange = { if (!busy) update(it) },
+                modifier = Modifier.weight(1f).heightIn(min = control)
+                    .focusRequester(requester).onFocusChanged {
+                        focused = it.isFocused
+                        onFocus(it.isFocused)
+                    }
+                    .semantics { contentType = hint; contentDescription = label }
+                    .padding(start = 14.dp, end = if (trailing == null) 14.dp else 4.dp),
+                singleLine = true,
+                textStyle = TextStyle(fontSize = 16.sp, color = colors.onSurface),
+                cursorBrush = SolidColor(colors.primary),
+                visualTransformation = if (masked) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(keyboardType = keyboard, imeAction = if (submit == null) ImeAction.Next else ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (!busy) submit?.invoke() }),
+                decorationBox = { inner ->
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        if (value.isEmpty()) Text(placeholder, fontSize = 16.sp, lineHeight = 22.sp,
+                            color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        inner()
+                    }
+                },
+            )
+            trailing?.invoke()
+        }
+    }
+    LaunchedEffect(autoFocus) { if (autoFocus) requester.requestFocus() }
+}
+
+@Composable
+private fun AuthForm.Action(
+    text: String, enabled: Boolean, onClick: () -> Unit, secondary: Boolean = false,
+    method: AuthMethod? = null, modifier: Modifier = Modifier.fillMaxWidth(),
+) {
+    val colors = MaterialTheme.colorScheme
+    val fg = if (secondary) colors.onSurface else colors.onPrimary
+    val bg = if (secondary) colors.surfaceVariant else colors.primary
+    val stacked = method != null && LocalDensity.current.fontScale > 1.18f
+    val size = when {
+        method != null -> if (narrow) 12.5.sp else 13.5.sp
+        secondary -> 14.sp
+        else -> 15.sp
+    }
+    Box(
+        modifier.heightIn(min = if (secondary) 46.dp else control).clip(RoundedCornerShape(12.dp))
+            .background(bg.copy(alpha = if (enabled || secondary) 1f else .78f))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 4.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (stacked && method != null) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                AuthMethodIcon(method, fg, 16.dp)
+                Text(text, fontSize = size, lineHeight = 18.sp, color = fg, textAlign = TextAlign.Center)
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (narrow) 4.dp else 6.dp)) {
+                if (!secondary && busy) AuthSpinner(16.dp, fg)
+                if (method != null) AuthMethodIcon(method, fg, 16.dp)
+                Text(text, fontSize = size, lineHeight = 20.sp, color = fg, textAlign = TextAlign.Center,
+                    fontWeight = if (secondary) FontWeight.Medium else FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CardBackButton(enabled: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        BackChevron(size = 16.dp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("返回", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun IdentityPill(text: String, icon: @Composable () -> Unit) {
+    Row(
+        Modifier.widthIn(max = 220.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+            .heightIn(min = 30.dp).padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        icon()
+        Text(text, fontSize = 12.5.sp, lineHeight = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+private fun CodeActionTrailing(text: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.widthIn(max = 132.dp).heightIn(min = 44.dp)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
+            color = if (enabled) LocalNexExtra.current.link else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AuthPanel(
+    step: AuthStep, busy: Boolean, error: String?, shy: Boolean, server: String?, onServer: () -> Unit,
+    content: @Composable AuthForm.() -> Unit,
+) {
+    val shared = LocalDuoStage.current
+    val stage = shared ?: remember { DuoStageState() }
+    if (shared == null) DuoBackdrop(stage)
+    val density = LocalDensity.current
+    val dark = MaterialTheme.colorScheme.background.luminance() < .5f
+    val safe = WindowInsets.safeDrawing.exclude(WindowInsets.ime)
+    val target = WindowInsets.imeAnimationTarget
+    BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(safe.union(target))) {
+        val compact = target.getBottom(density) > 0 || maxHeight < 560.dp
+        val short = compact && maxHeight < 445.dp
+        val narrow = maxWidth <= 350.dp
+        val form = AuthForm(step, busy, error, compact, narrow, short,
+            if (dark) Color(0xFF9A9CA4) else Color(0xFF5C616B))
+        val side = when { narrow -> 16.dp; form.dense -> 22.dp; else -> 24.dp }
+        val top = when { short -> 6.dp; form.dense -> 12.dp; compact -> 16.dp; narrow -> 18.dp; else -> 24.dp }
+        val bottom = when { short -> 6.dp; form.dense -> 10.dp; compact -> 12.dp; narrow -> 16.dp; else -> 22.dp }
+        val room = when {
+            short && maxHeight < 340.dp -> if (server != null) 44.dp else 0.dp
+            short -> 44.dp
+            compact -> if (step == AuthStep.Register) 60.dp else 76.dp
+            else -> maxOf(120.dp, maxHeight * if (step == AuthStep.Register) .23f else .29f)
+        }
+        val maxPanel = (maxHeight - room).coerceAtLeast(0.dp)
+        val minPanel = minOf(maxPanel, maxHeight * if (compact) .55f else .38f)
+        var panelHeight by remember { mutableIntStateOf(0) }
+        val y = with(density) { safe.getTop(this).toDp() + maxHeight - panelHeight.toDp() }
+        SideEffect {
+            if (panelHeight > 0) stage.scene = AuthScene(step, y, compact, busy, error != null, shy)
+        }
+        if (server != null) {
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(end = 12.dp).heightIn(min = 44.dp)
+                    .semantics { contentDescription = "服务器设置"; stateDescription = server }
+                    .clickable(enabled = !busy, role = Role.Button, onClick = onServer).padding(horizontal = 11.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(stringResource(R.string.auth_server),
+                    Modifier.background(if (dark) Color(0x8F101626) else Color(0xB8FFFFFF), RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    fontSize = 12.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium,
+                    color = if (dark) Color(0xFFB8C4DA) else Color(0xFF4B5870))
+            }
+        }
+        val moving = motionEnabled()
+        // Enabling more methods in the background must not recreate the email editor.
+        val pane = if (step == AuthStep.Email) AuthStep.Entry else step
+        val appear = remember(pane) { Animatable(if (moving) 0f else 1f) }
+        LaunchedEffect(pane, moving) {
+            if (moving) appear.animateTo(1f, tween(240, delayMillis = 110, easing = DuoEase))
+            else appear.snapTo(1f)
+        }
+        val scroll = rememberScrollState()
+        LaunchedEffect(pane) { scroll.scrollTo(0) }
+        Box(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(minPanel, maxPanel)
+                .onSizeChanged { panelHeight = it.height }
+                .graphicsLayer {
+                    alpha = appear.value
+                    translationY = if (moving) (stage.sheet.value - y.value + (1f - appear.value) * 10f) * this.density else 0f
+                }
+                .verticalScroll(scroll),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            key(pane) {
+                Column(Modifier.widthIn(max = 480.dp).fillMaxWidth()
+                    .padding(start = side, end = side, top = top, bottom = bottom)) {
+                    form.content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuthSpinner(size: Dp, color: Color) {
+    if (motionEnabled()) CircularProgressIndicator(modifier = Modifier.size(size), color = color, strokeWidth = 2.dp)
+    else CircularProgressIndicator(progress = { .75f }, modifier = Modifier.size(size), color = color, strokeWidth = 2.dp)
 }
