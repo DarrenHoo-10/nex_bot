@@ -135,26 +135,40 @@ impl PgWrite {
         frame: PreparedDirectory,
         socket: Uuid,
     ) -> Result<Vec<String>> {
-        // A full replacement also prunes absent sessions. Pin only this
-        // device and link, never other devices or all workspace writers.
-        self.pin_directory_link(&frame.device, socket).await?;
+        // Full replacements and explicit removals prune sessions and reconcile
+        // orphans, so they serialize against concurrent `cli_connected` writers
+        // on this link (`FOR NO KEY UPDATE`). Pure incremental upserts only
+        // need `FOR SHARE` to block socket replacement without starving
+        // concurrent approvals, history, or turn writes on the same socket.
+        let exclusive = frame.full || !frame.removes.is_empty();
+        self.pin_directory_link(&frame.device, socket, exclusive)
+            .await?;
         self.apply_directory(frame).await
     }
 
-    async fn pin_directory_link(&mut self, device: &str, socket: Uuid) -> Result<()> {
+    async fn pin_directory_link(
+        &mut self,
+        device: &str,
+        socket: Uuid,
+        exclusive: bool,
+    ) -> Result<()> {
         if !self.cli_pin_device(device, socket).await? {
             return Err(CoreError::Busy);
         }
-        sqlx::query(
+        let sql = if exclusive {
             "SELECT 1 FROM app.cli_links
-            WHERE wid=app.current_wid() AND device_id=$1 AND socket=$2 FOR NO KEY UPDATE",
-        )
-        .bind(device)
-        .bind(socket)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?
-        .ok_or(CoreError::Busy)?;
+            WHERE wid=app.current_wid() AND device_id=$1 AND socket=$2 FOR NO KEY UPDATE"
+        } else {
+            "SELECT 1 FROM app.cli_links
+            WHERE wid=app.current_wid() AND device_id=$1 AND socket=$2 FOR SHARE"
+        };
+        sqlx::query(sql)
+            .bind(device)
+            .bind(socket)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .ok_or(CoreError::Busy)?;
         Ok(())
     }
 
@@ -224,15 +238,53 @@ impl PgWrite {
   FROM app.cli_agent_workbench w
   JOIN app.cli_agent_workbench_segments seg ON seg.wid=w.wid AND seg.workbench_id=w.id
   WHERE w.wid=app.current_wid() AND w.deleted_at IS NOT NULL
+),
+incoming AS (
+  SELECT app.current_wid() AS wid, u.key, $1::text AS device_id, u.engine, u.native_id,
+         u.config_dir, u.cwd, u.title, u.git_branch, u.state, u.waiting_for, u.live_in,
+         u.terminal, u.model, u.cli_version, u.last_activity_at, $2::bigint AS ts,
+         u.account_id, u.created_at, u.repo_root, u.derived
+  FROM UNNEST($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[],$10::text[],$11::text[],$12::text[],$13::text[],$14::text[],$15::text[],$16::bigint[],$17::text[],$18::bigint[],$19::text[],$20::boolean[])
+    AS u(key,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,account_id,created_at,repo_root,derived)
+  WHERE NOT EXISTS(SELECT 1 FROM deleted_keys dk WHERE dk.key=u.key)
+),
+upserted AS (
+  INSERT INTO app.cli_agent_sessions AS old
+   (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at,repo_root,derived)
+   SELECT wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,ts,ts,account_id,created_at,repo_root,derived
+   FROM incoming
+   ON CONFLICT(wid,key) DO UPDATE SET
+     derived=old.derived OR excluded.derived,
+     config_dir=excluded.config_dir,
+     cwd=excluded.cwd,
+     repo_root=coalesce(excluded.repo_root,CASE WHEN old.cwd=excluded.cwd THEN old.repo_root END),
+     title=excluded.title,
+     git_branch=excluded.git_branch,
+     state=excluded.state,
+     waiting_for=excluded.waiting_for,
+     live_in=excluded.live_in,
+     terminal=excluded.terminal,
+     model=excluded.model,
+     cli_version=excluded.cli_version,
+     last_activity_at=excluded.last_activity_at,
+     updated_at=excluded.updated_at,
+     created_at=coalesce(excluded.created_at,old.created_at),
+     account_id=coalesce(excluded.account_id,old.account_id)
+   WHERE (
+     old.derived,old.config_dir,old.cwd,old.repo_root,old.title,old.git_branch,
+     old.state,old.waiting_for,old.live_in,old.terminal,old.model,old.cli_version,
+     old.last_activity_at,old.created_at,old.account_id
+   ) IS DISTINCT FROM (
+     old.derived OR excluded.derived,excluded.config_dir,excluded.cwd,
+     coalesce(excluded.repo_root,CASE WHEN old.cwd=excluded.cwd THEN old.repo_root END),
+     excluded.title,excluded.git_branch,excluded.state,excluded.waiting_for,
+     excluded.live_in,excluded.terminal,excluded.model,excluded.cli_version,
+     excluded.last_activity_at,coalesce(excluded.created_at,old.created_at),
+     coalesce(excluded.account_id,old.account_id)
+   )
+   RETURNING key
 )
-INSERT INTO app.cli_agent_sessions AS old
- (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at,repo_root,derived)
- SELECT app.current_wid(),u.key,$1,u.engine,u.native_id,u.config_dir,u.cwd,u.title,u.git_branch,u.state,u.waiting_for,u.live_in,u.terminal,u.model,u.cli_version,u.last_activity_at,$2,$2,u.account_id,u.created_at,u.repo_root,u.derived
- FROM UNNEST($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[],$10::text[],$11::text[],$12::text[],$13::text[],$14::text[],$15::text[],$16::bigint[],$17::text[],$18::bigint[],$19::text[],$20::boolean[])
-   AS u(key,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,account_id,created_at,repo_root,derived)
- WHERE NOT EXISTS(SELECT 1 FROM deleted_keys dk WHERE dk.key=u.key)
- ON CONFLICT(wid,key) DO UPDATE SET derived=old.derived OR excluded.derived,config_dir=excluded.config_dir,cwd=excluded.cwd,repo_root=coalesce(excluded.repo_root,CASE WHEN old.cwd=excluded.cwd THEN old.repo_root END),title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)
- RETURNING key",
+SELECT key FROM incoming WHERE (SELECT count(*) FROM upserted) >= 0",
             )
             .bind(device)
             .bind(now)
@@ -260,21 +312,28 @@ INSERT INTO app.cli_agent_sessions AS old
         };
         // An idle heartbeat immediately after started=true can precede the
         // running delta. Only an observed active -> idle edge ends that wait.
-        sqlx::query(
-            "DELETE FROM app.cli_turn_wait t USING app.cli_agent_sessions s
-        WHERE t.wid=app.current_wid() AND t.wid=s.wid AND t.session_key=s.key
-          AND s.key=ANY($1) AND s.state='idle'
-          AND EXISTS(SELECT FROM app.cli_agent_spans a WHERE a.wid=s.wid AND a.session_key=s.key
-                     AND a.ended_at IS NULL AND a.state IN ('running','waiting'))",
-        )
-        .bind(&keys)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
+        if !keys.is_empty() {
+            sqlx::query(
+                "DELETE FROM app.cli_turn_wait t USING app.cli_agent_sessions s
+            WHERE t.wid=app.current_wid() AND t.wid=s.wid AND t.session_key=s.key
+              AND s.key=ANY($1) AND s.state='idle'
+              AND EXISTS(SELECT FROM app.cli_agent_spans a WHERE a.wid=s.wid AND a.session_key=s.key
+                         AND a.ended_at IS NULL AND a.state IN ('running','waiting'))",
+            )
+            .bind(&keys)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
         sqlx::query("UPDATE app.cli_agent_spans a SET ended_at=$2 FROM app.cli_agent_sessions s WHERE a.wid=app.current_wid() AND s.wid=a.wid AND s.key=a.session_key AND s.device_id=$1 AND a.ended_at IS NULL AND a.state<>s.state")
  .bind(device).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("INSERT INTO app.cli_agent_spans(wid,session_key,state,started_at) SELECT wid,key,state,$2 FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1) AND state IN ('running','waiting') AND NOT EXISTS(SELECT FROM app.cli_agent_spans WHERE wid=app.current_wid() AND session_key=key AND ended_at IS NULL) ON CONFLICT DO NOTHING")
- .bind(&keys).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        if !keys.is_empty() {
+            sqlx::query("INSERT INTO app.cli_agent_spans(wid,session_key,state,started_at) SELECT wid,key,state,$2 FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1) AND state IN ('running','waiting') AND NOT EXISTS(SELECT FROM app.cli_agent_spans WHERE wid=app.current_wid() AND session_key=key AND ended_at IS NULL) ON CONFLICT DO NOTHING")
+     .bind(&keys).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        }
+        if !full && removes.is_empty() {
+            return Ok(vec![]);
+        }
         sqlx::query_scalar("DELETE FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND device_id=$1 AND (($2 AND NOT key=ANY($3)) OR key=ANY($4)) RETURNING key")
  .bind(device).bind(full).bind(keys).bind(removes).fetch_all(self.connection()).await.map_err(db_error)
     }
