@@ -148,7 +148,7 @@ public struct CliBoardWaitingItem: Sendable, Hashable, Identifiable, Decodable {
         case .error: "出错"
         case .request:
             switch requestKind {
-            case .permission: "待审批"
+            case .permission: tool == CliRequest.messageConfirmationTool ? CliRequest.messageConfirmationTitle : "待审批"
             case .question: "提问"
             case .secretFill, .secretReveal: "密钥"
             case nil: "等你处理"

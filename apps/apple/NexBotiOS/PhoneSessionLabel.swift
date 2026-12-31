@@ -149,7 +149,9 @@ extension AgentSessionList {
             if !AgentSessionLayout.isPhone, asked > 0, let request = model.requests.pending(session.key, now: model.now).last?.view {
                 switch request.kind {
                 case .question: return preview(request.questions?.first?.question) ?? preview(request.summary) ?? "等待回答"
-                case .permission: return "请求操作权限"
+                case .permission:
+                    if request.isMessageConfirmation { return preview(request.permissionPreview) ?? CliRequest.messageConfirmationTitle }
+                    return "请求操作权限"
                 case .secretFill, .secretReveal: return "需要安全确认"
                 }
             }

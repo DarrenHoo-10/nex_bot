@@ -3,6 +3,9 @@
 // card reads at a given moment. No React, no network.
 import type { CliAnswerDecision, CliRequestQuestion, CliRequestResolvedBy, CliRequestView, CliSessionKey } from "../../../shared/cli-agents";
 
+export const MESSAGE_CONFIRM_TOOL = "nexbot:message:confirm";
+export const MESSAGE_CONFIRM_TITLE = "发送会话消息";
+
 /** Core closes a request at its own expiry; a card only reads "expired" a little after, so clock skew does not lock a live one. */
 export const EXPIRY_GRACE_MS = 5000;
 /** Closed cards kept per session, newest last. */
@@ -84,6 +87,8 @@ export function setPending(store: RequestStore, key: CliSessionKey, views: reado
         prev.view.id === record.view.id &&
         prev.view.createdAt === record.view.createdAt &&
         prev.view.expiresAt === record.view.expiresAt &&
+        prev.view.tool === record.view.tool &&
+        prev.view.detail === record.view.detail &&
         prev.view.summary === record.view.summary;
     })
   ) {

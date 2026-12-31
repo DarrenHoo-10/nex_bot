@@ -602,17 +602,6 @@ impl PgWrite {
         exec!(self, "SELECT control.mark_sync_privacy()");
         let conversations = [conv.to_owned()];
         let epoch = self.next_session_epoch(&conversations).await?;
-        if !refs.is_empty() && !conversations.is_empty() {
-            // Purge note/rule items (and their verbatim quotes) referencing withdrawn messages
-            // even when the rule item was edited in a later surviving task.
-            exec!(
-                self,
-                "DELETE FROM app.conversation_note_items
-                 WHERE conversation_id=ANY($1) AND (source=ANY($2) OR delete_source=ANY($2))",
-                &conversations,
-                &refs
-            );
-        }
         let ids:Vec<String>=val!(self,"SELECT ARRAY(SELECT event_id FROM app.session_event
             WHERE conversation_id=$1 AND kind NOT IN ('session_start','branch','redaction') ORDER BY seq)",conv);
         self.fence_sessions(&conversations, &[], epoch).await?;

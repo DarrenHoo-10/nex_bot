@@ -54,6 +54,7 @@ import { sessionTitle } from "./session-model";
 import { CLOSE_UNAUTHORIZED, type CliStream } from "./stream";
 import { usePhoneWidth } from "./use-phone-width";
 import { formatAgentWaitingLine, parsePermissionDetail, permissionRequestResult } from "./waiting-queue";
+import { MESSAGE_CONFIRM_TITLE, MESSAGE_CONFIRM_TOOL } from "./requests";
 import { PermissionDetailBody } from "./RequestCard";
 import { WAITING_CLI_SYNC_EVENT, WAITING_SNOOZE_EVENT } from "./use-waiting-queue";
 import "./task-board.css";
@@ -280,9 +281,10 @@ function WaitingRow({
   onAnswer(item: CliBoardWaitingItem, decision: CliAnswerDecision, answers?: Record<string, string>, busyKey?: string): void;
   onSnooze(item: CliBoardWaitingItem): void;
 }) {
-  const kindLabel = waitingKindLabel(item);
   const busy = Boolean(busyAction);
   const isPermission = item.kind === "request" && item.requestKind === "permission" && Boolean(item.requestId);
+  const message = isPermission && (request?.tool ?? item.tool) === MESSAGE_CONFIRM_TOOL;
+  const kindLabel = message ? MESSAGE_CONFIRM_TITLE : waitingKindLabel(item);
   const parsedPerm = isPermission && request
     ? parsePermissionDetail(request.tool, request.summary, request.detail, parseCliKey(request.key)?.engine)
     : null;
@@ -296,7 +298,7 @@ function WaitingRow({
   const isSecret = item.kind === "request" && (item.requestKind === "secret-fill" || item.requestKind === "secret-reveal");
   const dotStatus = item.kind === "error" ? "error" : "needs_user";
   const inline = (isPermission && canApprovePerm) || isSingleChoice;
-  const prompt = waitingPrompt(item, narrow);
+  const prompt = message && request ? request.summary : waitingPrompt(item, narrow);
 
   return (
     <div className="tb-dispatch-item tb-waiting-item" data-kind={item.kind} data-expanded={expanded ? "1" : undefined}>
@@ -359,7 +361,7 @@ function WaitingRow({
               disabled={busy}
               onClick={() => onAnswer(item, "allow", undefined, "allow")}
             >
-              {busyAction === "allow" ? "允许中…" : narrow ? "允许一次" : "允许"}
+              {busyAction === "allow" ? "允许中…" : message ? "同意发送" : narrow ? "允许一次" : "允许"}
             </button>
             <button
               type="button"

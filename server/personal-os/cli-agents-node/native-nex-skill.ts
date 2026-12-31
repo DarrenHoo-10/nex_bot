@@ -41,8 +41,8 @@ ${NATIVE_SKILL_COMMENT}
 仅在**原生终端/IDE 会话**（未设置 \`NEX_SESSION\`）中用于多 Agent 协作。若已在 NexBot 托管会话内（\`NEX_SESSION\` 已设置），**不要**使用本原生通道，直接使用会话内置 \`nex\` / \`nex_*\`（\`nexbot_cli\`）。
 
 ## 调用方式与范围
-- ${shellNote}；**Codex 优先使用 \`nexbot_native\` MCP 工具**（\`nex_guide\` / \`nex_start\` / \`nex_send\` / \`nex_inbox\` / \`nex_devices\` 等），避免默认沙箱拦截本地管道/HTTP。
-- **仅开放团队协作命令**：\`guide\`、\`agents\`、\`models\`、\`devices\`、\`wake\`、\`start\`、\`status\`、\`inbox\`、\`send\`、\`reply\`、\`approve\`、\`read\`、\`stop\`、\`decide\`、\`done\`。\`secret\` / \`todo\` / \`memory\` / \`kb\` 等非协作工具不在原生范围。
+- ${shellNote}；**Codex 优先使用 \`nexbot_native\` MCP 工具**（\`nex_guide\` / \`nex_start\` / \`nex_send\` / \`nex_inbox\` / \`nex_devices\` / \`nex_board\` 等），避免默认沙箱拦截本地管道/HTTP。
+- **仅开放团队协作命令**：\`guide\`、\`agents\`、\`models\`、\`devices\`、\`wake\`、\`start\`、\`status\`、\`pool\`、\`park\`、\`inbox\`、\`send\`、\`reply\`、\`approve\`、\`read\`、\`stop\`、\`decide\`、\`done\`、\`board\`。\`secret\` / \`todo\` / \`memory\` / \`kb\` 等非协作工具不在原生范围。
 
 ## 协作规则
 首次派活时用 \`--run-title\`（MCP 的 \`runTitle\`）为整场协作起一个简短、具体的名字。每个工人的任务另用 \`--title\` 指定。
@@ -50,10 +50,14 @@ ${NATIVE_SKILL_COMMENT}
 1. **先查指南**：发起协作前先运行 \`${cli} guide\`（或 \`nex_guide\`），严格遵守用户协作开关与模式（关闭时不派活；手动模式仅在用户提出协作后派活）。
 2. **工人禁止嵌套**：协作工人不得再派发子工人或直接调用 \`claude\`/\`codex\`/\`agy\` 绕过协作。
 3. **选模与重用工人**：传 \`--model\` 前先查 \`${cli} agents\` / \`${cli} models <agent>\`；任务正文写入 \`.nex-team/\` 再用 \`--file\`（MCP 直接传 \`body\`）。实现任务自动送审用 \`--review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5>]\`，默认 3 轮。满轮或无法审查时运行 \`nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>\`。每关最多 extend 两次，可加 \`--review <agent> [--review-model <模型>] [--review-effort <强度>]\` 换人审当前版本。
-   同一协作内先按任务目标、模块和最近汇报判断能否复用。信息不足时查一次 \`${cli} status\`。相关后续工作优先用 \`${cli} send <工人>\`（\`nex_send\`）交给角色、设备、目录和模型合适的已汇报工人。工作独立、需要并行或隔离、没有合适人选时再用 \`${cli} start <agent>\`（\`nex_start\`）新建。独立审查不能交给原实现者，自动审查由调度器安排。
+   - 同一协作内先按任务目标、模块和最近汇报判断能否复用。信息不足时查一次 \`${cli} status\`。相关后续工作优先用 \`${cli} send <工人>\`（\`nex_send\`）交给角色、设备、目录和模型合适的已汇报工人。全部验收后再用 \`${cli} done --file .nex-team/summary.md\`（\`nex_done\`）收尾。
+   - 工作独立、需要并行或隔离、没有合适人选时再用 \`${cli} start <agent>\`（\`nex_start\`）新建。独立审查不能交给原实现者，自动审查由调度器安排。
+   - 新派工前可用 \`${cli} status --pool\` 或 \`${cli} pool list --area groups/api --role 实现\`（\`nex_pool\`）查本主会话的候选。给 \`start\` 加 \`--role 实现 --area groups/api\` 标明角色和模块，跨场匹配要求角色相同且非空，\`--reuse auto\` 自动匹配，\`--reuse W03\` 只恢复指定候选，\`--reuse never\` 使用全新上下文。
+   - \`${cli} park codex-2\`（\`nex_park\`）释放已交付且无待办的工人名额，保留候选资格。\`stop\` 终止并取消资格。\`${cli} pool remove W03\` 移出候选，保留历史。
 4. **跨设备派发**：先运行 \`${cli} devices\` 查看同账号在线/休眠设备 ID/唯一名称与可用引擎（休眠云电脑可先 \`${cli} wake <设备>\` 唤醒再查 \`${cli} agents --device <设备>\`，也可直接 \`${cli} start <agent> --device <设备> --cwd "<目标目录>" --run-title "<协作名>" --title "<工人任务>" --file .nex-team/plan.md\` 按需唤醒并派发；\`~/...\` 需加引号）。远端工人看不到本机文件，任务说明需写全，**不得自动执行 \`git pull\`**（仅在用户明确要求时拉取）。
 5. **高危操作须用户确认**：未经用户明确批准，不得要求工人执行 \`git push\`、合并主分支、删分支、部署生产、发包、付款或对外发消息。
 6. **回报与收件箱**：派活或发消息后立即结束本轮，不要轮询 \`status\`。原生会话**不保证自动推送或唤醒**：Claude/Codex 启用钩子时会在用户下一轮自动附带未读汇报；**无原生 prompt hook 的工具（如 AGY / ZCode）或钩子未生效时，在后续轮次开始先运行 \`${cli} inbox\` 查看未读汇报**。
+7. **共享团队板（可选）**：协作进行中可用 \`${cli} board read\` / \`${cli} board post --kind decision|finding|task|blocker --text "..."\`（或 \`nex_board\`）与当前工人共享决策、发现、任务与阻塞；修改/认领/续期/结项/删除用 \`update\` / \`claim\` / \`renew\` / \`resolve\` / \`delete\`（传条目 ID 与 \`--version\`）。条目为可丢失辅助状态，仅供参考，不能替代任务、授权或汇报。
 `;
 }
 

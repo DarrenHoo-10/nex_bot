@@ -25,6 +25,7 @@ struct AgentRequestMinimizedBar: View {
 
     private var summaryLabel: String {
         let request = record.view
+        if request.isMessageConfirmation { return request.permissionPreview }
         if request.kind == .question {
             let count = request.questions?.count ?? 0
             let prefix = count > 1 ? "Agent 提问 (\(count) 题)" : "Agent 提问"
@@ -65,6 +66,31 @@ struct AgentRequestMinimizedBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("展开待处理请求：\(summaryLabel)")
+    }
+}
+
+/// Use the same literal, unabridged review in conversations and on the task board.
+struct SessionMessageReview: View {
+    let request: CliRequest
+    var showsSummary = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if showsSummary { Text(verbatim: request.summary).font(.subheadline.weight(.medium)) }
+            if let detail = request.detail {
+                Text(verbatim: detail)
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 12))
+            }
+            if request.permissionContent.incomplete {
+                Text("消息内容不完整").font(.caption).foregroundStyle(Theme.approval)
+            }
+        }
+        .lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
     }
 }
 
@@ -162,6 +188,8 @@ struct AgentRequestCard: View {
                 resolvedPill(state)
             } else if request.kind == .question {
                 questionIsland
+            } else if request.isMessageConfirmation {
+                messageConfirmation
             } else {
                 permissionIsland
             }
@@ -254,6 +282,7 @@ struct AgentRequestCard: View {
     private func lapsedCard(onRetry: @escaping () -> Void, onDismiss: (() -> Void)?) -> some View {
         let isQuestion = request.kind == .question
         let title: String = {
+            if request.isMessageConfirmation { return CliRequest.messageConfirmationTitle }
             if isQuestion {
                 let joined = request.questions?.map(\.question).filter { !$0.isEmpty }.joined(separator: " / ") ?? ""
                 if !joined.isEmpty { return joined }
@@ -324,14 +353,14 @@ struct AgentRequestCard: View {
         .frame(maxWidth: 560, alignment: .leading)
         .clipShape(shape)
         .cardSurface(shape, fill: Theme.nexAgentSurface)
-        .accessibilityLabel(isQuestion ? "已过期的提问" : "\(request.tool) 的权限请求已过期")
+        .accessibilityLabel(isQuestion ? "已过期的提问" : "\(request.isMessageConfirmation ? title : request.tool) 的权限请求已过期")
     }
 
     private func resolvedPill(_ state: CliCardState) -> some View {
         let isOK = state == .allowed || state == .always || state == .answered || state == .delivered
         let label = request.kind == .question
             ? (request.questions?.map(\.question).joined(separator: " / ") ?? (request.summary.isEmpty ? "提问" : request.summary))
-            : request.tool
+            : (request.isMessageConfirmation ? request.permissionPreview : request.tool)
         return HStack(spacing: 8) {
             ZStack {
                 Circle().fill(isOK ? Theme.brandSoft : Theme.nexAgentInset)
@@ -364,6 +393,34 @@ struct AgentRequestCard: View {
                 .padding(.horizontal, 7).padding(.vertical, 2)
                 .background(Theme.nexAgentInset, in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.nexAgentBorder))
+        }
+    }
+
+    @ViewBuilder private var messageConfirmation: some View {
+        let review = SessionMessageReview(request: request)
+        let actions = HStack(spacing: 6) {
+            Text("仅本条消息").font(.caption).foregroundStyle(Theme.nexAgentMuted)
+            Spacer(minLength: 0)
+            islandButton("拒绝", role: .deny) { submit(.deny) }
+            if request.permissionContent.canAllow(inConversation: true) {
+                islandButton("同意发送", role: .primary) { submit(.allow) }
+            }
+        }
+        .disabled(busy != nil)
+        if isModal {
+            modalFrame(badge: "权限审批", title: CliRequest.messageConfirmationTitle,
+                       body: { review }, footer: { actions })
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(CliRequest.messageConfirmationTitle).font(.headline)
+                    queueBadge
+                }
+                review
+                actions
+            }
+            .padding(.horizontal, 16).padding(.vertical, 14)
+            .cardSurface(RoundedRectangle(cornerRadius: ToneRadius.lg, style: .continuous), fill: Theme.nexAgentSurface)
         }
     }
 
@@ -851,6 +908,7 @@ struct AgentRequestCard: View {
     /// The monitor has already checked the window, the focus and that this card is the only one listening there.
     private func handleKey(_ code: UInt16) -> Bool {
         guard model.cardState(record) == .pending,
+              !request.isMessageConfirmation,
               request.kind != .secretFill,
               request.kind != .secretReveal,
               detailItem == nil,
@@ -976,15 +1034,24 @@ private extension AgentRequestCard {
             } else if request.kind == .permission {
                 let content = actions.permission ?? request.permissionContent
                 WaitingHeading(title: request.permissionHeading(content: content))
-                PhonePermissionView(content: content, reason: request.reviewReason, limit: actions.limit,
-                                    inConversation: actions.inConversation, deny: { submit(.deny) },
-                                    allow: { submit(.allow) }, open: actions.open)
+                if request.isMessageConfirmation {
+                    WaitingScroll(limit: actions.limit) { SessionMessageReview(request: request) }
+                    if content.canAllow(inConversation: actions.inConversation) {
+                        WaitingDecisionButtons(deny: { submit(.deny) }, allow: { submit(.allow) }, primaryTitle: "同意发送")
+                    } else {
+                        WaitingActionButton(title: "拒绝", destructive: true) { submit(.deny) }.padding(.top, 14)
+                    }
+                } else {
+                    PhonePermissionView(content: content, reason: request.reviewReason, limit: actions.limit,
+                                        inConversation: actions.inConversation, deny: { submit(.deny) },
+                                        allow: { submit(.allow) }, open: actions.open)
+                }
                 WaitingLinks {
                     Button("稍后", action: actions.later)
                     if !actions.inConversation && !content.incomplete {
                         Button("打开会话", action: actions.open)
                     }
-                    Button("先聊两句") { submit(.discuss) }
+                    if !request.isMessageConfirmation { Button("先聊两句") { submit(.discuss) } }
                     if request.offersAlways && content.canAllow(inConversation: actions.inConversation, always: true) {
                         Button("本会话都允许") { submit(.allow, always: true) }
                     }

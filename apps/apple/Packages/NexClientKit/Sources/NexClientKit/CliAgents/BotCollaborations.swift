@@ -10,10 +10,11 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         public var engine: CliEngine? { engineName.flatMap(CliEngine.init(rawValue:)) }
         private enum CodingKeys: String, CodingKey {
             case engineName = "engine"
-            case name, lead, role, sessionKey, status, activity, round, findings, seenAt, phase, reviewRound, reviewRounds, reviewIssues
+            case name, lead, role, sessionKey, status, activity, round, findings, seenAt, phase, reviewRound, reviewRounds, reviewIssues, replaced
         }
         public let role: String
         public let sessionKey: String?
+        public let replaced: Bool?
         public let status: String
         public let activity: String
         public let round: Int
@@ -168,6 +169,13 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var open: Bool { endedAt == nil && CliBoardDispatchStatus(rawValue: status)?.isOpen == true }
+
+    /// A dispatch can remain visible after its workers' native keys have moved on.
+    public func liveSessionKey(for member: Member) -> String? {
+        guard open, member.replaced != true, member.status != "stopped", member.status != "failed" else { return nil }
+        return member.sessionKey
+    }
+
     /// What a reply from the card quotes.
     public var quoteText: String { open ? question ?? title : title }
     public var scope: BotCollaborationFeed.Scope { group.map { .group($0.id) } ?? .bot(botId) }
@@ -256,6 +264,7 @@ public extension CliRequest {
     struct Choice: Sendable, Equatable { public let label: String; public let decision: CliDecision; public let answers: [String: String]? }
     /// The choices offered in place, or nil when the request needs its own session.
     var inlineChoices: [Choice]? {
+        if isMessageConfirmation { return nil }
         switch kind {
         case .secretFill, .secretReveal: return nil
         case .permission: return [Choice(label: "允许", decision: .allow, answers: nil), Choice(label: "拒绝", decision: .deny, answers: nil)]
@@ -281,9 +290,13 @@ public extension CliRequest {
     private var questionLines: [String] {
         (questions?.first?.question ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
-    var inlineTitle: String { asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary) }
+    var inlineTitle: String {
+        if isMessageConfirmation { return permissionPreview }
+        return asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary)
+    }
     /// What the user should see before answering: the command, the folder, or the rest of a long question.
     var inlineDetail: String? {
+        if isMessageConfirmation { return detail }
         let text: String
         if kind == .permission { text = detail ?? "" }
         else if asksTrust { text = questionLines.first { $0.range(of: #"^(?:[\\/~]|[A-Za-z]:[\\/])"#, options: .regularExpression) != nil } ?? "" }

@@ -217,3 +217,103 @@
 @keyframes group-loading { from { opacity: 0; } to { opacity: 1; } }
 /* While searching, a group hit is a result too: do not say nothing was found. */
 .contact-groups:has(> .contact-item, > section .contact-item) .search-empty { display: none; }
+
+/* Group status board drawer & mobile bottom sheet */
+.rk-workspace .icon-button.group-board-toggle.is-active { background: var(--secondary); color: var(--foreground); }
+.rk-workspace .group-work-choice > svg { flex: none; color: var(--brand-ink, var(--brand)); }
+.rk-workspace .group-work-choice > button { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; cursor: pointer; }
+.rk-workspace .group-work-choice > button:hover { background: var(--secondary); color: var(--foreground); }
+.rk-workspace .inspector.group-board-panel { display: flex; flex-direction: column; gap: 0; }
+.group-board-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 4px 10px; }
+.group-board-title { display: inline-flex; align-items: center; gap: 7px; min-width: 0; padding-left: 4px; }
+.group-board-title > strong { font-size: 15px; font-weight: 600; line-height: 20px; color: var(--foreground); white-space: nowrap; }
+.group-board-count { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--secondary); color: var(--muted-foreground); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.group-board-head-actions { display: inline-flex; flex: none; align-items: center; gap: 4px; }
+.group-board-head-actions .icon-button { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.group-board-head-actions .icon-button:hover:not(:disabled) { background: var(--secondary); color: var(--foreground); }
+.group-board-head-actions .icon-button.is-spinning svg { animation: group-board-spin 1s linear infinite; }
+@keyframes group-board-spin { to { transform: rotate(360deg); } }
+.group-board-add-btn { display: inline-flex; align-items: center; gap: 4px; height: 30px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--secondary); color: var(--foreground); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
+.group-board-add-btn:hover { background: var(--accent); }
+.group-board-add-btn.is-active { background: var(--primary); color: var(--primary-foreground); }
+.group-board-controls { display: flex; flex: none; align-items: center; gap: 8px; padding: 0 4px 10px; }
+.group-board-controls .group-board-btn { flex: none; gap: 5px; }
+.group-board-scope-select { flex: 1 1 0; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); color: var(--foreground); font: inherit; font-size: 12.5px; font-weight: 500; }
+.group-board-scope-tag { flex: 1 1 0; min-width: 0; padding-left: 4px; font-size: 12.5px; color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-board-filter-chip { flex: none; height: 32px; padding: 0 11px; border: 1px solid transparent; border-radius: 999px; background: var(--wash); color: var(--muted-foreground); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease; }
+.group-board-filter-chip:hover { color: var(--foreground); }
+.group-board-filter-chip.is-on { border-color: var(--border-strong); background: var(--card); color: var(--foreground); }
+.group-board-notice { flex: none; margin: 0 4px 8px; padding: 7px 10px; border-radius: 10px; background: var(--wash); color: var(--muted-foreground); font-size: 12.5px; line-height: 1.45; }
+.group-board-error { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; margin: 0 4px 8px; padding: 8px 10px; border-radius: 10px; background: color-mix(in srgb, var(--destructive) 10%, var(--card)); color: var(--destructive); font-size: 12.5px; line-height: 1.45; }
+.group-board-error > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.group-board-error .icon-button { flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+.group-board-link-btn { flex: none; padding: 2px 4px; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.group-board-form { display: grid; flex: none; gap: 8px; margin: 0 4px 10px; padding: 10px; border: 1px solid var(--border); border-radius: 14px; background: var(--card); }
+.group-board-kinds { display: flex; flex-wrap: wrap; gap: 5px; }
+.group-board-kind-chip { height: 26px; padding: 0 10px; border: 1px solid transparent; border-radius: 999px; background: var(--wash); color: var(--muted-foreground); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
+.group-board-kind-chip:hover:not(:disabled) { color: var(--foreground); }
+.group-board-kind-chip.is-on { background: var(--primary); color: var(--primary-foreground); }
+.group-board-kind-chip.is-on[data-kind="blocker"] { background: var(--destructive); color: var(--destructive-foreground); }
+.group-board-kind-chip.is-on[data-kind="decision"] { background: var(--brand); color: var(--on-solid); }
+.group-board-form textarea, .group-board-edit-form textarea { width: 100%; box-sizing: border-box; min-height: 54px; max-height: 160px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--background); color: var(--foreground); font: inherit; font-size: 13.5px; line-height: 1.5; resize: vertical; }
+.group-board-form textarea:focus, .group-board-edit-form textarea:focus { border-color: var(--ring); outline: none; }
+.group-board-form textarea::placeholder { color: var(--muted-foreground); }
+.group-board-edit-form { display: grid; gap: 8px; }
+.group-board-form-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.group-board-char-count { font-size: 11.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.group-board-char-count.is-near { color: var(--warning-ink, var(--warning)); }
+.group-board-char-count.is-over { color: var(--destructive); font-weight: 600; }
+.group-board-form-actions { display: inline-flex; align-items: center; gap: 6px; }
+.group-board-btn { display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 12px; border: 0; border-radius: 999px; background: var(--secondary); color: var(--foreground); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.group-board-btn:hover:not(:disabled) { background: var(--accent); }
+.group-board-btn.is-primary { background: var(--primary); color: var(--primary-foreground); }
+.group-board-btn.is-primary:hover:not(:disabled) { opacity: 0.9; }
+.group-board-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.group-board-body { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; padding: 2px 4px 6px; overflow-y: auto; overscroll-behavior: contain; outline-offset: -2px; }
+.group-board-empty { display: grid; justify-items: center; gap: 10px; margin: auto; padding: 24px 12px; text-align: center; color: var(--muted-foreground); font-size: 13px; }
+.group-board-empty p { margin: 0; line-height: 1.5; }
+.group-board-empty.is-error p { color: var(--destructive); }
+.group-board-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.group-board-list { display: grid; gap: 8px; align-content: start; }
+.group-board-item { display: grid; gap: 7px; padding: 11px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--card); transition: border-color 180ms ease, background-color 180ms ease; }
+.group-board-item[data-status="done"], .group-board-item[data-status="dismissed"], .group-board-item[data-status="superseded"] { opacity: 0.72; background: var(--muted); }
+.group-board-item.is-highlighted { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand-ring); }
+.group-board-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.group-board-badge { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px; background: var(--secondary); color: var(--foreground); font-size: 11.5px; font-weight: 600; }
+.group-board-badge[data-kind="decision"] { background: color-mix(in srgb, var(--brand) 14%, transparent); color: var(--brand-ink, var(--brand)); }
+.group-board-badge[data-kind="blocker"] { background: color-mix(in srgb, var(--destructive) 13%, transparent); color: var(--destructive); }
+.group-board-badge[data-kind="finding"] { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning-ink, var(--warning)); }
+.group-board-status { font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
+.group-board-status[data-status="claimed"] { color: var(--brand-ink, var(--brand)); }
+.group-board-status[data-status="done"] { color: var(--success); }
+.group-board-lease, .group-board-time { font-size: 11.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.group-board-time { margin-left: auto; white-space: nowrap; }
+.group-board-summary { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--foreground); white-space: pre-wrap; overflow-wrap: anywhere; }
+.group-board-item[data-status="dismissed"] .group-board-summary, .group-board-item[data-status="superseded"] .group-board-summary { text-decoration: line-through; }
+.group-board-refs { display: flex; flex-wrap: wrap; gap: 5px; }
+.group-board-ref { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 24px; padding: 0 8px; border: 0; border-radius: 999px; background: var(--wash); color: var(--muted-foreground); font: inherit; font-size: 11.5px; cursor: pointer; }
+.group-board-ref:hover:not(.is-static) { background: var(--secondary); color: var(--foreground); }
+.group-board-ref.is-static { cursor: default; }
+.group-board-ref > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-board-item-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding-top: 2px; }
+.group-board-author { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted-foreground); }
+.group-board-item-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-left: auto; }
+.group-board-action { display: inline-flex; align-items: center; gap: 3px; min-height: 26px; padding: 0 7px; border: 0; border-radius: 7px; background: transparent; color: var(--muted-foreground); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 140ms ease, color 140ms ease; }
+.group-board-action:hover:not(:disabled) { background: var(--wash); color: var(--foreground); }
+.group-board-action.is-done:hover:not(:disabled) { color: var(--success); }
+.group-board-action.is-danger, .group-board-action.is-danger-hover:hover:not(:disabled) { color: var(--destructive); }
+.group-board-action:disabled { opacity: 0.45; cursor: not-allowed; }
+.group-board-sheet :is(.group-board-head, .group-board-controls) { padding: 0 0 8px; }
+.group-board-sheet .group-board-head-actions .icon-button { min-width: 38px; min-height: 38px; border-radius: 999px; }
+@media (min-width: 1041px) {
+  .app.rk-workspace[data-right="open"]:has(> .group-board-panel) { --rw: clamp(320px, 27vw, 420px); }
+}
+@media (max-width: 720px) {
+  .group-board-add-btn, .group-board-filter-chip, .group-board-scope-select, .group-board-btn { min-height: 36px; }
+  .group-board-action { min-height: 34px; padding: 0 9px; }
+  .group-board-form textarea, .group-board-edit-form textarea { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .group-board-head-actions .icon-button.is-spinning svg { animation: none; }
+  .group-board-add-btn, .group-board-filter-chip, .group-board-kind-chip, .group-board-item, .group-board-action { transition: none; }
+}

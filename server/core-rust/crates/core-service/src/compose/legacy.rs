@@ -112,6 +112,12 @@ pub fn workspace_routes() -> Vec<(&'static str, &'static str)> {
     // Additional operators belong to Rust only. They are absent from Node's manifest.
     routes.extend([
         ("POST", "/api/cli-agents/sessions/worker-history"),
+        ("POST", "/api/groups/board/list"),
+        ("POST", "/api/groups/board/write"),
+        ("POST", "/api/groups/work"),
+        ("GET", "/api/ext/v1/groups/{id}/board"),
+        ("POST", "/api/ext/v1/groups/{id}/board"),
+        ("POST", "/api/ext/v1/groups/{id}/work"),
         ("GET", "/api/memory/library/unknown"),
         ("POST", "/api/memory/library/close-unknown"),
         ("POST", "/api/agents/client-timing"),

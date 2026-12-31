@@ -38,7 +38,7 @@ interface PiOptions {
   executable(): Promise<string>;
   proxy(): Promise<Record<string, string>>;
   teamConfig(): CliTeamDeviceConfig;
-  teamEnv(id: string, worker: boolean): Promise<Record<string, string>>;
+  teamEnv(id: string, isWorker: boolean): Promise<Record<string, string>>;
   origin(): string;
   fetch?: typeof fetch;
   changed(): void;
@@ -528,7 +528,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     if (s.model && typeof window === "number") this.catalog.windows.set(s.model, window);
   }
 
-  async send(id: string, text: string, steer = false, replacement?: ReplacementControl) {
+  async send(id: string, text: string, steer = false, replacement?: ReplacementControl, plainText = false) {
     const s = this.sessions.get(id);
     if (!s) throw new PiError("stopped", "请先继续 Pi 会话");
     if (s.busy || s.compacting || (s.active && !steer && !replacement)) throw new PiError("busy", "Pi 会话正在运行");
@@ -537,7 +537,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     s.busy = true;
     clearTimeout(s.idle);
     try {
-      const prompt = await piPrompt(text, this.opt.origin(), this.opt.fetch);
+      const prompt = plainText ? { message: text } : await piPrompt(text, this.opt.origin(), this.opt.fetch);
       if (s.closing) await s.closing;
       if (!s.rpc) {
         if (this.sessions.get(id) !== s) throw new PiError("stopped", "Pi 已停止");
@@ -935,6 +935,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   relink() { this.linked = true; }
   hasRequest(id: string) { return this.requests.has(id); }
   hasManagedSession(id: string) { return this.sessions.has(id); }
+  isManagedWorker(id: string) { return this.sessions.get(id)?.worker === true; }
 
   private getStdioProxy(): StdioProxyClient | undefined {
     const p = this.opt.stdioProxy;

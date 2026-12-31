@@ -392,7 +392,10 @@ impl History {
             w["dispatch"] = last["status"].clone();
             let replaced = w["review_replaced_by"].is_string();
             let live = !ended(item) && w["live"] == true;
-            let current = session(s(&w, "session_key"), live && !replaced);
+            let current = session(
+                s(&w, "session_key"),
+                live && !replaced && w["parked"] != true,
+            );
             let role = s(&w, "role").to_lowercase();
             let reviewer = w["reviewer"] == id
                 || replaced

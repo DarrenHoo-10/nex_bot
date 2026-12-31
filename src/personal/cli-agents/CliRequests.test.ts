@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CliRequestView } from "../../../shared/cli-agents";
 import { CliApiError } from "./api";
 import { device, permissionRequest, questionRequest, session } from "./fixtures";
+import { RequestCard } from "./RequestCard";
 import { CliStream, type SocketLike } from "./stream";
 
 const fixture = vi.hoisted(() => ({
@@ -121,6 +122,50 @@ afterEach(async () => {
 });
 
 describe("request cards in the workspace", () => {
+  it.each(["desktop", "phone"])("requires one explicit choice for a session message on %s", async layout => {
+    const media = window.matchMedia.bind(window);
+    const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
+      media(query === "(max-width: 720px)" && layout === "phone" ? "(min-width: 0px)" : query));
+    const view = permissionRequest({
+      tool: "nexbot:message:confirm", summary: "发给乙", always: true,
+      detail: "来源：甲 (wb-a)\n目标：乙 (wb-b)\n\n  <b>原文</b>\n" + "文".repeat(1900) + "\n末行  ",
+    });
+    try {
+      await act(async () => root.render(createElement(RequestCard, {
+        record: { view, closed: false }, now: Date.now(), onAnswer: fixture.answerRequest, onMinimize: vi.fn(),
+        sheetContext: { who: "甲", fullViewport: layout === "phone" },
+      })));
+      const card = container.querySelector('[role="dialog"]')!;
+      expect(card.textContent).toContain("发送会话消息");
+      expect(card.textContent).toContain(view.summary);
+      expect(card.textContent).not.toContain(view.tool);
+      expect(card.querySelector(".na-message-confirm-text")?.textContent).toBe(view.detail);
+      expect(card.querySelector("details, .na-sheet-code, .na-sheet-diff-wrap, .na-message-confirm-text b")).toBeNull();
+      expect([...card.querySelectorAll("button")].map(el => el.textContent).filter(Boolean)).toEqual(["拒绝", "同意发送"]);
+      await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      expect(fixture.answerRequest).not.toHaveBeenCalled();
+      const allow = layout === "desktop";
+      await click(button(allow ? "同意发送" : "拒绝"));
+      expect(fixture.answerRequest).toHaveBeenCalledExactlyOnceWith(view.id, allow ? "allow" : "deny", undefined, undefined);
+    } finally { match.mockRestore(); }
+  });
+
+  it("does not permit sending based on a target summary alone", async () => {
+    await open();
+    const view = permissionRequest({ tool: "nexbot:message:confirm", summary: "发给乙", always: true });
+    await push({ type: "requests", key: KEY, requests: [view] });
+    expect(container.querySelector(".cli-request")?.textContent).toContain("未收到完整消息");
+    expect(button("拒绝")).not.toBeNull();
+    expect(button("同意发送")).toBeNull();
+    expect(button("本会话总是允许")).toBeNull();
+    expect(button("先聊两句")).toBeNull();
+    const detail = "甲 (wb-a) → 乙 (wb-b)\n\n正文";
+    await push({ type: "requests", key: KEY, requests: [{ ...view, detail }] });
+    expect(container.querySelector(".na-message-confirm-text")?.textContent).toBe(detail);
+    expect(button("同意发送")).not.toBeNull();
+    expect(button("本会话总是允许")).toBeNull();
+  });
+
   it.each([true, false])("keeps the approval card in chat and the waiting tag on its session row (sidebar list: %s)", async (sidebarList) => {
     await open({ devices: [device()], sessions: [session(), session({ nativeId: "other", title: "另一条会话", lastActivityAt: Date.now() })] }, { sidebarList });
     await click(container.querySelector('.cli-list button[aria-current="true"]'));

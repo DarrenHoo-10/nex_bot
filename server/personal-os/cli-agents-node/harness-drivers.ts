@@ -9,7 +9,7 @@
 import os from "node:os";
 import path from "node:path";
 import {
-  cliRef, parseCliRef,
+  cliRef, isAgentMessageDelivery, parseCliRef,
   type CliEngine,
   type CliErrorCode,
   type CliLaunchOptions,
@@ -392,7 +392,7 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
         await validateCwd(row.cwd, { platform: host.platform, env: host.env });
         await host.pi.resume(row, {});
       }
-      return host.pi.send(row.nativeId, args.text);
+      return host.pi.send(row.nativeId, args.text, false, undefined, isAgentMessageDelivery(args));
     },
     async steer(args, row) {
       if (row.sendVia !== "rpc") return null;
@@ -476,7 +476,7 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
           await host.agy.resume(row, {});
         }
       }
-      return host.agy.send(row.nativeId, args.text);
+      return host.agy.send(row.nativeId, args.text, false, undefined, isAgentMessageDelivery(args));
     },
     async steer(args, row, managedAddress) {
       if (managedAddress || row.sendVia !== "acp") return null;

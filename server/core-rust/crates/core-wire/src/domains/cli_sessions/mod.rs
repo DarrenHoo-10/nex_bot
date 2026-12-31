@@ -17,6 +17,7 @@ pub const FEATURES: &[&str] = &[
     "sessionManage",
     "workerHistoryV1",
     "team",
+    "teamResumeV1",
     "files",
     "probe",
     "conversation",
@@ -151,6 +152,52 @@ pub fn session_key(s: &str) -> Option<(&str, &str)> {
     let (device, r) = s.split_once(':')?;
     (device_id(device) && session_ref(r).is_some()).then_some((device, r))
 }
+
+pub fn team_binding_id(s: &str) -> bool {
+    (1..=128).contains(&s.encode_utf16().count())
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\u{feff}')
+}
+
+/// Borrow the device protocol fields without normalizing opaque IDs.
+pub struct TeamResume<'a> {
+    pub reference: &'a str,
+    pub source_run_id: &'a str,
+    pub binding_id: &'a str,
+    pub checkpoint_at: i64,
+}
+
+impl<'a> TeamResume<'a> {
+    pub fn parse(value: &'a Value) -> Option<Self> {
+        let reference = value["ref"].as_str()?;
+        let (engine, native) = session_ref(reference)?;
+        let source_run_id = value["sourceRunId"].as_str()?;
+        let binding_id = value["bindingId"].as_str()?;
+        let checkpoint_at = value["checkpointAt"].as_i64()?;
+        (engine == "codex"
+            && !native.starts_with("pending-")
+            && identifier(source_run_id, 128, false)
+            && team_binding_id(binding_id)
+            && (0..=9_007_199_254_740_991).contains(&checkpoint_at))
+        .then_some(Self {
+            reference,
+            source_run_id,
+            binding_id,
+            checkpoint_at,
+        })
+    }
+
+    pub fn matches_result(&self, device: &str, result: &Value) -> bool {
+        let key = format!("{device}:{}", self.reference);
+        device_id(device)
+            && result["ref"] == self.reference
+            && result["teamBindingId"] == self.binding_id
+            && ["key", "sessionKey"]
+                .iter()
+                .all(|k| result.get(*k).is_none_or(|v| v == &key))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +216,39 @@ mod tests {
         v["engines"] = json!([]);
         v["features"] = Value::Null;
         assert!(CliAgentsCapability::parse(&v).is_none());
+    }
+    #[test]
+    fn team_resume_requires_an_explicit_feature_and_native_checkpoint() {
+        let mut hello = json!({"version":1,"engines":["codex"],"features":["team"],
+            "terminal":{"name":"herdr-core","version":"1","ready":true}});
+        assert!(
+            !CliAgentsCapability::parse(&hello)
+                .unwrap()
+                .has("teamResumeV1")
+        );
+        hello["features"] = json!(["team", "teamResumeV1"]);
+        assert!(
+            CliAgentsCapability::parse(&hello)
+                .unwrap()
+                .has("teamResumeV1")
+        );
+        let value = json!({"ref":"codex:thread","sourceRunId":"old",
+            "bindingId":"binding","checkpointAt":1_800_000_000_000_i64});
+        assert!(TeamResume::parse(&value).is_some());
+        for (k, bad) in [
+            ("ref", json!("pi:thread")),
+            ("ref", json!("codex:pending-x")),
+            ("sourceRunId", json!("old run")),
+            ("bindingId", json!("a\nb")),
+            ("bindingId", json!("🤖".repeat(65))),
+            ("checkpointAt", json!(1.5)),
+            ("checkpointAt", json!(-1)),
+            ("checkpointAt", json!(9_007_199_254_740_992_i64)),
+        ] {
+            let mut changed = value.clone();
+            changed[k] = bad;
+            assert!(TeamResume::parse(&changed).is_none());
+        }
     }
     #[test]
     fn scoped_keys() {

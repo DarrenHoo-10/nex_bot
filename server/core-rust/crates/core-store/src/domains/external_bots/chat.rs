@@ -12,7 +12,7 @@ const UNREAD:&str="WITH unseen AS (
  JOIN app.group_members gm ON (gm.wid,gm.group_id,gm.bot_id)=(g.wid,g.id,d.bot_id)
  LEFT JOIN app.external_bot_group_cursors c ON (c.wid,c.group_id,c.bot_id)=(gm.wid,gm.group_id,gm.bot_id)
  WHERE d.wid=$1 AND d.bot_id=$2 AND d.status='running' AND d.external_unread=1 AND g.archived=0
- AND m.deleted_at IS NULL AND m.seq>coalesce(c.joined_seq,0) AND (m.seq<=coalesce(c.read_seq,0) OR m.sender_id=d.bot_id)
+ AND m.deleted_at IS NULL AND m.seq>coalesce(c.joined_seq,0) AND (d.stage='board' OR m.seq<=coalesce(c.read_seq,0) OR m.sender_id=d.bot_id)
  ) SELECT id,name,count(*),max(seq) FROM unseen GROUP BY id,name ORDER BY id";
 impl<M: Send> PgTx<M> {
     /// D13 uses this boundary even when its local marker predates the imported membership.
@@ -181,15 +181,30 @@ impl PgWrite {
                 .strip_prefix("group:")
                 .ok_or_else(|| error(404, "会话不存在"))?;
             let (prev, joined) = self.external_boundary(bot, group).await?;
-            let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m)||jsonb_build_object('delivery',d.id,'stage',d.stage,'files',
+            // A notice and the original owner post have different read state.
+            // Include both, even when a page ends between the two.
+            let rows:Vec<Value>=sqlx::query_scalar("WITH live AS (
+                SELECT id,stage,legacy_seq,message_id,root_id FROM app.group_deliveries
+                WHERE wid=$1 AND group_id=$2 AND bot_id=$3 AND status='running' AND external_unread=1
+            )
+            SELECT to_jsonb(m)||jsonb_build_object('delivery',d.id,'stage',d.stage,'files',
  (SELECT jsonb_agg(jsonb_build_object('id',f.id,'name',f.name,'mime',f.mime,'size',f.size) ORDER BY legacy_seq) FROM app.group_files f WHERE (f.wid,f.group_id,f.message_id)=(m.wid,m.group_id,m.id))) FROM app.group_messages m
- LEFT JOIN app.group_deliveries d ON (d.wid,d.group_id,d.message_id)=(m.wid,m.group_id,m.id) AND d.bot_id=$3 AND d.status='running' AND d.external_unread=1
- WHERE m.wid=$1 AND m.group_id=$2 AND m.deleted_at IS NULL AND m.seq>$4 AND (m.seq>$5 OR d.id IS NOT NULL) ORDER BY m.seq,d.legacy_seq LIMIT $6 FOR SHARE OF m")
+ CROSS JOIN LATERAL (
+   SELECT id,stage,legacy_seq FROM live WHERE message_id=m.id AND root_id=m.root_id
+   UNION ALL SELECT NULL,NULL,NULL WHERE m.seq>$5 AND NOT EXISTS(
+       SELECT FROM live WHERE message_id=m.id AND root_id=m.root_id AND stage<>'board')
+ ) d
+ WHERE m.wid=$1 AND m.group_id=$2 AND m.deleted_at IS NULL AND m.seq>$4
+   AND (m.seq>$5 OR m.id IN (SELECT message_id FROM live))
+ ORDER BY m.seq,d.legacy_seq NULLS FIRST LIMIT $6 FOR SHARE OF m")
  .bind(wid).bind(group).bind(bot).bind(joined).bind(prev).bind(limit+1).fetch_all(self.connection()).await.map_err(db_error)?;
             view = json!({"chatId":chat,"kind":"group","groupId":group,"hasMore":rows.len()>limit as usize});
             let mut high = prev;
             for m in rows.iter().take(limit as usize) {
-                let author = if m["sender_id"].is_null() {
+                let notice = m["stage"] == "board";
+                let author = if notice {
+                    json!({"name":"工作板","human":false,"you":false})
+                } else if m["sender_id"].is_null() {
                     json!({"name":m["author"],"human":true,"yourOwner":true})
                 } else {
                     json!({"name":m["author"],"id":m["sender_id"],"human":false,"you":m["sender_id"]==bot})
@@ -202,13 +217,29 @@ impl PgWrite {
                 };
                 let mentions: Value =
                     serde_json::from_str(get(m, "mentions")?).map_err(|_| CoreError::Internal)?;
-                let mut v = json!({"seq":m["seq"],"createdAt":m["created_at"],"new":m["delivery"].is_string()||m["sender_id"]!=bot,"text":content,"mentions":mentions,"deliveryId":m["delivery"],"author":author});
-                attach(&mut v, &m["files"], Some(group))?;
+                let mut v = json!({"messageId":m["id"],"seq":m["seq"],"createdAt":m["created_at"],"new":m["delivery"].is_string()||m["sender_id"]!=bot,"text":content,"mentions":mentions,"deliveryId":m["delivery"],"author":author});
+                if m["delivery"].is_string()
+                    && let Some(work) = self.linked_group_work(group, get(m, "root_id")?).await?
+                {
+                    v["workId"] = json!(work);
+                }
+                if notice {
+                    v["messageId"] = m["delivery"].clone();
+                    v["mentions"] = json!([]);
+                    v["boardNotice"] = json!(true);
+                } else {
+                    attach(&mut v, &m["files"], Some(group))?;
+                }
                 if let Some(delivery) = m["delivery"].as_str() {
-                    sqlx::query("UPDATE app.group_deliveries SET external_unread=0 WHERE wid=$1 AND id=$2 AND bot_id=$3 AND status='running'").bind(wid).bind(delivery).bind(bot).execute(self.connection()).await.map_err(db_error)?;
+                    sqlx::query("UPDATE app.group_deliveries SET external_unread=0,
+                        board_read_at=CASE WHEN stage='board' THEN floor(extract(epoch FROM clock_timestamp())*1000)::bigint END
+                        WHERE wid=$1 AND id=$2 AND bot_id=$3 AND status='running'")
+                        .bind(wid).bind(delivery).bind(bot).execute(self.connection()).await.map_err(db_error)?;
                 }
                 messages.push(v);
-                high = high.max(num(m, "seq")?)
+                if !notice {
+                    high = high.max(num(m, "seq")?)
+                }
             }
             if high > prev {
                 sqlx::query("INSERT INTO app.external_bot_group_cursors AS c(wid,bot_id,group_id,read_seq,joined_seq) VALUES($1,$2,$3,$4,0) ON CONFLICT(wid,bot_id,group_id) DO UPDATE SET read_seq=greatest(c.read_seq,c.joined_seq,excluded.read_seq)").bind(wid).bind(bot).bind(group).bind(high).execute(self.connection()).await.map_err(db_error)?;

@@ -1,12 +1,64 @@
 //! Translate domain intents to the D25 SessionPort arguments. The adapter
 //! supplies the current job grant and performs only the requested operation.
 use super::*;
-use core_domain::CoreError;
+use core_domain::{CoreError, domains::cli_sessions::team_resume};
 use core_wire::public::CliErrorCode;
 
 use core_domain::domains::teams::action::{delivery, request};
 fn deferred(code: &str, wait_online: bool) -> Value {
     json!({"ok":false,"code":code,"notExecuted":true,"retryable":true,"waitOnline":wait_online})
+}
+fn start_denied(op: &Value, message: &str) -> Value {
+    let mut v = json!({"ok":false,"error":message});
+    // For resumes this flag authorizes an automatic replacement. A local
+    // snapshot cannot establish the disposition of a native writer.
+    if op["args"]["team"].get("resume").is_none() {
+        v["notExecuted"] = true.into();
+    }
+    v
+}
+fn account_allowed(device: &Value, args: &Value) -> bool {
+    args["accountId"].is_null()
+        || (device["accountApi"] == true
+            && device["accounts"].as_array().is_some_and(|list| {
+                list.iter().any(|a| {
+                    a["engine"] == args["engine"]
+                        && a["id"] == args["accountId"]
+                        && (a["isDefault"] == true || a["team"] == true)
+                        && a.get("status").is_none_or(|s| s == "ok")
+                })
+            }))
+}
+fn resume_idle(snapshot: &Snapshot, op: &Value) -> bool {
+    let args = &op["args"];
+    let Ok(Some(resume)) = team_resume(args) else {
+        return false;
+    };
+    let Some(device) = op["deviceId"].as_str() else {
+        return false;
+    };
+    let key = format!("{device}:{}", resume.reference);
+    snapshot.synced
+        && !snapshot.automation_paused
+        && snapshot.devices.iter().any(|d| {
+            d["id"] == device
+                && d["online"] == true
+                && d["syncing"] == false
+                && d["teamResumeV1"] == true
+                && d["team"] == true
+                && account_allowed(d, args)
+        })
+        && snapshot.sessions.get(&key).is_some_and(|s| {
+            s["accountId"] == args["accountId"]
+                && s["teamBindingId"] != resume.binding_id
+                && s["online"] == true
+                && s["synced"] == true
+                && s["hidden"] != true
+                && s["archived"] != true
+                && s["busy"] != true
+                && s["writerUnknown"] != true
+                && matches!(s["state"].as_str(), Some("idle" | "stopped"))
+        })
 }
 fn response(op: &Value, outcome: Result<Value>) -> Value {
     let unknown = || json!({"ok":false,"status":"unknown","uncertain":true});
@@ -33,6 +85,27 @@ fn response(op: &Value, outcome: Result<Value>) -> Value {
         }
         _ => return unknown(),
     };
+    if op["op"] == "start" && op["args"]["team"].get("resume").is_some() && v["notExecuted"] == true
+    {
+        let explicit = if v["rejectedBeforeDispatch"] == true {
+            v["code"] == "forbidden"
+        } else {
+            matches!(
+                v["code"].as_str(),
+                Some("conflict" | "not_found" | "invalid")
+            )
+        };
+        if !explicit
+            || v["online"] != true
+            || v["sourceKey"] != op["id"]
+            || v["deviceId"] != op["deviceId"]
+            || v["status"] != "failed"
+            || v["ok"] != false
+            || v["uncertain"] == true
+        {
+            return unknown();
+        }
+    }
     if mail
         && v["ok"] == false
         && matches!(v["code"].as_str(), Some("busy" | "syncing" | "paused"))
@@ -81,6 +154,11 @@ fn response(op: &Value, outcome: Result<Value>) -> Value {
     match op["op"].as_str().unwrap_or_default() {
         "start" => {
             let device = op["deviceId"].as_str().unwrap_or_default();
+            match team_resume(&op["args"]) {
+                Ok(Some(resume)) if resume.matches_result(device, &v) => {}
+                Ok(None) if v.get("teamBindingId").is_none() => {}
+                _ => return unknown(),
+            }
             let key = v["sessionKey"]
                 .as_str()
                 .or(v["key"].as_str())
@@ -131,9 +209,7 @@ pub(super) async fn invoke(
         let snapshot = match sessions.0.snapshot(ctx) {
             Ok(snapshot) => snapshot,
             Err(_) => {
-                return Ok(
-                    json!({"ok":false,"notExecuted":true,"error":"读取设备状态失败，操作尚未发出"}),
-                );
+                return Ok(start_denied(op, "读取设备状态失败，操作尚未发出"));
             }
         };
         let device = snapshot.devices.iter().find(|d| d["id"] == op["deviceId"]);
@@ -141,33 +217,25 @@ pub(super) async fn invoke(
             || snapshot.automation_paused
             || !snapshot.synced
         {
-            return Ok(
-                json!({"ok":false,"notExecuted":true,"error":"目标设备正在同步状态，请稍后重试"}),
-            );
+            return Ok(start_denied(op, "目标设备正在同步状态，请稍后重试"));
         }
         if let Some(d) = device {
             let args = &op["args"];
+            match team_resume(args) {
+                Ok(None) => {}
+                Ok(Some(_)) if d["team"] == true && d["teamResumeV1"] == true => {}
+                _ => {
+                    return Ok(start_denied(op, "目标设备不支持本次会话恢复，操作尚未发出"));
+                }
+            }
             if !d["engines"]
                 .as_array()
                 .is_some_and(|list| list.contains(&args["engine"]))
             {
-                return Ok(
-                    json!({"ok":false,"notExecuted":true,"error":"目标电脑没有可派工的协作 Agent。"}),
-                );
+                return Ok(start_denied(op, "目标电脑没有可派工的协作 Agent。"));
             }
-            if !args["accountId"].is_null()
-                && (d["accountApi"] != true
-                    || !d["accounts"].as_array().is_some_and(|list| {
-                        list.iter().any(|a| {
-                            a["engine"] == args["engine"]
-                                && a["id"] == args["accountId"]
-                                && (a["isDefault"] == true || a["team"] == true)
-                        })
-                    }))
-            {
-                return Ok(
-                    json!({"ok":false,"notExecuted":true,"error":"所选账号已移除或不再允许协作使用"}),
-                );
+            if !account_allowed(d, args) {
+                return Ok(start_denied(op, "所选账号已移除或不再允许协作使用"));
             }
         }
     }
@@ -230,7 +298,21 @@ pub(super) async fn invoke(
     if lookup && result.is_err() {
         return Ok(json!({"ok":false,"status":"unknown","uncertain":true}));
     }
-    Ok(response(op, result))
+    let reply = response(op, result);
+    // Device refusals need a fresh idle check. A locally recorded denial
+    // predates the device operation and survives loss of source eligibility.
+    if op["op"] == "start"
+        && op["args"]["team"].get("resume").is_some()
+        && reply["notExecuted"] == true
+        && reply["rejectedBeforeDispatch"] != true
+        && !sessions
+            .0
+            .snapshot(ctx)
+            .is_ok_and(|snapshot| resume_idle(&snapshot, op))
+    {
+        return Ok(json!({"ok":false,"status":"unknown","uncertain":true}));
+    }
+    Ok(reply)
 }
 
 // A normal device call can take 90 seconds. On shutdown leave the final
@@ -372,6 +454,89 @@ mod tests {
         );
         assert_eq!(response(&op, Err(CoreError::Timeout))["uncertain"], true);
         assert_eq!(request(&op)["args"]["engine"], "pi");
+    }
+    #[test]
+    fn resume_fallback_needs_an_online_refusal_and_the_same_idle_account() {
+        let op = json!({"op":"start","id":"attempt","deviceId":"node","args":{
+            "engine":"codex","accountId":"original","team":{"runId":"new","resume":{
+                "ref":"codex:worker","bindingId":"binding","sourceRunId":"old","checkpointAt":77}}}});
+        let refusal = json!({"ok":false,"status":"failed","deviceId":"node","sourceKey":"attempt",
+            "code":"conflict","notExecuted":true,"online":true});
+        assert_eq!(response(&op, Ok(refusal.clone()))["notExecuted"], true);
+        let mut denied = refusal.clone();
+        denied["code"] = json!("forbidden");
+        assert_eq!(response(&op, Ok(denied.clone()))["uncertain"], true);
+        denied["rejectedBeforeDispatch"] = json!(true);
+        assert_eq!(response(&op, Ok(denied.clone())), denied);
+        assert_eq!(response(&op, Err(CoreError::Forbidden))["uncertain"], true);
+        for (k, bad) in [
+            ("code", json!("busy")),
+            ("code", json!("timeout")),
+            ("code", json!("unknown")),
+            ("sourceKey", json!("other")),
+            ("online", json!(false)),
+            ("uncertain", json!(true)),
+        ] {
+            let mut v = refusal.clone();
+            v[k] = bad;
+            assert_eq!(response(&op, Ok(v))["uncertain"], true);
+        }
+        assert!(start_denied(&op, "busy").get("notExecuted").is_none());
+        assert_eq!(response(&op, Err(CoreError::Timeout))["uncertain"], true);
+
+        let mut snapshot = Snapshot {
+            synced: true,
+            devices: vec![
+                json!({"id":"node","online":true,"syncing":false,"team":true,
+                "teamResumeV1":true,"accountApi":true,"accounts":[
+                {"id":"original","engine":"codex","team":true,"status":"ok"}]}),
+            ],
+            ..Default::default()
+        };
+        let key = "node:codex:worker";
+        snapshot.sessions.insert(
+            key.into(),
+            json!({"online":true,"synced":true,
+            "accountId":"original","state":"idle"}),
+        );
+        assert!(resume_idle(&snapshot, &op));
+        for (k, bad) in [
+            ("accountId", json!("other")),
+            ("writerUnknown", json!(true)),
+            ("teamBindingId", json!("binding")),
+            ("state", json!("running")),
+        ] {
+            let mut changed = snapshot.clone();
+            changed.sessions.get_mut(key).unwrap()[k] = bad;
+            assert!(!resume_idle(&changed, &op));
+        }
+        snapshot.devices[0]["accounts"] = json!([]);
+        assert!(!resume_idle(&snapshot, &op));
+    }
+    #[test]
+    fn resumed_start_requires_the_devices_original_reference_and_new_binding() {
+        let op = json!({"op":"start","id":"attempt","deviceId":"node",
+            "args":{"engine":"codex","team":{"runId":"new","resume":{
+                "ref":"codex:worker","bindingId":"new-proof","sourceRunId":"old","checkpointAt":77}}}});
+        assert_eq!(request(&op)["args"], op["args"]);
+        let result = json!({"ref":"codex:worker","teamBindingId":"new-proof"});
+        let accepted = response(&op, Ok(result.clone()));
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["sessionKey"], "node:codex:worker");
+        assert_eq!(accepted["teamBindingId"], "new-proof");
+        for (field, value) in [
+            ("ref", "codex:other"),
+            ("key", "other:codex:worker"),
+            ("sessionKey", "node:codex:other"),
+            ("teamBindingId", "stale-proof"),
+        ] {
+            let mut bad = result.clone();
+            bad[field] = json!(value);
+            assert_eq!(response(&op, Ok(bad))["uncertain"], true);
+        }
+        let missing = response(&op, Ok(json!({"ref":"codex:worker"})));
+        assert_eq!(missing["uncertain"], true);
+        assert_ne!(missing["notExecuted"], true);
     }
     #[test]
     fn steer_keeps_its_key_and_never_falls_back() {

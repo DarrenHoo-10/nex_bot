@@ -150,6 +150,8 @@ impl Hub {
                 "generation": link.socket,
                 "engines": link.cap.engines,
                 "team": link.cap.has("team"),
+                "teamResumeV1": link.cap.has("teamResumeV1"),
+                "workerHistoryV1": link.cap.has("workerHistoryV1"),
                 "accountApi": link.cap.has("accountApi") || link.cap.has("accounts"),
                 "catalogs": link.meta.catalogs,
                 "accounts": link.meta.accounts,
@@ -161,6 +163,9 @@ impl Hub {
             devices.push(entry);
             for (key, s) in &link.sessions {
                 let mut v = s.clone();
+                if let Some(id) = link.meta.team_bindings.get(key) {
+                    v["teamBindingId"] = json!(id);
+                }
                 v["turn"] = json!(link.turns.get(key).copied().unwrap_or(0));
                 v["generation"] = json!(link.socket);
                 v["sessionGeneration"] = json!(link.generations.get(key));
@@ -476,11 +481,41 @@ impl Hub {
             Ok(())
         };
         let live = self.team_snapshot(ctx)?;
-        hooks.authorize(&mut tx, &intent, a, &live).await?;
+        match hooks.authorize(&mut tx, &intent, a, &live).await {
+            Ok(()) => {}
+            // A changed assignment can invalidate a leased start between
+            // staging and dispatch. Persist the producer's refusal, never
+            // infer non-execution from a later lookup or transport error.
+            Err(CoreError::Forbidden)
+                if a["op"] == "start"
+                    && matches!(ctx.principal(), Principal::Device(_) | Principal::Job(_)) =>
+            {
+                recheck()?;
+                let denied = tx.cli_reject_team_start(a, &live, c).await?;
+                recheck()?;
+                tx.commit().await?;
+                return Ok(denied);
+            }
+            Err(e) => return Err(e),
+        }
         recheck()?;
         let kind = string(a, "op")?;
         let id = string(a, "id")?;
-        let key = intent["sessionKey"].as_str();
+        // A resumed start is already tied to a known session. Pin its
+        // account, turn and generation through the same checks as a send.
+        let resume = if kind == "start" {
+            team_resume(&a["args"])?
+        } else {
+            None
+        };
+        let resume_key = if let Some(r) = &resume {
+            Some(format!("{}:{}", string(a, "deviceId")?, r.reference))
+        } else {
+            None
+        };
+        let key = resume_key
+            .as_deref()
+            .or_else(|| intent["sessionKey"].as_str());
         let mut call = self.call();
         call.deadline = Instant::now() + Duration::from_secs(if kind == "wake" { 60 } else { 85 });
         if tx.cli_team_bound(a).await? {
@@ -490,6 +525,22 @@ impl Hub {
         }
         if matches!(kind, "send" | "start") && tx.cli_paused().await? {
             return Err(err(CliErrorCode::Paused));
+        }
+        if let (Some(resume), Some(k)) = (&resume, key) {
+            let session = &live["sessions"][k];
+            if session["lastActivityAt"] != resume.checkpoint_at
+                || session["accountId"] != a["args"]["accountId"]
+                || session["busy"] == true
+                || session["writerUnknown"] == true
+                || session["teamBindingId"] == resume.binding_id
+                || !matches!(session["state"].as_str(), Some("idle" | "stopped"))
+                || session["hidden"] == true
+                || session["archived"] == true
+            {
+                return Ok(
+                    json!({"ok":false,"code":"busy","error":"原会话状态已变化，操作尚未发出"}),
+                );
+            }
         }
         match kind {
             "withdraw" => {
@@ -654,7 +705,14 @@ impl Hub {
                             ("stop_session", json!({"ref":split(k)?.1,"force":false}))
                         }
                     };
-                    launch::validate(ctx, &cap, op, &args)?;
+                    if op == "start" {
+                        if a["deviceId"] != device {
+                            return Err(CoreError::Forbidden);
+                        }
+                        launch::validate_team_start(ctx, &cap, &args)?;
+                    } else {
+                        launch::validate(ctx, &cap, op, &args)?;
+                    }
                     let timeout = timeout_ms(op);
                     let req = Operation {
                         source: &format!("team:{op}:{id}"),
@@ -666,8 +724,18 @@ impl Hub {
                         timeout,
                         via: via.as_deref(),
                     };
-                    let Reservation::New(op_id) = tx.cli_reserve(&req, c).await? else {
-                        return Err(CoreError::UnknownEffect);
+                    let op_id = match tx.cli_reserve(&req, c).await {
+                        Ok(Reservation::New(id)) => id,
+                        Ok(Reservation::Replay(_)) => return Err(CoreError::UnknownEffect),
+                        Err(CoreError::Cli {
+                            code: CliErrorCode::Busy,
+                            ..
+                        }) if resume.is_some() => {
+                            return Ok(
+                                json!({"ok":false,"code":"busy","error":"原工作台不可用，操作尚未发出"}),
+                            );
+                        }
+                        Err(e) => return Err(e),
                     };
                     tx.cli_bind_team_effect(a, Some(&op_id), None, false)
                         .await?;
@@ -692,6 +760,13 @@ impl Hub {
                             l.sessions.get(k).is_some_and(|s| {
                                 l.turns.get(k).copied().unwrap_or(0) == turn
                                     && s["accountId"] == live["sessions"][k]["accountId"]
+                                    && resume.as_ref().is_none_or(|r| {
+                                        // Stopped sessions have no managed generation.
+                                        l.meta.team_bindings.get(k).map(String::as_str)
+                                            == live["sessions"][k]["teamBindingId"].as_str()
+                                            && s["lastActivityAt"] == r.checkpoint_at
+                                            && s["state"] == live["sessions"][k]["state"]
+                                    })
                                     && live["sessions"][k]["sessionGeneration"]
                                         == json!(l.generations.get(k))
                             })
@@ -703,7 +778,9 @@ impl Hub {
                 let op = dispatch.id.clone();
                 let timeout = dispatch.timeout;
                 self.commit_dispatch(tx, dispatch, target, &call).await?;
-                if let Some(k) = key {
+                if let Some(k) = key
+                    && resume.is_none()
+                {
                     let _ = self.publish_queue(k).await;
                 }
                 // Resolve the outcome from the durable binding, never the

@@ -3,6 +3,7 @@ import type { BotCollaboration, BotCollaborationMember, BotCollaborationStep } f
 import type { CliRequestView, CliSessionKey } from "../../shared/cli-agents";
 import {
   activeMemberName,
+  answerCollaboration,
   buildRelayView,
   collaborationOpen,
   collaborationOutcomeParts,
@@ -68,6 +69,15 @@ const collab = (overrides: Partial<BotCollaboration> = {}): BotCollaboration => 
 });
 
 describe("answering in the card", () => {
+  it("keeps session messages out of Bot collaboration decisions", async () => {
+    const request: CliRequestView = {
+      id: "r", key: "d:claude:s", kind: "permission", tool: "nexbot:message:confirm",
+      summary: "发给乙", detail: "甲 → 乙\n你好", createdAt: 1, expiresAt: 2,
+    };
+    expect(requestChoices(request)).toBeUndefined();
+    await expect(answerCollaboration(request, "allow")).rejects.toThrow("请打开来源会话确认发送");
+  });
+
   it("never fills the button that backs out of a folder dialog", () => {
     const claude = ask("目录信任", "Trust this folder?\n/private/tmp/repo\nFiles here can run code without asking.", ["No, exit", "Yes, I trust this folder"]);
     expect(requestTitle(claude)).toBe("信任这个文件夹吗？");

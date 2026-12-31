@@ -3,7 +3,7 @@ import type { CliWorkbenchSession } from "./api";
 import { attentionBadge, isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
 import { isLaunchKey } from "./launch-key";
 import { requestBody } from "./notifications";
-import { pendingOf, type RequestStore } from "./requests";
+import { MESSAGE_CONFIRM_TOOL, pendingOf, type RequestStore } from "./requests";
 import { askedSession, isChildSession, listTitle, sessionStatusLabel, sessionTone } from "./session-model";
 import { conversationTurns } from "./transcript";
 
@@ -54,7 +54,7 @@ export function floatRows(sessions: readonly CliSessionView[], tree: readonly Cl
 
 export function requestPreview(request: CliRequestView) {
   if (request.kind === "secret-fill" || request.kind === "secret-reveal") return "有一项密钥请求等你处理";
-  if (request.kind === "permission") return `${request.tool || "操作"} 等你批准`;
+  if (request.kind === "permission" && request.tool !== MESSAGE_CONFIRM_TOOL) return `${request.tool || "操作"} 等你批准`;
   return requestBody(request);
 }
 

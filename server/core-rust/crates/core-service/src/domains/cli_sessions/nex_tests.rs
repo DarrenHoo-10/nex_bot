@@ -21,6 +21,7 @@ use core_wire::{
     public::RouteId,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+mod messages;
 mod secret_cards;
 mod write;
 
@@ -160,7 +161,7 @@ struct Adapter {
 impl NexScope<PgRead> for Adapter {
     fn group<'a>(&'a self, _: &'a mut PgRead, key: &'a str) -> Pending<'a, GroupScope> {
         Box::pin(async move {
-            assert_eq!(key, KEY);
+            assert!(matches!(key, KEY | messages::OTHER));
             match self.scope.load(Ordering::SeqCst) {
                 0 => Ok(GroupScope::Personal),
                 1 => Ok(GroupScope::External),

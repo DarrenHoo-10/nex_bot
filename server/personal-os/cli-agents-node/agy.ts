@@ -643,6 +643,7 @@ export class AgyRuntime {
   get pendingRequestCount(): number { return this.requests.size; }
 
   hasManagedSession(id: string): boolean { return this.sessions.has(id); }
+  isManagedWorker(id: string): boolean { return this.sessions.get(id)?.isWorker === true; }
 
   private getStdioProxy(): StdioProxyClient | undefined {
     const p = this.options.stdioProxy;
@@ -2438,7 +2439,7 @@ export class AgyRuntime {
     this.syncMemoryMonitor();
   }
 
-  async send(id: string, text: string, steer = false, replacement?: ReplacementControl): Promise<{ turn: number; started: boolean }> {
+  async send(id: string, text: string, steer = false, replacement?: ReplacementControl, plainText = false): Promise<{ turn: number; started: boolean }> {
     if (this.options.stdioProxy) await this.readySession(id);
     const session = this.sessions.get(id);
     if (!session) throw new AgyError("stopped", "请先继续此 Antigravity CLI 会话");
@@ -2449,7 +2450,9 @@ export class AgyRuntime {
     const hadAcp = Boolean(session.acp);
     const result = await this.withSessionOp(session, async () => {
       const acp = await this.connect(session, true);
-      const content = await promptContent(text, this.options.origin(), agyRecord(acp.capabilities.promptCapabilities).image === true);
+      const content = plainText
+        ? { text, prompt: [{ type: "text", text }] }
+        : await promptContent(text, this.options.origin(), agyRecord(acp.capabilities.promptCapabilities).image === true);
       if (steer && session.active !== turn) throw new AgyError("turn_changed", "目标轮次已经结束");
       const current = () => !this.disposed && this.sessions.get(id) === session && session.acp === acp &&
         !session.reclaiming && !acp.needsReattach && acp.belongsTo(this.getStdioProxy());

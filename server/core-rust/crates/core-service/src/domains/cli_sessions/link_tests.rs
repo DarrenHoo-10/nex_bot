@@ -1296,7 +1296,7 @@ async fn worker_history_rechecks_each_native_key_and_never_expands_a_board() {
                 assert_eq!(board["deleted"], false);
             }
         }
-        // Pending work and an approval each block the
+        // Pending work, an approval, and a pool reservation each block the
         // otherwise eligible worker. Closing each one makes it visible again.
         for (open, close) in [
             (
@@ -1308,6 +1308,19 @@ async fn worker_history_rechecks_each_native_key_and_never_expands_a_board() {
                 "INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
                  VALUES(app.current_wid(),'q','d:pi:test','permission','test','{}','pending',4,9999999999999)",
                 "UPDATE app.cli_agent_requests SET status='resolved' WHERE wid=app.current_wid() AND id='q'",
+            ),
+            (
+                "INSERT INTO app.cli_team_worker_pool(wid,id,lead_key,source_worker_id,session_key,checkpoint_at,privacy_epoch,state,updated_at,expires_at)
+                 VALUES(app.current_wid(),'p','d:pi:lead','w','d:pi:test',5,0,'available',10,9999999999999)",
+                "UPDATE app.cli_team_worker_pool SET expires_at=11 WHERE wid=app.current_wid() AND id='p'",
+            ),
+            (
+                "UPDATE app.cli_team_worker_pool SET state='reserved',reserved_worker_id='w' WHERE wid=app.current_wid() AND id='p'",
+                "UPDATE app.cli_team_worker_pool SET state='available',reserved_worker_id=NULL WHERE wid=app.current_wid() AND id='p'",
+            ),
+            (
+                "UPDATE app.cli_team_worker_pool SET state='bound',reserved_worker_id='w' WHERE wid=app.current_wid() AND id='p'",
+                "UPDATE app.cli_team_worker_pool SET state='disabled' WHERE wid=app.current_wid() AND id='p'",
             ),
         ] {
             db.seed(&h.0.store, job, &f, open).await;

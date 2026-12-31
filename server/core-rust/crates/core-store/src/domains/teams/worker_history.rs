@@ -33,10 +33,12 @@ JOIN LATERAL (
         AND (parent.session_key IS NOT DISTINCT FROM r.lead_key OR EXISTS (
             SELECT FROM app.cli_agent_workbench_segments g
             WHERE (g.wid,g.workbench_id,g.session_key)=(parent.wid,parent.id,r.lead_key)))
-        -- Older servers kept successful workers active for seven days of
-        -- reuse. Do not clean these before their handoff window expires.
-        AND NOT (w.status='active' AND r.status='finished' AND r.finished_at>$2
-                 AND to_jsonb(w)->>'pool_worker_id' IS NULL)
+        -- Before pool rows existed, a recent finished delivery could still
+        -- be offered by team_pool_history until its retention window ends.
+        AND NOT (w.status='active' AND w.pool_worker_id IS NULL AND w.reuse_mode IS NULL
+                 AND w.binding_id IS NULL AND r.status='finished' AND r.finished_at>$2
+                 AND NOT EXISTS (SELECT FROM app.cli_team_worker_pool p
+                                 WHERE (p.wid,p.session_key)=(w.wid,w.session_key)))
         AND NOT EXISTS (SELECT FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id)=(w.wid,w.id)
                         AND t.status NOT IN ('succeeded','failed','cancelled'))
         AND NOT EXISTS (SELECT FROM app.cli_team_dispatches a WHERE (a.wid,a.worker_id)=(w.wid,w.id)
@@ -65,6 +67,8 @@ WHERE s.wid=app.current_wid() AND ($1::text IS NULL OR s.key=$1)
                        OR (g.session_key=s.key AND g.workbench_id<>b.id)))
   AND NOT EXISTS (SELECT FROM app.cli_board_changes c WHERE (c.wid,c.workbench_id)=(b.wid,b.id))
   AND NOT EXISTS (SELECT FROM app.cli_team_runs r WHERE (r.wid,r.lead_key)=(s.wid,s.key))
+  AND NOT EXISTS (SELECT FROM app.cli_team_worker_pool p WHERE (p.wid,p.session_key)=(s.wid,s.key)
+                  AND (p.state IN ('reserved','bound') OR p.state='available' AND p.expires_at>$3))
   AND NOT EXISTS (SELECT FROM app.bot_cli_dispatches x WHERE (x.wid,x.session_key)=(s.wid,s.key))
   AND NOT EXISTS (SELECT FROM app.bot_cli_sessions x WHERE (x.wid,x.session_key)=(s.wid,s.key))
   AND NOT EXISTS (SELECT FROM app.group_cli_sessions x WHERE (x.wid,x.session_key)=(s.wid,s.key))
@@ -97,33 +101,18 @@ WHERE s.wid=app.current_wid() AND ($1::text IS NULL OR s.key=$1)
                                OR CASE WHEN pg_input_is_valid(o.args_json, 'jsonb')
                                        THEN o.args_json::jsonb->>'human'='true' ELSE true END
                                OR (o.created_by<>'team' AND NOT starts_with(o.created_by,'team:')))))
-";
-
-// The worker-pool migration is present on the release line but not on
-// every development database. Check the actual schema before referencing
-// it. Failure to read an existing pool must fail the operation.
-const EXCLUDE_REUSABLE: &str = "
-  AND NOT EXISTS (SELECT FROM app.cli_team_worker_pool p WHERE (p.wid,p.session_key)=(s.wid,s.key)
-                  AND (p.state IN ('reserved','bound') OR p.state='available' AND p.expires_at>$3))";
+ORDER BY s.last_activity_at DESC,s.key";
 
 impl<M> PgTx<M> {
     pub async fn team_worker_history(&mut self, key: Option<&str>) -> Result<Vec<WorkerHistory>> {
         let now = self.team_time().await?;
-        let has_pool: bool =
-            sqlx::query_scalar("SELECT to_regclass('app.cli_team_worker_pool') IS NOT NULL")
-                .fetch_one(self.connection())
-                .await
-                .map_err(db_error)?;
-        let filter = if has_pool { EXCLUDE_REUSABLE } else { "" };
-        let sql = format!("{HISTORY}{filter} ORDER BY s.last_activity_at DESC,s.key");
-        let mut query = sqlx::query_as(&sql)
+        let rows: Vec<(Uuid, String, i64, V)> = sqlx::query_as(HISTORY)
             .bind(key)
-            .bind(now.saturating_sub(7 * 86_400_000));
-        if has_pool {
-            query = query.bind(now);
-        }
-        let rows: Vec<(Uuid, String, i64, V)> =
-            query.fetch_all(self.connection()).await.map_err(db_error)?;
+            .bind(now.saturating_sub(pool::KEEP_MS))
+            .bind(now)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(rows
             .into_iter()
             .map(|(socket, board, version, item)| WorkerHistory {

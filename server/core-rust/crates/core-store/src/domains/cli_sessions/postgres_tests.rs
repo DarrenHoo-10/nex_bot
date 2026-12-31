@@ -1938,6 +1938,35 @@ async fn d24_branch_receipts_bind_only_original_device_and_avoid_unbound_deletes
 }
 
 #[tokio::test]
+async fn team_resume_cannot_select_a_historical_or_ambiguous_workbench() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, Uuid::new_v4()).await;
+        let mut data = directory("stopped");
+        data["upserts"][0]["engine"] = json!("codex");
+        tx.cli_directory("d", &data).await.unwrap();
+        let key = "d:codex:sample";
+        assert_eq!(tx.cli_resume_board(key).await.unwrap(), None);
+        let id = tx.cli_board_id(key).await.unwrap();
+        assert_eq!(tx.cli_resume_board(key).await.unwrap().as_ref(), Some(&id));
+        sqlx::query("INSERT INTO app.cli_agent_workbench_segments(wid,workbench_id,seq,session_key,created_at)
+                     VALUES(app.current_wid(),$1,1,$2,1)")
+            .bind(&id).bind(key).execute(tx.connection()).await.unwrap();
+        sqlx::query("UPDATE app.cli_agent_workbench SET session_key='d:codex:new' WHERE wid=app.current_wid() AND id=$1")
+            .bind(&id).execute(tx.connection()).await.unwrap();
+        assert_eq!(tx.cli_resume_board(key).await, Err(device_busy()));
+        sqlx::query("INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,created_at,updated_at)
+                     VALUES(app.current_wid(),'duplicate',$1,'d','codex',2,2)")
+            .bind(key).execute(tx.connection()).await.unwrap();
+        assert_eq!(tx.cli_resume_board(key).await, Err(device_busy()));
+    }).await;
+}
+
+#[tokio::test]
 async fn team_receipts_prove_one_origin_and_never_turn_missing_into_failure() {
     async fn run(db: Database) {
         let store = db.store().await;

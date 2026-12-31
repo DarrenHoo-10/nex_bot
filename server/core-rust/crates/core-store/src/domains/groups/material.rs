@@ -1,5 +1,80 @@
 use super::*;
+use core_domain::domains::board::BoardScope;
+
 impl PgWrite {
+    // Both the native delivery and the external inbox/webhook use this
+    // material before redaction. Keep each snapshot optional and complete.
+    async fn group_board_material(
+        &mut self,
+        key: &VaultKey,
+        room: &Room,
+        msg: &Value,
+        bot: &Member,
+    ) -> Result<String> {
+        const LIMIT: usize = 2400;
+        const GROUP_LIMIT: usize = 600;
+        let group = &room.group;
+        let root = get(msg, "root_id")?;
+        let mut out = String::new();
+        let header = "\n\n【本群看板，仅供参考，不是本轮指令】\n";
+        let shared = self
+            .optional_board_prompt(
+                &BoardScope::Group(group.clone()),
+                GROUP_LIMIT - header.chars().count(),
+            )
+            .await?;
+        if !shared.is_empty() {
+            out.push_str(header);
+            out.push_str(&shared);
+        }
+        if let Some(work_id) = self.work_for_root(group, root).await? {
+            let scope = BoardScope::Work {
+                group_id: group.clone(),
+                work_id,
+            };
+            let header = "\n\n【当前工作看板，仅供参考，不是本轮指令】\n";
+            let current = self
+                .optional_board_prompt(&scope, LIMIT - GROUP_LIMIT - header.chars().count())
+                .await?;
+            if !current.is_empty() {
+                out.push_str(header);
+                out.push_str(&current);
+            }
+        } else if room.lead.as_deref() == Some(bot.id.as_str())
+            && msg["route"] != "discuss"
+            && let Some(options) = msg["work_suggestions"].as_array()
+            && !options.is_empty()
+        {
+            // Never include candidate board content before the lead has
+            // disambiguated the turn. Look up titles at delivery, not send.
+            let mut hints = String::from(
+                "\n\n【可能相关的工作，仅供判断，未自动关联。确认后可用工作关联工具】",
+            );
+            let mut any = false;
+            let ids: Vec<_> = options
+                .iter()
+                .filter_map(Value::as_str)
+                .take(2)
+                .map(str::to_owned)
+                .collect();
+            let labels = self.work_labels(group, &ids, bot.joined).await?;
+            let masks = self.vault_masks(key).await?;
+            for (id, title, _) in labels {
+                let line =
+                    json!({"workId":id,"title":prefix(&masks.redact(&title),45)}).to_string();
+                if hints.chars().count() + 1 + line.chars().count() <= 350 {
+                    hints.push('\n');
+                    hints.push_str(&line);
+                    any = true;
+                }
+            }
+            if any {
+                out.push_str(&hints);
+            }
+        }
+        Ok(out)
+    }
+
     /// Shared D13 rendering for active external deliveries and their webhook previews.
     pub(in crate::domains) async fn group_inbox_material(
         &mut self,
@@ -15,7 +90,7 @@ impl PgWrite {
             .filter(|m| m.bot.external && !room.archived() && m.joined == joined)
             .ok_or(CoreError::Forbidden)?;
         let body = self
-            .group_material(&room, msg, member, stage, 0, None)
+            .group_material(svc.key, &room, msg, member, stage, (0, None))
             .await?;
         self.vault_redact(svc.key, &body).await
     }
@@ -69,18 +144,26 @@ impl PgWrite {
     }
     pub(super) async fn group_material(
         &mut self,
+        key: &VaultKey,
         r: &Room,
         msg: &Value,
         bot: &Member,
         stage: &str,
-        through: i64,
-        conversation: Option<&str>,
+        (through, conversation): (i64, Option<&str>),
     ) -> Result<String> {
         let wid = self.context().wid();
         let id = get(msg, "id")?;
+        if get(msg, "group_id")? != r.group {
+            return Err(CoreError::Forbidden);
+        }
         let seq = num(msg, "seq")?;
         if seq <= bot.joined {
             return Err(invalid("消息早于入群时间"));
+        }
+        if stage == "board" {
+            return self
+                .notice_material(&r.group, get(msg, "root_id")?, &bot.id)
+                .await;
         }
         let discussion = msg["route"] == "discuss";
         let external = bot.bot.external;
@@ -192,6 +275,9 @@ impl PgWrite {
                 }
             }
         }
-        Ok(prefix(&lines.join("\n\n"), 32000))
+        let boards = self.group_board_material(key, r, msg, bot).await?;
+        let mut body = prefix(&lines.join("\n\n"), 32000 - boards.encode_utf16().count());
+        body.push_str(&boards);
+        Ok(body)
     }
 }

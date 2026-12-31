@@ -29,6 +29,23 @@
   min-width: 0;
 }
 
+.na-perm-body.na-message-confirm {
+  flex: none;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.na-message-confirm-text {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--sheet-inset, var(--na-inset, var(--card)));
+  color: var(--na-ink, var(--foreground));
+  line-height: 1.6;
+  white-space: pre-wrap;
+  unicode-bidi: plaintext;
+}
+
 .na-perm-body .na-sheet-code {
   flex: 0 0 auto;
   margin: 0;
