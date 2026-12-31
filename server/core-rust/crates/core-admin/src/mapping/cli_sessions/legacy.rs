@@ -39,7 +39,7 @@ CREATE TABLE cli_history_images (id TEXT PRIMARY KEY, session_key TEXT NOT NULL,
 CREATE TABLE cli_agent_translations (session_key TEXT NOT NULL, item_id TEXT NOT NULL, cache_key TEXT NOT NULL, ciphertext TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (session_key, item_id, cache_key));
 CREATE TABLE cli_agent_translation_verdicts (session_key TEXT NOT NULL, item_id TEXT NOT NULL, source_hash TEXT NOT NULL, verdict TEXT NOT NULL, offer_manual INTEGER NOT NULL, decided_by TEXT NOT NULL, updated_at INTEGER NOT NULL, policy_version INTEGER NOT NULL DEFAULT 1, confidence REAL CHECK(confidence BETWEEN 0 AND 1), retry_at INTEGER, selected_parts TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (session_key, item_id, source_hash));
 CREATE TABLE cli_agent_pastes (op_id TEXT PRIMARY KEY, session_key TEXT NOT NULL, sent_at INTEGER NOT NULL, item_id TEXT, layout TEXT NOT NULL, UNIQUE(session_key, item_id));
-CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL, phase TEXT CHECK (phase IS NULL OR phase IN ('error','needs_you','decide','done','working','dispatched','reviewing','idle')), phase_since INTEGER, turn_ended_at INTEGER, turn_device_ended_at INTEGER, turn_reason TEXT CHECK (turn_reason IS NULL OR turn_reason IN ('end','error','interrupted')), turn_error TEXT, turn_by_bot INTEGER NOT NULL DEFAULT 0 CHECK (turn_by_bot IN (0, 1)), seen_at INTEGER NOT NULL DEFAULT 0, mobile_seen_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, owner_user_id TEXT NOT NULL, phase TEXT CHECK (phase IS NULL OR phase IN ('error','needs_you','decide','done','working','dispatched','reviewing','idle')), phase_since INTEGER, turn_ended_at INTEGER, turn_device_ended_at INTEGER, turn_reason TEXT CHECK (turn_reason IS NULL OR turn_reason IN ('end','error','interrupted')), turn_error TEXT, turn_by_bot INTEGER NOT NULL DEFAULT 0 CHECK (turn_by_bot IN (0, 1)), seen_at INTEGER NOT NULL DEFAULT 0, mobile_seen_at INTEGER NOT NULL DEFAULT 0, asked INTEGER NOT NULL DEFAULT 0 CHECK (asked IN (0, 1)), reply TEXT);
  INSERT INTO cli_agent_sessions(key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at) VALUES('d:pi:n','d','pi','n','','/sample','idle',4,2,5);
  INSERT INTO cli_agent_spans VALUES(21,'d:pi:n','running',2,4);"#).unwrap();
             let b = cipher
@@ -69,6 +69,12 @@ CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id T
             ] {
                 src.execute("INSERT INTO cli_agent_images VALUES(?1,'d','https://example.invalid','image/png',1,?2,?3,?4,1,1)",rusqlite::params![id,body,format!("objects/{id}"),checksum]).unwrap();
             }
+            let reply = cipher.encrypt("确认继续吗？").unwrap();
+            src.execute(
+                "INSERT INTO cli_session_attention(session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_by_bot,seen_at,mobile_seen_at,asked,reply) VALUES('d:pi:n','ws','owner','done',4,4,4,'end',0,0,0,1,?1)",
+                [reply],
+            )
+            .unwrap();
         }
         db.phase("IMPORTING").await;
         let plan = Plan {
@@ -84,7 +90,7 @@ CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id T
         }];
         for _ in 0..2 {
             let r = plan.run(&db.import, &snapshot, |_| true).await.unwrap();
-            assert_eq!(r.checked, 7);
+            assert_eq!(r.checked, 8);
         }
         std::fs::remove_file(path).unwrap();
         let seq: i64 =
@@ -97,6 +103,18 @@ CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id T
         let visible:String=sqlx::query_scalar("SELECT item_id FROM app.cli_current_conversation WHERE wid=$1 AND session_key='d:pi:n'")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert_eq!(visible, "reply");
+        let (asked, reply_enc): (bool, Option<String>) = sqlx::query_as(
+            "SELECT asked, reply FROM app.cli_session_attention WHERE wid=$1 AND session_key='d:pi:n'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(asked);
+        assert_eq!(
+            cipher.decrypt(reply_enc.as_deref().unwrap()).unwrap().as_str(),
+            "确认继续吗？"
+        );
     }
     isolated(run).await
 }
