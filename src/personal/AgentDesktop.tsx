@@ -512,12 +512,14 @@ function AgentComposerForm({ store, draftKey, composerRef, peers, allBots, layou
 }
 
 export function AgentDesktop() {
-  const { status: accountStatus, logout, updateNickname, syncUserProfile } = useAccount();
+  const { status: accountStatus, logout, updateNickname, syncUserProfile, openDefaultChat } = useAccount();
+  const [startInChat] = useState(!!openDefaultChat);
   if (accountStatus?.sessionId && !localCacheScope()) restoreLocalCacheScope(accountStatus.sessionId);
   const [state, setState] = useState<State>();
   const [serverStateLoaded, setServerStateLoaded] = useState(false);
   const [groupSelection, setGroupSelection] = useState<{ id?: string; seq?: number }>({});
   const [page, changePage] = useState(() => {
+    if (startInChat) return "agent";
     const params = new URLSearchParams(window.location.search);
     if (params.get("settings") === "feishu" || params.get("settings") === "team" || params.get("settings") === "stats" || params.get("stats") === "1") return "settings";
     if ((params.get("workspace") === "nexagent-review" || params.get("page") === "cli") && agentSection) return "cli";
@@ -616,7 +618,7 @@ export function AgentDesktop() {
     setSettingsDetailOpen(true);
     setSettingsDirectOpen(false);
   };
-  const [botId, setBotId] = useState(() => localStorage.getItem("nexbot.selectedAgent") ?? "");
+  const [botId, setBotId] = useState(() => startInChat ? "" : localStorage.getItem("nexbot.selectedAgent") ?? "");
   // The mounted UI belongs to this login, not to the current Core process or disk cache generation.
   const workspaceScope = JSON.stringify([accountStatus?.sessionId, syncWorkspaceId(state?.sync)]);
   const [cacheGeneration, setCacheGeneration] = useState(0);
@@ -674,7 +676,7 @@ export function AgentDesktop() {
     if (nextDark === dark) { setThemePreference(next); return; }
     revealTheme(() => setThemePreference(next), origin);
   }, [themePreference, systemDark, dark]);
-  const [sidebarOpen, setSidebarOpen] = useState(() => page === "agent" && !window.matchMedia("(min-width: 721px)").matches);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !startInChat && page === "agent" && !window.matchMedia("(min-width: 721px)").matches);
   const [rail, setRail] = useState(() => localStorage.getItem("nexbot.rail") !== "0"), [wide, setWide] = useState(() => window.matchMedia("(min-width: 721px)").matches);
   useEffect(() => { const query = window.matchMedia("(min-width: 721px)"), change = () => setWide(query.matches); query.addEventListener("change", change); return () => query.removeEventListener("change", change); }, []);
   const toggleRail = useCallback(() => setRail((open) => { localStorage.setItem("nexbot.rail", open ? "0" : "1"); return !open; }), []);
@@ -2410,8 +2412,8 @@ export function AgentDesktop() {
   useEffect(() => {
     if (createdBot && !previewBot) setCreatedBot(undefined);
     if (!state || previewBot || state.bots.some((b) => b.id === botId)) return;
-    setBotId(str(state.bots[0]?.id));
-  }, [state, botId, createdBot, previewBot]);
+    setBotId(startInChat && !botId ? firstCreatedBotId(state.bots) : str(state.bots[0]?.id));
+  }, [state, botId, createdBot, previewBot, startInChat]);
   const armChatEntry = useCallback((targetBotId: string, targetConversation: string | undefined, targetKey: string) => {
     scrolledUnreadKey.current = "";
     scrolledBottomKey.current = "";

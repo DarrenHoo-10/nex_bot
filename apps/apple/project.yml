@@ -114,6 +114,10 @@ targets:
       - path: ../../public/companions
         type: folder
         buildPhase: resources
+      - path: ../../src/personal/assets/home-command.webp
+        buildPhase: resources
+      - path: ../../src/personal/assets/home-prompt.webp
+        buildPhase: resources
     dependencies:
       - package: NexClientKit
       - package: NexMarkdown

@@ -9,6 +9,7 @@ export interface PasswordFieldProps {
   name?: string;
   creating?: boolean;
   disabled: boolean;
+  mobile?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
   value?: string;
@@ -24,6 +25,7 @@ export function PasswordField({
   name = "password",
   creating = false,
   disabled,
+  mobile,
   placeholder,
   autoFocus = false,
   value,
@@ -44,17 +46,17 @@ export function PasswordField({
         <input
           ref={inputRef}
           id={id}
-          type={visible ? "text" : "password"}
+          type={visible && !(mobile && disabled) ? "text" : "password"}
           name={name}
           required
           autoFocus={autoFocus}
-          disabled={disabled}
+          disabled={disabled && !mobile}
           aria-invalid={isError || undefined}
           minLength={creating ? 8 : undefined}
           maxLength={creating ? 128 : 4096}
           autoComplete={creating ? "new-password" : "current-password"}
           placeholder={placeholder ?? (creating ? "至少 8 个字符" : "输入密码")}
-          {...(value !== undefined ? { value, onChange: (event) => onChange?.(event.target.value) } : {})}
+          {...(value !== undefined ? { value, onChange: (event) => { if (!disabled) onChange?.(event.target.value); } } : {})}
         />
         <button
           type="button"
@@ -82,6 +84,7 @@ export interface RegistrationFormProps {
   email: string;
   initialResendAt: number;
   disabled: boolean;
+  mobile?: boolean;
   busy: string;
   setBusy(value: Operation | ""): void;
   finish(session: LoginSession): Promise<void>;
@@ -94,6 +97,7 @@ export function RegistrationForm({
   email,
   initialResendAt,
   disabled,
+  mobile,
   busy,
   setBusy,
   finish,
@@ -246,11 +250,12 @@ export function RegistrationForm({
             autoComplete="one-time-code"
             maxLength={6}
             required
-            readOnly={disabled}
+            readOnly={disabled && !mobile}
             aria-invalid={issue?.field === "code" || undefined}
             placeholder="输入 6 位验证码"
             value={code}
             onChange={(event) => {
+              if (disabled) return;
               setCode(event.target.value.replace(/\D/g, "").slice(0, 6));
               if (issue) setIssue(undefined);
             }}
@@ -262,6 +267,7 @@ export function RegistrationForm({
         <p role="status" className="login-code-hint">验证码已发送，10 分钟内有效</p>
       </div>
       <PasswordField
+        mobile={mobile}
         label="设置密码"
         name="password"
         creating
@@ -276,6 +282,7 @@ export function RegistrationForm({
         }}
       />
       <PasswordField
+        mobile={mobile}
         label="确认密码"
         name="passwordConfirm"
         creating

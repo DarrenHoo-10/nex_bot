@@ -154,6 +154,24 @@ fun WorkspaceScreen(state: Repository.UiState, repository: Repository) {
     }
     val phoneAccess = remember(context) { (context.applicationContext as NexBotApp).phoneAccess }
     val phonePicker by phoneAccess.picker.collectAsStateWithLifecycle()
+    val stage = LocalDuoStage.current
+    if (stage != null && stage.handingOff) {
+        var viewport by remember(workspace) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+        DisposableEffect(workspace) {
+            val listener = View.OnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+                viewport = androidx.compose.ui.unit.IntSize(r - l, b - t)
+            }
+            workspace.web.addOnLayoutChangeListener(listener)
+            onDispose { workspace.web.removeOnLayoutChangeListener(listener) }
+        }
+        // The nickname field may summon the IME while the native cover is fading.
+        LaunchedEffect(workspace, renderFailed, viewport) {
+            if (stage.landing?.nickname != false) {
+                val frame = if (renderFailed) DuoLanding() else workspace.web.firstDuoFrame(workspaceWebOrigin(namespace))
+                stage.landing = frame.copy(dark = workspace.darkTheme)
+            }
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         workspace.finishFileChooser(uris)
     }

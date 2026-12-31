@@ -317,6 +317,9 @@ struct AuthBackButton: View {
             .foregroundStyle(Theme.muted)
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44)
+            #endif
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -348,9 +351,14 @@ struct AuthIdentityPill: View {
                 .truncationMode(.middle)
         }
         .padding(.horizontal, 12)
+        #if os(iOS)
+        .padding(.vertical, 6)
+        .background(Theme.secondary, in: Capsule())
+        #else
         .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.secondary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+        #endif
     }
 
     #if os(macOS)
@@ -373,6 +381,9 @@ struct AuthErrorBanner: View {
             .background(Theme.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("login-error")
+            #if os(iOS)
+            .onChange(of: text, initial: true) { AccessibilityNotification.Announcement(text).post() }
+            #endif
     }
 
     #if os(macOS)
@@ -390,7 +401,12 @@ struct AuthPrimaryButton: View {
     let action: () -> Void
 
     var body: some View {
-        let base = Button(action: action) {
+        let base = Button(action: {
+            #if os(iOS)
+            AuthInput.commitFirstResponder()
+            #endif
+            action()
+        }) {
             HStack(spacing: 8) {
                 if loading {
                     ProgressView()
@@ -404,7 +420,11 @@ struct AuthPrimaryButton: View {
             }
             .foregroundStyle(Theme.primaryForeground)
             .frame(maxWidth: .infinity)
+            #if os(iOS)
+            .frame(minHeight: 48)
+            #else
             .frame(height: 44)
+            #endif
             .background(Theme.primary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
             .contentShape(Rectangle())
         }
@@ -422,7 +442,7 @@ struct AuthPrimaryButton: View {
         base
             .iosTonePress(.button)
             .disabled(!enabled)
-            .opacity(enabled ? 1 : 0.45)
+            .opacity(loading ? 0.78 : 1)
         #endif
     }
 
@@ -445,9 +465,14 @@ struct AuthSecondaryButton: View {
                 .font(Self.font)
                 .foregroundStyle(Theme.foreground)
                 .frame(maxWidth: .infinity)
+                #if os(iOS)
+                .frame(minHeight: 46)
+                .background(Theme.secondary, in: shape)
+                #else
                 .frame(height: 44)
                 .background(Theme.card, in: shape)
                 .overlay(shape.strokeBorder(Theme.borderStrong, lineWidth: 0.75))
+                #endif
                 .contentShape(shape)
         }
         #if os(macOS)
@@ -465,9 +490,14 @@ struct AuthSecondaryButton: View {
 }
 
 struct AuthFieldContainer<Content: View>: View {
+    #if os(iOS)
+    @Environment(\.denseAuth) private var dense
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #endif
     let label: String
     let active: Bool
     var isError: Bool = false
+    var shake: Bool = false
     var trailingPadding: CGFloat = 12
     private let content: Content
 
@@ -475,22 +505,33 @@ struct AuthFieldContainer<Content: View>: View {
         label: String,
         active: Bool,
         isError: Bool = false,
+        shake: Bool = false,
         trailingPadding: CGFloat = 12,
         @ViewBuilder content: () -> Content
     ) {
         self.label = label
         self.active = active
         self.isError = isError
+        self.shake = shake
         self.trailingPadding = trailingPadding
         self.content = content()
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
+        #if os(iOS)
+        let errorShake = isError && !reduceMotion
+        #endif
         VStack(alignment: .leading, spacing: 6) {
+            #if os(iOS)
+            if !dense {
+                Text(label).font(Self.labelFont).foregroundStyle(Theme.foreground).accessibilityHidden(true)
+            }
+            #else
             Text(label)
                 .font(Self.labelFont)
                 .foregroundStyle(Theme.foreground)
+            #endif
             content
                 .autocorrectionDisabled()
                 #if os(macOS)
@@ -504,12 +545,6 @@ struct AuthFieldContainer<Content: View>: View {
                     shape.stroke(active ? Theme.brandRing.opacity(0.55) : .clear, lineWidth: 3)
                         .allowsHitTesting(false)
                 )
-                #else
-                .padding(.leading, 12)
-                .padding(.trailing, trailingPadding)
-                .frame(height: 44)
-                .background(active ? Theme.card : Theme.inset, in: shape)
-                #endif
                 .overlay(
                     shape.strokeBorder(
                         isError ? Theme.danger : (active ? Theme.brand : Theme.borderStrong),
@@ -517,6 +552,19 @@ struct AuthFieldContainer<Content: View>: View {
                     )
                     .allowsHitTesting(false)
                 )
+                #else
+                .font(.body)
+                .padding(.leading, 12)
+                .padding(.trailing, trailingPadding)
+                .frame(minHeight: 46)
+                .background(active || isError ? Theme.canvas : Theme.inset, in: shape)
+                .overlay {
+                    shape.stroke(active && !isError ? Theme.brandRing : .clear, lineWidth: 4).allowsHitTesting(false)
+                    shape.strokeBorder(isError ? Theme.danger : active ? Theme.brand : .clear, lineWidth: 1.25)
+                        .allowsHitTesting(false)
+                }
+                .authShake(errorShake || (shake && !reduceMotion))
+                #endif
         }
     }
 
@@ -534,7 +582,12 @@ struct GoogleSignInButton: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let base = Button(action: action) {
+        let base = Button(action: {
+            #if os(iOS)
+            AuthInput.commitFirstResponder()
+            #endif
+            action()
+        }) {
             HStack(spacing: 9) {
                 GoogleLogoIcon(size: 17)
                 Text("使用 Google 继续")
@@ -573,8 +626,9 @@ struct AppleSignInButtonView: View {
     var body: some View {
         #if os(iOS)
         AppleIDButton(action: action)
-            .frame(maxWidth: .infinity)
-            .frame(height: 44)
+            .frame(minWidth: 140, maxWidth: .infinity)
+            .frame(height: 48)
+            .disabled(disabled)
             .opacity(disabled ? 0.5 : 1)
             .allowsHitTesting(!disabled)
         #else
@@ -621,23 +675,29 @@ struct BrowserAuthWaitingView: View {
                 BrandMark(size: 36)
                 Text("\(providerTitle) 授权").font(Theme.font(21, weight: .semibold))
                 #else
-                BrandMark(size: 38)
-                Text("\(providerTitle) 授权").font(.title2.weight(.semibold))
+                GoogleLogoIcon(size: 22)
+                Text("\(providerTitle) 授权").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 #endif
             }
 
             VStack(spacing: 14) {
+                #if os(iOS)
+                HStack(spacing: 10) {
+                    ProgressView().tint(Theme.brand)
+                    Text("请在浏览器中完成 \(providerTitle) 授权").font(Self.copyFont)
+                }
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .padding(.horizontal, 14)
+                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 12))
+                #else
                 ProgressView()
-                    #if os(macOS)
                     .controlSize(.regular)
-                    #else
-                    .controlSize(.large)
-                    #endif
                     .padding(.top, 8)
                 Text("请在浏览器中完成 \(providerTitle) 授权")
                     .font(Self.copyFont)
                     .foregroundStyle(Theme.muted)
                     .multilineTextAlignment(.center)
+                #endif
                 AuthSecondaryButton(title: "取消", action: onCancel)
                     .padding(.top, 4)
             }
@@ -665,7 +725,13 @@ struct AccountChoiceView: View {
     @State private var password = ""
     @State private var showPassword = false
     @State private var error: String?
+    @State private var shakeField: Field?
+    #if os(iOS)
+    @State private var focus: Field?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #else
     @FocusState private var focus: Field?
+    #endif
 
     private var chooseTitle: String {
         switch choice.provider {
@@ -691,19 +757,32 @@ struct AccountChoiceView: View {
         !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
     }
 
+    private var linkButtonEnabled: Bool {
+        #if os(iOS)
+        return !model.isLoggingIn
+        #else
+        return canLink && !model.isLoggingIn
+        #endif
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             switch step {
             case .choose:
-                AuthBackButton(disabled: model.isLoggingIn) {
-                    password = ""
-                    showPassword = false
-                    model.cancelAccountChoice()
+                #if os(iOS)
+                HStack {
+                    AuthBackButton(disabled: model.isLoggingIn, action: cancelChoice).layoutPriority(1)
+                    Spacer(minLength: 6)
+                    AuthIdentityPill(mode: choice.provider.loginMode, text: verifiedDisplay)
                 }
+                Text(chooseTitle).font(Self.titleFont).accessibilityAddTraits(.isHeader)
+                #else
+                AuthBackButton(disabled: model.isLoggingIn, action: cancelChoice)
                 Text(chooseTitle)
                     .font(Self.titleFont)
                     .foregroundStyle(Theme.foreground)
                 AuthIdentityPill(mode: choice.provider.loginMode, text: verifiedDisplay)
+                #endif
                 Text("创建新账号会开启独立工作区，已有邮箱账号可选择绑定。")
                     .font(Self.copyFont)
                     .foregroundStyle(Theme.muted)
@@ -743,22 +822,31 @@ struct AccountChoiceView: View {
                     .font(Self.titleFont)
                     .foregroundStyle(Theme.foreground)
                 VStack(spacing: 14) {
-                    AuthFieldContainer(label: "原账号邮箱", active: focus == .email) {
+                    AuthFieldContainer(label: "原账号邮箱", active: focus == .email,
+                                       shake: shakeField == .email) {
+                        #if os(iOS)
+                        AuthInput(prompt: "输入原账号邮箱", label: "原账号邮箱", text: $email,
+                                  focused: $focus.authFocus(.email), frozen: model.isLoggingIn,
+                                  type: .username, keyboard: .emailAddress, returnKey: .next) { focus = .password }
+                        #else
                         TextField("输入原账号邮箱", text: $email)
                             .textContentType(.username)
-                            #if os(iOS)
-                            .keyboardType(.emailAddress)
-                            .textInputAutocapitalization(.never)
-                            #endif
                             .focused($focus, equals: .email)
                             .submitLabel(.next)
                             .onSubmit { focus = .password }
                             .accessibilityLabel("原账号邮箱")
+                        #endif
                     }
                     .onChange(of: email) { error = nil }
 
-                    AuthFieldContainer(label: "原账号密码", active: focus == .password, trailingPadding: 4) {
+                    AuthFieldContainer(label: "原账号密码", active: focus == .password,
+                                       shake: shakeField == .password, trailingPadding: 4) {
                         HStack(spacing: 4) {
+                            #if os(iOS)
+                            AuthInput(prompt: "输入原账号密码", label: "原账号密码", text: $password,
+                                      focused: $focus.authFocus(.password), frozen: model.isLoggingIn,
+                                      type: .password, secure: !showPassword, submit: link)
+                            #else
                             Group {
                                 if showPassword {
                                     TextField("输入原账号密码", text: $password)
@@ -767,13 +855,11 @@ struct AccountChoiceView: View {
                                 }
                             }
                             .textContentType(.password)
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
                             .focused($focus, equals: .password)
                             .submitLabel(.go)
                             .onSubmit(link)
                             .accessibilityLabel("原账号密码")
+                            #endif
 
                             Button {
                                 let wasFocused = focus == .password
@@ -782,10 +868,17 @@ struct AccountChoiceView: View {
                             } label: {
                                 Image(systemName: showPassword ? "eye.slash" : "eye")
                                     .foregroundStyle(Theme.muted)
+                                    #if os(iOS)
+                                    .frame(width: 44, height: 44)
+                                    #else
                                     .frame(width: 36, height: 44)
+                                    #endif
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            #if os(iOS)
+                            .disabled(model.isLoggingIn)
+                            #endif
                             .accessibilityLabel(showPassword ? "隐藏密码" : "显示密码")
                         }
                     }
@@ -798,7 +891,7 @@ struct AccountChoiceView: View {
                     AuthPrimaryButton(
                         title: model.isLoggingIn ? "正在绑定…" : "验证并绑定",
                         loading: model.isLoggingIn,
-                        enabled: canLink && !model.isLoggingIn,
+                        enabled: linkButtonEnabled,
                         isDefaultAction: true,
                         action: link
                     )
@@ -806,7 +899,14 @@ struct AccountChoiceView: View {
                 .onAppear { focus = .email }
             }
         }
+        #if os(iOS)
+        .animation(.easeOut(duration: reduceMotion ? 0.16 : 0.22), value: step)
+        .preference(key: AuthPresentationKey.self,
+                    value: AuthPresentation(step: step == .link ? .bind : .choice, busy: model.isLoggingIn,
+                                            privateEntry: focus == .password && !showPassword, error: error))
+        #else
         .disabled(model.isLoggingIn)
+        #endif
         .onChange(of: model.isLoggingIn) {
             if model.isLoggingIn { showPassword = false }
         }
@@ -820,28 +920,39 @@ struct AccountChoiceView: View {
     private static let copyFont = Font.callout
     #endif
 
+    private func cancelChoice() {
+        password = ""
+        showPassword = false
+        model.cancelAccountChoice()
+    }
+
     private func link() {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEmail.isEmpty else {
             error = "请输入原账号邮箱"
-            focus = .email
+            focusAndShake(.email)
             return
         }
         guard !password.isEmpty else {
             error = "请输入原账号密码"
-            focus = .password
+            focusAndShake(.password)
             return
         }
         let secret = password
+        #if os(macOS)
         password = ""
-        showPassword = false
         focus = nil
+        #endif
+        showPassword = false
         submit(.link(email: trimmedEmail, password: secret))
     }
 
     private func submit(_ decision: AccountDecision) {
         error = nil
         Task {
+            #if os(iOS)
+            defer { password = "" }
+            #endif
             do { try await model.completeAccountChoice(decision) }
             catch {
                 let failure = CoreError.wrap(error)
@@ -853,6 +964,12 @@ struct AccountChoiceView: View {
                 }
             }
         }
+    }
+
+    private func focusAndShake(_ field: Field) {
+        focus = field
+        shakeField = nil
+        DispatchQueue.main.async { shakeField = field }
     }
 }
 
@@ -1018,7 +1135,15 @@ private struct AppleIDButtonHost: UIViewRepresentable {
         return button
     }
 
-    func updateUIView(_ button: ASAuthorizationAppleIDButton, context: Context) { context.coordinator.action = action }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ASAuthorizationAppleIDButton, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite, let height = proposal.height, height.isFinite else { return nil }
+        return CGSize(width: max(140, width), height: max(44, height))
+    }
+
+    func updateUIView(_ button: ASAuthorizationAppleIDButton, context: Context) {
+        context.coordinator.action = action
+        button.isEnabled = context.environment.isEnabled
+    }
 }
 #endif
 

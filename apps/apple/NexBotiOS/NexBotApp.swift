@@ -12,6 +12,7 @@ struct NexBotApp: App {
         Self.migrateLegacyAppearanceIfNeeded()
         AppFonts.register()
         PlushArtwork.preload(["user-shades", "motion-shades", "blue-eyes", "green-eyes"] + PlushAvatar.allCases.map(\.rawValue), small: true)
+        PlushArtwork.preload(["blue", "green", "blue-eyes", "green-eyes", "enter-light", "home-command", "home-prompt"], small: false)
         let model = AppModel()
         model.resumesFromSavedLogin = true
         model.opensOnDirectory = UIDevice.current.userInterfaceIdiom == .phone
@@ -48,17 +49,12 @@ struct RootView: View {
 
     var body: some View {
         LaunchSurface(model: model) {
-            if case .loggedOut = model.phase {
-                LoginView(model: model)
-            } else if model.phase == .connected, model.needsNickname {
-                NicknameOnboardingView(model: model)
-                    .id(model.activeSessionKey)
-            } else if model.phase == .connected, model.isResolvingNicknameStatus {
+            if model.phase == .connected, model.isResolvingNicknameStatus {
                 if let statusError = model.nicknameStatusError {
                     NicknameStatusErrorView(model: model, message: statusError)
                         .id(model.activeSessionKey)
                 }
-            } else if model.phase == .connected, let workspace = model.workspace {
+            } else if model.phase == .connected, !model.needsNickname, let workspace = model.workspace {
                 ConnectedView(model: model, workspace: workspace)
             }
         }
