@@ -12,7 +12,7 @@ import {
   CALIBRATION,
   COLLAPSE_TOKENS,
   CONTEXT_OVERHEAD,
-  HANDOVER_BG_BATCH_TIMEOUT_MS,
+  backgroundHandoverTimeoutMs,
   HANDOVER_BG_FIRST_TEXT_TIMEOUT_MS,
   HANDOVER_EMERGENCY_FIRST_TEXT_TIMEOUT_MS,
   HANDOVER_EMERGENCY_TIMEOUT_MS,
@@ -130,7 +130,7 @@ let emergencyCompactionAttempted = false;
 let maintenance: AbortController | undefined;
 // Set by a stop request or a disconnect: pending Core replies are rejected, which must not read as a failed summary.
 let stopped = false;
-// Active compact timeout (15s emergency foreground or 90s background batch) and hard wire cap.
+// Active compaction deadline and hard wire cap, shared by the stream and its HTTP request.
 let currentCompactTotalMs = HANDOVER_EMERGENCY_TIMEOUT_MS;
 let currentCompactMaxRequestTokens: number | undefined;
 // Monotonic timing state for staged observability (metadata-only).
@@ -1412,7 +1412,10 @@ export async function run(value: Bridge) {
     const maxTokens = Math.max(256, Math.min(config.maxOutputTokens, batchBudget.outputMax, actualAvailable));
     const totalTimeoutMs = emergency
       ? Math.min(HANDOVER_EMERGENCY_TIMEOUT_MS, config.handoverTotalTimeoutMs ?? HANDOVER_EMERGENCY_TIMEOUT_MS)
-      : (config.handoverTotalTimeoutMs ?? HANDOVER_BG_BATCH_TIMEOUT_MS);
+      : (config.handoverTotalTimeoutMs ?? backgroundHandoverTimeoutMs(
+          maintain ? config.compactionState?.cooldown?.attempts : 0,
+          config.compactionState?.cooldown?.lastErrorClass,
+        ));
     const firstTextTimeoutMs = emergency
       ? Math.min(HANDOVER_EMERGENCY_FIRST_TEXT_TIMEOUT_MS, totalTimeoutMs)
       : Math.min(HANDOVER_BG_FIRST_TEXT_TIMEOUT_MS, totalTimeoutMs);

@@ -1773,11 +1773,11 @@ describe("cross-device directory session tree", () => {
     vi.spyOn(window, "matchMedia").mockImplementation(query =>
       media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
     localStorage.setItem("nexagent.mobileTimeSort", mode);
-    const lead = session({ deviceId: "dev1", nativeId: "main", title: "主任务", cwd: "/a" });
-    const remote = session({ deviceId: "dev2", nativeId: "remote", title: "远程工人", cwd: "/b" });
-    const fork = forked("remote", { deviceId: "dev2", nativeId: "child", title: "子分支", cwd: "/c" });
-    const local = session({ deviceId: "dev2", nativeId: "local", title: "本机任务", cwd: "/d" });
-    const orphan = session({ deviceId: "dev2", nativeId: "orphan", title: "未绑定" });
+    const lead = session({ deviceId: "dev1", nativeId: "main", title: "主任务", cwd: "/a", lastActivityAt: recent(3) });
+    const remote = session({ deviceId: "dev2", nativeId: "remote", title: "远程工人", cwd: "/b", lastActivityAt: recent(2) });
+    const fork = forked("remote", { deviceId: "dev2", nativeId: "child", title: "子分支", cwd: "/c", lastActivityAt: recent(1) });
+    const local = session({ deviceId: "dev2", nativeId: "local", title: "本机任务", cwd: "/d", lastActivityAt: recent(1) });
+    const orphan = session({ deviceId: "dev2", nativeId: "orphan", title: "未绑定", lastActivityAt: recent(1) });
     const workbench = new Map<CliSessionKey, WorkbenchMeta>([
       [remote.key, { title: remote.title, kind: "worker", parent: lead.key }],
       [orphan.key, { title: orphan.title, parentId: "unresolved" }],

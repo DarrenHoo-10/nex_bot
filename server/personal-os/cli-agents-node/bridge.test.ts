@@ -825,8 +825,10 @@ describe("worker storage", () => {
     await restarted.start();
     const row = restarted.sessions().find(r => `claude:${r.nativeId}` === ref)!;
     expect(row).toMatchObject({ workerSpace: true, configDir: home, state: "stopped" });
-    expect((await restarted.call("archive", { ref, archived: true, workerHistoryAt: row.lastActivityAt })).ok).toBe(false);
-    expect((await restarted.call("continue", { ref })).ok).toBe(true);
+    // The operation ledger survives a restart. Reusing op-1 would replay the start receipt.
+    expect(await restarted.call("archive", { ref, archived: true, workerHistoryAt: row.lastActivityAt }, "archive-worker"))
+      .toMatchObject({ ok: false, error: { code: "conflict" } });
+    expect((await restarted.call("continue", { ref }, "resume-worker")).ok).toBe(true);
     expect(hc.last().env.CLAUDE_CONFIG_DIR).toBe(home);
     expect(hc.last().env.ANTHROPIC_AUTH_TOKEN).toBe("fixture-value");
   });
@@ -4541,7 +4543,7 @@ describe("Stage 0 scope isolation and ownership verification (P0-01 / R04)", () 
 });
 
 describe("Stage 3 draining active-ownership gate for callCoreTeam (S3.03 / R09)", () => {
-  it("allows active lead and active team run worker follow-ups during draining while rejecting idle lead and unrelated session writes with retryable error", async () => {
+  it("allows active lead and active team run worker follow-ups during draining but rejects unrelated writes and forbids retrying unbound sends", async () => {
     let acceptingNewWork = false;
     let continuingActiveTurn = true;
     const t = setup({
@@ -4596,19 +4598,23 @@ describe("Stage 3 draining active-ownership gate for callCoreTeam (S3.03 / R09)"
     resolveLatestTeamCall("汇报已提交");
     expect(await workerReportPromise).toMatchObject({ ok: true, text: "汇报已提交" });
 
-    // 3. Idle lead (no active run) AND unrelated session issuing ANY mutating command are ALL rejected with retryable draining error!
+    // 3. Both idle and unrelated sessions are rejected. Only a fully bound send is safe to retry.
     const allMutatingCommands = ["start", "send", "reply", "stop", "done", "ask", "report", "escalate", "note"] as const;
     const countBeforeRejects = teamCallCount();
     for (const ref of [idleLeadRef, unrelatedRef]) {
       for (const cmd of allMutatingCommands) {
         const reqId = `req-reject-${ref}-${cmd}`;
-        const res = await invokeTeamCall(ref, cmd, {}, reqId);
+        const args = cmd === "send" ? { runId: "run-1", workerId: "w-1", assignmentId: "a-1", body: "继续" } : {};
+        const res = await invokeTeamCall(ref, cmd, args, reqId);
         expect(res).toMatchObject({
           ok: false,
           data: { retryable: true },
           requestId: reqId,
         });
       }
+      const unboundId = `req-unbound-${ref}`;
+      expect(await invokeTeamCall(ref, "send", { worker: "codex-1", body: "继续" }, unboundId))
+        .toMatchObject({ ok: false, data: { retryable: false }, requestId: unboundId });
     }
     expect(teamCallCount()).toBe(countBeforeRejects);
 
@@ -4790,7 +4796,7 @@ describe("Claude collaboration injection and guard PATH", () => {
     expect(summary.stopped).toHaveLength(12);
     for (const addr of terminals) {
       expect(summary.stopped).toContain(addr);
-      expect(hc.terminals.get(addr)?.state).toBe("stopped");
+      expect(hc.terminals.get(addr)?.state).toBe("finished");
     }
     expect(peakInFlight).toBeGreaterThan(1);
     expect(peakInFlight).toBeLessThanOrEqual(8);

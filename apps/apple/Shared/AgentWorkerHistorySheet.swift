@@ -578,6 +578,18 @@ private final class AgentWorkerHistoryModel {
         progress = targets.count > CliWorkerHistory.maxBatchSize ? (0, targets.count) : nil
         banner = nil
 
+        let reportProgress: (@Sendable (Int, Int) -> Void)?
+        if targets.count > CliWorkerHistory.maxBatchSize {
+            reportProgress = { [weak self] done, total in
+                Task { @MainActor [weak self] in
+                    guard let self, self.mutating == action else { return }
+                    self.progress = (done, total)
+                }
+            }
+        } else {
+            reportProgress = nil
+        }
+
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -591,11 +603,7 @@ private final class AgentWorkerHistoryModel {
                     formatError: { error in
                         Self.formatError(error, labels: labels, fallback: labels.actionFailed)
                     },
-                    onProgress: targets.count > CliWorkerHistory.maxBatchSize ? { [weak self] done, total in
-                        Task { @MainActor in
-                            self?.progress = (done, total)
-                        }
-                    } : nil
+                    onProgress: reportProgress
                 )
 
                 if !outcome.succeeded.isEmpty, let onSessionsChanged {

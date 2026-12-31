@@ -777,7 +777,7 @@ test("real continuous compaction path: activate S1 -> uncovered tail -> select/p
   assert.equal(validateSegmentChainCoverage(step2.segments, fullBranchAfter1).valid, true);
 
   // Step 3: Simulate restart & Bridge hydration with Event::Handover(S1+S2, keep_from="u3"),
-  // then add a new turn u6..a6 and run selectIncrementalCompactionBatch again to produce S3.
+  // then add a new turn u5..a5 and run selectIncrementalCompactionBatch again to produce S3.
   const base = { schema_version: 1 as const, conversation_id: "c", created_ms: 1000, source_ref: null };
   const restartSnap: Snapshot = {
     schema_version: 1,
@@ -854,7 +854,7 @@ test("real continuous compaction path: activate S1 -> uncovered tail -> select/p
   const bridge = new Bridge(new Pipe(), start, restartSnap);
   await bridge.load(start);
   const hydratedAll = bridge.config.entries;
-  const ho2Entry = hydratedAll.find((e) => e.type === "compaction");
+  const ho2Entry = hydratedAll.find((e) => e.type === "compaction" && e.id === restartSnap.checkpoint.summary_id);
   assert.ok(ho2Entry && ho2Entry.type === "compaction");
   // Build post-restart context view starting with active compaction ho2 followed by kept entries u3..a5.
   const keepStartIdx = hydratedAll.findIndex((e) => e.type !== "session" && e.id === ho2Entry.firstKeptEntryId);
@@ -885,7 +885,67 @@ test("real continuous compaction path: activate S1 -> uncovered tail -> select/p
     originalTokens: batch3.rawCoveredTokens,
     body: s3Body,
   }, { contextWindow: 200_000 });
-  assert.equal(validateSegmentChainCoverage(step3.segments, hydratedAll).valid, true);
+  // Bridge.load omits the covered turns before u3. Resolve their bounds as the engine does.
+  assert.deepEqual(step3.segments.slice(0, 2), step2.segments);
+  assert.equal(validateSegmentChainCoverage(step3.segments, hydratedAll).valid, false);
+  const coverage = validateSegmentChainCoverage(step3.segments, hydratedAll, {
+    resolveAnchor: (id) => bridge.boundary(id),
+  });
+  assert.deepEqual(coverage, { valid: true });
+
+  // Rust cut_prefix removes even the original events behind keep_from. Only ho2
+  // proves the order of the two prior segments; it does not supply a1/u2 seqs.
+  const cropped = structuredClone(restartSnap);
+  cropped.events = cropped.events.slice(5);
+  cropped.anchor = {
+    parent_id: "a2", parent_seq: 4, first_id: "u3", summary_id: "ho2", summary_seq: 9,
+    through: 11, privacy_epoch: 1, branch_id: "main",
+  };
+  const restarted = new Bridge(new Pipe(), start, cropped);
+  await restarted.load(start);
+  assert.equal(restarted.boundary("u1")?.seq, 1);
+  assert.equal(restarted.boundary("a2")?.seq, 4);
+  assert.equal(restarted.boundary("a1"), undefined);
+  assert.equal(restarted.boundary("u2"), undefined);
+  const checkCropped = (chain: SummarySegment[]) =>
+    validateSegmentChainCoverage(chain, restarted.config.entries, { resolveAnchor: (id) => restarted.boundary(id) });
+  const [s1, s2, s3] = step3.segments;
+  assert.deepEqual(checkCropped(step3.segments), { valid: true });
+  assert.equal(checkCropped([s1]).valid, false);
+  assert.equal(checkCropped([s1, { ...s2, index: s1.index }, s3]).valid, false);
+  assert.equal(checkCropped([s1, { ...s2, firstEntry: "a2", lastEntry: "u2" }, s3]).valid, false);
+  assert.equal(checkCropped([s1, { ...s2, firstEntry: "a1" }, s3]).valid, false);
+  assert.equal(checkCropped([s1, { ...s2, lastEntry: "ghost" }, s3]).valid, false);
+  assert.equal(checkCropped([s1, s3]).valid, false);
+  assert.equal(checkCropped([s1, s2, { ...s3, firstEntry: "u4", lastEntry: "a4" }]).valid, false);
+  assert.equal(checkCropped([s1, s2, { ...s3, lastEntry: "a2" }]).valid, false);
+  const archived = appendStableSegment(step2.segments, s3, { maxSegments: 2 });
+  assert.equal(archived.archivedOldest, true);
+  assert.deepEqual(checkCropped(archived.segments), { valid: true });
+
+  // An older handover may survive the cut after u3. Its true end seq must
+  // remain available even though the adjacent u2 has only a known order.
+  const withEarlier = structuredClone(cropped);
+  const ho2 = withEarlier.events[4];
+  assert.ok(ho2.kind === "handover" && withEarlier.anchor);
+  for (const event of withEarlier.events.slice(4)) event.seq++;
+  withEarlier.events.splice(4, 0, {
+    ...base, seq: 9, event_id: "ho1", parent_id: "a4", kind: "handover",
+    payload: {
+      ...ho2.payload, through: 2, source_last_id: "a1", source_last_ms: 1100,
+      summary: step1.summary, segments: step1.segments, checkpoint: "cp1", keep_from: "u2",
+    },
+  });
+  ho2.parent_id = "ho1";
+  withEarlier.anchor.summary_seq = ho2.seq;
+  withEarlier.anchor.through = ++withEarlier.checkpoint.through;
+  const earlier = new Bridge(new Pipe(), start, withEarlier);
+  await earlier.load(start);
+  assert.equal(earlier.boundary("a1")?.seq, 2);
+  assert.equal(earlier.boundary("u2"), undefined);
+  assert.deepEqual(validateSegmentChainCoverage(step3.segments, earlier.config.entries, {
+    resolveAnchor: (id) => earlier.boundary(id),
+  }), { valid: true });
 
   // Actual wire request payloads share byte-for-byte prefix across S1 -> S1+S2 -> restart -> S1+S2+S3.
   for (const provider of ["anthropic", "openai"] as const) {

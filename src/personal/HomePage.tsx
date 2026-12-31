@@ -49,7 +49,7 @@ const modes = [
     features: [
       { icon: FolderSearch, title: "新建或接手会话", text: "选好电脑和项目，开始新任务，或继续上次没做完的工作。" },
       { icon: Network, title: "让多个 Agent 协作", text: "每场协作最多可安排 20 个工人，共享每小时 1000 条协作消息的额度。" },
-      { icon: PanelsTopLeft, title: "在主会话里跟进", text: "按协作查看进度和汇报，下一轮还能让熟悉项目的工人接着做。" },
+      { icon: PanelsTopLeft, title: "让两个独立会话互发消息", text: "指定收件会话和消息原文就能直接发送。Agent 主动发信时，由你确认。" },
     ],
   },
 ];

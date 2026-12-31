@@ -2125,7 +2125,9 @@ function writeStdoutStrict(text) {
     const finish = (ok) => {
       if (done) return;
       done = true;
-      process.stdout.off("error", onError);
+      // Node calls the write callback before emitting EPIPE on a closed pipe.
+      // Keep the one-shot listener until that event so the hook can exit cleanly.
+      if (ok) process.stdout.off("error", onError);
       resolve(ok);
     };
     const onError = () => finish(false);

@@ -9,6 +9,11 @@ type Text = { type: "text"; text: string };
 export type ProjectedInput = { id: string; hash: string; seq: number; content: (Text | Image)[] };
 type Config = Omit<Start, "inputs"> & { dir: string; entries: FileEntry[]; inputs: ProjectedInput[] };
 type Source = { call: Call; entryId: string };
+type Boundary = {
+  seq: number;
+  ms: number;
+  croppedSegments?: readonly Pick<SummarySegment, "firstEntry" | "lastEntry">[];
+};
 
 function check(value: unknown): asserts value {
   if (!value) throw new Error("Invalid session");
@@ -23,9 +28,9 @@ function isKeptEntry(entry: Entry) {
 }
 
 export class Bridge {
-  private boundaries = new Map<string, { seq: number; ms: number }>();
+  private boundaries = new Map<string, Boundary>();
 
-  boundary(id: string) {
+  boundary(id: string): Boundary | undefined {
     const entry = this.events.get(this.id(id));
     return entry ? { seq: entry.seq, ms: entry.created_ms } : this.boundaries.get(id);
   }
@@ -61,20 +66,42 @@ export class Bridge {
         const p = entry.payload;
         this.boundaries.set(p.source_first_id, { seq: p.from, ms: p.source_first_ms });
         this.boundaries.set(p.source_last_id, { seq: p.through, ms: p.source_last_ms });
-        if (Array.isArray(p.segments)) {
-          for (const seg of p.segments) {
-            if (seg.firstEntry && !this.boundaries.has(seg.firstEntry)) {
-              this.boundaries.set(seg.firstEntry, { seq: p.from, ms: seg.startedAt });
-            }
-            if (seg.lastEntry && !this.boundaries.has(seg.lastEntry)) {
-              this.boundaries.set(seg.lastEntry, { seq: p.through, ms: seg.endedAt });
-            }
-          }
-        }
       }
       check(!this.events.has(entry.event_id) && entry.schema_version === 1 && entry.conversation_id === start.conversationId);
       this.events.set(entry.event_id, entry);
       if (entry.kind === "redaction") for (const id of entry.payload.event_ids) this.revoked.add(id);
+    }
+  }
+
+  // Core validated this chain before persistence. A cut removes the interior events, so
+  // retain their order for coverage checks without assigning them the outer from/through.
+  private indexCroppedSegments(p: Extract<Entry, { kind: "handover" }>["payload"]) {
+    const segments = p.segments;
+    if (p.episode || !segments?.length || segments[0].firstEntry !== p.source_first_id
+      || segments.at(-1)?.lastEntry !== p.source_last_id
+      || this.boundaries.get(p.source_first_id)?.seq !== p.from
+      || this.boundaries.get(p.source_last_id)?.seq !== p.through) return;
+    const ids = new Set<string>();
+    let previousIndex = 0;
+    let previousKnown: { seq: number; position: number } | undefined;
+    for (const seg of segments) {
+      if (!seg.id.trim() || !seg.body.trim() || !(seg.index > previousIndex)) return;
+      previousIndex = seg.index;
+      for (const id of new Set([seg.firstEntry, seg.lastEntry])) {
+        if (!id || ids.has(id) || this.events.has(id)) return;
+        ids.add(id);
+        // Older handovers may still provide exact intermediate boundaries.
+        const known = this.boundaries.get(id);
+        if (known) {
+          if (previousKnown && known.seq - previousKnown.seq < ids.size - previousKnown.position) return;
+          previousKnown = { seq: known.seq, position: ids.size };
+        }
+      }
+    }
+    const croppedSegments = segments.map(({ firstEntry, lastEntry }) => ({ firstEntry, lastEntry }));
+    for (const id of ids) {
+      const known = this.boundaries.get(id);
+      if (known) known.croppedSegments = croppedSegments;
     }
   }
 
@@ -142,7 +169,7 @@ export class Bridge {
     if (entry.kind === "branch") return;
     if (entry.kind === "redaction") {
       if (!entry.payload.event_ids.includes(id) || entry.payload.reason === "deleted") return;
-      return { ...base, type: "custom_message", customType: "nex.history", display: false,
+      return { ...base, type: "custom_message", customType: "nex.redaction", display: false,
         content: entry.payload.reason === "forgotten" ? "[已遗忘]" : "[已替换]" };
     }
     if (entry.kind === "notice") {
@@ -227,6 +254,9 @@ export class Bridge {
       const keep = summary.payload.keep_from;
       begin = path.findIndex(e => e.event_id === keep);
       check(begin >= 0 && begin <= at);
+      if (anchor && summary.event_id === anchor.summary_id && summary.payload.through <= anchor.parent_seq) {
+        this.indexCroppedSegments(summary.payload);
+      }
     } else if (!anchor && summary?.kind === "summary") begin = path.findIndex(e => e.seq > summary.payload.through);
     const visible = path.filter((entry, index) => index >= begin || entry.kind === "session_start");
     if (summary?.kind === "handover") summary.payload.keep_from = visible.find(isKeptEntry)?.event_id ?? summary.event_id;
