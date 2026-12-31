@@ -792,12 +792,20 @@ private struct StatsDashboard: View {
     private func secondaryMetrics(_ s: CliStatsSummary) -> [Metric] {
         let generated = s.generatedCodeLines ?? s.codeAddedLines
         let messages = s.messageCount.map { "\($0) 消息" } ?? "\(s.modelRequestCount) 请求"
-        return [
-            Metric(label: "会话与消息", value: "\(s.sessionCount) 会话", detail: "\(messages) · \(formatDuration(s.activeTimeMs))"),
-            Metric(label: "代码产出", value: "+\(formatTokens(generated)) 行", detail: "-\(formatTokens(s.codeRemovedLines)) 行 · \(s.codeFileTouchCount) 文件"),
-            Metric(label: "单行代码 Token", value: formatDecimal(s.tokensPerCodeLine), detail: generated == 0 ? "暂无代码行采样" : ""),
-            Metric(label: "工具与 Skill", value: "\(s.toolCallCount + s.skillUseCount) 次", detail: "\(s.toolCallCount) 工具 · \(s.skillUseCount) Skill")
+        let activity = [
+            s.userMessageCount.map { "\($0) 条用户消息" },
+            s.activeTimeMs > 0 ? "活跃 \(formatDuration(s.activeTimeMs))" : nil
+        ].compactMap { $0 }.joined(separator: " · ")
+        var items = [
+            Metric(label: "会话与消息", value: "\(s.sessionCount) 会话 · \(messages)", detail: activity),
+            Metric(label: "代码变更", value: "+\(formatTokens(s.codeAddedLines)) / −\(formatTokens(s.codeRemovedLines)) 行",
+                   detail: "修改文件 \(s.codeFileTouchCount) 次")
         ]
+        if generated > 0, s.tokensPerCodeLine?.value != nil {
+            items.append(Metric(label: "单行代码 Token", value: formatDecimal(s.tokensPerCodeLine), detail: "总 Token ÷ \(generated) 行"))
+        }
+        items.append(Metric(label: "工具与 Skill", value: "工具 \(s.toolCallCount) 次", detail: "Skill \(s.skillUseCount) 次"))
+        return items
     }
 
     @ViewBuilder

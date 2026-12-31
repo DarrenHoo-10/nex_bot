@@ -536,6 +536,10 @@ function OverviewTab({
   const speedDetails = tpsDetails(summary.outputTps);
   const inputCtx = summary.inputContextTokens ?? summary.inputTokens;
   const genLines = summary.generatedCodeLines ?? summary.codeAddedLines;
+  const activityDetails = [
+    summary.userMessageCount != null ? `${summary.userMessageCount.toLocaleString()} 条用户消息` : null,
+    summary.activeTimeMs > 0 ? `活跃 ${formatDurationMs(summary.activeTimeMs)}` : null,
+  ].filter(Boolean).join(" · ");
   const rank = data.ranking?.rank ?? null;
   const rankDelta = data.ranking?.delta ?? null;
   const watermark = formatWatermarkDate(data.sync?.watermarkAt);
@@ -579,17 +583,19 @@ function OverviewTab({
 
       <dl className="na-stats-secondary">
         <div><dt>会话与消息</dt>
-          <dd>{summary.sessionCount.toLocaleString()} 会话 · {(summary.messageCount ?? 0).toLocaleString()} 消息</dd>
-          <dd>{summary.userMessageCount ? `${summary.userMessageCount.toLocaleString()} 条用户消息` : `${summary.modelRequestCount.toLocaleString()} 请求`} · {formatDurationMs(summary.activeTimeMs)}</dd>
+          <dd>{summary.sessionCount.toLocaleString()} 会话 · {summary.messageCount != null
+            ? `${summary.messageCount.toLocaleString()} 消息` : `${summary.modelRequestCount.toLocaleString()} 请求`}</dd>
+          {activityDetails && <dd>{activityDetails}</dd>}
         </div>
-        <div><dt>代码产出</dt><dd>+{formatTokens(genLines)} / −{formatTokens(summary.codeRemovedLines)} 行</dd>
-          <dd>{summary.codeFileTouchCount.toLocaleString()} 文件</dd>
+        <div><dt>代码变更</dt><dd>+{formatTokens(summary.codeAddedLines)} / −{formatTokens(summary.codeRemovedLines)} 行</dd>
+          <dd>修改文件 {summary.codeFileTouchCount.toLocaleString()} 次</dd>
         </div>
-        <div><dt>单行代码 Token</dt><dd>{formatDecimal(summary.tokensPerCodeLine)}</dd>
-          <dd>{genLines > 0 ? `基于 ${formatTokens(genLines)} 行` : "暂无代码行采样"}</dd>
-        </div>
-        <div><dt>工具与 Skill</dt><dd>{(summary.toolCallCount + summary.skillUseCount).toLocaleString()} 次</dd>
-          <dd>{summary.toolCallCount.toLocaleString()} 工具 · {summary.skillUseCount.toLocaleString()} Skill</dd>
+        {genLines > 0 && summary.tokensPerCodeLine?.value != null && <div>
+          <dt>单行代码 Token</dt><dd>{formatDecimal(summary.tokensPerCodeLine)}</dd>
+          <dd>总 Token ÷ {genLines.toLocaleString()} 行</dd>
+        </div>}
+        <div><dt>工具与 Skill</dt><dd>工具 {summary.toolCallCount.toLocaleString()} 次</dd>
+          <dd>Skill {summary.skillUseCount.toLocaleString()} 次</dd>
         </div>
       </dl>
 

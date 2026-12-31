@@ -238,8 +238,6 @@ fn summary(v: &Value, cal: &Value) -> Value {
             "sessionCount",
             "childSessionCount",
             "modelRequestCount",
-            "messageCount",
-            "userMessageCount",
             "toolCallCount",
             "skillUseCount",
             "codeAddedLines",
@@ -262,8 +260,24 @@ fn summary(v: &Value, cal: &Value) -> Value {
     ] {
         out[a] = json!(int(either(&v[a], &cal[b])))
     }
-    if int(&out["generatedCodeLines"]) == 0 {
+    // Unsupported counters are distinct from observed zeros. Only legacy summaries
+    // without generated-line data can use the added-line count as a fallback.
+    let count = |key: &str| {
+        let field = &v[key];
+        (field["supported"] != false)
+            .then(|| decimal(field.get("value").unwrap_or(field)))
+            .flatten()
+    };
+    for key in ["messageCount", "userMessageCount"] {
+        if let Some(n) = count(key) {
+            out[key] = json!(n as i64);
+        }
+    }
+    if count("generatedCodeLines").is_none() {
         out["generatedCodeLines"] = out["codeAddedLines"].clone()
+    }
+    if count("codeAddedLines").is_none() {
+        out["codeAddedLines"] = out["generatedCodeLines"].clone()
     }
     out["tokensPerCodeLine"] = metric(&v["tokensPerCodeLine"]);
     costs(&mut out, v, "estimatedCosts");

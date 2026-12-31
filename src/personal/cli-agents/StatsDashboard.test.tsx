@@ -70,6 +70,24 @@ afterEach(() => {
 const complete = { ...overview, trendUnavailable: false, trendPoints: [] };
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 
+it("shows file touches, independent tool and skill counts and the actual line denominator", async () => {
+  vi.mocked(fetchStatsOverview).mockResolvedValue({ ...complete, summary: {
+    ...overview.summary!, sessionCount: 2, messageCount: 5, userMessageCount: 3, activeTimeMs: 180_000,
+    codeAddedLines: 27, generatedCodeLines: 20, codeRemovedLines: 3, codeFileTouchCount: 7,
+    toolCallCount: 8, skillUseCount: 2, tokensPerCodeLine: { value: 5000, coverage: "exact" },
+  } });
+  const { host, dispose } = await mount();
+  try {
+    const text = host.querySelector(".na-stats-secondary")?.textContent;
+    expect(text).toContain("3 条用户消息 · 活跃 3m");
+    expect(text).toContain("+27 / −3 行");
+    expect(text).toContain("修改文件 7 次");
+    expect(text).toContain("总 Token ÷ 20 行");
+    expect(text).toContain("工具 8 次");
+    expect(text).toContain("Skill 2 次");
+  } finally { await dispose(); }
+});
+
 it("shares the composer's in-flight today request and reopens on today after viewing a specific day", async () => {
   const finish = deferOverview();
   vi.mocked(fetchStatsQuotas).mockResolvedValue({ configured: true, devices: [] });
