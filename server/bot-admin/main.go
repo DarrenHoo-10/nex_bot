@@ -24,6 +24,7 @@ const logout = identity + "/logout?return="
 const reportFile = "/var/lib/nexbot-admin/report.json"
 
 type service struct {
+	memory     *http.Client
 	client     *http.Client
 	sessionURL string
 	report     string
@@ -83,9 +84,24 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid host", 400)
 		return
 	}
-	if r.Method != "GET" && r.Method != "HEAD" {
-		h.Set("Allow", "GET, HEAD")
-		http.Error(w, "Method not allowed", 405)
+	var allowed string
+	switch r.URL.Path {
+	case memoryConfig:
+		if r.Method != http.MethodPut {
+			allowed = "PUT"
+		}
+	case memoryOverview:
+		if r.Method != http.MethodGet {
+			allowed = "GET"
+		}
+	default:
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			allowed = "GET, HEAD"
+		}
+	}
+	if allowed != "" {
+		h.Set("Allow", allowed)
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	home := r.URL.Path == "/"
@@ -110,6 +126,8 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case memoryOverview, memoryConfig:
+		s.memoryAPI(w, r)
 	case "/api/activity":
 		f, err := os.Open(s.report)
 		if err != nil {
@@ -129,14 +147,14 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.Set("Content-Type", "application/json; charset=utf-8")
 		w.Write(b)
-	case "/", "/admin.css", "/activity.js":
+	case "/", "/admin.css", "/activity.js", "/app.js", "/api.js", "/memory.js":
 		path, media := "public/index.html", "text/html"
 		if r.URL.Path == "/admin.css" {
 			path = "public/admin.css"
 			media = "text/css"
 		}
-		if r.URL.Path == "/activity.js" {
-			path = "public/activity.js"
+		if r.URL.Path == "/activity.js" || r.URL.Path == "/app.js" || r.URL.Path == "/api.js" || r.URL.Path == "/memory.js" {
+			path = "public" + r.URL.Path
 			media = "text/javascript"
 		}
 		b, err := ui.ReadFile(path)
@@ -153,6 +171,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	app := &service{
+		memory:     memoryClient(memorySocket),
 		client:     &http.Client{Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 8}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		sessionURL: "http://127.0.0.1:8182/v1/session", report: reportFile,
 	}

@@ -4,19 +4,23 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>NexBot · 平台用户</title>
+  <title>NexBot · 平台管理</title>
   <link rel="stylesheet" href="/admin.css">
-  <script type="module" src="/activity.js"></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
 <header><div class="shell bar">
   <strong class="brand"><svg viewBox="0 0 28 28" width="27" height="27" aria-hidden="true"><rect width="28" height="28" rx="8" fill="currentColor"/><path d="M7 20V8l14 12V8" fill="none" stroke="white" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/></svg>NexBot</strong>
   <span class="crumb">平台管理</span>
+  <nav aria-label="管理菜单" id="sections">
+    <a href="#users" id="usersLink" aria-current="page">用户概览</a>
+    <a href="#memory" id="memoryLink">记忆模型</a>
+  </nav>
   <a class="signout" href="https://user.nexorai.com.cn/logout?return=https%3A%2F%2Fbot-admin.nexorai.com.cn%2F">退出登录</a>
 </div></header>
 <main class="shell">
   <p id="notice" role="status" hidden></p>
-    <section id="activity" aria-label="用户概览">
+    <section id="activity" aria-label="用户概览" hidden>
       <div class="row heading">
         <div><h1>用户概览</h1><span class="sub" id="reportTime"></span></div>
         <div class="row filters">
@@ -70,7 +74,7 @@
           </div>
           <div class="scroll" role="region" tabindex="0" aria-label="用户列表">
             <table class="people">
-              <thead><tr><th>用户</th><th>类型</th><th>首次登录</th><th>最近活跃</th><th>30 天活跃天数</th><th>活跃会话</th><th>用户消息</th></tr></thead>
+              <thead><tr><th>用户</th><th>类型</th><th>首次登录</th><th>最近活跃</th><th>30 天活跃天数</th><th>活跃会话</th><th>用户消息</th><th>记忆用量</th></tr></thead>
               <tbody id="userRows"></tbody>
             </table>
             <p id="noUsers" hidden>没有匹配的用户</p>
@@ -115,6 +119,64 @@
           <p>历史推算仅补充缺少原操作记录、但已发送且符合客户端请求格式的 Agent 消息。无法完全核实发送人，默认关闭。</p>
         </details>
       </div>
+    </section>
+    <section id="memory" aria-label="记忆模型" hidden>
+    <div class="row heading">
+      <div><h1>记忆模型</h1><span class="sub" id="updated"></span></div>
+      <div class="row filters">
+        <select id="days" aria-label="记忆用量统计范围">
+          <option value="1">最近 24 小时</option>
+          <option value="7" selected>最近 7 天</option>
+          <option value="30">最近 30 天</option>
+        </select>
+        <button id="refresh" type="button">刷新</button>
+      </div>
+    </div>
+    <div id="memoryData" hidden>
+    <form class="panel model" id="config" autocomplete="off">
+      <div><span class="eyebrow">平台统一模型</span><strong class="state" id="state"></strong></div>
+      <label>模型配置<select id="profile" disabled></select></label>
+      <label class="toggle"><input type="checkbox" id="enabled" role="switch" disabled>开放使用</label>
+      <div class="row model-actions">
+        <button type="button" id="reset" disabled>撤销修改</button>
+        <button class="primary" type="submit" id="save" disabled>保存设置</button>
+      </div>
+    </form>
+    <p class="alert" role="status" id="partial" hidden></p>
+    <section class="panel usage" aria-labelledby="usage-title">
+      <div class="row"><div class="row"><h2 id="usage-title">平台记忆用量</h2><button id="clearFilter" hidden>全部用量</button></div><span class="tag">仅计量 · 未收费</span></div>
+      <div class="split">
+        <div><span class="eyebrow">已确认 Token</span><strong id="tokens" class="large"></strong></div>
+        <div class="breakdown">
+          <div class="legend"><span>输入 <b id="input"></b></span><span>输出 <b id="output"></b></span></div>
+          <progress id="meter" aria-label="输入占比" max="1" value="0"></progress>
+        </div>
+      </div>
+      <div class="measures">
+        <div><span>调用次数</span><strong id="calls"></strong></div>
+        <div><span>处理中</span><strong id="pending"></strong></div>
+        <div><span>失败</span><strong id="failed"></strong></div>
+        <div><span>用量待核实</span><strong id="unknown"></strong></div>
+      </div>
+    </section>
+    <section class="panel ledger" aria-labelledby="ledger-title">
+      <div class="row ledger-top">
+        <div><h2 id="ledger-title">用量明细</h2><span class="sub" id="count"></span></div>
+        <div class="row filters">
+          <input id="memorySearch" autocomplete="off" type="search" placeholder="搜索用户、模型或配置" aria-label="搜索用户、模型或配置">
+          <button type="button" id="download">导出 CSV</button>
+        </div>
+      </div>
+      <div class="scroll" tabindex="0" role="region" aria-label="用户用量">
+        <table>
+          <thead><tr><th>用户</th><th>模型与配置</th><th>调用</th><th>输入</th><th>输出</th><th>缓存读取</th><th>缓存写入</th><th>待核实</th><th>失败</th><th>处理中</th></tr></thead>
+          <tbody id="entries"></tbody>
+        </table>
+        <p id="empty" hidden>该时段暂无平台用量</p>
+      </div>
+      <div class="row foot"><span>缓存读写已包含在输入中</span><div class="row filters"><button id="prev" type="button">上一页</button><span id="page"></span><button id="next" type="button">下一页</button></div></div>
+    </section>
+    </div>
     </section>
 </main>
 </body>

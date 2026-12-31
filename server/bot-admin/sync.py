@@ -30,23 +30,30 @@ def session_directory(subjects):
 
 
 def merge(data):
-    if data["version"] != 1 or data["all"]["accounts"] != len(data["users"]):
+    if data["version"] not in (1, 2) or data["all"]["accounts"] != len(data["users"]):
         raise ValueError("Invalid report")
     if not -60_000 <= time.time()*1000 - data["asOf"] <= 1_800_000:
         raise ValueError("Origin snapshot stale")
     users = data["users"]
     identities = session_directory([row["subject"] for row in users])
+    accounts = {}
     for row in users:
+        # Older private snapshots have no workspace mapping. Never forward
+        # either kind of cross-service identifier through /api/activity.
+        workspace = row.pop("workspace", None)
         uid = row.pop("subject")
         entry = identities.get(uid)
         if entry:
             name, handle, role, disabled = entry
             row.update(name=name, handle=handle, role=role, status="disabled" if disabled else "active")
+            if workspace:
+                accounts[workspace] = {"name": name, "handle": handle}
         else:
             row.update(name="未匹配用户", handle="", role="", status="missing")
     if not identities:
         raise ValueError("No account matched the user center")
-    return data
+    data["version"] = 1
+    return data, {"asOf": data["asOf"], "accounts": accounts}
 
 
 def sync():
@@ -60,8 +67,15 @@ def sync():
         "--cert", tls+"seoul-client.crt", "--key", tls+"seoul-client.key", "--cacert", tls+"ca.crt",
         f"https://{server}:26443/_private/nexbot/activity-v1",
     ], check=True, stdout=subprocess.PIPE)
-    report = merge(json.loads(result.stdout))
-    target = Path("/var/lib/nexbot-admin/report.json")
+    report, accounts = merge(json.loads(result.stdout))
+    folder = Path("/var/lib/nexbot-admin")
+    publish(folder / "accounts.json", accounts)
+    publish(folder / "report.json", report)
+    print("Activity sync: accounts=%d unmatched=%d missing_workspaces=%d" %
+          (len(report["users"]), sum(row["status"] == "missing" for row in report["users"]), report["all"]["missing"]))
+
+
+def publish(target, report):
     with tempfile.NamedTemporaryFile(dir=target.parent, mode="w", encoding="utf-8", delete=False) as f:
         try:
             json.dump(report, f, ensure_ascii=False, separators=(",", ":"))
@@ -72,8 +86,6 @@ def sync():
             os.replace(f.name, target)
         finally:
             Path(f.name).unlink(missing_ok=True)
-    print("Activity sync: accounts=%d unmatched=%d missing_workspaces=%d" %
-          (len(report["users"]), sum(row["status"] == "missing" for row in report["users"]), report["all"]["missing"]))
 
 
 if __name__ == "__main__":
