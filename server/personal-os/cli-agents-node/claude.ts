@@ -8,8 +8,10 @@
 import { cp, mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, summarizeUserMessage, type CliLiveIn, type CliSessionState } from "../../../shared/cli-agents.ts";
+import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, summarizeUserMessage, type CliLiveIn, type CliSessionState, type CliTitleSource } from "../../../shared/cli-agents.ts";
 import { stripLocalCliMediaHints } from "../../../shared/cli-images.ts";
+import { isTeamPointerLine } from "../../../shared/cli-team.ts";
+import { teamEnvelopeTitle } from "./user-title.ts";
 import { revisedUserText } from "./regeneration.ts";
 import { claudeCacheHitRate, claudeCompactUsage, claudeUsed, claudeWindow } from "./context-usage.ts";
 import { deleteClaudeDesktopEntries, desktopHides, EMPTY_DESKTOP_INDEX, setClaudeDesktopArchived, type DesktopIndex, type DesktopSessionState } from "./claude-desktop.ts";
@@ -17,6 +19,7 @@ import { claudeApiFailure, clipUnits, isRetryingApiError, type LocalSession } fr
 import { isPidAlive, processStartTimes, sameProcessStart, type ProcessStartOptions } from "./liveness.ts";
 
 const EDGE_BYTES = 64 * 1024;
+const INCREMENTAL_TITLE_SCAN_MAX = 512 * 1024;
 const CONTEXT_SCAN_STEP = 256 * 1024;
 const MAX_CONTEXT_LOOKBACK = 4 * 1024 * 1024;
 const TITLE_CHARS = 60;
@@ -246,6 +249,7 @@ export interface ClaudeHistoryEntry {
   model?: string;
   mode?: string;
   customTitle?: string;
+  aiTitle?: string;
   agentName?: string;
   /** first user text, whitespace collapsed, at most 60 characters */
   firstUser?: string;
@@ -369,10 +373,18 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
       return cached.entry ? { ...cached.entry, ...(f.archived ? { archived: true } : {}) } : null;
     }
     let failed = false;
-    const entry = await parseTranscriptEdges(f.file, f.sessionId, f.size, f.mtimeMs, f.bornMs, (error) => {
-      failed = true;
-      options.onError?.(error);
-    });
+    const entry = await parseTranscriptEdges(
+      f.file,
+      f.sessionId,
+      f.size,
+      f.mtimeMs,
+      f.bornMs,
+      (error) => {
+        failed = true;
+        options.onError?.(error);
+      },
+      cached && f.size >= cached.size ? cached.entry : undefined,
+    );
     if (!failed) cache.set(f.file, { size: f.size, mtimeMs: f.mtimeMs, entry });
     return entry ? { ...entry, ...(f.archived ? { archived: true } : {}) } : null;
   };
@@ -443,7 +455,11 @@ function userText(record: Rec): string | undefined {
   }
   const kept = parts.filter((p) => p.trim() !== "" && !NOISE.test(p));
   if (kept.length === 0) return undefined;
-  return summarizeUserMessage(stripLocalCliMediaHints(revisedUserText(kept.join("\n")))) || undefined;
+  const joined = revisedUserText(kept.join("\n"));
+  const teamTitle = teamEnvelopeTitle(joined);
+  if (teamTitle) return teamTitle;
+  const clean = summarizeUserMessage(stripLocalCliMediaHints(joined));
+  return !clean || isTeamPointerLine(clean) ? undefined : clean;
 }
 
 function shortTitle(raw: string): string {
@@ -508,6 +524,7 @@ export async function parseTranscriptEdges(
   mtimeMs: number,
   bornMs: number = mtimeMs,
   onError?: (error: unknown) => void,
+  previous?: ClaudeHistoryEntry | null,
 ): Promise<ClaudeHistoryEntry | null> {
   let head: Rec[] = [];
   let tail: Rec[] = [];
@@ -525,6 +542,8 @@ export async function parseTranscriptEdges(
     } else tail = head;
     if (head[0]?.isSidechain === true) return null;
     const entry: ClaudeHistoryEntry = { sessionId, transcript: file, mtimeMs, size, bornMs };
+    let sawCustomTitle = false;
+    let sawAiTitle = false;
     for (const rec of head) {
       if (!entry.forkedFrom) {
         const parent = asRec(rec.forkedFrom)?.sessionId;
@@ -542,7 +561,32 @@ export async function parseTranscriptEdges(
         const t = userText(rec);
         if (t) entry.firstUser = shortTitle(t);
       }
-      if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
+      if (rec.type === "custom-title" && typeof rec.customTitle === "string") {
+        sawCustomTitle = true;
+        entry.customTitle = rec.customTitle.trim() || undefined;
+      } else if (rec.type === "ai-title" && typeof rec.aiTitle === "string") {
+        sawAiTitle = true;
+        entry.aiTitle = rec.aiTitle.trim() || undefined;
+      }
+    }
+    // Incremental gap scan when the file grew faster than EDGE_BYTES: check only newly appended bytes
+    // between previous.size and tailFrom (capped at INCREMENTAL_TITLE_SCAN_MAX), never reading the full file.
+    if (previous && size >= previous.size) {
+      if (!sawCustomTitle && previous.customTitle) entry.customTitle = previous.customTitle;
+      if (!sawAiTitle && previous.aiTitle) entry.aiTitle = previous.aiTitle;
+      if (tailFrom > previous.size && tailFrom - previous.size <= INCREMENTAL_TITLE_SCAN_MAX) {
+        const gapFrom = Math.max(0, previous.size - 1);
+        const gapBuf = await readRange(handle, gapFrom, tailFrom - gapFrom);
+        for (const rec of jsonLines(gapBuf, gapFrom > 0)) {
+          if (rec.type === "custom-title" && typeof rec.customTitle === "string") {
+            sawCustomTitle = true;
+            entry.customTitle = rec.customTitle.trim() || undefined;
+          } else if (rec.type === "ai-title" && typeof rec.aiTitle === "string") {
+            sawAiTitle = true;
+            entry.aiTitle = rec.aiTitle.trim() || undefined;
+          }
+        }
+      }
     }
     let lastTs: number | undefined;
     let compacted = false;
@@ -554,8 +598,13 @@ export async function parseTranscriptEdges(
     };
     for (const rec of tail) {
       if (text(rec.entrypoint)) entry.lastEntrypoint = text(rec.entrypoint);
-      if (rec.type === "custom-title" && typeof rec.customTitle === "string") entry.customTitle = rec.customTitle.trim() || undefined;
-      else if (rec.type === "agent-name" && typeof rec.agentName === "string") entry.agentName = rec.agentName.trim() || undefined;
+      if (rec.type === "custom-title" && typeof rec.customTitle === "string") {
+        sawCustomTitle = true;
+        entry.customTitle = rec.customTitle.trim() || undefined;
+      } else if (rec.type === "ai-title" && typeof rec.aiTitle === "string") {
+        sawAiTitle = true;
+        entry.aiTitle = rec.aiTitle.trim() || undefined;
+      } else if (rec.type === "agent-name" && typeof rec.agentName === "string") entry.agentName = rec.agentName.trim() || undefined;
       else if (rec.type === "mode" && typeof rec.mode === "string") entry.mode = rec.mode;
       else if (rec.type === "system" && rec.subtype === "compact_boundary" && rec.isSidechain !== true) {
         compacted = true;
@@ -598,6 +647,13 @@ export async function parseTranscriptEdges(
         const recs = jsonLines(parseSlice, false);
         for (let i = recs.length - 1; i >= 0; i -= 1) {
           const rec = recs[i];
+          if (!sawCustomTitle && rec.type === "custom-title" && typeof rec.customTitle === "string") {
+            sawCustomTitle = true;
+            entry.customTitle = rec.customTitle.trim() || undefined;
+          } else if (!sawAiTitle && rec.type === "ai-title" && typeof rec.aiTitle === "string") {
+            sawAiTitle = true;
+            entry.aiTitle = rec.aiTitle.trim() || undefined;
+          }
           if (!entry.contextUsed && !compacted && rec.type === "system" && rec.subtype === "compact_boundary" && rec.isSidechain !== true) {
             compacted = true;
             entry.contextUsed = claudeCompactUsage(rec.compactMetadata).after || undefined;
@@ -628,10 +684,21 @@ export async function parseTranscriptEdges(
 // Merge
 
 /** customTitle, then the live file's name (unless derived), then agentName, then
- * the desktop app's sidebar title, then the first user text. */
-export function claudeTitle(entry: ClaudeHistoryEntry | undefined, live: LiveClaudeSession | undefined, sidebarTitle?: string): string {
+ * Claude's own aiTitle, then the desktop app's sidebar title, then the first user text. */
+export function claudeTitleInfo(
+  entry: ClaudeHistoryEntry | undefined,
+  live: LiveClaudeSession | undefined,
+  sidebarTitle?: string,
+): { title: string; source?: CliTitleSource } {
   const liveName = live?.name && live.nameSource !== "derived" ? live.name : undefined;
-  return clipUnits(entry?.customTitle || liveName || entry?.agentName || sidebarTitle || entry?.firstUser || "", CLI_LIMITS.title);
+  const native = entry?.customTitle || liveName || entry?.agentName || entry?.aiTitle || sidebarTitle;
+  if (native) return { title: clipUnits(native, CLI_LIMITS.title), source: "native" };
+  if (entry?.firstUser) return { title: clipUnits(entry.firstUser, CLI_LIMITS.title), source: "prompt" };
+  return { title: "" };
+}
+
+export function claudeTitle(entry: ClaudeHistoryEntry | undefined, live: LiveClaudeSession | undefined, sidebarTitle?: string): string {
+  return claudeTitleInfo(entry, live, sidebarTitle).title;
 }
 
 /** One row per session id. A session without a live process is `stopped`; a
@@ -737,12 +804,14 @@ function row(
 ): LocalSession {
   const configDir = clipUnits(rawConfigDir, CLI_LIMITS.configDir);
   const base = entry?.lastTimestamp ?? entry?.mtimeMs ?? 0;
+  const resolvedTitle = claudeTitleInfo(entry, live, sidebar?.title);
   const result: LocalSession = {
     engine: "claude",
     nativeId: sessionId,
     configDir,
     cwd: clipUnits(live?.cwd || entry?.cwd || sidebar?.cwd || "", CLI_LIMITS.cwd),
-    title: claudeTitle(entry, live, sidebar?.title),
+    title: resolvedTitle.title,
+    ...(resolvedTitle.source ? { titleSource: resolvedTitle.source } : {}),
     state: live ? live.state : "stopped",
     lastActivityAt: Math.max(0, Math.round(live ? Math.max(base, live.updatedAt) : base)),
     transcript: entry?.transcript ?? "",

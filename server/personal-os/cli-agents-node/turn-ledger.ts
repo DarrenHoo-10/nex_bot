@@ -3,7 +3,7 @@ import { mkdir, open, readFile, readdir, rename, stat, unlink, writeFile, type F
 import path from "node:path";
 import { isInterruptRecord, truncateUtf8, type CliEngine, type CliItem, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import { DAY_MS, TURN_BYTES, type TurnDigest } from "../../../shared/cli-timeline.ts";
-import { requestText } from "../../../shared/cli-turn-text.ts";
+import { extractReplyLead, requestText } from "../../../shared/cli-turn-text.ts";
 import { redactSecretsInText } from "../../../shared/redact.ts";
 import { harnessFor } from "./harness.ts";
 import { claudeApiFailure, codexTurnIdFromItem, isCodexFailureNotice, type LedgerToolInputs } from "./items.ts";
@@ -46,6 +46,7 @@ export function boundedDigest(input: TurnDigest): TurnDigest {
     else if (d.tools.length) d.tools.pop();
     else if (d.plan.doing) d.plan.doing = null;
     else if (d.plan.done.length) d.plan.done.pop();
+    else if (d.replyLead) delete d.replyLead;
     else break;
   }
   return d;
@@ -116,6 +117,9 @@ function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, c
       }
       if (state.open && !state.open.prompt) state.open.prompt = clip(redactSecretsInText(requestText(item.text)), 200);
     } else if (state.open && isDigestReply(item)) {
+      const lead = extractReplyLead(item.text);
+      if (lead) state.open.replyLead = lead;
+      else delete state.open.replyLead;
       state.open.reply = [...redactSecretsInText(item.text)].slice(-400).join("");
     }
     if (state.open) state.lastTs = Math.max(state.lastTs, item.ts);
@@ -204,7 +208,12 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
     const sameTurn = !state.openTurnId || !string(payload.turn_id) || string(payload.turn_id) === state.openTurnId;
     const final = payload.type === "task_complete" ? (sameTurn ? payload.last_agent_message : undefined)
       : payload.type === "agent_message" && payload.delivery !== "async" ? payload.message : undefined;
-    if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(redactSecretsInText(final).slice(-800)).slice(-400).join("");
+    if (typeof final === "string" && final && payload.phase !== "commentary") {
+      const lead = extractReplyLead(final);
+      if (lead) state.open.replyLead = lead;
+      else delete state.open.replyLead;
+      state.open.reply = Array.from(redactSecretsInText(final).slice(-800)).slice(-400).join("");
+    }
   }
   consumeItems(state, items, engine, completed, offset);
   if (engine === "codex" && row.type === "response_item") {

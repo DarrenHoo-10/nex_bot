@@ -24,6 +24,7 @@ import {
 } from "./pi-native.ts";
 import { object, PiRpcClient, string, type PiObject } from "./pi-rpc.ts";
 import type { ReplacementControl } from "./regeneration.ts";
+import { firstUserPromptTitle } from "./user-title.ts";
 import { allocateOverlaySeq, overlayPage, type OverlayTurn } from "./session-ledger.ts";
 import { piSkills } from "./skills.ts";
 import type { StdioProxyClient } from "./stdio-proxy.ts";
@@ -244,7 +245,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
         ...(s.workerSpace ? { workerSpace: true } : {}),
         transcript: s.file, liveIn: "background", sendVia: "rpc",
         ...(s.rpc?.pid ? { localProcess: { pids: [s.rpc.pid] } } : {}),
-        title: row?.title || s.title || path.basename(s.cwd) || "Pi",
+        title: row?.title || s.title || "",
         state: waiting ? "waiting" : s.active || s.compacting ? "running" : "idle",
         createdAt: row?.createdAt ?? s.at, lastActivityAt: Math.max(s.at, row?.lastActivityAt ?? 0),
         model: s.model ?? row?.model, effort: s.effort ?? row?.effort, forkOf: row?.forkOf ?? s.forkOf,
@@ -566,7 +567,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       const item = buildUserItem({ id: randomUUID(), ts: Date.now(), text: prompt.message });
       t.text = undefined;
       this.add(s, t, item);
-      s.title ||= clipUnits(item.text.split("\n", 1)[0], CLI_LIMITS.title);
+      s.title ||= clipUnits(firstUserPromptTitle(item.text), CLI_LIMITS.title);
       void this.syncProxyMetadata(s);
       this.opt.changed();
       if (steer) {

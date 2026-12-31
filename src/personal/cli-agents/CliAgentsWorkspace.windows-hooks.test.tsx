@@ -251,7 +251,7 @@ describe("Windows desktop CliAgentsWorkspace & SessionPane hook stability", () =
 
     // 4. Switching back to expanded sidebar and toggling active: true -> false -> true (guards #300 and #310 both ways).
     await renderWorkspace(true, false);
-    await click(container.querySelector('.test-full-list .cli-row-main[title="刷新后会话一"]'));
+    await click(container.querySelector(`.test-full-list [data-session-key="${s1.key}"] .cli-row-main`));
     await flush();
     expect(container.querySelector(".cli-pane-title")?.textContent).toContain("刷新后会话一");
 

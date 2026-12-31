@@ -10,7 +10,7 @@ import { readdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, type CodexPrompt } from "./codex-title.ts";
+import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, isPollutedCodexTitle, type CodexPrompt } from "./codex-title.ts";
 import { CLI_LIMITS, MAX_SESSIONS, PAGE_SIZE, isCliNativeId, type CliItem } from "../../../shared/cli-agents.ts";
 import { CODEX_TURN_FAILURE, clipUnits, codexFailureNotice, codexThreadItemToItems, codexTurnFailure, imageLocator, itemHasImage, type LedgerToolInputs, type TranscriptImage, type LocalSession } from "./items.ts";
 
@@ -207,15 +207,28 @@ export class CodexAppDb {
         const at = epochMs(row.recency_at_ms) ?? epochMs(row.updated_at_ms) ?? epochMs(row.updated_at) ?? 0;
         if (!archived && at < cutoff) continue;
         const name = text(row.name);
-        let title = name ?? text(row.title) ?? text(row.preview) ?? text(row.first_user_message) ?? "";
-        if (meta.originator === "nexbot" && (isNexAgentCodexTitle(id, name) || title.startsWith("<nexbot-memory-context>"))) {
-          const nativeTitle = isNexAgentCodexTitle(id, row.title) ? undefined : text(row.title);
-          const prompt = codexPrompt(text(row.first_user_message)) ?? codexPrompt(text(row.preview)) ?? codexPrompt(nativeTitle);
-          if (!name || isNexAgentCodexTitle(id, name, prompt)) {
+        const rawRowTitle = text(row.title);
+        const promptRowTitle =
+          rawRowTitle && !isNexAgentCodexTitle(id, rawRowTitle) && !rawRowTitle.startsWith("NexAgent 新会话 ·")
+            ? rawRowTitle
+            : undefined;
+        const prompt = codexPrompt(text(row.first_user_message)) ?? codexPrompt(text(row.preview)) ?? codexPrompt(promptRowTitle);
+        const hasNativeName = Boolean(name && !isPollutedCodexTitle(id, name, prompt));
+        let title = hasNativeName
+          ? name!
+          : (rawRowTitle && !isPollutedCodexTitle(id, rawRowTitle, prompt) ? rawRowTitle : undefined)
+            ?? prompt?.title
+            ?? text(row.preview)
+            ?? text(row.first_user_message)
+            ?? "";
+        if (meta.originator === "nexbot" && (!hasNativeName || title.startsWith("<nexbot-memory-context>"))) {
+          if (!name || isPollutedCodexTitle(id, name, prompt)) {
             title = prompt?.title ?? emptyCodexTitle(id);
-            if (name) this.nexagentNames.set(id, { name, prompt });
+            if (name && isNexAgentCodexTitle(id, name, prompt)) this.nexagentNames.set(id, { name, prompt });
           }
         }
+        const clippedTitle = clipUnits(shortTitle(title), CLI_LIMITS.title);
+        const titleSource = hasNativeName ? "native" as const : clippedTitle ? "prompt" as const : undefined;
         const rollout = text(row.rollout_path);
         if (rollout && exists(rollout)) continue; // the rollout scan has it
         const createdAt = epochMs(row.created_at_ms) ?? epochMs(row.created_at);
@@ -224,7 +237,8 @@ export class CodexAppDb {
           nativeId: id,
           configDir: clipUnits(this.home, CLI_LIMITS.configDir),
           cwd: clipUnits(text(row.cwd) ?? "", CLI_LIMITS.cwd),
-          title: clipUnits(shortTitle(title), CLI_LIMITS.title),
+          title: clippedTitle,
+          ...(titleSource ? { titleSource } : {}),
           // the App owns the chat: not stopped, and nex_bot never continues it in a terminal of its own
           state: archived ? "stopped" : "idle",
           ...(createdAt && createdAt > 0 ? { createdAt } : {}),

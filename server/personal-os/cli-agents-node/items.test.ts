@@ -363,6 +363,7 @@ describe("claude: system, attachment, sidechain, metadata, ignored", () => {
 
   it("returns session-row updates for metadata records and no items", () => {
     expect(claude({ type: "custom-title", customTitle: "My title" })).toEqual({ items: [], row: { customTitle: "My title" } });
+    expect(claude({ type: "ai-title", aiTitle: "AI 生成标题" })).toEqual({ items: [], row: { aiTitle: "AI 生成标题" } });
     expect(claude({ type: "agent-name", agentName: "builder" })).toEqual({ items: [], row: { agentName: "builder" } });
     expect(claude({ type: "mode", mode: "plan" })).toEqual({ items: [], row: { mode: "plan" } });
     expect(claude({ type: "pr-link", prNumber: 3, prUrl: "https://github.com/o/r/pull/3" })).toEqual({ items: [], row: { prUrl: "https://github.com/o/r/pull/3" } });

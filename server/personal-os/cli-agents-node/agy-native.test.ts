@@ -230,6 +230,48 @@ describe("AGY user input", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("derives untitled AGY titles from the first user prompt without falling back to cwd basename", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agy-native-title-"));
+    try {
+      const db = new DatabaseSync(path.join(dir, "conversation_summaries.db"));
+      db.exec(`CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER,
+        title TEXT, workspace_uris TEXT, last_modified_time TEXT
+      )`);
+      const withPrompt = "11111111-1111-4111-8111-111111111111";
+      const withoutPrompt = "22222222-2222-4222-8222-222222222222";
+      const stmt = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)");
+      stmt.run(withPrompt, "CASCADE_RUN_STATUS_IDLE", 0, 0, "", JSON.stringify(["/Users/dev"]), "2026-12-29T10:00:00Z");
+      stmt.run(withoutPrompt, "CASCADE_RUN_STATUS_IDLE", 0, 0, "", JSON.stringify(["/Users/dev"]), "2026-12-29T09:00:00Z");
+      db.close();
+
+      const logDir = path.join(dir, "brain", withPrompt, ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      const wrappedPrompt = `<USER_REQUEST>
+<nexbot-memory-context>
+相关记忆：测试
+</nexbot-memory-context>
+
+本地图片：/Users/dev/shot.png
+
+排查侧边栏标题显示异常
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-29T10:00:00Z.
+</ADDITIONAL_METADATA>`;
+      writeFileSync(path.join(logDir, "transcript.jsonl"), [
+        JSON.stringify({ type: "USER_INPUT", step_index: 0, content: wrappedPrompt }),
+      ].join("\n") + "\n");
+
+      const rows = await scanAgyHistory(dir, "linux");
+      const byId = new Map(rows.map((entry) => [entry.row.nativeId, entry.row]));
+      expect(byId.get(withPrompt)?.title).toBe("排查侧边栏标题显示异常");
+      expect(byId.get(withoutPrompt)?.title).toBe("");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("AGY model catalog parsing", () => {

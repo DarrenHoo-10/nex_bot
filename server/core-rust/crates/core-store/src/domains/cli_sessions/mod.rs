@@ -84,6 +84,26 @@ pub struct CliSessionSettings {
 }
 
 #[derive(Debug, Clone)]
+pub struct CliSessionMatterRow {
+    pub document_id: String,
+    pub title: String,
+    pub conclusion: String,
+    pub open: String,
+    pub updated_at: i64,
+    pub turns_json: String,
+    pub source_json: String,
+    pub project_key: String,
+    pub book_title: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CliSessionProjectContext {
+    pub repo_roots: Vec<(String, String, String)>,
+    pub aliases: Vec<(String, String)>,
+    pub books: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CliSessionMeta {
     pub engine: String,
     pub state: String,
@@ -121,6 +141,203 @@ impl<M> PgTx<M> {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)
+    }
+    /// Batch-loads the latest encrypted turn digest plus the latest completed (`outcome='end'`)
+    /// turn digest per session (at most 2 rows per session, newest-first) using `cli_turn_time`.
+    pub async fn cli_latest_turn_digests(
+        &mut self,
+        keys: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        sqlx::query_as(
+            "SELECT session_key, digest_json
+             FROM (
+               SELECT session_key, digest_json, outcome, started_at, legacy_seq,
+                      ROW_NUMBER() OVER (PARTITION BY session_key ORDER BY started_at DESC, legacy_seq DESC) AS rn,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY session_key, CASE WHEN outcome = 'end' THEN 1 ELSE 0 END
+                        ORDER BY started_at DESC, legacy_seq DESC
+                      ) AS end_rn
+               FROM app.cli_agent_turns
+               WHERE wid=app.current_wid() AND session_key=ANY($1)
+             ) t
+             WHERE rn = 1 OR (outcome = 'end' AND end_rn = 1)
+             ORDER BY session_key, started_at DESC, legacy_seq DESC",
+        )
+        .bind(keys)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)
+    }
+    /// Batch-filters out group-chat sessions and their dispatched team worker sessions
+    /// (matching TS `group_cli_scope`). Always runs fresh against PostgreSQL so group
+    /// isolation is never served from stale cache.
+    pub async fn cli_allowed_enrichment_keys(&mut self, keys: &[String]) -> Result<Vec<String>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        sqlx::query_scalar(
+            "SELECT t.k
+             FROM UNNEST($1::text[]) AS t(k)
+             WHERE NOT EXISTS (
+               SELECT 1 FROM app.group_cli_sessions g
+               WHERE g.wid=app.current_wid()
+                 AND g.session_key=t.k
+             )
+               AND NOT EXISTS (
+               SELECT 1 FROM app.cli_team_workers w
+               JOIN app.cli_team_runs r ON r.wid=w.wid AND r.id=w.run_id
+               JOIN app.group_cli_sessions g ON g.wid=r.wid AND g.session_key=r.lead_key
+               WHERE w.wid=app.current_wid()
+                 AND w.session_key=t.k
+             )
+               AND NOT EXISTS (
+               SELECT 1 FROM app.group_cli_sessions g
+               JOIN app.cli_team_runs r ON r.wid=g.wid AND r.lead_key=g.session_key
+               JOIN app.cli_team_workers w ON w.wid=r.wid AND w.run_id=r.id
+               JOIN app.cli_team_dispatches d ON d.wid=w.wid AND d.worker_id=w.id
+               JOIN app.cli_agent_ops op ON op.wid=d.wid AND op.id=d.start_op_id
+               WHERE g.wid=app.current_wid()
+                 AND op.status='succeeded'
+                 AND op.session_key=t.k
+             )",
+        )
+        .bind(keys)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)
+    }
+    /// Loads visible workspace matter pages for `owner` using `domains::memory::DOCUMENT_VISIBLE`
+    /// so deleted/blocked/pending-review/private sources are never exposed to sidebar titles or briefs.
+    pub async fn cli_visible_matter_rows(
+        &mut self,
+        owner: &str,
+    ) -> Result<Vec<CliSessionMatterRow>> {
+        let query = format!(
+            "SELECT d.id, d.title, coalesce(d.summary, ''), p.open,
+                    GREATEST(d.updated_at, p.updated_at) AS updated_at,
+                    p.turns_json, d.source_json,
+                    coalesce(p.project_key, ''), coalesce(k.title, '')
+             FROM app.matter_pages p
+             JOIN app.memory_documents d ON d.wid=p.wid AND d.id=p.document_id
+             LEFT JOIN app.kb_books k ON k.wid=d.wid AND k.id=d.book_id
+             WHERE p.wid=app.current_wid()
+               AND d.scope='workspace'
+               AND coalesce(d.page_slug,'')<>'index'
+               AND d.id NOT LIKE 'nexagent-%'
+               AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'
+               AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions'
+               AND (d.book_id IS NULL OR (k.owner_user_id=$1 AND k.scope='workspace' AND k.workspace_id='personal' AND k.status='active'))
+               AND {}",
+            crate::domains::memory::DOCUMENT_VISIBLE
+        );
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            String,
+            String,
+        )> = sqlx::query_as(&query)
+            .bind(owner)
+            .bind(false)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    document_id,
+                    title,
+                    conclusion,
+                    open,
+                    updated_at,
+                    turns_json,
+                    source_json,
+                    project_key,
+                    book_title,
+                )| {
+                    CliSessionMatterRow {
+                        document_id,
+                        title,
+                        conclusion,
+                        open,
+                        updated_at,
+                        turns_json,
+                        source_json,
+                        project_key,
+                        book_title,
+                    }
+                },
+            )
+            .collect())
+    }
+    /// Batch-loads visible workspace matter pages and filters out group-chat sessions
+    /// and their dispatched team worker sessions (matching TS `group_cli_scope`).
+    /// Reuses `domains::memory::DOCUMENT_VISIBLE` so deleted/blocked/pending-review/private
+    /// sources are never exposed to sidebar titles or briefs.
+    pub async fn cli_visible_session_matters(
+        &mut self,
+        owner: &str,
+        keys: &[String],
+    ) -> Result<(Vec<String>, Vec<CliSessionMatterRow>)> {
+        let allowed_keys = self.cli_allowed_enrichment_keys(keys).await?;
+        if allowed_keys.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        let matters = self.cli_visible_matter_rows(owner).await?;
+        Ok((allowed_keys, matters))
+    }
+    /// Batch-loads existing repo roots, `matter_aliases`, and active workspace KB book names
+    /// for sidebar `projectName` resolution without adding tables or columns.
+    pub async fn cli_project_context(&mut self, owner: &str) -> Result<CliSessionProjectContext> {
+        let repo_roots: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT device_id, cwd, repo_root
+             FROM app.cli_agent_sessions
+             WHERE wid=app.current_wid()
+               AND repo_root IS NOT NULL
+               AND repo_root <> ''
+             ORDER BY last_activity_at ASC
+             LIMIT 5000",
+        )
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let aliases: Vec<(String, String)> = sqlx::query_as(
+            "SELECT project_key, target
+             FROM app.matter_aliases
+             WHERE wid=app.current_wid()",
+        )
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let books: Vec<(String, String)> = sqlx::query_as(
+            "SELECT project_key, title
+             FROM app.kb_books
+             WHERE wid=app.current_wid()
+               AND owner_user_id=$1
+               AND scope='workspace'
+               AND workspace_id='personal'
+               AND status='active'
+               AND project_key IS NOT NULL
+               AND project_key <> ''
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(owner)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(CliSessionProjectContext {
+            repo_roots,
+            aliases,
+            books,
+        })
     }
     pub async fn cli_page(
         &mut self,

@@ -1,6 +1,7 @@
 // Pure helpers over the session rows Core sends: grouping, labels and what the
 // composer may do. No React, no network.
 import { CLI_ENGINES, compareSessionsByOrder, hasCliFeature, summarizeUserMessage, type CliDeviceView, type CliEngine, type CliSessionKey, type CliSessionView, type SortableCliSession } from "../../../shared/cli-agents";
+import { isTeamPointerLine } from "../../../shared/cli-team";
 
 export const ENGINE_LABEL: Record<CliEngine, string> = { claude: "Claude", codex: "Codex", zcode: "ZCode", pi: "Pi", agy: "Antigravity" };
 /** The agent names the session list groups by. */
@@ -389,7 +390,8 @@ export function foldHistory(rows: readonly CliSessionView[], parents: ReadonlyMa
 }
 
 export function sessionTitle(session: Pick<CliSessionView, "title" | "engine" | "cwd">): string {
-  return summarizeUserMessage(session.title).trim() || `${ENGINE_LABEL[session.engine]} 会话`;
+  const title = summarizeUserMessage(session.title).trim();
+  return (title && !isTeamPointerLine(title) ? title : "") || `${ENGINE_LABEL[session.engine]} 会话`;
 }
 /** The name the session list shows: a rename, then a NexAgent worker's task, then the session's own title. */
 export function listTitle(session: Pick<CliSessionView, "title" | "engine" | "cwd">, rename?: string | null, workerTitle?: string): string {

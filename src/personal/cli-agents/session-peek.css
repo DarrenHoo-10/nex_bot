@@ -407,3 +407,136 @@
   outline: 2px solid var(--peek-accent);
   outline-offset: 2px;
 }
+
+/* Desktop hover/focus overview card (reuses .na-peek floating surface tokens; non-interactive so it never blocks clicks; whitespace grouping without divider lines). */
+.na-hover-card {
+  width: min(304px, calc(100vw - 24px));
+  max-height: min(390px, calc(100vh - 24px));
+  border-radius: 12px;
+  padding: 13px 14px;
+  gap: 11px;
+  pointer-events: none;
+  z-index: 980;
+  transition: opacity 110ms ease-out;
+}
+.na-hover-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.na-hover-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+.na-hover-title-row .harness-mark {
+  flex: none;
+  margin-top: 1px;
+}
+.na-hover-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--peek-ink);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.na-hover-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--peek-muted);
+}
+.na-hover-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.na-hover-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--peek-muted);
+}
+.na-hover-value {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--peek-ink);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.na-hover-brief {
+  font-size: 12px;
+  color: var(--peek-muted);
+  -webkit-line-clamp: 2;
+}
+.na-hover-waiting {
+  color: var(--na-warn, #d97706);
+}
+.na-hover-subtasks {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.na-hover-subtasks ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.na-hover-subtasks li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.na-hover-sub-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--peek-muted);
+}
+.na-hover-sub-dot[data-tone="running"] { background: var(--success, #16a34a); }
+.na-hover-sub-dot[data-tone="waiting"] { background: var(--na-warn, #d97706); }
+.na-hover-sub-dot[data-tone="reported"] { background: var(--peek-accent); }
+.na-hover-sub-dot[data-tone="failed"] { background: var(--na-danger, #dc2626); }
+.na-hover-sub-title {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--peek-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.na-hover-sub-status {
+  flex: none;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--peek-muted);
+}
+.na-hover-sub-status[data-tone="running"] { color: var(--success, #16a34a); }
+.na-hover-sub-status[data-tone="waiting"] { color: var(--na-warn, #d97706); }
+.na-hover-sub-status[data-tone="reported"] { color: var(--peek-accent); }
+.na-hover-sub-status[data-tone="failed"] { color: var(--na-danger, #dc2626); }
+.na-hover-more {
+  font-size: 11px;
+  color: var(--peek-muted);
+}

@@ -9,7 +9,7 @@ import { CLI_LIMITS, MAX_SESSIONS, isCliNativeId, type CliContextUsage, type Cli
 import { codexContext } from "./context-usage.ts";
 import { isCodexCompactRecord } from "./native-compact.ts";
 import { CodexAppDb } from "./codex-app-db.ts";
-import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, type CodexPrompt, type CodexRename } from "./codex-title.ts";
+import { codexPrompt, emptyCodexTitle, isNexAgentCodexTitle, isPollutedCodexTitle, type CodexPrompt, type CodexRename } from "./codex-title.ts";
 import { clipUnits, type LocalSession } from "./items.ts";
 import { codexWriter, warmWindowsCodexLocks, type CodexWriter } from "./liveness.ts";
 
@@ -495,6 +495,7 @@ export class CodexScanner {
     const stored = this.appDb.nexagentNames.get(meta.id);
     const name = this.names.get(meta.id) ?? stored?.name;
     const prompt = head.firstUser ?? stored?.prompt;
+    const hasNativeName = Boolean(name && !isPollutedCodexTitle(meta.id, name, prompt));
     const title = isNexAgentCodexTitle(meta.id, name, prompt) && (stored || meta.originator === "nexbot")
       ? prompt?.title ?? emptyCodexTitle(meta.id) : name ?? prompt?.title ?? "";
     const row: LocalSession = {
@@ -503,6 +504,7 @@ export class CodexScanner {
       configDir: clipUnits(this.home, CLI_LIMITS.configDir),
       cwd: clipUnits(meta.cwd ?? "", CLI_LIMITS.cwd),
       title: clipUnits(title, CLI_LIMITS.title),
+      ...(hasNativeName ? { titleSource: "native" as const } : title ? { titleSource: "prompt" as const } : {}),
       state,
       lastActivityAt: Math.max(0, Math.round(tail.lastTimestamp ?? file.mtimeMs)),
       ...(meta.createdAt !== undefined && meta.createdAt > 0 ? { createdAt: meta.createdAt } : {}),

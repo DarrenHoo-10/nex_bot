@@ -1,4 +1,22 @@
+use std::borrow::Cow;
+
 use super::*;
+
+fn sanitize_turn_digest(t: &Value) -> Cow<'_, Value> {
+    let invalid_lead = t.get("replyLead").is_some_and(|lead| {
+        !lead
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= 120)
+    });
+    if !invalid_lead {
+        return Cow::Borrowed(t);
+    }
+    let mut cleaned = t.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        obj.remove("replyLead");
+    }
+    Cow::Owned(cleaned)
+}
 impl PgWrite {
     pub async fn cli_event(
         &mut self,
@@ -90,18 +108,19 @@ impl PgWrite {
                             return Err(CoreError::Invalid);
                         }
                     }
+                    let digest = sanitize_turn_digest(t);
                     let turn_id = field(t, "turnId")?;
                     let old:Option<(String,String)>=sqlx::query_as("SELECT outcome,digest_json FROM app.cli_agent_turns WHERE wid=app.current_wid() AND session_key=$1 AND turn_id=$2 FOR UPDATE")
                       .bind(key).bind(turn_id).fetch_optional(self.connection()).await.map_err(db_error)?;
                     if let Some((state, sealed)) = old
                         && (state != "open" && outcome == "open"
-                            || cipher.decrypt_json::<Value>(&sealed)? == *t)
+                            || cipher.decrypt_json::<Value>(&sealed)? == *digest)
                     {
                         continue;
                     }
                     sqlx::query("INSERT INTO app.cli_agent_turns AS old(wid,session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at)
  VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7) ON CONFLICT(wid,session_key,turn_id) DO UPDATE SET started_at=$3,ended_at=$4,outcome=$5,digest_json=$6,updated_at=$7 WHERE old.outcome='open' OR excluded.outcome<>'open'")
- .bind(key).bind(field(t,"turnId")?).bind(start).bind(end).bind(outcome).bind(cipher.encrypt_json(t)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+ .bind(key).bind(field(t,"turnId")?).bind(start).bind(end).bind(outcome).bind(cipher.encrypt_json(digest.as_ref())?).bind(now).execute(self.connection()).await.map_err(db_error)?;
                 }
             }
             "cli.turn" => {
@@ -603,5 +622,36 @@ impl crate::postgres::PgRead {
         .fetch_one(self.connection())
         .await
         .map_err(db_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_turn_digest_drops_only_invalid_reply_lead() {
+        let valid_lead = format!("{}🟢", "汉".repeat(118));
+        assert_eq!(valid_lead.encode_utf16().count(), 120);
+        let valid = json!({ "turnId": "t1", "replyLead": valid_lead });
+        assert_eq!(
+            sanitize_turn_digest(&valid)["replyLead"],
+            valid["replyLead"]
+        );
+
+        // 119 Han + 1 astral emoji = 121 UTF-16 code units -> drop replyLead only, preserve turn.
+        let over_utf16 = format!("{}🟢", "汉".repeat(119));
+        assert_eq!(over_utf16.chars().count(), 120);
+        assert_eq!(over_utf16.encode_utf16().count(), 121);
+        let over_turn = json!({ "turnId": "t1", "replyLead": over_utf16, "prompt": "ok" });
+        let cleaned = sanitize_turn_digest(&over_turn);
+        assert_eq!(cleaned["turnId"], "t1");
+        assert_eq!(cleaned["prompt"], "ok");
+        assert!(cleaned.get("replyLead").is_none());
+
+        let non_str_turn = json!({ "turnId": "t1", "replyLead": 123, "prompt": "ok" });
+        let non_str = sanitize_turn_digest(&non_str_turn);
+        assert_eq!(non_str["turnId"], "t1");
+        assert!(non_str.get("replyLead").is_none());
     }
 }

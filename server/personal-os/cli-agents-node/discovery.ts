@@ -669,6 +669,7 @@ function toWire(row: Row, resolveAccountId?: (row: Row) => string | undefined): 
     configDir: row.configDir,
     cwd: row.cwd,
     title: row.title,
+    ...(row.titleSource ? { titleSource: row.titleSource } : {}),
     state: row.state,
     ...(row.createdAt !== undefined && row.createdAt > 0 ? { createdAt: Math.round(row.createdAt) } : {}),
     lastActivityAt: row.lastActivityAt,

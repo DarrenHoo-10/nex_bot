@@ -10,6 +10,14 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
     /// Visible ancestor rails that continue below this row, capped at phone width.
     public let guides: [Int]
 
+    public init(id: CliSessionKey, rootKey: CliSessionKey? = nil, depth: Int = 0, childCount: Int = 0, guides: [Int] = []) {
+        self.id = id
+        self.rootKey = rootKey ?? id
+        self.depth = depth
+        self.childCount = childCount
+        self.guides = guides
+    }
+
     /// A ranked hit needs an unbroken eligible path to a root. Invalid paths
     /// are discarded as a unit, even when the hit is selected or waiting.
     public static func rows(
@@ -56,54 +64,6 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
             }
         }
         return rows
-    }
-
-    /// Splits a recent-activity outline into live (`进行中`), unread (`未读`), and read (`已读`) sections.
-    /// Live branches are fixed in order: branches needing user attention (`isWaiting`) first,
-    /// then `precedes` (fixed order ignoring mutable `lastActivityAt`). Unread and read branches keep `outline` order.
-    public static func splitLive(
-        _ outline: [Self],
-        isLive: (ArraySlice<Self>) -> Bool,
-        isWaiting: (ArraySlice<Self>) -> Bool,
-        isUnread: (ArraySlice<Self>) -> Bool = { _ in false },
-        precedes: (CliSessionKey, CliSessionKey) -> Bool
-    ) -> (pinned: [Self], unread: [Self], rest: [Self], pinnedRoots: Int, unreadRoots: Int, restRoots: Int)? {
-        var pinnedBranches: [(rootKey: CliSessionKey, waiting: Bool, entries: ArraySlice<Self>)] = []
-        var unread: [Self] = []
-        var rest: [Self] = []
-        var unreadRoots = 0
-        var restRoots = 0
-        var i = 0
-        while i < outline.count {
-            var end = i + 1
-            while end < outline.count && outline[end].depth > 0 { end += 1 }
-            let branch = outline[i..<end]
-            if isLive(branch) {
-                pinnedBranches.append((rootKey: branch[i].id, waiting: isWaiting(branch), entries: branch))
-            } else if isUnread(branch) {
-                unread.append(contentsOf: branch)
-                unreadRoots += 1
-            } else {
-                rest.append(contentsOf: branch)
-                restRoots += 1
-            }
-            i = end
-        }
-        guard !pinnedBranches.isEmpty || unreadRoots > 0 else { return nil }
-        if pinnedBranches.count > 1 {
-            pinnedBranches.sort { a, b in
-                if a.waiting != b.waiting { return a.waiting }
-                return precedes(a.rootKey, b.rootKey)
-            }
-        }
-        return (
-            pinned: pinnedBranches.flatMap(\.entries),
-            unread: unread,
-            rest: rest,
-            pinnedRoots: pinnedBranches.count,
-            unreadRoots: unreadRoots,
-            restRoots: restRoots
-        )
     }
 }
 

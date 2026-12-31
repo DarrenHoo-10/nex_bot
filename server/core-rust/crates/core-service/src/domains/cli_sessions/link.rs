@@ -674,6 +674,9 @@ impl Hub {
                     if !initial && upserts.is_empty() && removes.is_empty() {
                         return Ok(());
                     }
+                    if !upserts.is_empty() {
+                        let _ = self.enrich_session_list(job, &mut upserts).await;
+                    }
                     let mut delta =
                         json!({"type":"list.delta","upserts":upserts,"removes":removes});
                     if initial && let Ok(devices) = self.devices(job).await {
@@ -828,7 +831,8 @@ impl Hub {
                                     Some(next)
                                 })
                         };
-                        if let Some(view) = updated {
+                        if let Some(mut view) = updated {
+                            let _ = self.enrich_session_list(job, std::slice::from_mut(&mut view)).await;
                             self.emit(json!({"type":"list.delta","upserts":[view],"removes":[]}));
                         }
                     }

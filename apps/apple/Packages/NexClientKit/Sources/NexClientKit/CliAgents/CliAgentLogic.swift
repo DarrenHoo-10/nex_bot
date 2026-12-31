@@ -275,8 +275,7 @@ public enum CliSessions {
     }
 
     public static func title(_ s: CliSession) -> String {
-        let t = CliTranscript.summarizeUserMessage(s.title).trimmingCharacters(in: .whitespacesAndNewlines)
-        return t.isEmpty ? "\(s.engine.label) 会话" : t
+        CliSessionOverview.resolveMainRowTitle(session: s)
     }
 
     /// Whether a session is natively archived or carries the legacy hidden flag.

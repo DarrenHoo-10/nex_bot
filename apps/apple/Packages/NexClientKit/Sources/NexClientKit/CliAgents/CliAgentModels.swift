@@ -21,6 +21,8 @@ public enum CliEngine: String, Codable, Sendable, Hashable, CaseIterable {
 
 public enum CliSessionState: String, Codable, Sendable, Hashable { case running, waiting, idle, stopped }
 public enum CliLiveIn: String, Codable, Sendable, Hashable { case nexbot, terminal, desktop, background }
+public enum CliTitleSource: String, Codable, Sendable, Hashable, CaseIterable { case native, prompt, memory }
+public enum CliBriefKind: String, Codable, Sendable, Hashable, CaseIterable { case open, done, error }
 
 /// Decodes the elements of an array that decode, and skips the others.
 struct LossyList<Element: Decodable & Sendable>: Decodable, Sendable {
@@ -85,6 +87,8 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var configDir: String
     public var cwd: String
     public var title: String
+    /// Where `title` came from (`native`, `memory`, or `prompt`).
+    public var titleSource: CliTitleSource?
     public var gitBranch: String?
     public var state: CliSessionState
     public var waitingFor: String?
@@ -114,6 +118,14 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
     public var sortOrder: Double? = nil
     /// Configured CLI account ID owning this session, when multiple accounts exist.
     public var accountId: String?
+    /// Redacted one-sentence progress or latest turn summary (<= 120 UTF-16 units), set by Core.
+    public var lastSummary: String?
+    /// Redacted one-sentence overview brief (matter open/conclusion, else lastSummary; <= 120 UTF-16 units), set by Core.
+    public var brief: String?
+    /// Semantic kind of `brief` (`open`, `done`, or `error`). Omitted without `brief`.
+    public var briefKind: CliBriefKind?
+    /// Display project name (<= 40 UTF-16 units) resolved by Core; omitted for loose folders.
+    public var projectName: String?
     /// Epoch milliseconds.
     public var lastActivityAt: Int
     /// True when the native harness has archived this session.
@@ -136,17 +148,33 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
                 waitingFor: String? = nil, liveIn: CliLiveIn? = nil, terminal: String? = nil, model: String? = nil, effort: String? = nil, cliVersion: String? = nil,
                 lastActivityAt: Int = 0, createdAt: Int? = nil, sortOrder: Double? = nil, writerUnknown: Bool = false, repoRoot: String? = nil, context: CliContextUsage? = nil,
                 telemetry: CliSessionTelemetry? = nil, sendVia: String? = nil,
-                forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil) {
+                forkOf: String? = nil, sideOf: String? = nil, permissions: CliPermissionMode? = nil, accountId: String? = nil,
+                titleSource: CliTitleSource? = nil, lastSummary: String? = nil, brief: String? = nil, briefKind: CliBriefKind? = nil, projectName: String? = nil) {
         self.key = key; self.deviceId = deviceId; self.hidden = hidden; self.archived = archived; self.online = online; self.engine = engine; self.nativeId = nativeId
-        self.configDir = configDir; self.cwd = cwd; self.title = title; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
+        self.configDir = configDir; self.cwd = cwd; self.title = title; self.titleSource = titleSource; self.gitBranch = gitBranch; self.state = state; self.waitingFor = waitingFor
         self.liveIn = liveIn; self.terminal = terminal; self.model = model; self.effort = effort; self.cliVersion = cliVersion; self.lastActivityAt = lastActivityAt; self.createdAt = createdAt; self.sortOrder = sortOrder
         self.writerUnknown = writerUnknown; self.repoRoot = repoRoot; self.context = context; self.telemetry = telemetry; self.sendVia = sendVia
         self.forkOf = forkOf; self.sideOf = sideOf; self.permissions = permissions; self.accountId = accountId
+        self.lastSummary = lastSummary; self.brief = brief; self.briefKind = briefKind; self.projectName = projectName
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, gitBranch, state, waitingFor, liveIn, terminal, model, effort
+        case key, deviceId, hidden, archived, online, engine, nativeId, configDir, cwd, title, titleSource, gitBranch, state, waitingFor, liveIn, terminal, model, effort
         case cliVersion, createdAt, sortOrder, lastActivityAt, writerUnknown, repoRoot, context, telemetry, sendVia, forkOf, mobileNotify, sideOf, permissions, commands, accountId
+        case lastSummary, brief, briefKind, projectName
+    }
+
+    private static func decodeBoundedString(
+        _ container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys,
+        maxUTF16: Int
+    ) -> String? {
+        guard let value = try? container.decodeIfPresent(String.self, forKey: key),
+              !value.isEmpty,
+              value.utf16.count <= maxUTF16 else {
+            return nil
+        }
+        return value
     }
 
     public init(from decoder: Decoder) throws {
@@ -161,6 +189,7 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         configDir = try c.decodeIfPresent(String.self, forKey: .configDir) ?? ""
         cwd = try c.decode(String.self, forKey: .cwd)
         title = try c.decode(String.self, forKey: .title)
+        titleSource = try? c.decodeIfPresent(CliTitleSource.self, forKey: .titleSource)
         gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
         state = try c.decode(CliSessionState.self, forKey: .state)
         waitingFor = try c.decodeIfPresent(String.self, forKey: .waitingFor)
@@ -186,6 +215,10 @@ public struct CliSession: Sendable, Hashable, Identifiable, Codable {
         permissions = try? c.decodeIfPresent(CliPermissionMode.self, forKey: .permissions)
         commands = (try c.decodeIfPresent([ChatSkill].self, forKey: .commands) ?? []).map { $0.asCommand() }
         accountId = try? c.decodeIfPresent(String.self, forKey: .accountId)
+        lastSummary = Self.decodeBoundedString(c, forKey: .lastSummary, maxUTF16: 120)
+        brief = Self.decodeBoundedString(c, forKey: .brief, maxUTF16: 120)
+        briefKind = brief != nil ? (try? c.decodeIfPresent(CliBriefKind.self, forKey: .briefKind)) : nil
+        projectName = Self.decodeBoundedString(c, forKey: .projectName, maxUTF16: 40)
     }
 }
 

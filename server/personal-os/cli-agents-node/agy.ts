@@ -24,7 +24,8 @@ import {
   agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
   type AgyNativeSession, type AgyRecord, type AgyWriters,
 } from "./agy-native.ts";
-import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
+import type { ReplacementControl } from "./regeneration.ts";
+import { firstUserPromptTitle } from "./user-title.ts";
 import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, updateToolItem, type LocalSession } from "./items.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
 import { AccountConfigError, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars } from "./accounts.ts";
@@ -627,7 +628,7 @@ export class AgyRuntime {
       rows.set(id, {
         engine: "agy", nativeId: id, cwd: session.cwd, configDir: session.dir,
         ...(session.workerAccount ? { workerSpace: true } : {}),
-        title: row?.title || session.title || path.basename(session.cwd),
+        title: row?.title || session.title || "",
         state: waiting ? "waiting" : session.active ? "running" : "idle",
         sendVia: "acp", liveIn: "background", transcript: row?.transcript ?? "",
         ...(row?.createdAt ? { createdAt: row.createdAt } : {}),
@@ -2479,7 +2480,7 @@ export class AgyRuntime {
       const active = turn;
       const turnNumber = session.count;
       const ts = this.now();
-      session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0], CLI_LIMITS.title);
+      session.title ||= clipUnits(firstUserPromptTitle(content.text), CLI_LIMITS.title);
       session.at = ts;
       session.idleSince = undefined;
       active.lastText = undefined;

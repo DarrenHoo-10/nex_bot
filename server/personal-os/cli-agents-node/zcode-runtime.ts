@@ -824,7 +824,7 @@ export class ZcodeRuntime {
         nativeId: id,
         configDir: session.configDir || existing?.configDir || this.primaryHome,
         cwd: session.cwd,
-        title: session.title || existing?.title || path.basename(session.cwd),
+        title: session.title || existing?.title || "",
         state: waiting ? "waiting" : session.active ? "running" : "idle",
         sendVia: "host",
         liveIn: "background",

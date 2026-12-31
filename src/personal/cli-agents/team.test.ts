@@ -575,7 +575,8 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
 
     await act(async () => container.querySelector<HTMLButtonElement>(".na-child-count")!.click());
     const text = container.textContent ?? "";
-    expect(text).toContain("主控会话");
+    // Active collaboration leads display the collaboration run title ("测试协作模式") on the main row.
+    expect(text).toContain("测试协作模式");
     expect(text).toContain("实现贪吃蛇");
     expect(text).not.toContain("失败协作者");
   });

@@ -142,6 +142,12 @@ export const CLI_LIMITS = {
   requestsPerSession: 50,
   /** single-line next-step suggestion shown in the composer */
   suggestion: 240,
+  /** single-line redacted progress/result summary shown on sidebar session rows */
+  lastSummary: 120,
+  /** single-line redacted overview brief (matter open/conclusion or lastSummary) */
+  brief: 120,
+  /** resolved project display name shown in sidebar grouping (UTF-16 code units) */
+  projectName: 40,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -150,6 +156,8 @@ export const CLI_LIMITS = {
 export type CliEngine = "claude" | "codex" | "zcode" | "agy" | "pi";
 export type CliSessionState = "running" | "waiting" | "idle" | "stopped";
 export type CliLiveIn = "nexbot" | "terminal" | "desktop" | "background";
+export const CLI_BRIEF_KINDS = ["open", "done", "error"] as const;
+export type CliBriefKind = typeof CLI_BRIEF_KINDS[number];
 
 export const CLI_ENGINES: readonly CliEngine[] = ["claude", "codex", "zcode", "agy", "pi"];
 export const CLI_SESSION_STATES: readonly CliSessionState[] = ["running", "waiting", "idle", "stopped"];
@@ -161,6 +169,10 @@ export const CLI_LIVE_IN: readonly CliLiveIn[] = ["nexbot", "terminal", "desktop
  * session cannot be written to. */
 export type CliSendVia = "terminal" | "inbox" | "daemon" | "host" | "acp" | "rpc";
 export const CLI_SEND_VIA: readonly CliSendVia[] = ["terminal", "inbox", "daemon", "host", "acp", "rpc"];
+
+/** Provenance of `title`: engine-written/custom (`native`), Core memory library (`memory`), or first user prompt fallback (`prompt`). */
+export type CliTitleSource = "native" | "prompt" | "memory";
+export const CLI_TITLE_SOURCES: readonly CliTitleSource[] = ["native", "prompt", "memory"];
 
 /** How the user wants a composed message delivered (workbench plan section 3):
  * straight into the session, held in the outbox until the turn ends, or fed to
@@ -268,6 +280,8 @@ interface CliSessionFields {
   configDir: string;
   cwd: string;
   title: string;
+  /** Where `title` came from (`native`: engine/custom title, `memory`: matter page title, `prompt`: first user prompt). */
+  titleSource?: CliTitleSource;
   gitBranch?: string;
   state: CliSessionState;
   waitingFor?: string;
@@ -335,6 +349,14 @@ export interface CliSessionView extends CliSessionFields {
   commands?: SkillOption[];
   /** Last permission mode Core started or continued this session with, when known. */
   permissions?: CliPermissionMode;
+  /** Redacted one-sentence progress or latest turn summary (<= 120 chars), set by Core. */
+  lastSummary?: string;
+  /** Redacted one-sentence overview brief (matter open/conclusion, else lastSummary; <= 120 UTF-16 units), set by Core. */
+  brief?: string;
+  /** Semantic kind of `brief`: "open" (matter remaining), "done" (conclusion/result), or "error" (short error). Omitted without `brief`. */
+  briefKind?: CliBriefKind;
+  /** Display project name (<= 40 UTF-16 units) resolved from matched matter or repository/aliases; omitted for loose folders. */
+  projectName?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -2048,6 +2070,7 @@ function sessionFields(o: Rec): CliSessionFields {
     configDir: str(o.configDir, CLI_LIMITS.configDir),
     cwd: str(o.cwd, CLI_LIMITS.cwd),
     title: str(o.title, CLI_LIMITS.title),
+    titleSource: present(o, "titleSource") ? guard(() => oneOf(o.titleSource, CLI_TITLE_SOURCES)) ?? undefined : undefined,
     gitBranch: optStr(o, "gitBranch", CLI_LIMITS.gitBranch),
     state: oneOf(o.state, CLI_SESSION_STATES),
     waitingFor: optStr(o, "waitingFor", CLI_LIMITS.waitingFor),
@@ -2111,7 +2134,13 @@ function sessionView(value: unknown): CliSessionView {
   const commands = present(o, "commands") ? skillRows(o.commands) : undefined;
   const createdAt = optInt(o, "createdAt", 0, COUNTER_MAX);
   const sortOrder = optFinite(o, "sortOrder", -1e15, 1e15);
-  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), mobileNotify: optBool(o, "mobileNotify"), createdAt, sortOrder, permissions, commands });
+  const lastSummary = guard(() => optStr(o, "lastSummary", CLI_LIMITS.lastSummary, 1)) ?? undefined;
+  const brief = guard(() => optStr(o, "brief", CLI_LIMITS.brief, 1)) ?? undefined;
+  const briefKind = brief && present(o, "briefKind")
+    ? guard(() => oneOf(o.briefKind, CLI_BRIEF_KINDS)) ?? undefined
+    : undefined;
+  const projectName = guard(() => optStr(o, "projectName", CLI_LIMITS.projectName, 1)) ?? undefined;
+  return pick({ ...wire, key: expected, deviceId, hidden: bool(o.hidden), online: bool(o.online), mobileNotify: optBool(o, "mobileNotify"), createdAt, sortOrder, permissions, commands, lastSummary, brief, briefKind, projectName });
 }
 
 function sessionActivity(value: unknown): CliSessionActivity {
@@ -3118,9 +3147,11 @@ function turnDigest(value: unknown): TurnDigest {
   const outcome = oneOf(o.outcome, ["open", "end", "error", "interrupted"] as const);
   const startedAt = time(o.startedAt), endedAt = o.endedAt === null ? null : time(o.endedAt);
   if ((outcome === "open") !== (endedAt === null) || (endedAt !== null && endedAt < startedAt)) fail();
+  const replyLead = guard(() => optStr(o, "replyLead", CLI_LIMITS.lastSummary, 1)) ?? undefined;
   return {
     turnId: str(o.turnId, 256, 1), startedAt, endedAt, outcome,
     prompt: str(o.prompt, 400), reply: str(o.reply, 800),
+    ...(replyLead !== undefined ? { replyLead } : {}),
     plan: { done: arr(plan.done, 128).map(v => str(v, 512)), doing: plan.doing === null ? null : str(plan.doing, 512),
       completed: int(plan.completed, 0, COUNTER_MAX), total: int(plan.total, 0, COUNTER_MAX) },
     events: arr(o.events, 64).map(v => {

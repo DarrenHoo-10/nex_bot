@@ -2942,3 +2942,74 @@ async fn cli_directory_bulk_upserts_filters_deleted_workbenches_and_deduplicates
     })
     .await;
 }
+
+#[tokio::test]
+async fn cli_visible_session_matters_excludes_group_scope_and_keeps_regular_sessions() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let k_grp_direct = "d:codex:grp-lead";
+        let k_grp_worker = "d:codex:grp-worker";
+        let k_grp_pending = "d:codex:grp-pending";
+        let k_reg_lead = "d:codex:reg-lead";
+        let k_reg_worker = "d:codex:reg-worker";
+        let k_regular = "d:codex:regular";
+        let hash = "a".repeat(64);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!(
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.group_cli_sessions(wid,session_key,group_id)
+                   VALUES(app.current_wid(),'{k_grp_direct}','grp-1');
+                 INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                   VALUES
+                     (app.current_wid(),'run-grp','{k_grp_direct}','d','group team','/demo','{{}}','active',1000,1000),
+                     (app.current_wid(),'run-reg','{k_reg_lead}','d','regular team','/demo','{{}}','active',1000,1000);
+                 INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+                   VALUES
+                     (app.current_wid(),'w-grp-1','run-grp','worker-1','codex','d','{k_grp_worker}','/demo','ask','active',1000,1000),
+                     (app.current_wid(),'w-grp-pending','run-grp','worker-2','codex','d',NULL,'/demo','ask','starting',1000,1000),
+                     (app.current_wid(),'w-reg-1','run-reg','worker-1','codex','d','{k_reg_worker}','/demo','ask','active',1000,1000);
+                 INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,status,created_at,updated_at)
+                   VALUES
+                     (app.current_wid(),'t-grp-pending','run-grp','w-grp-pending','task','spec','running',1000,1000),
+                     (app.current_wid(),'t-reg-1','run-reg','w-reg-1','task','spec','running',1000,1000);
+                 INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at,finished_at)
+                   VALUES
+                     (app.current_wid(),'op-grp-pending','d','{k_grp_pending}','start','{{}}','succeeded','team',1000,1100),
+                     (app.current_wid(),'op-reg-1','d','{k_reg_worker}','start','{{}}','succeeded','team',1000,1100);
+                 INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,start_op_id,status,created_at,updated_at)
+                   VALUES
+                     (app.current_wid(),'disp-grp-pending','t-grp-pending','w-grp-pending','op-grp-pending','starting',1000,1100),
+                     (app.current_wid(),'disp-reg-1','t-reg-1','w-reg-1','op-reg-1','running',1000,1100);
+                 INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+                   VALUES(app.current_wid(),'book-ws','personal','local-owner','matters-demo','事项','', 'workspace','active',1,1000,1000,'demo');
+                 INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,version,book_id,page_slug,summary)
+                   VALUES(app.current_wid(),'doc-1','personal','local-owner','workspace','普通事项','kb/doc-1','{hash}','{{}}','active',1000,1900,1,'book-ws','doc-1','结论');
+                 INSERT INTO app.matter_pages(wid,document_id,project_key,aliases_json,open,ongoing,concluded_at,turns_json,absorbed_json,auto_version,edits_json,updated_at)
+                   VALUES(app.current_wid(),'doc-1','demo','[]','待办',true,1900,'[]','[]',1,'{{}}',1900);"
+            ),
+        )
+        .await;
+
+        let mut tx = store.read(&ctx).await.unwrap();
+        let keys = vec![
+            k_grp_direct.to_owned(),
+            k_grp_worker.to_owned(),
+            k_grp_pending.to_owned(),
+            k_reg_worker.to_owned(),
+            k_regular.to_owned(),
+        ];
+        let (allowed, matters) = tx
+            .cli_visible_session_matters("local-owner", &keys)
+            .await
+            .unwrap();
+        assert_eq!(allowed, vec![k_reg_worker.to_owned(), k_regular.to_owned()]);
+        assert_eq!(matters.len(), 1);
+        assert_eq!(matters[0].document_id, "doc-1");
+    })
+    .await;
+}

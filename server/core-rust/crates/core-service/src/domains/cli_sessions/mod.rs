@@ -36,6 +36,7 @@ mod recovery;
 mod segments;
 mod steering;
 mod stream;
+mod summary;
 mod switch;
 mod tasks;
 mod team_adapter;
@@ -174,6 +175,7 @@ struct Inner {
     #[cfg(test)]
     test_auto_context: OnceLock<auto_context::TestAutoContextFn>,
     auto_context: Mutex<auto_context::State>,
+    enrichment_cache: Mutex<HashMap<(Uuid, String), CachedEnrichmentCatalog>>,
     overview: overview::OverviewState,
     sync: OnceLock<Weak<crate::domains::sync_push::Sync>>,
     cards: nex::Cards,
@@ -233,6 +235,25 @@ struct Link {
     // Committed CLI end events only. Directory frames cannot assign a turn.
     turns: HashMap<String, i64>,
 }
+/// Short-lived per-(workspace, owner) cache for visible matters and project context
+/// so rapid `list.delta` pushes do not repeatedly scan all matter pages and up to 5000 repo roots.
+const ENRICHMENT_CACHE_TTL: Duration = Duration::from_secs(30);
+const ENRICHMENT_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Clone)]
+struct CachedEnrichmentCatalog {
+    fetched_at: Instant,
+    matter_rows: Arc<Vec<CliSessionMatterRow>>,
+    project_ctx: Arc<CliSessionProjectContext>,
+}
+
+struct SessionListEnrichment {
+    batch_len: usize,
+    digests: Vec<(String, String)>,
+    allowed_keys: Vec<String>,
+    matter_rows: Arc<Vec<CliSessionMatterRow>>,
+    project_ctx: Arc<CliSessionProjectContext>,
+}
 fn err(code: CliErrorCode) -> CoreError {
     CoreError::Cli {
         code,
@@ -283,6 +304,7 @@ impl Hub {
             #[cfg(test)]
             test_auto_context: OnceLock::new(),
             auto_context: Mutex::default(),
+            enrichment_cache: Mutex::default(),
             overview: Default::default(),
             sync: OnceLock::new(),
             cards: Mutex::default(),
@@ -567,48 +589,228 @@ impl Hub {
         let fence = ctx.claim(&self.0.store, call).await?;
         self.0.store.write(ctx, &fence).await
     }
+    fn cached_enrichment_catalog(
+        &self,
+        wid: Uuid,
+        owner: &str,
+        now: Instant,
+    ) -> Option<(Arc<Vec<CliSessionMatterRow>>, Arc<CliSessionProjectContext>)> {
+        let cache = self.0.enrichment_cache.lock().ok()?;
+        let entry = cache.get(&(wid, owner.to_owned()))?;
+        (now.saturating_duration_since(entry.fetched_at) < ENRICHMENT_CACHE_TTL).then(|| {
+            (
+                Arc::clone(&entry.matter_rows),
+                Arc::clone(&entry.project_ctx),
+            )
+        })
+    }
+    fn store_enrichment_catalog(
+        &self,
+        wid: Uuid,
+        owner: String,
+        fetched_at: Instant,
+        matter_rows: Arc<Vec<CliSessionMatterRow>>,
+        project_ctx: Arc<CliSessionProjectContext>,
+    ) {
+        if let Ok(mut cache) = self.0.enrichment_cache.lock() {
+            cache.retain(|_, entry| {
+                fetched_at.saturating_duration_since(entry.fetched_at) < ENRICHMENT_CACHE_TTL
+            });
+            if cache.len() >= ENRICHMENT_CACHE_MAX_ENTRIES
+                && !cache.contains_key(&(wid, owner.clone()))
+            {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(
+                (wid, owner),
+                CachedEnrichmentCatalog {
+                    fetched_at,
+                    matter_rows,
+                    project_ctx,
+                },
+            );
+        }
+    }
+    async fn load_session_enrichment(
+        &self,
+        ctx: &WorkspaceContext,
+        read: &mut core_store::postgres::PgRead,
+        list: &[Value],
+        refresh_catalog: bool,
+    ) -> Result<Option<SessionListEnrichment>> {
+        let batch_len = list.len().min(summary::LAST_SUMMARY_BATCH_LIMIT);
+        let batch_keys: Vec<String> = list[..batch_len]
+            .iter()
+            .filter_map(|s| s["key"].as_str().map(str::to_owned))
+            .collect();
+        if batch_keys.is_empty() {
+            return Ok(None);
+        }
+        let owner = match ctx.principal() {
+            Principal::User(u) => u.to_owned(),
+            _ => self
+                .gateway()
+                .ok()
+                .map(|g| g.owner.user.clone())
+                .unwrap_or_else(|| "local-owner".to_owned()),
+        };
+        let digests = read.cli_latest_turn_digests(&batch_keys).await?;
+        let allowed_keys = read
+            .cli_allowed_enrichment_keys(&batch_keys)
+            .await
+            .unwrap_or_default();
+        if allowed_keys.is_empty() {
+            return Ok(Some(SessionListEnrichment {
+                batch_len,
+                digests,
+                allowed_keys,
+                matter_rows: Arc::new(Vec::new()),
+                project_ctx: Arc::new(CliSessionProjectContext::default()),
+            }));
+        }
+        let now = Instant::now();
+        let (matter_rows, project_ctx) = if !refresh_catalog
+            && let Some(cached) = self.cached_enrichment_catalog(ctx.wid(), &owner, now)
+        {
+            cached
+        } else {
+            let matter_res = read.cli_visible_matter_rows(&owner).await;
+            let project_res = match &matter_res {
+                Ok(_) => read.cli_project_context(&owner).await,
+                Err(_) => Ok(CliSessionProjectContext::default()),
+            };
+            match (matter_res, project_res) {
+                (Ok(matters), Ok(project_ctx)) => {
+                    let matters = Arc::new(matters);
+                    let project_ctx = Arc::new(project_ctx);
+                    self.store_enrichment_catalog(
+                        ctx.wid(),
+                        owner,
+                        now,
+                        Arc::clone(&matters),
+                        Arc::clone(&project_ctx),
+                    );
+                    (matters, project_ctx)
+                }
+                (matters, project_ctx) => (
+                    Arc::new(matters.unwrap_or_default()),
+                    Arc::new(project_ctx.unwrap_or_default()),
+                ),
+            }
+        };
+        Ok(Some(SessionListEnrichment {
+            batch_len,
+            digests,
+            allowed_keys,
+            matter_rows,
+            project_ctx,
+        }))
+    }
+    fn apply_session_enrichment(&self, list: &mut [Value], enrichment: SessionListEnrichment) {
+        let mut digests_by_key: HashMap<String, Vec<Value>> = HashMap::new();
+        for (session_key, sealed) in enrichment.digests {
+            if let Ok(digest) = self.0.cipher.decrypt_json::<Value>(&sealed) {
+                digests_by_key.entry(session_key).or_default().push(digest);
+            }
+        }
+        let allowed_set: std::collections::HashSet<String> =
+            enrichment.allowed_keys.into_iter().collect();
+        let candidates =
+            summary::select_session_matter_candidates(&enrichment.matter_rows, &allowed_set);
+        let resolver = summary::SessionProjectResolver::from_context(&enrichment.project_ctx);
+        let batch_len = list.len().min(enrichment.batch_len);
+        for s in &mut list[..batch_len] {
+            let Some(k) = s["key"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let is_running = s["state"].as_str() == Some("running");
+            if let Some(session_digests) = digests_by_key.remove(&k)
+                && let Some(text) =
+                    summary::summarize_session_turn_digests(&session_digests, is_running)
+            {
+                s["lastSummary"] = json!(text);
+            } else if let Some(obj) = s.as_object_mut() {
+                obj.remove("lastSummary");
+            }
+        }
+        summary::apply_session_matters_brief_and_project(
+            &mut list[..batch_len],
+            &candidates,
+            &allowed_set,
+            Some(&resolver),
+        );
+    }
+    async fn enrich_session_list(&self, ctx: &WorkspaceContext, list: &mut [Value]) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        let mut read = self.0.store.read(ctx).await?;
+        let enrichment = self
+            .load_session_enrichment(ctx, &mut read, list, false)
+            .await?;
+        drop(read);
+        if let Some(enrichment) = enrichment {
+            self.apply_session_enrichment(list, enrichment);
+        }
+        Ok(())
+    }
     async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
         let mut read = self.0.store.read(ctx).await?;
         let mut list = match key {
             Some(key) => read.cli_list(Some(key)).await?,
             None => read.cli_display_sessions().await?,
         };
+        let enrichment = self
+            .load_session_enrichment(ctx, &mut read, &list, key.is_none())
+            .await?;
         drop(read);
-        let links = self.links()?;
-        for s in &mut list {
-            let unknown = s
-                .as_object_mut()
-                .and_then(|v| v.remove("permissionsUnknown"))
-                .is_some();
-            let link = links.get(string(s, "deviceId")?);
-            s["online"] = json!(link.is_some());
-            if let Some(live) = link.and_then(|l| l.sessions.get(s["key"].as_str()?)) {
-                for k in [
-                    "sendVia",
-                    "context",
-                    "telemetry",
-                    "writerUnknown",
-                    "repoRoot",
-                    "forkOf",
-                    "sideOf",
-                    "archived",
-                    "workerSpace",
-                ] {
-                    if let Some(x) = live.get(k) {
-                        s[k] = x.clone()
+        {
+            let links = self.links()?;
+            for s in &mut list {
+                let unknown = s
+                    .as_object_mut()
+                    .and_then(|v| v.remove("permissionsUnknown"))
+                    .is_some();
+                let link = links.get(string(s, "deviceId")?);
+                s["online"] = json!(link.is_some());
+                if let Some(live) = link.and_then(|l| l.sessions.get(s["key"].as_str()?)) {
+                    for k in [
+                        "sendVia",
+                        "titleSource",
+                        "context",
+                        "telemetry",
+                        "writerUnknown",
+                        "repoRoot",
+                        "forkOf",
+                        "sideOf",
+                        "archived",
+                        "workerSpace",
+                    ] {
+                        if let Some(x) = live.get(k) {
+                            s[k] = x.clone()
+                        }
                     }
-                }
-                // Persisted session permissions/effort from cli_agent_ops take precedence
-                // over device-reported values; fall back to live fields when unrecorded.
-                for k in ["permissions", "effort"] {
-                    if !(unknown && k == "permissions")
-                        && s.get(k).is_none()
-                        && let Some(x) = live.get(k)
-                    {
-                        s[k] = x.clone();
+                    // Persisted session permissions/effort from cli_agent_ops take precedence
+                    // over device-reported values; fall back to live fields when unrecorded.
+                    for k in ["permissions", "effort"] {
+                        if !(unknown && k == "permissions")
+                            && s.get(k).is_none()
+                            && let Some(x) = live.get(k)
+                        {
+                            s[k] = x.clone();
+                        }
                     }
                 }
             }
+        }
+        if let Some(enrichment) = enrichment {
+            self.apply_session_enrichment(&mut list, enrichment);
         }
         Ok(list)
     }

@@ -206,20 +206,76 @@ describe("scanHistory", () => {
     expect(entry.firstUser).toBe("😀".repeat(60));
   });
 
-  it("takes the last customTitle, agentName and mode from the tail of a large file", async () => {
+  it("takes the last customTitle, aiTitle, agentName and mode from the tail of a large file", async () => {
     const filler = Array.from({ length: 400 }, (_, i) => ({ type: "user", timestamp: "2026-11-15T10:00:00.000Z", message: { role: "user", content: `${i} ${"x".repeat(400)}` } }));
     writeTranscript("proj", SID(1), [
       user("first prompt"),
+      { type: "ai-title", aiTitle: "旧 AI 标题", sessionId: SID(1) },
       { type: "custom-title", customTitle: "Old title" },
       ...filler,
+      { type: "ai-title", aiTitle: "Alpha 侧边栏、路由切换与协议重构", sessionId: SID(1) },
       { type: "custom-title", customTitle: "New title" },
       { type: "agent-name", agentName: "reviewer" },
       { type: "mode", mode: "acceptEdits" },
       { type: "system", timestamp: "2026-11-15T12:00:00.000Z" },
     ]);
     const [entry] = await scanHistory(dir, { now: Date.now() });
-    expect(entry).toMatchObject({ customTitle: "New title", agentName: "reviewer", mode: "acceptEdits", firstUser: "first prompt" });
+    expect(entry).toMatchObject({
+      customTitle: "New title",
+      aiTitle: "Alpha 侧边栏、路由切换与协议重构",
+      agentName: "reviewer",
+      mode: "acceptEdits",
+      firstUser: "first prompt",
+    });
     expect(entry.lastTimestamp).toBe(Date.parse("2026-11-15T12:00:00.000Z"));
+  });
+
+  it("updates aiTitle incrementally when appended later and preserves it across large trailing records", async () => {
+    const now = Date.now();
+    const file = writeTranscript("proj", SID(1), [user("帮我看下这个问题")], new Date(now - 5000));
+    const [initial] = await scanHistory(dir, { now });
+    expect(initial.aiTitle).toBeUndefined();
+    expect(mergeClaude(dir, [], [initial])[0]).toMatchObject({ title: "帮我看下这个问题", titleSource: "prompt" });
+
+    // Append an ai-title record (file grows -> incremental re-scan).
+    writeFileSync(
+      file,
+      [
+        JSON.stringify(user("帮我看下这个问题")),
+        JSON.stringify({ type: "ai-title", aiTitle: "Alpha 邮件查看功能", sessionId: SID(1) }),
+      ].join("\n") + "\n",
+    );
+    const [updated] = await scanHistory(dir, { now });
+    expect(updated.aiTitle).toBe("Alpha 邮件查看功能");
+    expect(mergeClaude(dir, [], [updated])[0]).toMatchObject({ title: "Alpha 邮件查看功能", titleSource: "native" });
+
+    // Append > 64KB of trailing lines without a new ai-title; previously seen aiTitle stays intact.
+    const trailing = Array.from({ length: 200 }, (_, i) =>
+      JSON.stringify({ type: "user", timestamp: "2026-11-15T10:10:00.000Z", message: { role: "user", content: `${i} ${"z".repeat(450)}` } }),
+    );
+    writeFileSync(
+      file,
+      [
+        JSON.stringify(user("帮我看下这个问题")),
+        JSON.stringify({ type: "ai-title", aiTitle: "Alpha 邮件查看功能", sessionId: SID(1) }),
+        ...trailing,
+      ].join("\n") + "\n",
+    );
+    const [preserved] = await scanHistory(dir, { now });
+    expect(preserved.aiTitle).toBe("Alpha 邮件查看功能");
+
+    // A later ai-title record overrides the earlier one.
+    writeFileSync(
+      file,
+      [
+        JSON.stringify(user("帮我看下这个问题")),
+        JSON.stringify({ type: "ai-title", aiTitle: "Alpha 邮件查看功能", sessionId: SID(1) }),
+        ...trailing,
+        JSON.stringify({ type: "ai-title", aiTitle: "Alpha 邮件列表与详情", sessionId: SID(1) }),
+      ].join("\n") + "\n",
+    );
+    const [latest] = await scanHistory(dir, { now });
+    expect(latest.aiTitle).toBe("Alpha 邮件列表与详情");
   });
 
   it("survives a cut line at the tail boundary", async () => {
@@ -346,13 +402,15 @@ describe("mergeClaude", () => {
   });
 
   it("applies the title priority", () => {
-    const title = (e: Partial<ClaudeHistoryEntry>, l?: Partial<LiveClaudeSession>) => mergeClaude("/c", l ? [live(l)] : [], [entry(e)])[0].title;
-    expect(title({ customTitle: "Custom", agentName: "agent" }, { name: "live name", nameSource: "user" })).toBe("Custom");
-    expect(title({ agentName: "agent" }, { name: "live name", nameSource: "user" })).toBe("live name");
-    expect(title({ agentName: "agent" }, { name: "derived name", nameSource: "derived" })).toBe("agent");
-    expect(title({ agentName: "agent" }, { name: "live name" })).toBe("live name");
-    expect(title({ agentName: "agent" })).toBe("agent");
-    expect(title({})).toBe("first words");
+    const rowOf = (e: Partial<ClaudeHistoryEntry>, l?: Partial<LiveClaudeSession>) => mergeClaude("/c", l ? [live(l)] : [], [entry(e)])[0];
+    const title = (e: Partial<ClaudeHistoryEntry>, l?: Partial<LiveClaudeSession>) => rowOf(e, l).title;
+    expect(title({ customTitle: "Custom", aiTitle: "AI 标题", agentName: "agent" }, { name: "live name", nameSource: "user" })).toBe("Custom");
+    expect(title({ aiTitle: "AI 标题", agentName: "agent" }, { name: "live name", nameSource: "user" })).toBe("live name");
+    expect(title({ aiTitle: "AI 标题", agentName: "agent" }, { name: "derived name", nameSource: "derived" })).toBe("agent");
+    expect(title({ aiTitle: "AI 标题", agentName: "agent" }, { name: "live name" })).toBe("live name");
+    expect(title({ aiTitle: "AI 标题", agentName: "agent" })).toBe("agent");
+    expect(rowOf({ aiTitle: "AI 标题" })).toMatchObject({ title: "AI 标题", titleSource: "native" });
+    expect(rowOf({})).toMatchObject({ title: "first words", titleSource: "prompt" });
     expect(title({ firstUser: undefined })).toBe("");
   });
 

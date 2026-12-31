@@ -279,8 +279,9 @@ describe("SessionPeek component", () => {
 
 describe("CliAgentsWorkspace multi-session pin and peek integration", () => {
   it("pins sessions to the right pane on desktop, hides active main tab, and toggles peek via Space", async () => {
-    const s1 = session({ nativeId: "s1", title: "主会话", lastActivityAt: 2_000 });
-    const s2 = session({ nativeId: "s2", title: "右栏会话", lastActivityAt: 1_000 });
+    const recent = Date.now();
+    const s1 = session({ nativeId: "s1", title: "主会话", projectName: "app", lastActivityAt: recent });
+    const s2 = session({ nativeId: "s2", title: "右栏会话", projectName: "app", lastActivityAt: recent - 1_000 });
     fixture.fetchSnapshot.mockResolvedValue({ devices: [device()], sessions: [s1, s2], requests: [], workbench: [], teams: [] });
     fixture.fetchItems.mockResolvedValue({ items: [userItem("u1", 1, "检查日志"), assistantItem("a1", 2, "日志正常")], more: false });
 
@@ -313,17 +314,17 @@ describe("CliAgentsWorkspace multi-session pin and peek integration", () => {
     expect(JSON.parse(localStorage.getItem(PINNED_SESSIONS_KEY)!)).toEqual([s2.key]);
 
     // Selecting s2 in the main pane hides its pinned tab.
-    await click(container.querySelector('.cli-row-main[title="右栏会话"]'));
+    await click(container.querySelector(`[data-session-key="${s2.key}"] .cli-row-main`));
     await flush();
     expect(container.querySelector(".na-side")).toBeNull();
 
     // Switching back to s1 brings the pinned tab back.
-    await click(container.querySelector('.cli-row-main[title="主会话"]'));
+    await click(container.querySelector(`[data-session-key="${s1.key}"] .cli-row-main`));
     await flush();
     expect(container.querySelectorAll(".na-side [role=tab]").length).toBe(1);
 
     // Spacebar on focused s2 row opens SessionPeek without switching main session.
-    const rowBtn = container.querySelector<HTMLButtonElement>('.cli-row-main[title="右栏会话"]')!;
+    const rowBtn = container.querySelector<HTMLButtonElement>(`[data-session-key="${s2.key}"] .cli-row-main`)!;
     rowBtn.focus();
     await act(async () => {
       rowBtn.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }));
@@ -350,8 +351,9 @@ describe("CliAgentsWorkspace multi-session pin and peek integration", () => {
 
   it("hides 在右侧打开 and does not render persisted pins on narrow viewports (<1024px)", async () => {
     stubViewport(800, 800);
-    const s1 = session({ nativeId: "s1", title: "主会话", lastActivityAt: 2_000 });
-    const s2 = session({ nativeId: "s2", title: "已固定会话", lastActivityAt: 1_000 });
+    const recent = Date.now();
+    const s1 = session({ nativeId: "s1", title: "主会话", projectName: "app", lastActivityAt: recent });
+    const s2 = session({ nativeId: "s2", title: "已固定会话", projectName: "app", lastActivityAt: recent - 1_000 });
     localStorage.setItem("nexbot.cliSelected", s1.key);
     localStorage.setItem(PINNED_SESSIONS_KEY, JSON.stringify([s2.key]));
     fixture.fetchSnapshot.mockResolvedValue({ devices: [device()], sessions: [s1, s2], requests: [], workbench: [], teams: [] });
