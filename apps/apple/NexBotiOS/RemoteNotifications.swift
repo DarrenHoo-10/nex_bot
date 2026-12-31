@@ -7,8 +7,42 @@ import NexClientKit
 final class PushAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AgentNotifier.shared.installDelegate()
-        let message = UNNotificationCategory(identifier: NotificationLook.category, actions: [], intentIdentifiers: [], options: [])
-        UNUserNotificationCenter.current().setNotificationCategories([message])
+        let allow = UNNotificationAction(
+            identifier: NotificationActionID.allow,
+            title: "批准",
+            options: [.authenticationRequired]
+        )
+        let deny = UNNotificationAction(
+            identifier: NotificationActionID.deny,
+            title: "拒绝",
+            options: []
+        )
+        let reply = UNTextInputNotificationAction(
+            identifier: NotificationActionID.reply,
+            title: "回复",
+            options: [.authenticationRequired],
+            textInputButtonTitle: "发送",
+            textInputPlaceholder: "回复…"
+        )
+        let approval = UNNotificationCategory(
+            identifier: NotificationCategoryID.approval,
+            actions: [allow, deny],
+            intentIdentifiers: [],
+            options: []
+        )
+        let replyCategory = UNNotificationCategory(
+            identifier: NotificationCategoryID.reply,
+            actions: [reply],
+            intentIdentifiers: [],
+            options: []
+        )
+        let message = UNNotificationCategory(
+            identifier: NotificationCategoryID.message,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([approval, replyCategory, message])
         return true
     }
 
@@ -18,6 +52,21 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         RemoteNotifications.shared.didFailToRegisterForRemoteNotifications()
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard let payload = NotificationWithdrawPayload(userInfo: userInfo) else {
+            completionHandler(.noData)
+            return
+        }
+        Task { @MainActor in
+            await AgentNotifier.shared.withdrawDeliveredNow(payload)
+            completionHandler(.newData)
+        }
     }
 }
 
@@ -32,6 +81,7 @@ final class RemoteNotifications {
         let bundleID: String
         let token: String
         let liveToken: String?
+        let startToken: String?
         let appearance: String
         let payload: MobileNotificationPreference.RegistrationPayload
     }
@@ -66,6 +116,7 @@ final class RemoteNotifications {
     private var liveActivityEnabled = true
     private var token: String?
     private var activityToken: String?
+    private var activityStartToken: String?
     private var upload: Task<Void, Never>?
     private var settingsTask: Task<Void, Never>?
     private var syncState = MobilePushSyncState<UploadTarget>()
@@ -75,6 +126,8 @@ final class RemoteNotifications {
 
     var hasLoadedPreference: Bool { !coreID.isEmpty }
     var masterEnabled: Bool { preference.enabled }
+    var rules: MobileNotificationRules { preference.rules }
+    var mutedBotIDs: [String] { preference.replyScope == .all ? preference.mutedBotIDs : [] }
     var isPermissionDenied: Bool { systemSettings.authorization == .denied }
     var showsPermissionDenied: Bool { preference.enabled && isPermissionDenied }
     var isEffectivelyEnabled: Bool { preference.enabled && !isPermissionDenied }
@@ -361,6 +414,43 @@ final class RemoteNotifications {
         sync(automatic: false)
     }
 
+    func setActivityStartToken(_ data: Data?) {
+        let value = data?.map { String(format: "%02x", $0) }.joined()
+        guard value != activityStartToken else { return }
+        activityStartToken = value
+        sync(automatic: false)
+    }
+
+    func setRules(_ next: MobileNotificationRules) async {
+        guard let expectedWorkspace = workspace, !coreID.isEmpty else { return }
+        let expectedCoreID = coreID
+        let clamped = next.clamped
+        let needsPermission = clamped.anyEnabled && systemSettings.authorization == .notDetermined
+        let ticket = authGuard.recordMutation()
+        if needsPermission {
+            let granted = await AgentNotifier.requestAuthorization()
+            guard workspace === expectedWorkspace, coreID == expectedCoreID, authGuard.isSameScope(ticket) else { return }
+            if granted {
+                systemSettings.authorization = .authorized
+                uploadFailed = false
+                deviceTokenFailed = false
+            } else {
+                systemSettings.authorization = .denied
+                lastConfirmedTarget = nil
+                cancelUploadAndResetSync()
+            }
+            updateRemoteRegistered()
+            refreshAuthorization(automaticSync: false)
+            guard authGuard.isCurrent(ticket) else { return }
+        }
+        preference.setRules(clamped)
+        preference.save(coreID: expectedCoreID)
+        if clamped.anyEnabled && authorized {
+            if enabled { UIApplication.shared.registerForRemoteNotifications() }
+        }
+        sync(automatic: false)
+    }
+
     func setMasterEnabled(_ on: Bool) async {
         guard let expectedWorkspace = workspace, !coreID.isEmpty else { return }
         let expectedCoreID = coreID
@@ -449,6 +539,7 @@ final class RemoteNotifications {
               let aps = Bundle.main.object(forInfoDictionaryKey: "NexBotAPNsEnvironment") as? String,
               aps == "development" || aps == "production" else { return }
         let liveToken = liveActivityEnabled ? activityToken : nil
+        let startToken = liveActivityEnabled ? activityStartToken : nil
         let payload = preference.registrationPayload(currentBotIDs: currentBotIDs, liveActivityEnabled: liveActivityEnabled)
         let target = UploadTarget(
             sessionID: sessionID,
@@ -456,6 +547,7 @@ final class RemoteNotifications {
             bundleID: bundleID,
             token: token,
             liveToken: liveToken,
+            startToken: startToken,
             appearance: AppAppearance.current.rawValue,
             payload: payload
         )
@@ -499,7 +591,10 @@ final class RemoteNotifications {
                         notificationsEnabled: t.payload.notificationsEnabled,
                         replyMode: t.payload.replyMode,
                         mutedBotIDs: t.payload.mutedBotIDs,
-                        appearance: t.appearance
+                        appearance: t.appearance,
+                        rules: t.payload.rules,
+                        startToken: t.startToken,
+                        features: t.payload.features
                     )
                 } catch {
                     registered = nil
@@ -563,6 +658,7 @@ final class RemoteNotifications {
         token = nil
         hasDeviceToken = false
         activityToken = nil
+        activityStartToken = nil
         lastManualRetryAt = nil
         preference = MobileNotificationPreference(
             enabled: false,

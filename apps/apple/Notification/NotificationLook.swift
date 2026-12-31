@@ -11,6 +11,8 @@ enum NotificationLook: String {
     case grok = "external-grok", muse = "external-muse", dot = "external-dot"
 
     static let category = "nexbot.message"
+    static let approvalCategory = "nexbot.approval"
+    static let replyCategory = "nexbot.reply"
 
     /// Same eye placement as `shared/plush-art.ts`.
     private var eyes: (x: CGFloat, y: CGFloat, width: CGFloat, tilt: CGFloat)? {

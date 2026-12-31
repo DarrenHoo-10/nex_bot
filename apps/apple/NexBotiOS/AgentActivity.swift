@@ -21,6 +21,7 @@ struct AgentActivityObserver: View {
         let source: String
         let botId: String?
         var team: NexActivityAttributes.Item.Team?
+        var request: NexActivityAttributes.Item.Request?
     }
 
     private struct Input: Equatable {
@@ -49,7 +50,8 @@ struct AgentActivityObserver: View {
                         preview: item.phase == "working" ? "" : item.preview,
                         since: item.since,
                         source: item.source,
-                        botId: item.botId
+                        botId: item.botId,
+                        request: Self.activityRequest(from: item.request, phase: item.phase)
                     ))
                 }
             }
@@ -60,6 +62,11 @@ struct AgentActivityObserver: View {
             if let snapshot = agentSnapshot {
                 for item in snapshot.byKey.values where item.dispatch == nil && agents.mobileRoot(item.key) != nil {
                     guard [.error, .needsYou, .asked, .working, .done].contains(item.phase) else { continue }
+                    let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                    let pendingMeta = Self.cliRequestMetadata(
+                        for: item,
+                        pending: agents.requests.pending(item.key, now: nowMs).first?.view
+                    )
                     candidates.append(.init(
                         key: item.key,
                         phase: item.phase.rawValue,
@@ -69,7 +76,8 @@ struct AgentActivityObserver: View {
                         since: item.since,
                         source: "agent",
                         botId: nil,
-                        team: item.mobileTeam.map { .init(total: $0.total, done: $0.done) }
+                        team: item.mobileTeam.map { .init(total: $0.total, done: $0.done) },
+                        request: Self.activityRequest(from: pendingMeta, phase: item.phase.rawValue)
                     ))
                 }
             }
@@ -103,7 +111,8 @@ struct AgentActivityObserver: View {
                             since: item.since,
                             source: item.source,
                             botId: item.botId,
-                            team: item.team
+                            team: item.team,
+                            request: item.request
                         ))
                     }
                     if summary.key.isEmpty {
@@ -119,6 +128,24 @@ struct AgentActivityObserver: View {
             }
         }
         return Input(scope: scope, foreground: phase == .active, state: state)
+    }
+
+    private static func cliRequestMetadata(for item: CliAttentionView, pending: CliRequest?) -> NotificationRequestMetadata? {
+        if let direct = item.request { return direct }
+        guard let req = pending else { return nil }
+        let kind: String = switch req.kind {
+        case .permission: "permission"
+        case .question: "question"
+        case .secretFill, .secretReveal: "secret"
+        }
+        return NotificationRequestMetadata(id: req.id, kind: kind, quick: req.quick, command: req.command)
+    }
+
+    private static func activityRequest(from meta: NotificationRequestMetadata?, phase: String) -> NexActivityAttributes.Item.Request? {
+        guard phase == "needs_you", let meta, !meta.id.isEmpty else { return nil }
+        // Safety gate: never infer quick=true; pass true only when Core explicitly set it on a permission.
+        let allowQuick: Bool? = NotificationActionPolicy.canQuickApprove(request: meta, stage: phase) ? true : nil
+        return .init(id: meta.id, kind: meta.kind, quick: allowQuick, command: meta.command)
     }
 
     var body: some View {
@@ -138,8 +165,11 @@ final class AgentActivity {
     typealias State = NexActivityAttributes.ContentState
 
     private var card: Card?
+    private var activeScope: String?
     private var retiring = Set<String>()
     private var tokens: Task<Void, Never>?
+    private var startTokens: Task<Void, Never>?
+    private var incomingActivities: Task<Void, Never>?
     private var lifecycle: Task<Void, Never>?
     private var contents: Task<Void, Never>?
     private var update: Task<Void, Never>?
@@ -150,6 +180,10 @@ final class AgentActivity {
 
     func apply(scope: String?, foreground: Bool, state: State?) {
         guard let scope, ActivityAuthorizationInfo().areActivitiesEnabled else { stop(); return }
+        if activeScope != scope {
+            activeScope = scope
+            observeRemoteStart(scope: scope)
+        }
         if card?.attributes.scope != scope {
             detach()
             for existing in Card.activities where existing.activityState == .active || existing.activityState == .stale {
@@ -277,8 +311,46 @@ final class AgentActivity {
         retiring.remove(activity.id)
     }
 
+    private func observeRemoteStart(scope: String) {
+        startTokens?.cancel()
+        incomingActivities?.cancel()
+        if #available(iOS 17.2, *) {
+            if let current = Card.pushToStartToken {
+                RemoteNotifications.shared.setActivityStartToken(current)
+            }
+            startTokens = Task {
+                for await token in Card.pushToStartTokenUpdates {
+                    guard !Task.isCancelled, self.activeScope == scope else { return }
+                    RemoteNotifications.shared.setActivityStartToken(token)
+                }
+            }
+        }
+        incomingActivities = Task {
+            for await activity in Card.activityUpdates {
+                guard !Task.isCancelled, self.activeScope == scope else { return }
+                guard activity.activityState == .active || activity.activityState == .stale,
+                      !self.retiring.contains(activity.id) else { continue }
+                if activity.attributes.scope == scope {
+                    if self.card == nil {
+                        self.watch(activity)
+                    } else if self.card?.id != activity.id {
+                        Task { await self.endIfDetached(activity) }
+                    }
+                } else {
+                    Task { await self.endIfDetached(activity) }
+                }
+            }
+        }
+    }
+
     func stop() {
         suppressed = false
+        activeScope = nil
+        startTokens?.cancel()
+        startTokens = nil
+        incomingActivities?.cancel()
+        incomingActivities = nil
+        RemoteNotifications.shared.setActivityStartToken(nil)
         let existing = Card.activities
         detach()
         for old in existing { Task { await endIfDetached(old) } }

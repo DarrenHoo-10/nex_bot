@@ -39,6 +39,24 @@ final class AgentNotifier: NSObject, CliNotifying {
             visibleCliSessions.removeValue(forKey: id)
         } else {
             visibleCliSessions[id] = (ObjectIdentifier(workspace), keys)
+            withdrawDelivered(NotificationWithdrawPayload(sessions: Array(keys)))
+        }
+    }
+
+    func withdrawDelivered(_ payload: NotificationWithdrawPayload) {
+        guard !payload.isEmpty else { return }
+        Task { await self.withdrawDeliveredNow(payload) }
+    }
+
+    func withdrawDeliveredNow(_ payload: NotificationWithdrawPayload) async {
+        guard !payload.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        let delivered = await center.deliveredNotifications()
+        let matched = delivered
+            .filter { payload.matches(userInfo: $0.request.content.userInfo) }
+            .map { $0.request.identifier }
+        if !matched.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: matched)
         }
     }
 
