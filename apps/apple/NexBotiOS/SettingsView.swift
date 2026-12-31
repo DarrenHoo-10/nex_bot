@@ -121,6 +121,7 @@ struct SettingsDetailView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     switch category {
                     case .general: general
+                    case .notifications: NotificationSettingsView(workspace: workspace)
                     case .account: account
                     case .model: SettingsModelView(workspace: workspace, form: modelForm)
                     case .library: SettingsMemoryView(workspace: workspace)
@@ -227,9 +228,11 @@ struct SettingsDetailView: View {
                         Divider().overlay(Theme.hairline).padding(.leading, 16)
                     }
 
-                    MessageNotificationsControl(showIcon: false)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
+                    NotificationSettingsEntryRow(showIcon: false) {
+                        nav.openSettings(.notifications)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
                 }
                 .cardStyle()
             }

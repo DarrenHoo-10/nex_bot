@@ -108,3 +108,155 @@ struct NotificationSettingsForm: View {
         .background(Theme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: IOSToneRadius.lg, style: .continuous))
     }
 }
+
+/// Connected 「设置 → 通知」 screen backed by `RemoteNotifications` and `@AppStorage("nexbot.liveActivity")`.
+struct NotificationSettingsView: View {
+    let workspace: WorkspaceStore
+    @AppStorage("nexbot.liveActivity") private var liveActivity = true
+    @Environment(\.openURL) private var openURL
+    @State private var showMutedBots = false
+
+    private var push: RemoteNotifications { RemoteNotifications.shared }
+
+    private var rulesBinding: Binding<MobileNotificationRules> {
+        Binding(
+            get: { push.rules },
+            set: { next in Task { await push.setRules(next) } }
+        )
+    }
+
+    private var mutedBots: [(id: String, name: String)] {
+        push.mutedBotIDs.compactMap { id in
+            guard let bot = workspace.bot(id) else { return nil }
+            return (id: id, name: bot.name)
+        }
+    }
+
+    private var problem: NotificationSettingsForm.Problem? {
+        let readiness = push.readiness
+        guard readiness.isWarning, let text = readiness.statusText else { return nil }
+        return .init(text: text, action: readiness.actionTitle)
+    }
+
+    var body: some View {
+        NotificationSettingsForm(
+            rules: rulesBinding,
+            liveActivity: $liveActivity,
+            mutedBots: mutedBots.map(\.name),
+            problem: problem,
+            fix: handleFix,
+            openMuted: { showMutedBots = true }
+        )
+        .onAppear { push.refreshAuthorization(automaticSync: true) }
+        .sheet(isPresented: $showMutedBots) {
+            MutedBotsSheet(bots: mutedBots) { id in
+                push.toggleBotReply(id)
+                if push.mutedBotIDs.isEmpty { showMutedBots = false }
+            }
+        }
+    }
+
+    private func handleFix() {
+        switch push.readiness.action {
+        case .openSettings:
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                openURL(url)
+            }
+        case .requestPermission:
+            Task { await push.setMasterEnabled(true) }
+        case .retry:
+            push.retryRegistration()
+        case .none:
+            break
+        }
+    }
+}
+
+private struct MutedBotsSheet: View {
+    let bots: [(id: String, name: String)]
+    let unmute: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(bots.enumerated()), id: \.element.id) { index, bot in
+                        if index > 0 {
+                            Divider().overlay(Theme.hairline).padding(.leading, 16)
+                        }
+                        HStack(spacing: 12) {
+                            Text(bot.name)
+                                .font(.body)
+                                .foregroundStyle(Theme.foreground)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Button("恢复提醒") { unmute(bot.id) }
+                                .buttonStyle(PillButtonStyle())
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                }
+                .cardStyle()
+                .padding(16)
+            }
+            .background(Theme.canvas)
+            .navigationTitle("已静音")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+/// Merged 「通知」 entry row shared by 「我的」 and 「设置 → 通用」.
+struct NotificationSettingsEntryRow: View {
+    var showIcon: Bool = true
+    let action: () -> Void
+    @AppStorage("nexbot.liveActivity") private var liveActivity = true
+
+    private var push: RemoteNotifications { RemoteNotifications.shared }
+
+    private var statusText: String {
+        MobilePushReadiness.entryStatusText(
+            rules: push.rules,
+            liveActivityEnabled: liveActivity,
+            readiness: push.readiness
+        )
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                if showIcon {
+                    Image(systemName: "bell")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Theme.foreground)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            Theme.inset,
+                            in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
+                        )
+                }
+                Text("通知")
+                    .font(.body)
+                    .foregroundStyle(Theme.foreground)
+                Spacer(minLength: 8)
+                Text(statusText)
+                    .font(.subheadline)
+                    .foregroundStyle(push.readiness.isWarning && push.rules.anyEnabled ? Theme.danger : Theme.muted)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+            }
+            .contentShape(Rectangle())
+        }
+        .iosTonePress(.row)
+    }
+}
