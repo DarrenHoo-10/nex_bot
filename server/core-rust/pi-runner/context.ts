@@ -174,6 +174,13 @@ export const HANDOVER_EMERGENCY_FIRST_TEXT_TIMEOUT_MS = 12_000;
 export const HANDOVER_BG_BATCH_TIMEOUT_MS = 90_000;
 export const HANDOVER_BG_FIRST_TEXT_TIMEOUT_MS = 45_000;
 export const HANDOVER_BACKGROUND_TIMEOUT_MS = HANDOVER_BG_BATCH_TIMEOUT_MS;
+
+// A slow model can still be streaming when the first batch hits its wall
+// clock limit. Only a background retry gets the previous ten-minute ceiling.
+// First response and semantic idle timers continue to detect stalled streams.
+export function backgroundHandoverTimeoutMs(attempts = 0, lastErrorClass?: string): number {
+  return attempts > 0 && lastErrorClass === "model_timeout" ? 10 * 60_000 : HANDOVER_BG_BATCH_TIMEOUT_MS;
+}
 export const HANDOVER_BATCH_INPUT_MIN = 12_000;
 export const HANDOVER_BATCH_INPUT_TARGET = 28_000;
 export const HANDOVER_BATCH_INPUT_MAX = 32_000;
@@ -657,7 +664,10 @@ export function validateSegmentChainCoverage(
   segments: readonly SummarySegment[],
   branch: readonly FileEntry[],
   options?: {
-    resolveAnchor?: (id: string) => { seq: number } | undefined;
+    resolveAnchor?: (id: string) => {
+      seq: number;
+      croppedSegments?: readonly Pick<SummarySegment, "firstEntry" | "lastEntry">[];
+    } | undefined;
   },
 ): { valid: boolean; reason?: string } {
   if (!segments.length) return { valid: false, reason: "空分段列表" };
@@ -693,6 +703,10 @@ export function validateSegmentChainCoverage(
   let prevLastPos: number | undefined;
   let prevWasAnchored = false;
   let prevAnchorLastSeq: number | undefined;
+  const cropped = posById.has(segments[0].firstEntry)
+    ? undefined
+    : options?.resolveAnchor?.(segments[0].firstEntry)?.croppedSegments;
+  let nextCropped = 0;
 
   for (const seg of segments) {
     if (!seg.id.trim() || !seg.body.trim() || !seg.firstEntry || !seg.lastEntry) {
@@ -708,6 +722,31 @@ export function validateSegmentChainCoverage(
 
     const firstPos = posById.get(seg.firstEntry);
     const lastPos = posById.get(seg.lastEntry);
+
+    // A verified cropped prefix must be consumed in full, in its persisted order.
+    // Only an archive can coalesce whole ranges, never split or skip one.
+    if (cropped && nextCropped < cropped.length) {
+      if (seg.firstEntry !== cropped[nextCropped].firstEntry) {
+        return { valid: false, reason: "历史分段起点与锚点顺序不符" };
+      }
+      if (lastPos !== undefined) {
+        // An oversized archive may span the entire prefix and part of the visible tail.
+        if (!seg.archived) return { valid: false, reason: "历史分段终点超出锚点范围" };
+        nextCropped = cropped.length;
+        prevLastPos = lastPos;
+        prevWasAnchored = false;
+      } else {
+        if (seg.archived) {
+          while (nextCropped < cropped.length && cropped[nextCropped].lastEntry !== seg.lastEntry) nextCropped++;
+        }
+        if (cropped[nextCropped]?.lastEntry !== seg.lastEntry) {
+          return { valid: false, reason: "历史分段终点与锚点顺序不符" };
+        }
+        nextCropped++;
+        prevWasAnchored = true;
+      }
+      continue;
+    }
 
     if (firstPos !== undefined && lastPos !== undefined) {
       if (firstPos > lastPos) {
@@ -730,21 +769,21 @@ export function validateSegmentChainCoverage(
 
     // Missing from visible branch: ONLY permitted for leading cropped-history segments whose
     // boundary resolves through a verified historical anchor (never fabricated/missing IDs).
-    if (prevLastPos !== undefined) {
+    if (prevLastPos !== undefined || cropped || firstPos !== undefined) {
       return { valid: false, reason: "可见分段之后出现不存在或越界的分段边界" };
     }
-    const firstAnchor = firstPos === undefined ? options?.resolveAnchor?.(seg.firstEntry) : undefined;
+    const firstAnchor = options?.resolveAnchor?.(seg.firstEntry);
     const lastAnchor = lastPos === undefined ? options?.resolveAnchor?.(seg.lastEntry) : undefined;
-    if (firstPos === undefined && !firstAnchor) {
+    if (!firstAnchor) {
       return { valid: false, reason: "分段起点不存在或未通过历史锚点校验" };
     }
     if (lastPos === undefined && !lastAnchor) {
       return { valid: false, reason: "分段终点不存在或未通过历史锚点校验" };
     }
-    if (firstAnchor && lastAnchor && firstAnchor.seq > lastAnchor.seq) {
+    if (lastAnchor && firstAnchor.seq > lastAnchor.seq) {
       return { valid: false, reason: "锚点分段起止范围倒置" };
     }
-    if (prevAnchorLastSeq !== undefined && firstAnchor && firstAnchor.seq <= prevAnchorLastSeq) {
+    if (prevAnchorLastSeq !== undefined && firstAnchor.seq <= prevAnchorLastSeq) {
       return { valid: false, reason: "锚点分段存在重叠覆盖" };
     }
     if (lastPos !== undefined) {
@@ -754,6 +793,9 @@ export function validateSegmentChainCoverage(
       prevWasAnchored = true;
       prevAnchorLastSeq = lastAnchor?.seq;
     }
+  }
+  if (cropped && nextCropped < cropped.length) {
+    return { valid: false, reason: "历史分段未完整覆盖锚点范围" };
   }
   return { valid: true };
 }
@@ -1641,9 +1683,13 @@ export function selectIncrementalCompactionBatch(
 
   const retainTurns = Math.max(0, options.retainTurns ?? HANDOVER_RETAINED_TURNS);
   const completedStarts = starts.filter((start) => start < hardStop);
-  const eligibleEnd = retainTurns === 0 || completedStarts.length <= retainTurns
+  // The chat archive excludes redactions from its source proof. Keep their
+  // placeholders in the live projection, but never use them as batch endpoints.
+  const isRedaction = (entry: FileEntry) => entry.type === "custom_message" && entry.customType === "nex.redaction";
+  let eligibleEnd = retainTurns === 0 || completedStarts.length <= retainTurns
     ? (retainTurns === 0 ? hardStop : 0)
     : completedStarts[completedStarts.length - retainTurns];
+  while (eligibleEnd > 0 && isRedaction(entries[eligibleEnd - 1])) eligibleEnd--;
   if (eligibleEnd <= 0) return undefined;
 
   // Skip any leading active compaction entry (`entries[0]`): an already-activated compaction
@@ -1656,7 +1702,8 @@ export function selectIncrementalCompactionBatch(
     episode?: string;
     segments?: SummarySegment[];
   } | undefined;
-  const uncoveredStart = leadingCompaction ? 1 : 0;
+  let uncoveredStart = leadingCompaction ? 1 : 0;
+  while (uncoveredStart < eligibleEnd && isRedaction(entries[uncoveredStart])) uncoveredStart++;
 
   // Determine start of uncovered range (strictly after leading active compaction, and after
   // any still-pending prepared handover's `lastEntry` when rolling forward incrementally).
@@ -1679,27 +1726,13 @@ export function selectIncrementalCompactionBatch(
         ?? (!leadingDetails?.episode && leadingDetails?.sourceFirst ? leadingDetails.sourceFirst : entries[uncoveredStart]?.id);
     }
   }
+  while (batchStart < eligibleEnd && isRedaction(entries[batchStart])) batchStart++;
   if (batchStart >= eligibleEnd) return undefined;
 
   // Build complete turn boundaries strictly within uncovered [batchStart, eligibleEnd).
-  const turnBoundaries: Array<{ start: number; end: number }> = [];
   const innerStarts = completedStarts.filter((s) => s >= batchStart && s < eligibleEnd);
-  if (!innerStarts.length) {
-    if (batchStart < eligibleEnd) turnBoundaries.push({ start: batchStart, end: eligibleEnd });
-  } else {
-    if (batchStart < innerStarts[0]) {
-      const prefixHasContent = entries.slice(batchStart, innerStarts[0]).some(
-        (entry) => entry.type !== "compaction" && entry.type !== "branch_summary" && entry.type !== "context_edit",
-      );
-      if (prefixHasContent) turnBoundaries.push({ start: batchStart, end: innerStarts[0] });
-    }
-    for (let i = 0; i < innerStarts.length; i++) {
-      const start = innerStarts[i];
-      const end = i + 1 < innerStarts.length ? innerStarts[i + 1] : eligibleEnd;
-      if (end > start) turnBoundaries.push({ start, end });
-    }
-  }
-  if (!turnBoundaries.length) return undefined;
+  if (batchStart < (innerStarts[0] ?? eligibleEnd)) innerStarts.unshift(batchStart);
+  const turnBoundaries = innerStarts.map((start, i) => ({ start, end: innerStarts[i + 1] ?? eligibleEnd }));
 
   const priorTokens = priorBody
     ? tokens(priorBody)
@@ -1719,7 +1752,7 @@ export function selectIncrementalCompactionBatch(
   let preferRawPrefix = true;
 
   for (const turn of turnBoundaries) {
-    const slice = entries.slice(turn.start, turn.end);
+    const slice = entries.slice(turn.start, turn.end).filter(entry => !isRedaction(entry));
     const items: ProjectedItem[] = slice.map((sourceEntry) => ({
       sourceEntry,
       messages: projection.get(sourceEntry.id) ?? [],
@@ -1757,8 +1790,10 @@ export function selectIncrementalCompactionBatch(
     }
   }
 
+  // A budget cut before the next turn may also end on a redaction.
+  while (chosenEnd > batchStart && isRedaction(entries[chosenEnd - 1])) chosenEnd--;
   if (chosenEnd <= batchStart) return undefined;
-  const coveredEntries = entries.slice(batchStart, chosenEnd);
+  const coveredEntries = entries.slice(batchStart, chosenEnd).filter(entry => !isRedaction(entry));
   // Never repeatedly re-compact only a prior summary/compaction entry with no substantive uncovered turns.
   const hasSubstantiveEntries = coveredEntries.some((entry) =>
     entry.type === "custom_message"
@@ -1783,7 +1818,7 @@ export function selectIncrementalCompactionBatch(
     uncoveredStart,
     entries.findIndex((entry, idx) => idx >= uncoveredStart && entry.type !== "session" && entry.id === firstEntry),
   );
-  const spanSlice = entries.slice(visibleSpanStartIdx, chosenEnd);
+  const spanSlice = entries.slice(visibleSpanStartIdx, chosenEnd).filter(entry => !isRedaction(entry));
   const visibleSpanTokens = tokens(
     spanSlice.flatMap((entry) => projection.get(entry.id) ?? []).filter((m) => m.role !== "system"),
   );
