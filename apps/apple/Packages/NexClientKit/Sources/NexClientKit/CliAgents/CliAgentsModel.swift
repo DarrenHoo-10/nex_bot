@@ -20,27 +20,30 @@ public struct CliNotificationDetails: Equatable, Sendable {
 
 /// Shows a local notification. The app supplies the implementation.
 public protocol CliNotifying: AnyObject {
-    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String)
-    @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind)
-    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind)
     @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, details: CliNotificationDetails)
 }
 
 public extension CliNotifying {
-    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
-        notify(title: title, subtitle: subtitle, body: body, key: key, kind: .request)
+    @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+        notify(title: title, subtitle: nil, body: body, key: key, kind: kind, details: CliNotificationDetails())
     }
 
     @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
-        notify(title: title, body: body, key: key, kind: kind)
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: kind, details: CliNotificationDetails())
     }
 
-    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, details: CliNotificationDetails) {
-        if kind == .request, let id = details.request?.id {
-            notifyRequest(title: title, subtitle: subtitle, body: body, key: key, id: id)
-        } else {
-            notify(title: title, subtitle: subtitle, body: body, key: key, kind: kind)
-        }
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
+        notify(
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            key: key,
+            kind: .request,
+            details: CliNotificationDetails(
+                stage: "needs_you",
+                request: NotificationRequestMetadata(id: id, kind: "permission", quick: nil, command: nil)
+            )
+        )
     }
 }
 

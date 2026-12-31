@@ -523,11 +523,10 @@ extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? sel
 final class CliAgentsModelTests: XCTestCase {
     final class Notes: CliNotifying {
         var sent: [(title: String, subtitle: String?, body: String, key: String, kind: CliNotificationKind)] = []
-        func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) {
-            sent.append((title, nil, body, key, kind))
-        }
-        func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+        var details: [CliNotificationDetails] = []
+        func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, details: CliNotificationDetails) {
             sent.append((title, subtitle, body, key, kind))
+            self.details.append(details)
         }
     }
 

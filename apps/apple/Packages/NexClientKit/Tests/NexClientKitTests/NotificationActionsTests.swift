@@ -325,4 +325,26 @@ final class NotificationActionsTests: XCTestCase {
         XCTAssertEqual(item.request?.hash, "h1")
         XCTAssertEqual(item.request?.quick, true)
     }
+
+    @MainActor
+    func testCliNotifyingProtocolPreservesDetailsThroughExistentialDispatch() {
+        final class Recorder: CliNotifying {
+            var received: [(kind: CliNotificationKind, details: CliNotificationDetails)] = []
+            func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, details: CliNotificationDetails) {
+                received.append((kind, details))
+            }
+        }
+        let recorder = Recorder()
+        let existential: any CliNotifying = recorder
+        let meta = NotificationRequestMetadata(id: "req-quick", kind: "permission", quick: true, command: true, hash: "h-1")
+        let details = CliNotificationDetails(stage: "needs_you", request: meta, durationMs: nil)
+        existential.notify(title: "构建", subtitle: "开发机", body: "git status", key: "d:c:1", kind: .request, details: details)
+
+        XCTAssertEqual(recorder.received.count, 1)
+        XCTAssertEqual(recorder.received.first?.kind, .request)
+        XCTAssertEqual(recorder.received.first?.details, details)
+        XCTAssertEqual(recorder.received.first?.details.request?.quick, true)
+        XCTAssertEqual(recorder.received.first?.details.request?.command, true)
+        XCTAssertEqual(recorder.received.first?.details.request?.hash, "h-1")
+    }
 }
