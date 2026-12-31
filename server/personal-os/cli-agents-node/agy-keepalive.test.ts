@@ -486,7 +486,7 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     expect([...agy.ownedPids()][0]).not.toBe(pidAfterFirst);
   });
 
-  it("evicts LRU idle non-worker sessions under memory pressure, preserves <5m fast path under high pressure, and resumes on next send", async () => {
+  it("keeps two recent conversations under high pressure, releases idle sessions under critical pressure and resumes on send", async () => {
     const h = createFakeAgyHarness("agy-keepalive-lru-");
     let clock = 100_000;
     let currentSample: AgyHostMemorySample = SAMPLE_OK;
@@ -552,23 +552,17 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     expect(await agy.checkMemoryPressure()).toEqual([]);
     expect(agy.ownedPids().size).toBe(2);
 
-    // After cooldown elapses, "high" pressure evicts S2 next, while S3 (<5m idle) stays warm.
-    clock += 15_000;
-    expect(await agy.checkMemoryPressure()).toEqual([s2]);
-    await vi.waitFor(() => expect(agy.ownedPids().size).toBe(1));
-
-    // Even after another cooldown, "high" pressure still preserves S3 (<5m idle).
-    clock += 20_000;
+    // Both remaining sessions are protected even beyond the five-minute floor.
+    clock += 6 * 60_000;
     expect(await agy.checkMemoryPressure()).toEqual([]);
-    expect(agy.ownedPids().size).toBe(1);
+    expect(agy.ownedPids().size).toBe(2);
 
-    // Under "critical" pressure, S3 (idle > 30s) is reclaimed too.
     currentSample = SAMPLE_CRITICAL;
-    expect(await agy.checkMemoryPressure()).toEqual([s3]);
+    expect(await agy.checkMemoryPressure()).toEqual([s2, s3]);
     await vi.waitFor(() => expect(agy.ownedPids().size).toBe(0));
     expect(evictedEvents).toEqual([
       { sessionId: s1, level: "high" },
-      { sessionId: s2, level: "high" },
+      { sessionId: s2, level: "critical" },
       { sessionId: s3, level: "critical" },
     ]);
 
@@ -578,7 +572,40 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     expect(h.readEvents().filter((e) => e.event === "resume" && e.sessionId === s1)).toHaveLength(1);
   });
 
-  it("never evicts active turns, pending approval cards, starting/resuming sessions, or protected workers", async () => {
+  it("reclaims a completed idle worker and resumes the same worker on its next assignment", async () => {
+    const h = createFakeAgyHarness("agy-keepalive-worker-");
+    let clock = 1_000_000;
+    const completed: string[] = [];
+    const diagnostics: string[] = [];
+    const agy = new AgyRuntime({
+      dir: h.agyDir, platform: process.platform,
+      env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },
+      writers: async () => ({ sessions: new Set(), unknown: false }),
+      executable: async () => h.executable, origin: () => "https://core.test",
+      changed: () => {}, emit: () => true, now: () => clock,
+      ended: id => completed.push(id),
+      onLifecycle: event => diagnostics.push(event),
+      memoryPressure: { sampleMemory: () => ({ ...SAMPLE_HIGH, sampledAt: clock }) },
+    });
+    agy.enable();
+    cleanups.push(() => agy.close());
+    const worker = await agy.start(h.workDir, { permissions: "full" }, { runId: "run-2", workerName: "agy-2", role: "worker" });
+    await agy.send(worker, "first-assignment");
+    await vi.waitFor(() => expect(completed).toEqual([worker]));
+    clock += 6 * 60_000;
+    expect(await agy.checkMemoryPressure()).toEqual([worker]);
+    expect(agy.ownedPids().size).toBe(0);
+    expect(agy.hasManagedSession(worker)).toBe(true);
+    await agy.send(worker, "followup-assignment");
+    await vi.waitFor(() => expect(completed).toEqual([worker, worker]));
+    expect(h.readEvents().filter(e => e.event === "resume" && e.sessionId === worker)).toHaveLength(1);
+    expect(diagnostics.some(e => e.includes("retire reason=memory_pressure worker=true"))).toBe(true);
+    expect(diagnostics.some(e => e.includes("resume worker=true"))).toBe(true);
+    expect(diagnostics.join(" ")).not.toContain(worker);
+    expect(diagnostics.join(" ")).not.toContain("assignment");
+  });
+
+  it("never evicts active turns, pending approvals, starting/resuming sessions, or workers waiting for their first task", async () => {
     const h = createFakeAgyHarness("agy-keepalive-protect-");
     let clock = 1_000_000;
     const dynamicWorkers = new Set<string>();
@@ -616,8 +643,9 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     // 2. Dynamically promoted worker (via options.isWorker).
     const dynamicWorker = await agy.start(h.workDir, { permissions: "full" });
     dynamicWorkers.add(dynamicWorker);
-    // 3. Active running turn.
+    // 3. Active running turn promoted to a worker.
     const activeSid = await agy.start(h.workDir, { permissions: "full" });
+    dynamicWorkers.add(activeSid);
     await agy.send(activeSid, "hold-turn");
     // 4. Pending approval card (offline-deferred).
     const pendingSid = await agy.start(h.workDir, { permissions: "ask" });
@@ -628,6 +656,8 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     await agy.send(resumingSid, "prime");
     await vi.waitFor(() => expect(ended.filter((id) => id === resumingSid)).toHaveLength(1));
 
+    await expect(agy.stopSession(activeSid, false)).rejects.toMatchObject({ code: "busy" });
+    await expect(agy.stopSession(pendingSid, false)).rejects.toMatchObject({ code: "busy" });
     // Retire resumingSid first so we can trigger a slow resume on it.
     clock += 45 * 60_000;
     expect(await agy.checkMemoryPressure()).toEqual([resumingSid]);
@@ -705,7 +735,7 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     await vi.waitFor(() => expect(ended).toHaveLength(2));
   });
 
-  it("reuses pushed host telemetry without spawning fallback probes, ignores stale pre-eviction samples, and stops probing when no idle non-worker sessions remain", async () => {
+  it("reuses pushed host telemetry without spawning fallback probes, ignores stale pre-eviction samples, and stops probing when no idle sessions remain", async () => {
     const h = createFakeAgyHarness("agy-keepalive-telemetry-");
     let clock = 2_000_000;
     const fallbackSampler = vi.fn(() => ({ ...SAMPLE_CRITICAL, sampledAt: clock }));
@@ -724,6 +754,7 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
       ended: (id) => ended.push(id),
       memoryPressure: {
         sampleMemory: fallbackSampler,
+        criticalMaxEvictPerSweep: 1,
         evictCooldownMs: 10_000,
         highMinIdleMs: 5 * 60_000,
         criticalMinIdleMs: 30_000,
@@ -749,10 +780,10 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     expect(fallbackSampler).not.toHaveBeenCalled();
     expect(agy.ownedPids().size).toBe(2);
 
-    // Pushing "high" telemetry immediately evicts oldest S1 with zero fallback probes.
-    const highAt = clock + 1000;
-    clock = highAt;
-    agy.reportHostMemory({ ...SAMPLE_HIGH, sampledAt: highAt });
+    // Critical pressure allows reclaiming the oldest of the two warm sessions.
+    const criticalAt = clock + 1000;
+    clock = criticalAt;
+    agy.reportHostMemory({ ...SAMPLE_CRITICAL, sampledAt: criticalAt });
     await vi.waitFor(() => {
       expect(agy.ownedPids().size).toBe(1);
       expect(agy.hasManagedSession(s1)).toBe(false);
@@ -761,11 +792,11 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
 
     // Re-reporting the same pre-eviction timestamp must NOT evict S2.
     clock += 20_000;
-    agy.reportHostMemory({ ...SAMPLE_HIGH, sampledAt: highAt });
+    agy.reportHostMemory({ ...SAMPLE_CRITICAL, sampledAt: criticalAt });
     expect(agy.ownedPids().size).toBe(1);
     expect(agy.hasManagedSession(s2)).toBe(true);
 
-    // Stopping S2 leaves 0 idle non-worker sessions -> checkMemoryPressure does zero probes.
+    // Stopping S2 leaves 0 idle sessions -> checkMemoryPressure does zero probes.
     await agy.stopSession(s2);
     expect(await agy.checkMemoryPressure()).toEqual([]);
     expect(fallbackSampler).not.toHaveBeenCalled();
@@ -898,7 +929,8 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
       ended: () => {},
       stdioProxy: client2,
       memoryPressure: {
-        sampleMemory: () => ({ ...SAMPLE_HIGH, sampledAt: clock }),
+        sampleMemory: () => ({ ...SAMPLE_CRITICAL, sampledAt: clock }),
+        criticalMaxEvictPerSweep: 1,
         evictCooldownMs: 0,
         highMinIdleMs: 5 * 60_000,
         criticalMinIdleMs: 30_000,

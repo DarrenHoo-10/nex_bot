@@ -957,6 +957,7 @@ export class CliAgentBridge {
       },
       teamConfig: () => this.teamConfig,
       isWorker: (sessionId) => this.isWorkerSession(cliRef("agy", sessionId)),
+      onLifecycle: event => this.log("info", `agy ${event}`),
       teamEnv: (sessionId, isWorker) => this.teamSessionEnv(cliRef("agy", sessionId), isWorker),
       onTeamBound: (pendingId, realId) => {
         const pendingRef = cliRef("agy", pendingId);

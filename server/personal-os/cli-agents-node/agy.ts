@@ -115,7 +115,9 @@ interface AgyOptions {
   workerIdleMs?: number;
   /** Optional host telemetry reader (e.g. DeviceNode's cached DeviceTelemetry) to reuse without extra OS probes. */
   hostMemory?: () => AgyHostMemorySample | null | undefined;
-  /** Low-overhead host memory pressure reclamation policy for idle non-worker sessions. Pass `false` to disable. */
+  /** Operational timings only. Never include a session ID, process arguments, or message text. */
+  onLifecycle?: (event: string) => void;
+  /** Low-overhead host memory pressure reclamation policy for idle sessions. Pass `false` to disable. */
   memoryPressure?: AgyMemoryPressureOptions | false;
 }
 
@@ -387,7 +389,7 @@ export class AgyRuntime {
     void this.reclaimUnderMemoryPressure("reported");
   }
 
-  /** Runs a single-flight host memory pressure check and retires eligible LRU idle non-worker sessions if needed. */
+  /** Runs a single-flight host memory pressure check and retires eligible idle workers before idle conversations if needed. */
   checkMemoryPressure(): Promise<string[]> {
     return this.reclaimUnderMemoryPressure("manual");
   }
@@ -396,7 +398,11 @@ export class AgyRuntime {
     if (this.options.stdioProxy) await this.readySession(id);
     const session = this.sessions.get(id);
     if (!session) return false;
-    if (!force && session.active) throw new AgyError("busy", "session_busy");
+    if (!force && (session.active || session.inFlightOps || session.connecting || session.opening ||
+        session.reclaiming || session.evicting || session.closing || this.hasPendingRequest(session) ||
+        session.acp?.needsReattach || session.acp?.hasPendingRequests || session.tails.some(t => !t.completed))) {
+      throw new AgyError("busy", "session_busy");
+    }
     this.clearIdleTimer(session);
     await this.withSessionOp(session, async () => {
       await this.retire(session);
@@ -1487,6 +1493,10 @@ export class AgyRuntime {
     }
   }
 
+  private lifecycle(message: string): void {
+    try { this.options.onLifecycle?.(message); } catch { /* Telemetry is best effort. */ }
+  }
+
   private async connect(session: Session, resume: boolean): Promise<AgyAcp> {
     if (session.reclaiming || session.acp?.needsReattach) throw new AgyError("busy", "会话正在恢复");
     if (session.opening) return await session.opening;
@@ -1494,6 +1504,7 @@ export class AgyRuntime {
     let finished = false;
     let openPromise!: Promise<AgyAcp>;
     openPromise = (async () => {
+      const started = this.now();
       session.connecting += 1;
       session.activityEpoch += 1;
       session.idleSince = undefined;
@@ -1564,6 +1575,7 @@ export class AgyRuntime {
           } catch (error) {
             throw operationError(error);
           }
+          const spawned = this.now();
           this.processes.add(acp);
           session.acp = acp;
           const abortIfDisposed = () => {
@@ -1577,6 +1589,7 @@ export class AgyRuntime {
           };
           try {
             await acp.initialize();
+            const initialized = this.now();
             abortIfDisposed();
             const base: Record<string, unknown> = { cwd: session.cwd, mcpServers: [] };
             const native = agyRecord(acp.capabilities.sessionCapabilities);
@@ -1599,8 +1612,12 @@ export class AgyRuntime {
               initialCommands = undefined;
               if (pendingId !== session.id) this.options.onTeamBound?.(pendingId, session.id);
             }
+            const opened = this.now();
             await this.configure(session, acp, session.settings, response, !resume);
             abortIfDisposed();
+            if (resume) {
+              this.lifecycle(`resume worker=${session.isWorker} prepareAndSpawnMs=${spawned - started} handshakeMs=${initialized - spawned} loadMs=${opened - initialized} totalMs=${this.now() - started}`);
+            }
             void this.syncProxyMetadata(session);
             return acp;
           } catch (error) {
@@ -1753,8 +1770,9 @@ export class AgyRuntime {
 
   private isEvictableUnderPressure(session: Session, now: number, minIdleMs: number): boolean {
     if (this.disposed || this.reclaimingCount > 0) return false;
-    if (this.isWorkerSession(session)) return false;
     if (!this.isSessionIdleAndUnprotected(session)) return false;
+    // Do not discard the only handle to a worker waiting for its first task.
+    if (this.isWorkerSession(session) && !session.count && !this.native.get(session.id)?.row.transcript) return false;
     const idleSince = session.idleSince ?? session.at;
     return now - idleSince >= minIdleMs;
   }
@@ -1773,14 +1791,16 @@ export class AgyRuntime {
     reason: "idle" | "memory_pressure",
   ): Promise<boolean> {
     // Re-verify synchronously right before starting retirement so no active, pending,
-    // starting/closing, recovering, or worker session can be killed across an await boundary.
+    // starting/closing, or recovering session can be killed across an await boundary.
     if (this.disposed) return false;
     if (this.sessions.get(session.id) !== session) return false;
     if (session.acp !== targetAcp) return false;
     if (session.activityEpoch !== expectedEpoch) return false;
-    if (reason === "memory_pressure" && (this.reclaimingCount > 0 || this.isWorkerSession(session))) return false;
+    if (reason === "memory_pressure" && this.reclaimingCount > 0) return false;
     if (!this.isSessionIdleAndUnprotected(session)) return false;
 
+    const worker = this.isWorkerSession(session);
+    const idleMs = Math.max(0, this.now() - (session.idleSince ?? session.at));
     session.evicting = true;
     this.clearIdleTimer(session);
     try {
@@ -1809,6 +1829,7 @@ export class AgyRuntime {
         this.options.changed();
       }
     }
+    this.lifecycle(`retire reason=${reason} worker=${worker} idleMs=${idleMs}`);
     return true;
   }
 
@@ -1825,13 +1846,6 @@ export class AgyRuntime {
     this.clearMemoryMonitorTimer();
   }
 
-  private hasLiveIdleNonWorkerSession(): boolean {
-    for (const session of this.sessions.values()) {
-      if (!this.isWorkerSession(session) && this.isSessionIdleAndUnprotected(session)) return true;
-    }
-    return false;
-  }
-
   private hasPotentialPressureVictim(now: number, excludeId?: string, minIdleMs?: number): boolean {
     if (this.disposed || this.memoryConfig === null || this.reclaimingCount > 0) return false;
     const thresholdMs = minIdleMs ?? this.memoryConfig.criticalMinIdleMs;
@@ -1842,14 +1856,16 @@ export class AgyRuntime {
     return false;
   }
 
-  private collectEvictionCandidates(now: number, minIdleMs: number): AgyEvictionCandidate[] {
+  private collectEvictionCandidates(now: number): AgyEvictionCandidate[] {
     const candidates: AgyEvictionCandidate[] = [];
     for (const session of this.sessions.values()) {
-      if (!this.isEvictableUnderPressure(session, now, minIdleMs)) continue;
+      if (!this.isEvictableUnderPressure(session, now, 0)) continue;
       candidates.push({
         id: session.id,
         idleSince: session.idleSince ?? session.at,
         lastActivityAt: session.at,
+        isWorker: this.isWorkerSession(session),
+        activityEpoch: session.activityEpoch,
       });
     }
     return candidates;
@@ -1863,7 +1879,7 @@ export class AgyRuntime {
     const now = this.now();
     let earliestEligibleAt = Number.POSITIVE_INFINITY;
     for (const session of this.sessions.values()) {
-      if (this.isWorkerSession(session) || !this.isSessionIdleAndUnprotected(session)) continue;
+      if (!this.isEvictableUnderPressure(session, now, 0)) continue;
       const eligibleAt = (session.idleSince ?? session.at) + this.memoryConfig.criticalMinIdleMs;
       if (eligibleAt < earliestEligibleAt) earliestEligibleAt = eligibleAt;
     }
@@ -1938,7 +1954,8 @@ export class AgyRuntime {
       return null;
     }
     const normalized = evaluateMemoryPressure(raw, this.now(), config.thresholds);
-    if (normalized) this.cachedFallbackMemory = normalized;
+    if (!isReusable(normalized, config.sampleTtlMs)) return null;
+    this.cachedFallbackMemory = normalized;
     return normalized;
   }
 
@@ -1967,7 +1984,7 @@ export class AgyRuntime {
         if (!sample || sample.level === "none") return [];
 
         const evalNow = this.now();
-        const candidates = this.collectEvictionCandidates(evalNow, config.criticalMinIdleMs);
+        const candidates = this.collectEvictionCandidates(evalNow);
         const selected = selectPressureEvictionCandidates(candidates, sample.level, evalNow, config);
         if (selected.length === 0) return [];
 
@@ -1975,10 +1992,15 @@ export class AgyRuntime {
         for (const candidate of selected) {
           if (this.disposed || generation !== this.memoryMonitorGeneration || this.reclaimingCount > 0) break;
           const session = this.sessions.get(candidate.id);
-          if (!session || !session.acp) continue;
+          if (!session?.acp || session.activityEpoch !== candidate.activityEpoch) continue;
           const minIdleMs = sample.level === "critical" ? config.criticalMinIdleMs : config.highMinIdleMs;
           const checkNow = this.now();
           if (!this.isEvictableUnderPressure(session, checkNow, minIdleMs)) continue;
+          // A previous retirement awaited the child exit. During that time the
+          // remaining live set or a conversation's role may have changed.
+          if (evicted.length && sample.level === "high" &&
+              !selectPressureEvictionCandidates(this.collectEvictionCandidates(checkNow), sample.level, checkNow, config)
+                .some(next => next.id === candidate.id)) continue;
           const idleSince = session.idleSince ?? session.at;
           const targetAcp = session.acp;
           const epoch = session.activityEpoch;
@@ -1998,7 +2020,7 @@ export class AgyRuntime {
             // Never break reclamation over an observer error.
           }
         }
-        if (evicted.length > 0 && this.hasLiveIdleNonWorkerSession()) {
+        if (evicted.length > 0 && this.hasPotentialPressureVictim(this.now())) {
           urgentRecheck = true;
         }
         return evicted;
