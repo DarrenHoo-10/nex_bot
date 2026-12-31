@@ -226,7 +226,9 @@ impl PgWrite {
         }
         // A cancelled/ambiguous COMMIT deliberately leaves the affected view
         // bypassed for this boot. Its eventual visibility is unknown.
+        self.board_edits.committing();
         self.sql.commit().await.map_err(commit_error)?;
+        self.boards.publish(self.board_edits);
         if let Some(views) = &self.mode.views {
             views.committed(inbox.is_some(), cli.is_some());
         }

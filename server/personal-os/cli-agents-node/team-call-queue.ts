@@ -3,7 +3,7 @@
 //
 // Design invariants:
 // - Covers ONLY safe collaboration submission commands (`report`, `ask`,
-//   `escalate`, `note`, `reply`, and non-steer `send`). Side-effecting commands
+//   `escalate`, `note`, `reply`, and pinned non-steer `send`). Side-effecting commands
 //   (`start`, `approve`, `stop`, `decide`, `done`, `send --steer`), read-only
 //   queries, and native-session calls are NEVER auto-staged or auto-replayed.
 // - Strictly distinguishes confirmed `not_sent` from `ack_lost` (sent on a
@@ -13,6 +13,7 @@
 // - Never stores credentials/tokens and never embeds sensitive request bodies
 //   in error strings or diagnostics.
 import type { CliSessionRef } from "../../../shared/cli-agents.ts";
+import { isTeamBindingId } from "../../../shared/cli-team.ts";
 import type { HookTeamResult } from "./hooks.ts";
 
 /** Collaboration submission commands eligible for offline staging & receipt-backed replay. */
@@ -107,15 +108,26 @@ export interface CancelTeamCallsReason {
 export function isOfflineStageableTeamCommand(
   command: string,
   args: Record<string, unknown>,
-  options?: { native?: boolean },
+  options?: { native?: boolean; deliveryState?: TeamCallDeliveryState },
 ): boolean {
   if (options?.native === true) return false;
   if (!OFFLINE_STAGEABLE_TEAM_COMMANDS.has(command)) return false;
   if (command === "send") {
     // Real-time steer targets a live turn and explicitly forbids queue fallback.
     if (args.mode === "steer" || args.steer === true) return false;
+    // A lead terminal and a short worker name can both survive a run
+    // transition. Only Core can verify this complete target on first delivery.
+    if (options?.deliveryState !== "ack_lost") {
+      return isTeamBindingId(args.runId) && isTeamBindingId(args.workerId) && isTeamBindingId(args.assignmentId);
+    }
   }
   return true;
+}
+
+/** A lost ACK is a receipt query only. Retain the authenticated caller
+ * generation but never the old message, target name or other effects. */
+export function teamReceiptArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return { _receiptOnly: true, ...(args._teamBinding !== undefined ? { _teamBinding: args._teamBinding } : {}) };
 }
 
 /** Creates an immutable plain-JSON snapshot of `args` and measures its UTF-8 byte size. */
@@ -255,12 +267,16 @@ export class TeamCallQueue {
     if (this.countForSession(input.scopeKey, input.ref) >= this.maxPerSession) {
       return { ok: false, reason: "session_full" };
     }
-    const snap = input.payloadBytes !== undefined
-      ? { args: input.args, bytes: input.payloadBytes }
-      : snapshotTeamArgs(input.args);
-    if (!snap) {
+    if (!isOfflineStageableTeamCommand(input.command, input.args, input) ||
+        (input.deliveryState === "ack_lost" && !isTeamBindingId(input.requestId))) {
       return { ok: false, reason: "invalid_args" };
     }
+    const snap = input.deliveryState === "ack_lost"
+      ? snapshotTeamArgs(teamReceiptArgs(input.args))
+      : input.payloadBytes !== undefined
+        ? { args: input.args, bytes: input.payloadBytes }
+        : snapshotTeamArgs(input.args);
+    if (!snap) return { ok: false, reason: "invalid_args" };
     if (this.bufferedBytes + snap.bytes > this.maxBytes) {
       return { ok: false, reason: "bytes_full" };
     }

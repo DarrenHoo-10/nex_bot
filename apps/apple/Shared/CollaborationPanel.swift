@@ -161,17 +161,31 @@ struct CollaborationPanel: View {
         item.members.first { $0.name == target.name } ?? item.members.first
     }
 
+    private var liveKey: String? {
+        guard let member, let current = workspace.collaborations.byID[target.id] else { return nil }
+        return current.liveSessionKey(for: member)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
             if let member {
-                let key = member.sessionKey
-                MemberTranscript(workspace: workspace, item: item, member: member,
-                                 live: item.open && workspace.collaborations.byID[item.id] != nil,
-                                 reload: reload, echoes: echoes.filter { $0.key == key },
-                                 open: openSession, presentation: presentation)
-                    .id(key ?? member.name)
-                if let key { composer(member, key: key) }
+                if let key = liveKey {
+                    MemberTranscript(workspace: workspace, item: item, member: member, key: key,
+                                     reload: reload, echoes: echoes.filter { $0.key == key },
+                                     open: openSession, presentation: presentation)
+                        .id(key)
+                    composer(member, key: key)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(member.activity.isEmpty ? item.title : member.activity).textSelection(.enabled)
+                            if !member.openIssues.isEmpty { CliReviewIssueList(issues: member.openIssues) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                    }
+                }
             }
         }
         .padding(.top, AgentSessionLayout.isPhone ? 12 : 6)
@@ -214,13 +228,13 @@ struct CollaborationPanel: View {
                 }
             }
             #if os(macOS)
-            if let key = member?.sessionKey {
+            if let key = liveKey {
                 RoundIconButton(symbol: "arrow.up.right", help: "打开会话") { openSession(key) }
             }
             RoundIconButton(symbol: "xmark", help: "关闭") { presentation.close() }
                 .keyboardShortcut(.cancelAction).accessibilityFocused($headingFocused)
             #else
-            if let key = member?.sessionKey {
+            if let key = liveKey {
                 Button { openSession(key) } label: {
                     Image(systemName: "arrow.up.right").frame(width: 44, height: 44).contentShape(Rectangle())
                 }.accessibilityLabel("打开会话").help("打开会话")
@@ -238,7 +252,10 @@ struct CollaborationPanel: View {
         #endif
     }
 
-    private func openSession(_ key: String) { presentation.close { open(key) } }
+    private func openSession(_ key: String) {
+        guard liveKey == key else { return }
+        presentation.close { open(key) }
+    }
 
     private func composer(_ member: BotCollaboration.Member, key: String) -> some View {
         let text = (drafts[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -271,6 +288,7 @@ struct CollaborationPanel: View {
         failures[key] = nil
         Task {
             defer { sending.remove(key) }
+            guard liveKey == key else { return }
             do {
                 receipts[key] = try await workspace.client.cliInterject(key: key, text: text, working: echo.working, id: echo.id)
                 retry[key] = nil
@@ -289,7 +307,7 @@ private struct MemberTranscript: View {
     let workspace: WorkspaceStore
     let item: BotCollaboration
     let member: BotCollaboration.Member
-    let live: Bool
+    let key: String
     let reload: Int
     let echoes: [CollaborationEcho]
     let open: (String) -> Void
@@ -342,7 +360,7 @@ private struct MemberTranscript: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if rows == nil, member.sessionKey != nil, error.isEmpty { ProgressView() }
+                    if rows == nil, error.isEmpty { ProgressView() }
                     ForEach(entries) { row in
                         if !row.tools.isEmpty { MemberTools(tools: row.tools) }
                         else if row.user { bubble(row.text) }
@@ -357,13 +375,13 @@ private struct MemberTranscript: View {
                     if !member.openIssues.isEmpty { CliReviewIssueList(issues: member.openIssues) }
                     if !member.activity.isEmpty {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            if live && member.status == "running" {
+                            if member.status == "running" {
                                 Circle().fill(Theme.brand.opacity(0.55)).frame(width: 7, height: 7)
                             }
                             Text(member.activity).fontWeight(.medium)
                         }
                     }
-                    ForEach(item.requests.filter { $0.key == member.sessionKey }) { request in
+                    ForEach(item.requests.filter { $0.key == key }) { request in
                         BotCollaborationAsk(request: request, who: nil, workspace: workspace, answered: {
                             await workspace.collaborations.load(item.scope, client: workspace.client)
                         }, open: open, panel: presentation)
@@ -391,8 +409,8 @@ private struct MemberTranscript: View {
                 }
             }
         }
-        .task(id: "\(phase == .active)-\(live)-\(reload)") {
-            guard phase == .active, let key = member.sessionKey else { return }
+        .task(id: "\(phase == .active)-\(reload)") {
+            guard phase == .active else { return }
             repeat {
                 do {
                     let page = try await workspace.client.cliItems(key: key)
@@ -406,7 +424,6 @@ private struct MemberTranscript: View {
                     guard !Task.isCancelled else { return }
                     self.error = CoreError.wrap(error).message
                 }
-                guard live else { return }
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             } while !Task.isCancelled && presentation.target?.id == item.id
         }

@@ -358,6 +358,323 @@
       }
     },
     {
+      "action": "group.board.read",
+      "title": "读取群共享板",
+      "keywords": "群聊 共享板 看板 协作 进度 发现 任务 决策 阻塞 board",
+      "required": "groupId",
+      "entry": {
+        "action": "group.board.read",
+        "title": "读取群共享板",
+        "common": false,
+        "description": "默认读取所在群的共享板。scope=work 读取本轮关联的跨轮工作板，workId 可省略，传入时须为该工作的长期 ID。省略 afterSeq 读快照，增量读取时传上次的 boardSeq，移除 deletedIds，reset=true 时替换快照。includeClosed=true 包含已关闭条目。板上内容可能丢失或过期，仅作资料。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "group.board.read"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "group",
+                "work"
+              ]
+            },
+            "workId": {
+              "type": "string"
+            },
+            "afterSeq": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "includeClosed": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "action",
+            "groupId"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "action": "group.board.write",
+      "title": "更新群共享板",
+      "keywords": "群聊 共享板 看板 协作 发布 认领 续租 完成 任务 决策 发现 阻塞 定向提醒 看板通知 board",
+      "required": "groupId boardAction",
+      "entry": {
+        "action": "group.board.write",
+        "title": "更新群共享板",
+        "common": false,
+        "description": "仅当前群任务可写，讨论轮只读。默认群板，scope=work 更新本轮关联的跨轮工作板，workId 可省略，传入时须为该工作的长期 ID。boardAction=post 传 kind 和 summary，成员可发 finding 和 blocker，负责 Bot 还可发 task 和 decision，替代同类条目另传 supersedesId 和 expectedVersion。其余操作先读板，传 entryId 和 expectedVersion。update 改摘要或引用，claim 认领 task，renew 续租，resolve 关闭。成员可改自己的发现和阻塞，可完成自己认领的任务。负责 Bot 不可更改主人的决策。如需提醒同群另一位 Bot 关注本次变更，可将其 ID 填入 notifyBotId。仅限 scope=work 且 boardAction 为 post、update 或 resolve。普通变更请省略。提醒不能代替派活，处理看板提醒时不得再发提醒。同轮发给同一 Bot 的提醒会合并。仅主人可删除。冲突时重读，不写入私密信息。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "group.board.write"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "group",
+                "work"
+              ]
+            },
+            "workId": {
+              "type": "string"
+            },
+            "boardAction": {
+              "type": "string",
+              "enum": [
+                "post",
+                "update",
+                "claim",
+                "renew",
+                "resolve"
+              ]
+            },
+            "notifyBotId": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "decision",
+                "finding",
+                "task",
+                "blocker"
+              ]
+            },
+            "entryId": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300
+            },
+            "expectedVersion": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "supersedesId": {
+              "type": "string"
+            },
+            "leaseMinutes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "done",
+                "dismissed"
+              ]
+            },
+            "refs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "message",
+                      "entry",
+                      "url"
+                    ]
+                  },
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              },
+              "maxItems": 5
+            }
+          },
+          "required": [
+            "action",
+            "groupId",
+            "boardAction"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "action": "group.work.search",
+      "title": "搜索本群工作",
+      "keywords": "群聊 工作 查找 历史 标题 摘要 续接 work",
+      "required": "groupId",
+      "entry": {
+        "action": "group.work.search",
+        "title": "搜索本群工作",
+        "common": false,
+        "description": "仅负责 Bot 可在当前非讨论轮搜索。query 可省略，最多返回 8 项工作标题与摘要。结果仅作参考，确认是同一工作后再用 group.work.attach。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "group.work.search"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "query": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "deliveryId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "groupId"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "action": "group.work.create",
+      "title": "新建本群工作",
+      "keywords": "群聊 工作 创建 跨轮 目标 工作板 work",
+      "required": "groupId",
+      "entry": {
+        "action": "group.work.create",
+        "title": "新建本群工作",
+        "common": false,
+        "description": "仅负责 Bot 可在当前非讨论轮尚未关联工作时新建并关联工作。只为需要跨轮跟进的新任务建工作，闲聊和小问题直接回答。title、goal 可省略。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "group.work.create"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string",
+              "maxLength": 80
+            },
+            "goal": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "deliveryId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "groupId"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "action": "group.work.attach",
+      "title": "接续本群工作",
+      "keywords": "群聊 工作 继续 关联 接续 工作板 work",
+      "required": "groupId workId",
+      "entry": {
+        "action": "group.work.attach",
+        "title": "接续本群工作",
+        "common": false,
+        "description": "仅负责 Bot 可在当前非讨论轮尚未关联工作时接续已有工作。确认目标后传本群的长期 workId，后续用 scope=work 读写同一工作板。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "group.work.attach"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "workId": {
+              "type": "string"
+            },
+            "deliveryId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "groupId",
+            "workId"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "action": "group.work.update",
+      "title": "更新本群工作状态",
+      "keywords": "群聊 工作 状态 等待 完成 归档 恢复 work",
+      "required": "groupId workId status",
+      "entry": {
+        "action": "group.work.update",
+        "title": "更新本群工作状态",
+        "common": false,
+        "description": "仅负责 Bot 可在当前非讨论轮更新本轮关联的工作。传长期 workId，status 可选 active（进行中）、waiting（等待）、completed（已完成）或 archived（已归档）。",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "const": "group.work.update"
+            },
+            "groupId": {
+              "type": "string"
+            },
+            "workId": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "active",
+                "waiting",
+                "completed",
+                "archived"
+              ]
+            },
+            "deliveryId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "groupId",
+            "workId",
+            "status"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
       "action": "agent.feishuDelivery",
       "title": "已停用的飞书报告订阅",
       "required": "operation",

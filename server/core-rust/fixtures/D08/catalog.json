@@ -8,6 +8,12 @@
     "group.delete",
     "group.send",
     "group.file",
+    "group.board.read",
+    "group.board.write",
+    "group.work.search",
+    "group.work.create",
+    "group.work.attach",
+    "group.work.update",
     "memory.find",
     "memory.open",
     "memory.source",
@@ -390,7 +396,7 @@
             "common": false
           }
         ],
-        "total": 81,
+        "total": 82,
         "nextOffset": 5
       }
     }
@@ -528,6 +534,66 @@
           "archived": {
             "type": "boolean"
           },
+          "workId": {
+            "type": "string"
+          },
+          "afterSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "includeClosed": {
+            "type": "boolean"
+          },
+          "deliveryId": {
+            "type": "string"
+          },
+          "goal": {
+            "type": "string"
+          },
+          "boardAction": {
+            "type": "string"
+          },
+          "notifyBotId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "entryId": {
+            "type": "string"
+          },
+          "supersedesId": {
+            "type": "string"
+          },
+          "leaseMinutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "kind",
+                "id"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "message",
+                    "entry",
+                    "url"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                }
+              }
+            },
+            "maxItems": 5
+          },
           "rules": {
             "type": "object",
             "properties": {
@@ -629,6 +695,26 @@
               {
                 "type": "string",
                 "const": "done"
+              },
+              {
+                "type": "string",
+                "const": "dismissed"
+              },
+              {
+                "type": "string",
+                "const": "active"
+              },
+              {
+                "type": "string",
+                "const": "waiting"
+              },
+              {
+                "type": "string",
+                "const": "completed"
+              },
+              {
+                "type": "string",
+                "const": "archived"
               }
             ]
           },

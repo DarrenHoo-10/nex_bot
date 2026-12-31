@@ -196,13 +196,19 @@ impl PgWrite {
                 payload["brief"] = brief.into()
             }
         }
-        let card = cards::meta(
+        let mut card = cards::meta(
             &m,
             &payload,
             target.as_str().unwrap_or_default(),
             lead.split(':').nth(1).unwrap_or_default(),
             &mid,
         );
+        // A native session and a short name can appear in multiple runs.
+        // Derive the card link from this mail's actual participants.
+        if let Some(worker) = w.or_else(|| s(&m, "sender").strip_prefix("worker:")) {
+            card["runId"] = json!(run);
+            card["workerId"] = json!(worker);
+        }
         let req = if m["mode"] == "steer" {
             format!("team-steer:{mid}")
         } else {
@@ -939,6 +945,13 @@ impl PgWrite {
         if lookup && evidence["retryable"] == true {
             evidence["retryable"] = false.into();
         }
+        if op["op"] == "start"
+            && evidence["ok"] == true
+            && !reuse::valid_start_result(op, &evidence)
+        {
+            // An unrelated start receipt proves neither rejection nor delivery.
+            evidence = json!({"ok":false,"uncertain":true});
+        }
         let reply = &evidence;
         let ok = reply["ok"] == true;
         let uncertain = reply["status"] == "queued" && matches!(s(op, "op"), "send" | "bot-send")
@@ -1250,6 +1263,21 @@ impl PgWrite {
         let cancelled = !matches!(s(&row, "run"), "active" | "paused")
             || row["worker"] != "starting"
             || !matches!(s(&row, "status"), "starting" | "unknown");
+        if cancelled && op["args"]["team"]["resume"].is_object() && !uncertain {
+            exec!(self,"UPDATE app.cli_team_worker_pool SET state='disabled',removed=true,updated_at=$3
+                    WHERE wid=app.current_wid() AND reserved_worker_id=$1 AND id=$2 AND state='reserved'
+                        AND EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=app.current_wid()
+                            AND w.id=$1 AND w.binding_id=$4)",
+                    worker,s(&op["reuseSource"],"pool"),now,s(&op["args"]["team"]["resume"],"bindingId"));
+            return Ok(fail(format!("工人 {name} 的恢复请求已失效")));
+        }
+        if !cancelled
+            && !uncertain
+            && reply["ok"] == false
+            && self.team_resume_rejected(cipher, op, reply, now).await?
+        {
+            return Ok(V::Null);
+        }
         if reply["ok"] == true && !uncertain {
             if !key.starts_with(&format!("{}:", s(op, "deviceId"))) || key.is_empty() {
                 return Err(CoreError::Invalid);
@@ -1284,6 +1312,20 @@ impl PgWrite {
             );
             if bound == true {
                 return Err(CoreError::Conflict);
+            }
+            if !self.team_bind_resume(op, reply).await? {
+                // The user may have removed the candidate while a device
+                // was starting. Never mail the old task to a stale identity.
+                return Box::pin(self.team_settle_start(
+                    cipher,
+                    op,
+                    &json!({
+                        "ok":false,"error":"候选会话已经变化，未下发任务"
+                    }),
+                    false,
+                    now,
+                ))
+                .await;
             }
             let cwd = reply["cwd"].as_str().unwrap_or_else(|| s(&row, "cwd"));
             let wb_id = self
@@ -1325,8 +1367,32 @@ impl PgWrite {
                 now
             );
             let spec = cipher.decrypt(s(&row, "spec"))?;
-            self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","goal":op["goal"],"brief":op["brief"],"taskTitle":op["title"],"role":op["args"]["team"]["role"],"baseRef":reply["baseRef"],"baseBranch":op["args"]["worktree"]["baseBranch"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
+            let resumed = op["args"]["team"]["resume"].is_object();
+            let instruction = if resumed {
+                format!(
+                    "新协作已开始。此前消息仅作背景，请先运行 nex task 核对本轮任务与权限。\n\n{}",
+                    spec.as_str()
+                )
+            } else {
+                spec.to_string()
+            };
+            self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":instruction,"payload":{"cardKind":"task","goal":op["goal"],"brief":op["brief"],"taskTitle":op["title"],"role":op["args"]["team"]["role"],"baseRef":reply["baseRef"],"baseBranch":op["args"]["worktree"]["baseBranch"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
             let mut data = op["data"].clone();
+            if data.is_object() {
+                data["assignmentId"] = json!(dispatch);
+                data["workerId"] = json!(worker);
+                if op["reuseSource"].is_object() {
+                    data["sourceRunId"] = op["reuseSource"]["run"].clone();
+                    if op["args"]["team"]["resume"].is_object() {
+                        data["reuseMode"] = json!("resume");
+                        data["poolWorkerId"] = op["reuseSource"]["pool"].clone();
+                    } else {
+                        data["reuseMode"] = json!("handoff");
+                    }
+                } else {
+                    data["reuseMode"] = json!("fresh");
+                }
+            }
             data["sessionKey"] = key.into();
             data["cwd"] = cwd.into();
             data["permissions"] = "full".into();

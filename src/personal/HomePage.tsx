@@ -38,7 +38,7 @@ const modes = [
     image: assistantDemo, alt: "行程示例：个人助理整理杭州行程。在出差群里点名出行助手和会议助手讨论，由个人助理汇总出发时间和会前安排。",
     features: [
       { icon: MessagesSquare, title: "一句话理清行程", text: "连接 Gmail，把车票、会议邀请和酒店确认信整理成一份行程。" },
-      { icon: UsersRound, title: "把助手拉进同一个群", text: "在群里 @ 助手，或发起「讨论一轮」，指定一位助手汇总建议。" },
+      { icon: UsersRound, title: "把助手拉进同一个群", text: "在群里 @ 助手，把决定和待办记在共享板上，下次接着讨论。" },
       { icon: FolderOpen, title: "出门也能找文件", text: "用手机让助理在电脑上找到最新版方案，提炼出会前要点。" },
     ],
   },
@@ -48,7 +48,7 @@ const modes = [
     features: [
       { icon: FolderSearch, title: "新建或接手会话", text: "选好电脑和项目，开始新任务，或继续上次没做完的工作。" },
       { icon: Network, title: "让多个 Agent 协作", text: "每场协作最多可安排 20 个工人，共享每小时 1000 条协作消息的额度。" },
-      { icon: PanelsTopLeft, title: "在主会话里跟进", text: "按协作名称查找历史记录，查看每位工人的进度和汇报。" },
+      { icon: PanelsTopLeft, title: "在主会话里跟进", text: "按协作查看进度和汇报，下一轮还能让熟悉项目的工人接着做。" },
     ],
   },
 ];

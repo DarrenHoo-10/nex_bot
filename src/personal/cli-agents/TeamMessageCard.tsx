@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { TEAM_WORKER_STATUS_LABEL, type CliTeamCard, type CliTeamCardKind, type CliTeamWorkerStatus } from "./team";
+import { TEAM_WORKER_STATUS_LABEL, type CliTeamCard, type CliTeamCardKind, type CliTeamWorkerStatus, type ResolveTeamCardSession } from "./team";
 import { usePhoneWidth } from "./use-phone-width";
 import "./team-card.css";
 
@@ -98,30 +98,35 @@ function workerStatusTone(status: CliTeamWorkerStatus): "running" | "waiting" | 
 
 export function TeamMessageCard({
   card,
-  liveStatus,
+  dispatch,
   onSelectSession,
+  resolveSession,
 }: {
   card: CliTeamCard;
-  liveStatus?: CliTeamWorkerStatus;
+  dispatch?: { current: boolean; status: CliTeamWorkerStatus };
   onSelectSession?(key: CliSessionKey): void;
+  resolveSession: ResolveTeamCardSession;
 }) {
   const [expanded, setExpanded] = useState(false);
   const Icon = cardIcon(card);
-  const jumpKey = card.sourceSessionKey ?? card.targetSessionKey;
+  const jumpKey = resolveSession(card);
   const badge = card.outcome === "failed" ? "失败" : CARD_KIND_BADGE[card.kind];
   const isDispatch = card.kind === "task" || card.kind === "followup";
   const isReportLike = card.kind === "report" || card.kind === "review" || card.kind === "escalation";
   const isSummaryCard = isDispatch || isReportLike;
   const isBlocked = card.kind === "escalation" || Boolean(card.blocker && card.outcome !== "succeeded");
 
+  // A saved report belongs to its run even after the native session is reused.
+  // Only the current assignment may show live activity or act as a shortcut.
+  const dispatchStatus = dispatch?.current || dispatch?.status === "reported" ? dispatch.status : undefined;
   const statusPill = card.outcome === "failed"
     ? { label: "失败", tone: "failed" as const }
     : isBlocked
       ? { label: "已阻塞", tone: "failed" as const }
       : card.outcome === "succeeded"
         ? { label: "已完成", tone: "reported" as const }
-        : liveStatus
-          ? { label: TEAM_WORKER_STATUS_LABEL[liveStatus], tone: workerStatusTone(liveStatus) }
+        : dispatchStatus
+          ? { label: TEAM_WORKER_STATUS_LABEL[dispatchStatus], tone: workerStatusTone(dispatchStatus) }
           : null;
 
   const normGoal = card.goal ? normalizeComparableText(card.goal) : "";
@@ -169,7 +174,7 @@ export function TeamMessageCard({
   // Only the live row synthesized from a worker is a navigation shortcut.
   // Actual task mail retains the full envelope and disclosure controls.
   const narrow = usePhoneWidth();
-  const assignment = narrow && liveStatus && card.kind === "task" && !!card.assignee;
+  const assignment = narrow && dispatch?.current && card.kind === "task" && !!card.assignee;
   const showDispatchMeta = !assignment && isDispatch && Boolean(card.assignee);
   const showReportMeta = isReportLike && Boolean(card.workerName || card.taskTitle);
   const hasContent = Boolean(

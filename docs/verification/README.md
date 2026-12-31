@@ -1,5 +1,7 @@
 # Verifying OpenMausBot
 
+- [0.9.123 四端预览版 · 群共享板、跨轮工作与工人会话恢复](release-09123-20261231.md)
+
 - [NexBot 管理站独立部署验收（2026-12-31）](bot-admin-20261231.md)
 
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)

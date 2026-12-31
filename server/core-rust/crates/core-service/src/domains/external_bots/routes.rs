@@ -28,6 +28,14 @@ pub const ROUTES: &[Route] = &[
         get(handle)
     })
     .authenticate_only(),
+    Route::new("/api/ext/v1/groups/{id}/board", Timeout::Long, || {
+        get(handle).post(handle)
+    })
+    .write(),
+    Route::new("/api/ext/v1/groups/{id}/work", Timeout::Long, || {
+        post(handle)
+    })
+    .write(),
     Route::new("/api/ext/v1/groups/{id}/files", Timeout::Long, || {
         post(handle)
     })
@@ -159,6 +167,9 @@ pub(super) fn operation(path: &str, verb: &str) -> Result<Op> {
         ("/api/ext/v1/attachments", "POST") => Op::Upload,
         ("/api/ext/v1/attachments/{id}", "GET") => Op::Download,
         ("/api/ext/v1/attachments/{id}/read", "GET") => Op::ReadFile,
+        ("/api/ext/v1/groups/{id}/board", "GET") => Op::GroupBoardRead,
+        ("/api/ext/v1/groups/{id}/board", "POST") => Op::GroupBoardWrite,
+        ("/api/ext/v1/groups/{id}/work", "POST") => Op::GroupWork,
         ("/api/ext/v1/groups/{id}/files", "POST") => Op::GroupUpload,
         ("/api/ext/v1/groups/{id}/files/{file}", "GET") => Op::GroupDownload,
         ("/api/ext/v1/groups/{id}/files/{file}/read", "GET") => Op::GroupRead,

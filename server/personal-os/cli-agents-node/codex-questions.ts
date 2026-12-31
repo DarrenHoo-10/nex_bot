@@ -256,13 +256,14 @@ async function anchorAt(handle: FileHandle, offset: number): Promise<string> {
 
 /** A missing call in a sliding tail is not a reply. Walk new records backwards to the last
  * human message or our previous newline; on restart or rewrite rediscover the open calls. */
-async function readChanges(file: string, oldest: number, previous?: QuestionCursor) {
+async function readChanges(file: string, oldest: number, previous?: QuestionCursor, floor = 0) {
   const handle = await open(file, "r");
   try {
     const { size, dev, ino } = await handle.stat();
-    const append = previous?.file === file && previous.dev === dev && previous.ino === ino &&
+    if (size < floor) throw new Error("Codex rollout precedes launch");
+    const append = previous?.file === file && previous.dev === dev && previous.ino === ino && previous.offset >= floor &&
       size >= previous.offset && await anchorAt(handle, previous.offset) === previous.anchor;
-    const from = append ? previous.offset : 0;
+    const from = append ? previous.offset : floor;
     const changes: QuestionChange[] = [];
     let boundary: number | undefined;
     let offset = from;
@@ -318,6 +319,8 @@ export class CodexQuestionError extends Error {
 }
 
 export interface CodexQuestionsOptions {
+  /** Capture the launch before reading. Undefined means ordinary session, null means defer until verified. */
+  workerLaunch?(ref: CliSessionRef, file: string): { offset: number; since: number; bindingId: string; current: () => boolean } | undefined | null;
   emit(message: DeviceCliMessage): boolean;
   linked(): boolean;
   now?(): number;
@@ -423,16 +426,18 @@ export class CodexQuestions {
   }
 
   private async look(ref: CliSessionRef, file: string, state: { file: string }): Promise<boolean> {
+    const launch = this.options.workerLaunch?.(ref, file);
+    if (launch === null) return false;
     let batch;
     try {
       batch = this.options.readTail
         ? { append: true, complete: true, changes: (await this.options.readTail(file)).map(questionChange), cursor: undefined }
-        : await readChanges(file, this.now() - CODEX_QUESTION_MAX_AGE_MS, this.cursors.get(ref));
+        : await readChanges(file, this.now() - CODEX_QUESTION_MAX_AGE_MS, this.cursors.get(ref), launch?.offset);
     } catch (error) {
       this.options.log?.(`codex questions of ${ref}: ${String(error)}`);
       return false;
     }
-    if (this.reading.get(ref) !== state || state.file !== file) return false;
+    if (this.reading.get(ref) !== state || state.file !== file || (launch && !launch.current())) return false;
     // A truncated file or a partially flushed answer is not a replacement.
     if (!batch.complete || (!batch.append && !batch.changes.length && this.hasPendingFor(ref))) return false;
     if (batch.cursor) this.cursors.set(ref, batch.cursor);
@@ -467,6 +472,7 @@ export class CodexQuestions {
         type: "cli.request",
         ref,
         id,
+        ...(launch && batch.cursor && question.ts && question.ts >= launch.since ? { teamBindingId: launch.bindingId } : {}),
         kind: "question",
         tool: CODEX_ASYNC_QUESTION_TOOL,
         summary,

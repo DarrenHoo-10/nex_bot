@@ -927,11 +927,12 @@ struct AgentTaskBoardView: View {
                     .padding(.leading, 24)
             }
 
-            if (task.status == .failed || task.status == .blocked), let note = task.note, !note.isEmpty {
+            let problem = task.status == .failed || task.status == .blocked
+            if (problem || !run.isLive), let note = task.note, !note.isEmpty {
                 Text(note)
                     .font(Theme.font(11.5))
-                    .foregroundStyle(Theme.danger)
-                    .lineLimit(3)
+                    .foregroundStyle(problem ? Theme.danger : Theme.nexAgentMuted)
+                    .lineLimit(run.isLive ? 3 : nil)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 24)
             }
@@ -941,7 +942,9 @@ struct AgentTaskBoardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
 
-        if let key = task.sessionKey {
+        if run.isLive, task.runId == run.id, let key = task.sessionKey,
+           let binding = model.workerBinding(for: key), binding.isActiveRun,
+           binding.run.id == run.id, binding.run.leadKey == run.leadKey {
             Button { onOpenSession(key) } label: { rowBody }
                 .buttonStyle(.plain)
                 #if os(macOS)

@@ -229,6 +229,16 @@ impl Extensions for Delivery {
                     call.r#ref.as_deref().ok_or(CoreError::Invalid)?
                 );
                 let session = facts.sessions.get(&key).ok_or(CoreError::Forbidden)?;
+                // The hook attaches this proof on the authenticated device
+                // connection. Keep it intact for D23's current binding check.
+                if call.args.get("_teamBinding").is_some()
+                    && (session["managed"] != true
+                        || !facts.devices.iter().any(|d| {
+                            d["id"] == device && d["team"] == true && d["teamResumeV1"] == true
+                        }))
+                {
+                    return Err(CoreError::Forbidden);
+                }
                 if facts.generation != Some(socket)
                     || session["synced"] != true
                     || session["online"] != true

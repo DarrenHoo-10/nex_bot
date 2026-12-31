@@ -107,6 +107,22 @@ impl PgWrite {
             Task => self.external_task(object).await?,
             DeviceWake => return self.external_hold(svc, object, false).await,
             Bots | Groups => self.external_directory(op, &bot).await?,
+            GroupBoardRead | GroupBoardWrite | GroupWork => {
+                // Match group files: missing rooms and non-membership both
+                // return 403. D13 rechecks the live role and delivery.
+                self.external_joined(object, &bot.id).await?;
+                let action = match (op, v["action"].as_str()) {
+                    (GroupBoardRead, _) => "board/list",
+                    (GroupBoardWrite, _) => "board/write",
+                    (GroupWork, Some("search")) => "work/search",
+                    (GroupWork, Some("create")) => "work/create",
+                    (GroupWork, Some("attach")) => "work/attach",
+                    (GroupWork, Some("update")) => "work/update",
+                    _ => return Err(invalid("群工作操作无效")),
+                };
+                self.group_external(&svc.group()?, &bot.id, object, action, v)
+                    .await?
+            }
             GroupUpload => {
                 let mut f = self
                     .group_external(&svc.group()?, &bot.id, object, "upload", v)
