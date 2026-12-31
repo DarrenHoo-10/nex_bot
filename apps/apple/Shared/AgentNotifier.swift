@@ -129,6 +129,7 @@ final class AgentNotifier: NSObject, CliNotifying {
     }
 
     private enum DeliveryStyle {
+        case timeSensitive
         case timely
         case silentActive
         case passive
@@ -144,6 +145,15 @@ final class AgentNotifier: NSObject, CliNotifying {
         case .passive:
             content.interruptionLevel = .passive
             content.sound = nil
+        case .timeSensitive:
+            lastSound = lastSound.filter { $0.value.timeIntervalSinceNow > -30 }
+            content.interruptionLevel = .timeSensitive
+            if lastSound[thread] != nil {
+                content.sound = nil
+            } else {
+                content.sound = .default
+                lastSound[thread] = Date()
+            }
         case .timely:
             lastSound = lastSound.filter { $0.value.timeIntervalSinceNow > -30 }
             // Still something the user has to handle: skip the sound, keep it on the Lock Screen.
@@ -167,8 +177,12 @@ final class AgentNotifier: NSObject, CliNotifying {
     }
 
     /// Matches what the notification service extension does to a push.
-    private func styled(_ content: UNMutableNotificationContent, look: NotificationLook?) -> UNNotificationContent {
-        content.categoryIdentifier = NotificationLook.category
+    private func styled(
+        _ content: UNMutableNotificationContent,
+        look: NotificationLook?,
+        category: String = NotificationLook.category
+    ) -> UNNotificationContent {
+        content.categoryIdentifier = category
         guard let look else { return content }
         content.userInfo["look"] = look.rawValue
         return look.style(content)
@@ -253,35 +267,84 @@ final class AgentNotifier: NSObject, CliNotifying {
     }
 
     func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
-        notify(title: title, subtitle: subtitle, body: body, key: key, kind: .request, requestID: id)
+        notify(
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            key: key,
+            kind: .request,
+            details: CliNotificationDetails(
+                stage: "needs_you",
+                request: NotificationRequestMetadata(id: id, kind: "permission", quick: nil, command: nil)
+            )
+        )
     }
 
     func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
-        notify(title: title, subtitle: subtitle, body: body, key: key, kind: kind, requestID: nil)
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: kind, details: CliNotificationDetails())
     }
 
-    private func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, requestID: String?) {
+    func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, details: CliNotificationDetails) {
         #if os(iOS)
         if remoteRegistered { return }
         if Self.foreground && isViewingCliSession(key) { return }
+        let pref = currentNotificationPreference?()
+        if let pref, !pref.effectiveCliEnabled { return }
+        let rules = pref?.rules ?? MobileNotificationRules()
+        let stage = details.stage ?? Self.defaultStage(for: kind)
+        let eventKind = MobileLocalNotificationPolicy.eventKind(for: kind, stage: stage)
+        guard case .deliver(let quiet) = MobileLocalNotificationPolicy.evaluate(
+            rules: rules,
+            kind: eventKind,
+            durationMs: details.durationMs
+        ) else { return }
         #endif
         installDelegate()
         let content = UNMutableNotificationContent()
         content.title = title
-        if let subtitle, !subtitle.isEmpty {
-            content.subtitle = subtitle
-        }
         content.body = body
         content.sound = .default
         content.userInfo = ["cliSessionKey": key]
         #if os(iOS)
+        let requestMeta = details.request
+        if let formattedSubtitle = MobileLocalNotificationPolicy.formattedSubtitle(
+            stage: stage,
+            request: requestMeta,
+            deviceSubtitle: subtitle
+        ) {
+            content.subtitle = formattedSubtitle
+        }
         content.userInfo["kind"] = String(describing: kind)
-        if let requestID { content.userInfo["requestID"] = requestID }
+        if !stage.isEmpty {
+            content.userInfo["stage"] = stage
+        }
+        if let requestMeta {
+            content.userInfo["requestID"] = requestMeta.id
+            content.userInfo["request"] = requestMeta.userInfoDictionary
+        }
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
-        configure(content, thread: "cli:" + key, style: kind == .reply ? .silentActive : .timely)
-        let shown = styled(content, look: .green)
+        let style: DeliveryStyle
+        if quiet {
+            style = .passive
+        } else if eventKind == .completion {
+            style = .silentActive
+        } else if requestMeta?.kind == "permission" {
+            style = .timeSensitive
+        } else {
+            style = .timely
+        }
+        configure(content, thread: "cli:" + key, style: style)
+        let category = MobileLocalNotificationPolicy.categoryIdentifier(
+            stage: stage,
+            request: requestMeta,
+            isBot: false
+        )
+        let shown = styled(content, look: .green, category: category)
         #else
+        if let subtitle, !subtitle.isEmpty {
+            content.subtitle = subtitle
+        }
         let shown = content
         #endif
         let request = UNNotificationRequest(identifier: "cli-agent-" + key, content: shown, trigger: nil)
@@ -292,11 +355,28 @@ final class AgentNotifier: NSObject, CliNotifying {
         notify(title: title, subtitle: nil, body: body, key: key, kind: kind)
     }
 
-    func notifyBot(title: String, body: String, botID: String, kind: BotNotificationKind) {
+    func notifyBot(
+        title: String,
+        body: String,
+        botID: String,
+        kind: BotNotificationKind,
+        details: BotNotificationDetails = BotNotificationDetails()
+    ) {
         #if os(iOS)
         if remoteRegistered { return }
-        #endif
         if Self.foreground && activeBotID?() == botID && kind != .approval { return }
+        let pref = currentNotificationPreference?()
+        if let pref, !pref.allowsBotNotification(botID: botID, kind: kind) { return }
+        let rules = pref?.rules ?? MobileNotificationRules()
+        let eventKind = MobileLocalNotificationPolicy.eventKind(for: kind)
+        guard case .deliver(let quiet) = MobileLocalNotificationPolicy.evaluate(
+            rules: rules,
+            kind: eventKind,
+            durationMs: details.durationMs
+        ) else { return }
+        #else
+        if Self.foreground && activeBotID?() == botID && kind != .approval { return }
+        #endif
         installDelegate()
         let content = UNMutableNotificationContent()
         content.title = title
@@ -304,11 +384,41 @@ final class AgentNotifier: NSObject, CliNotifying {
         content.sound = kind == .knowledgeReminder ? nil : .default
         content.userInfo = ["botID": botID, "kind": kind.rawValue]
         #if os(iOS)
+        let stage = details.stage ?? Self.defaultBotStage(for: kind)
+        let requestMeta = details.request
+        if let formattedSubtitle = MobileLocalNotificationPolicy.formattedSubtitle(
+            stage: stage,
+            request: requestMeta,
+            deviceSubtitle: nil
+        ) {
+            content.subtitle = formattedSubtitle
+        }
+        if let stage, !stage.isEmpty {
+            content.userInfo["stage"] = stage
+        }
+        if let requestMeta {
+            content.userInfo["requestID"] = requestMeta.id
+            content.userInfo["request"] = requestMeta.userInfoDictionary
+        }
         guard let sessionID else { return }
         content.userInfo["pushSession"] = sessionID
-        let style: DeliveryStyle = kind.silentActive ? .silentActive : kind.passive ? .passive : .timely
+        let style: DeliveryStyle
+        if quiet || kind.passive {
+            style = .passive
+        } else if kind.silentActive {
+            style = .silentActive
+        } else if kind == .approval {
+            style = .timeSensitive
+        } else {
+            style = .timely
+        }
         configure(content, thread: "bot:" + botID, style: style)
-        let shown = styled(content, look: look(botID: botID))
+        let category = MobileLocalNotificationPolicy.categoryIdentifier(
+            stage: stage,
+            request: requestMeta,
+            isBot: true
+        )
+        let shown = styled(content, look: look(botID: botID), category: category)
         #else
         let shown = content
         if kind == .knowledgeReminder {
@@ -330,6 +440,27 @@ final class AgentNotifier: NSObject, CliNotifying {
         let request = UNNotificationRequest(identifier: id, content: shown, trigger: nil)
         UNUserNotificationCenter.current().add(request, withCompletionHandler: Self.ignoreNotificationError)
     }
+
+    #if os(iOS)
+    private static func defaultStage(for kind: CliNotificationKind) -> String {
+        switch kind {
+        case .request, .waiting: "needs_you"
+        case .decide: "decide"
+        case .question: "asked"
+        case .error: "error"
+        case .reply: "done"
+        }
+    }
+
+    private static func defaultBotStage(for kind: BotNotificationKind) -> String? {
+        switch kind {
+        case .approval: "needs_you"
+        case .report: "done"
+        case .urgentReply: "decide"
+        case .reply, .knowledgeReminder: nil
+        }
+    }
+    #endif
 }
 
 /// Transfers an Objective-C notification completion handler across a main-queue hop.

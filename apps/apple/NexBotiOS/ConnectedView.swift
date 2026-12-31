@@ -328,10 +328,10 @@ private struct ConnectedWorkspace: View {
             nav.selectTab(.agent, target: key)
             if agents.selectedKey == key { agents.refreshForNotification(key) }
         }
-        workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
+        workspace.onNotifyDetails = { [weak model, weak workspace] title, body, botID, kind, details in
             guard let workspace, model?.workspace === workspace else { return }
             guard RemoteNotifications.shared.allowsLocalBotNotification(botID: botID, kind: kind) else { return }
-            AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
+            AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind, details: details)
         }
         Task {
             #if DEBUG
