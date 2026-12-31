@@ -49,17 +49,18 @@ must **never** be committed to the repository:
   `nexbot-mtls-ingress.service` (`:26443`) → loopback `core-edge`
   (`127.0.0.1:26101`) → `core-service` (`127.0.0.1:26103`).
 - **GCP Taiwan origin hosts & migration status.**
-  - Active origin (until cutover): **`gcp-tw`** (`asia-east1-c`, 2 vCPU / 8 GiB
-    Ubuntu 24.04, reached from Seoul over ZeroTier `10.73.236.119:26443`, root
-    `/srv/nexbot-rust`). Note: `gcp-tw` also hosts unrelated services
-    (`nex-stock.service`, `xray.service`) — never stop or delete them.
-  - Staged upgrade origin (pre-warmed, PG17 streaming standby synced, pending
-    cutover): **`tw-n2d-01`** (`asia-east1-b`, 4 vCPU AMD EPYC / 16 GiB Debian
-    13, root `/srv/nexbot-rust`). Reached directly over public **TLS 1.3 mTLS**
-    (`:26443`, GCP firewall restricted to Seoul IP only — **no ZeroTier**), with
-    systemd cgroup v2 isolation (`postgresql@17-main`: `CPUWeight=200`,
-    `IOWeight=200`, `OOMScoreAdjust=-500`; `nexbot-rust-unified`:
-    `CPUQuota=300%`; `nexbot-mtls-ingress`: `CPUWeight=150`).
+  - Active origin (since 2026-12-31 cutover): **`tw-n2d-01`** (`asia-east1-b`,
+    4 vCPU AMD EPYC / 16 GiB Debian 13, root `/srv/nexbot-rust`). Reached
+    directly from Seoul over public **TLS 1.3 mTLS** (`:26443`, GCP firewall
+    restricted to Seoul IP only — **no ZeroTier**), with systemd cgroup v2
+    isolation (`postgresql@17-main`: `CPUWeight=200`, `IOWeight=200`,
+    `OOMScoreAdjust=-500`; `nexbot-rust-unified`: `CPUQuota=300%`;
+    `nexbot-mtls-ingress`: `CPUWeight=150`).
+  - Retired NexBot origin (cold archive only): **`gcp-tw`** (`asia-east1-c`,
+    2 vCPU / 8 GiB Ubuntu 24.04; `nexbot-rust-unified`, `nexbot-mtls-ingress`,
+    and `nexbot-pg-backup.timer` disabled after cutover). Note: `gcp-tw` still
+    hosts unrelated services (`nex-stock.service`, `xray.service`) — never stop
+    or delete them.
   - Always verify which host `upstream nexbot_unified` on `seoul` points to
     before deploying. Obtain SSH connection info via `manage-vps`
     (`vps_list`/`vps_get` and local `~/.config/nex_cli/private/manage-vps.md`);
@@ -71,7 +72,7 @@ must **never** be committed to the repository:
   `server/personal-os/` is used for local/dev tooling and tests, not production
   Core).
 
-线上架构说明（2026-12-31 起）：生产 Core 已全量切换为 **`server/core-rust/` + PostgreSQL 17** 独立运行（`core-edge` + `core-service` + Node 24 `pi-runner`）；**Tokyo 与 Mac Air Node Core 均已退役**，严禁再向这两台机部署线上 Core（Mac Air 仅作为 macOS/iOS 打包机）。公网 `bot.nexorai.com.cn` 直连首尔中转 Nginx（无 CF 代理），再经 TLS 1.3 mTLS 回源至 GCP 台湾源站 `/srv/nexbot-rust`（当前活跃为 `gcp-tw`，新 4c16g 无 ZeroTier 源站 `tw-n2d-01` 已完成预热与 PG17 实时热备，待切流；部署前先以首尔 `nexbot-relay.conf` 的 `upstream nexbot_unified` 为准）。
+线上架构说明（2026-12-31 起）：生产 Core 已全量切换为 **`server/core-rust/` + PostgreSQL 17** 独立运行（`core-edge` + `core-service` + Node 24 `pi-runner`）；**Tokyo、Mac Air Node Core 与旧 `gcp-tw` NexBot 实例均已退役**，严禁再向这些旧节点部署线上 Core（Mac Air 仅作为 macOS/iOS 打包机；`gcp-tw` 仅保留冷备与无关服务 `nex-stock`/`xray`）。公网 `bot.nexorai.com.cn` 直连首尔中转 Nginx（无 CF 代理），再经公网白名单 TLS 1.3 mTLS（无 ZeroTier）回源至 GCP 台湾 4c16g 源站 `tw-n2d-01` 的 `/srv/nexbot-rust`（部署前仍以首尔 `nexbot-relay.conf` 的 `upstream nexbot_unified` 为准）。
 
 ## Production deploys and releases
 
@@ -128,8 +129,7 @@ limits.
    Use the static-only pre-push hook (lint, typecheck, locale catalogs). Perform
    artifact checks during release preparation as described below.
 2. **Core and web UI → GCP Taiwan Rust Core** (active host from `seoul`
-   `upstream nexbot_unified`: `gcp-tw` before cutover, `tw-n2d-01` after
-   cutover; root `/srv/nexbot-rust`). Managed by systemd
+   `upstream nexbot_unified`: **`tw-n2d-01`**, root `/srv/nexbot-rust`). Managed by systemd
    **`nexbot-rust-unified.service`** (runs
    `/usr/bin/python3 -I /srv/nexbot-rust/bin/unified-run.py`, pointing at
    `/srv/nexbot-rust/current`) and **`nexbot-mtls-ingress.service`** (Nginx
@@ -145,7 +145,11 @@ limits.
        binary stdin with `bash -s <<'EOF'`) to
        `/srv/nexbot-rust/release-<sha8>/bin/` (`chmod 700`) and verify SHA-256
        byte-for-byte. Sync `server/core-rust/pi-runner/` (into
-       `release-<sha8>/src/server/core-rust/pi-runner/`) and
+       `release-<sha8>/src/server/core-rust/pi-runner/`), link
+       `release-<sha8>/src/node_modules -> /srv/nexbot-rust/runtime-deps/node_modules`
+       and copy `/srv/nexbot-rust/runtime-deps/package.json` into
+       `release-<sha8>/src/package.json` (required by Node ESM resolution for
+       `pi-runner`, enforced by `unified-run.py --preflight`), sync
        `server/core-rust/migrations/` (into `release-<sha8>/migrations/`), and
        write `SOURCE_COMMIT`.
      - Web UI (only when `src/personal/` or `shared/` changed): build with
