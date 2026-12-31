@@ -322,15 +322,17 @@ describe("windows ClientUpdater", () => {
     const file62 = path.join(dir, v62.offer.file);
     expect(existsSync(file62)).toBe(true);
 
-    // Same version on re-check does not re-download.
+    // A background poll may replace the package, but cannot clear a blocker for the same offer.
+    updater.restoreReady(undefined, "scope");
     const same = await updater.check("https://core.test", { background: true });
-    expect(same).toMatchObject({ status: "ready", version: "0.9.62" });
+    expect(same).toMatchObject({ status: "ready", version: "0.9.62", issue: "scope" });
     expect(downloadCalls).toBe(1);
 
     // A newer release replaces the staged installer and deletes the obsolete file.
     currentOffer = v63;
     const upgraded = await updater.check("https://core.test", { background: true });
     expect(upgraded).toMatchObject({ status: "ready", version: "0.9.63", progress: 1 });
+    expect(upgraded.issue).toBeUndefined();
     expect(downloadCalls).toBe(2);
     expect(existsSync(path.join(dir, v63.offer.file))).toBe(true);
     expect(existsSync(file62)).toBe(false);
