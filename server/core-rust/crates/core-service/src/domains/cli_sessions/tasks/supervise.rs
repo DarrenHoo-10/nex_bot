@@ -347,7 +347,7 @@ impl Hub {
             let reserve = input
                 .to_string()
                 .chars()
-                .map(models::weight)
+                .map(|c| if c.is_ascii() { 2 } else { 9 * c.len_utf16() })
                 .sum::<usize>()
                 .div_ceil(6) as i64
                 + 600;

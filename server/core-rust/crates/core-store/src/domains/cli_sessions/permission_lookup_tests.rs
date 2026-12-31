@@ -806,3 +806,47 @@ async fn permission_and_effort_queries_use_partial_indexes_without_scanning_unre
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn display_cache_refreshes_only_changed_sessions_and_preserves_snapshot_order() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        db.seed(&store, &ctx, &fence, "INSERT INTO app.cli_agent_sessions
+            (wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+            SELECT app.current_wid(),'d:pi:'||n,'d','pi',n::text,'','/demo','idle',n,1,1
+            FROM generate_series(1,3) n").await;
+        let mut before = store.read(&ctx).await.unwrap();
+        let original = before.cli_display_sessions().await.unwrap();
+        let first = before.cli_cache_generation().unwrap();
+        assert_eq!(original, before.cli_list(None).await.unwrap());
+        assert_eq!(original[0]["key"], "d:pi:3");
+        let mut abandoned = store.write(&ctx,&fence).await.unwrap();
+        sqlx::query("UPDATE app.cli_agent_sessions SET title='discard' WHERE key='d:pi:3'")
+            .execute(abandoned.connection()).await.unwrap();
+        drop(abandoned);
+        let warm = store.read(&ctx).await.unwrap().cli_cache_generation().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first,&warm));
+        db.seed(&store,&ctx,&fence,r#"UPDATE app.cli_agent_sessions SET last_activity_at=8 WHERE key='d:pi:1';
+            INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+            VALUES(app.current_wid(),'new','d','d:pi:1','start','{"permissions":"readonly","effort":"low"}','succeeded','user',8);
+            DELETE FROM app.cli_agent_sessions WHERE key='d:pi:2'"#).await;
+        let mut fresh = store.read(&ctx).await.unwrap();
+        let current = fresh.cli_display_sessions().await.unwrap();
+        assert_eq!(current, fresh.cli_list(None).await.unwrap());
+        assert_eq!(current.len(),2);
+        assert_eq!(current[0]["key"],"d:pi:1");
+        assert_eq!(current[0]["permissions"],"readonly");
+        let filled = fresh.cli_cache_generation().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.data.get().unwrap()[0], &filled.data.get().unwrap()[1]));
+        assert_eq!(before.cli_display_sessions().await.unwrap(), original);
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+            VALUES(app.current_wid(),'later','d','d:pi:1','continue','{"permissions":"plan"}','succeeded','user',9)"#).await;
+        let mut after = store.read(&ctx).await.unwrap();
+        let changed = after.cli_display_sessions().await.unwrap();
+        assert_eq!(changed[0]["permissions"],"plan");
+        assert_eq!(changed[0]["effort"],"low");
+    }).await;
+}

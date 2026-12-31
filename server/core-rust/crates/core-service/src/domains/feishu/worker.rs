@@ -593,14 +593,11 @@ async fn private(r: Run) -> Next {
     let cfg = r.state.service::<Feishu>()?;
     let store = r.state.store()?;
     let revoked = store.revoked();
-    let mut changed = store.subscribe();
+    let mut changed = store.subscribe_topics();
     let mut active = std::collections::HashMap::<String, CancellationToken>::new();
     let mut sockets = FuturesUnordered::new();
-    let jitter = crate::http::jobs::startup_jitter(
-        r.context.wid(),
-        PRIVATE,
-        Duration::from_secs(5),
-    );
+    let jitter =
+        crate::http::jobs::startup_jitter(r.context.wid(), PRIVATE, Duration::from_secs(5));
     if !jitter.is_zero() {
         tokio::select! {
             biased;
@@ -614,11 +611,12 @@ async fn private(r: Run) -> Next {
             }
         }
     }
-    let mut refresh = tokio::time::interval(Duration::from_secs(30));
+    // A fixed deadline must survive unrelated topic notifications.
+    let mut refresh = Instant::now();
     loop {
         tokio::select! {
         _=r.stop.cancelled()=>{while sockets.next().await.is_some(){}return Ok(None)}
-        _=refresh.tick()=>{}
+        _=tokio::time::sleep_until(refresh)=>{}
         Some(app)=sockets.next()=>{active.remove(&app);}
         notice=changed.recv()=>{if notice.is_ok_and(|n|n.topic!=PRIVATE||n.wid!=r.context.wid()){continue}}
         }
@@ -634,6 +632,7 @@ async fn private(r: Run) -> Next {
             }
             store.read(&r.context).await?.feishu_private_ids().await?
         };
+        refresh = Instant::now() + Duration::from_secs(if ids.is_empty() { 300 } else { 30 });
         for (app, cancel) in &active {
             if !ids.contains(app) {
                 cancel.cancel()

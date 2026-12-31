@@ -8,6 +8,7 @@ pub mod registration;
 mod retention;
 mod savepoint;
 pub mod site;
+pub(crate) mod views;
 pub use outbox::{Attempt, Decision, Outcome};
 pub use retention::{
     DEFAULT_QUEUE_PRUNE_BATCH, DEFAULT_QUEUE_RETENTION_MS, MAX_QUEUE_PRUNE_BATCH, PruneReport,
@@ -98,6 +99,7 @@ pub struct PgStore {
     forward_owner: Option<core_domain::site::account::ForwardOwner>,
     boot: Uuid,
     generation: Arc<OnceCell<i64>>,
+    views: Option<Arc<views::Views>>,
     notices: broadcast::Sender<Notice>,
     topic_notices: broadcast::Sender<Notice>,
     sync_pending: watch::Sender<()>,
@@ -123,8 +125,14 @@ impl<M> PgTx<M> {
         self.edge
     }
 }
-pub struct Reader;
+#[derive(Default)]
+pub struct Reader {
+    views: Option<Arc<views::Views>>,
+    inbox: u64,
+    cli: u64,
+}
 pub struct Writer {
+    views: Option<Arc<views::Views>>,
     fence: WriteFence,
     revoked: CancellationToken,
     pending: HashMap<InputKey, RequestHash>,
@@ -286,8 +294,10 @@ impl PgStore {
         if !permitted {
             return Err(CoreError::Forbidden);
         }
+        let views = Self::workspace_views(&pool).await?;
         Ok(Self {
             pool,
+            views,
             edge: false,
             permit,
             site_owner: None,
@@ -318,8 +328,14 @@ impl PgStore {
             .fetch_one(&pool)
             .await
             .map_err(db_error)?;
+        let views = if edge {
+            None
+        } else {
+            Self::workspace_views(&pool).await?
+        };
         Ok(Self {
             pool,
+            views,
             edge,
             permit,
             site_owner: None,
@@ -333,6 +349,15 @@ impl PgStore {
             published: watch::channel(None).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
+    }
+
+    async fn workspace_views(pool: &PgPool) -> Result<Option<Arc<views::Views>>> {
+        // Keep uncached reads working during a rolling schema upgrade.
+        let enabled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+             WHERE n.nspname='app' AND p.proname='projection_hint')")
+            .fetch_one(pool).await.map_err(db_error)?;
+        Ok(enabled.then(Arc::default))
     }
 
     pub(crate) fn edge_role(&self) -> bool {
@@ -396,6 +421,15 @@ impl PgStore {
     /// wakeups and broadcast lag from unrelated table commits.
     pub fn subscribe_topics(&self) -> broadcast::Receiver<Notice> {
         self.topic_notices.subscribe()
+    }
+
+    /// In-memory retries have no transaction from which to emit a commit hint.
+    pub fn wake_cli_queue(&self) {
+        let _ = self.topic_notices.send(Notice {
+            wid: self.permit.wid,
+            topic: topics::CLI_QUEUE,
+            cursor: None,
+        });
     }
     pub fn revoked(&self) -> CancellationToken {
         self.permit.revoked.child_token()
@@ -625,6 +659,12 @@ impl Store for PgStore {
     type Read = PgRead;
     type Write = PgWrite;
     async fn read(&self, ctx: &WorkspaceContext) -> Result<PgRead> {
+        let mode = self
+            .views
+            .as_ref()
+            .filter(|_| self.generation.get().is_some())
+            .map(|views| views.reader())
+            .unwrap_or_default();
         let mut sql = self.begin(ctx, true).await?;
         let result = sqlx::query("SELECT control.check_read($1,$2,$3)")
             .bind(self.permit.cut_id)
@@ -642,7 +682,7 @@ impl Store for PgStore {
             signup_slot: self.signup_slot.clone(),
             forward_owner: self.forward_owner,
             cut_id: self.permit.cut_id,
-            mode: Reader,
+            mode,
         })
     }
     async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
@@ -661,6 +701,7 @@ impl Store for PgStore {
             .map_err(db_error);
         self.checked(result)?;
         let mode = Writer {
+            views: self.views.clone(),
             fence: fence.clone(),
             revoked: self.permit.revoked.clone(),
             pending: HashMap::new(),

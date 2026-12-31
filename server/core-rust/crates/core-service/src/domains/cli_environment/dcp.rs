@@ -7,7 +7,7 @@ use core_domain::{
     access::{Principal, RequestHash},
     domains::cli_environment::calls::{self, Commands, Family, LiveSessions},
 };
-use core_store::domains::cli_environment::CommandReceipt;
+use core_store::domains::cli_environment::{AccountSnapshot, CommandReceipt};
 use std::{
     collections::HashMap,
     sync::{Mutex, Weak},
@@ -477,11 +477,12 @@ pub async fn receive(input: Incoming<'_>, v: &Value) -> Result<Value> {
     input.ensure_current(&svc)?;
     match t {
         "cli.accounts" => {
+            let snapshot = AccountSnapshot::parse(dev, &v["accounts"])?;
             let mut tx = state
                 .store()?
                 .write(ctx, fence.ok_or(CoreError::StaleFence)?)
                 .await?;
-            let rows = tx.cli_replace_accounts(dev, socket, &v["accounts"]).await?;
+            let rows = tx.cli_replace_accounts(socket, snapshot).await?;
             tx.commit().await?;
             input.ensure_current(&svc)?;
             svc.executor.publish(

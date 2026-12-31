@@ -244,6 +244,15 @@ pub fn declarations() -> Result<Vec<ToolDefinition>> {
     Ok(tools)
 }
 impl Driver {
+    async fn db_permit(&self, name: &str) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let Some(limit) = &self.job_concurrency else {
+            return Ok(None);
+        };
+        limit
+            .acquire_permit(name, &self.store.revoked(), &self.stop)
+            .await
+    }
+
     async fn new(job: jobs::Run) -> Result<Self> {
         let driver = Self {
             engine: job.state.service::<Engine>()?,
@@ -265,14 +274,8 @@ impl Driver {
             .await
             .ready
             .get_or_try_init(|| async {
-                let revoked = driver.store.revoked();
-                let _permit = if let Some(limit) = &driver.job_concurrency {
-                    limit
-                        .acquire_permit(DISPATCH, &revoked, &driver.stop)
-                        .await?
-                } else {
-                    None
-                };
+                // No caller holds a DB permit while waiting for this OnceCell.
+                let _permit = driver.db_permit(DISPATCH).await?;
                 if driver.stop.is_cancelled() {
                     return Ok(());
                 }
@@ -444,7 +447,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: TOOLS,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &[TOOLS, core_store::postgres::topics::OUTBOX],
         run: |job| Box::pin(tools(job)),
@@ -460,12 +463,13 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "runtime.stop",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Cancel,
         wake_topics: &["runtime.stop"],
         run: |job| {
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
+                let _permit = driver.db_permit("runtime.stop").await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 let expired = tx.reap_expired_runs(&*driver.engine.ports).await?;
                 // A backlog of blocked leases must not consume every stop tick.
@@ -483,12 +487,13 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "runtime.prune",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Cancel,
         wake_topics: &["runtime.prune"],
         run: |job| {
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
+                let _permit = driver.db_permit("runtime.prune").await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 let batch = tx.prune_calls(&*driver.engine.ports, now()).await?;
                 tx.commit().await?;

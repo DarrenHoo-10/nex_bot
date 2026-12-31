@@ -149,6 +149,12 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         )
         .await
         .unwrap();
+        let mut notices = store.subscribe_topics();
+        assert!(tx.cli_task_deadline("attention").await.unwrap().is_none());
+        assert!(!tx.cli_queue_active().await.unwrap());
+        // A saved legacy opt-in must not enqueue a prediction after retirement.
+        sqlx::query("INSERT INTO app.cli_next_step_settings(wid,id,enabled,updated_at) VALUES(app.current_wid(),1,1,1)")
+            .execute(tx.connection()).await.unwrap();
         let early = now_ms();
         for (i, key) in keys.iter().enumerate() {
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
@@ -158,6 +164,9 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
             tx.cli_plan_turn(key, &event, &c).await.unwrap();
             tx.cli_plan_turn(key, &event, &c).await.unwrap();
         }
+        assert!(tx.cli_task_deadline("attention").await.unwrap().unwrap() >= early + 300);
+        assert!(tx.cli_task_deadline("next_step").await.unwrap().is_none());
+        assert!(tx.cli_mobile_deadline().await.unwrap().is_some());
         let snapshot = tx.cli_attention().await.unwrap();
         assert_eq!(snapshot["unread"], 0);
         assert_eq!(snapshot["needsYou"], 0);
@@ -220,9 +229,21 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         let Reservation::New(id) = tx.cli_reserve(&req, &c).await.unwrap() else {
             panic!("fresh intent")
         };
+        assert!(tx.cli_queue_active().await.unwrap());
+        assert!(notices.try_recv().is_err());
         tx.commit().await.unwrap();
+        let mut topics = Vec::new();
+        while let Ok(notice) = notices.try_recv() {
+            topics.push(notice.topic);
+        }
+        assert!(topics.contains(&"cli.attention"));
+        assert!(topics.contains(&"cli.supervision"));
         db.seed(&store,&ctx,&fence,"UPDATE app.cli_tasks SET updated_at=0 WHERE wid=app.current_wid() AND kind='supervision'").await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            tx.cli_task_deadline("supervision").await.unwrap(),
+            Some(120001)
+        );
         let resumed = tx
             .cli_take_task("supervision", None, &c)
             .await

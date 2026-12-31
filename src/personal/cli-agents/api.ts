@@ -127,20 +127,6 @@ export function fetchApprovalHistory(signal?: AbortSignal) {
   return call<import("../../../shared/auto-approval").ApprovalReview[]>("/auto-approval/history", undefined, "GET", signal);
 }
 
-export interface CliNextStepSettings {
-  enabled: boolean;
-}
-
-export async function fetchNextStepSettings(signal?: AbortSignal): Promise<CliNextStepSettings> {
-  const data = await call<{ enabled?: unknown }>("/next-step/settings", undefined, "GET", signal);
-  return { enabled: data.enabled === true };
-}
-
-export async function saveNextStepSettings(enabled: boolean): Promise<CliNextStepSettings> {
-  const data = await call<{ enabled?: unknown }>("/next-step/settings", { enabled }, "PUT");
-  return { enabled: data.enabled === true };
-}
-
 export function fetchSessionSummary(key: string, signal: AbortSignal) {
   return call<{summary?:import("../../../shared/cli-timeline").SavedSessionSummary}>("/session-summary?key="+encodeURIComponent(key),undefined,"GET",signal);
 }
