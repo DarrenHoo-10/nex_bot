@@ -124,6 +124,24 @@ impl JobConcurrency {
         Self::new(std::sync::Arc::new(tokio::sync::Semaphore::new(limit)))
     }
 
+    /// Bounds concurrent background DB ticks by both half the shared pool and
+    /// host CPU capacity (`cpu_count * 2`, floor `2`), preventing multi-workspace
+    /// cold-start/background bursts from saturating small VMs (e.g. 2 vCPU) into
+    /// PostgreSQL `transaction_timeout` cascades.
+    pub fn for_host(pool_max_connections: u32, cpu_count: usize) -> Self {
+        let pool_budget = (pool_max_connections / 2).max(2) as usize;
+        let cpu_budget = cpu_count.saturating_mul(2).max(2);
+        let limit = pool_budget.min(cpu_budget);
+        Self::new(std::sync::Arc::new(tokio::sync::Semaphore::new(limit)))
+    }
+
+    pub fn for_pool_and_cpus(pool_max_connections: u32) -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2);
+        Self::for_host(pool_max_connections, cpus)
+    }
+
     pub fn with_acquire_timeout(mut self, acquire_timeout: Duration) -> Self {
         self.acquire_timeout = acquire_timeout;
         self
@@ -132,6 +150,67 @@ impl JobConcurrency {
     pub fn semaphore(&self) -> &std::sync::Arc<tokio::sync::Semaphore> {
         &self.permits
     }
+
+    /// Cooperatively acquires a bounded background DB-tick permit in FIFO order.
+    /// Callers in `LongDue`/`LongLived` loops must drop the returned permit
+    /// immediately after their short DB scan/claim, never holding it across
+    /// network, LLM, or channel I/O.
+    pub async fn acquire_permit(
+        &self,
+        job_name: &str,
+        revoked: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let acquire = self.permits.clone().acquire_owned();
+        tokio::pin!(acquire);
+        let slow_warn = self.acquire_timeout.max(Self::MIN_SLOW_WAIT_WARN);
+        let mut warned = false;
+        loop {
+            tokio::select! {
+                biased;
+                () = revoked.cancelled() => return Err(CoreError::StaleFence),
+                () = shutdown.cancelled() => return Ok(None),
+                result = &mut acquire => {
+                    return match result {
+                        Ok(permit) => Ok(Some(permit)),
+                        Err(_) => Err(CoreError::Busy),
+                    };
+                }
+                () = sleep(slow_warn), if !warned => {
+                    warned = true;
+                    eprintln!(
+                        "WARN: job {job_name} waiting over {slow_warn:?} for concurrency permit"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Acquires a bounded background DB-tick permit when `JobConcurrency` is
+/// installed on `state`. Intended for `LongDue`/`LongLived` loops to throttle
+/// their short DB poll/recovery transactions without holding permits across I/O.
+pub async fn acquire_db_permit(
+    state: &AppState,
+    job_name: &str,
+    revoked: &CancellationToken,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    let Some(limiter) = state.optional_service::<JobConcurrency>() else {
+        return Ok(None);
+    };
+    limiter
+        .acquire_permit(job_name, revoked, &state.shutdown)
+        .await
+}
+
+/// Deterministic per-(workspace, job) startup jitter in `[0, max)` for
+/// `LongLived` loops that want to stagger their initial DB scan across workspaces.
+pub fn startup_jitter(wid: uuid::Uuid, name: &str, max: Duration) -> Duration {
+    let cap_ms = max.as_millis().min(u128::from(u64::MAX)) as u64;
+    if cap_ms <= 1 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(job_hash(wid, name) % cap_ms)
 }
 
 /// Keep the JoinSet in the controller and join it on shutdown. A job cannot
@@ -266,9 +345,15 @@ async fn serve_with_jobs(
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 const LOG_INTERVAL: Duration = Duration::from_secs(30);
-/// Upper bound for deterministic per-(workspace, job) startup stagger so all
-/// background jobs do not hammer the shared pool and workflow lock at `t = 0`.
-const MAX_STARTUP_STAGGER: Duration = Duration::from_millis(1000);
+/// Upper bound for deterministic per-(workspace, job) startup stagger on
+/// normal background jobs so multi-workspace restarts spread out cleanly.
+const MAX_STARTUP_STAGGER: Duration = Duration::from_secs(10);
+/// Tight stagger cap for latency-sensitive interactive and exact-deadline jobs.
+const MAX_INTERACTIVE_STARTUP_STAGGER: Duration = Duration::from_secs(2);
+/// Deferred startup window `[MIN, MAX)` for non-urgent housekeeping/maintenance
+/// scans so they do not compete with interactive reconnects and recovery on boot.
+const MIN_DEFERRED_STARTUP_STAGGER: Duration = Duration::from_secs(2);
+const MAX_DEFERRED_STARTUP_STAGGER: Duration = Duration::from_secs(30);
 /// New work ends a long backoff early, but never adds to a busy database.
 const WAKE_RETRY: Duration = Duration::from_secs(2);
 /// Upper bound for idle workspace fallback polling on `Schedule::Due` jobs.
@@ -345,17 +430,77 @@ fn mix_u64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+fn is_interactive_startup_job(name: &str) -> bool {
+    matches!(
+        name,
+        "runtime.dispatch"
+            | "runtime.tools"
+            | "runtime.stop"
+            | "push.send"
+            | "cli.queue"
+            | "cli.requests"
+            | "identity.callbacks"
+    )
+}
+
+fn is_deferred_startup_job(name: &str) -> bool {
+    matches!(
+        name,
+        "memory.health"
+            | "library.index"
+            | "library.reminders"
+            | "library.drafts"
+            | "library.matters"
+            | "models.recover"
+            | "runtime.maintain"
+            | "runtime.prune"
+            | "queue.prune"
+            | "sync.prune"
+            | "cli.image_sweep"
+            | "wecom.delivery"
+            | "feishu.maintenance"
+            | "feishu.groups"
+            | "feishu.profile"
+            | "dictation.cleanup"
+            | "dictation.recover"
+    )
+}
+
 fn startup_stagger(wid: uuid::Uuid, name: &str, schedule: &Schedule) -> Duration {
-    let cap = match schedule {
-        Schedule::LongLived(_) => return Duration::ZERO,
-        Schedule::Every(period) => (*period).min(MAX_STARTUP_STAGGER),
-        Schedule::Due | Schedule::ExactDue | Schedule::LongDue => MAX_STARTUP_STAGGER,
-    };
-    let cap_ms = cap.as_millis().min(u128::from(u64::MAX)) as u64;
-    if cap_ms <= 1 {
+    if matches!(schedule, Schedule::LongLived(_)) {
         return Duration::ZERO;
     }
-    Duration::from_millis(job_hash(wid, name) % cap_ms)
+    let (floor, cap) = match schedule {
+        Schedule::LongLived(_) => unreachable!(),
+        Schedule::ExactDue => (Duration::ZERO, MAX_INTERACTIVE_STARTUP_STAGGER),
+        Schedule::Every(period) if is_interactive_startup_job(name) => (
+            Duration::ZERO,
+            (*period).min(MAX_INTERACTIVE_STARTUP_STAGGER),
+        ),
+        Schedule::Every(period) if is_deferred_startup_job(name) => {
+            let cap = (*period).min(MAX_DEFERRED_STARTUP_STAGGER);
+            let floor = if cap > MIN_DEFERRED_STARTUP_STAGGER {
+                MIN_DEFERRED_STARTUP_STAGGER
+            } else {
+                Duration::ZERO
+            };
+            (floor, cap)
+        }
+        Schedule::Every(period) => (Duration::ZERO, (*period).min(MAX_STARTUP_STAGGER)),
+        Schedule::Due | Schedule::LongDue if is_interactive_startup_job(name) => {
+            (Duration::ZERO, MAX_INTERACTIVE_STARTUP_STAGGER)
+        }
+        Schedule::Due | Schedule::LongDue if is_deferred_startup_job(name) => {
+            (MIN_DEFERRED_STARTUP_STAGGER, MAX_DEFERRED_STARTUP_STAGGER)
+        }
+        Schedule::Due | Schedule::LongDue => (Duration::ZERO, MAX_STARTUP_STAGGER),
+    };
+    let span = cap.saturating_sub(floor);
+    let span_ms = span.as_millis().min(u128::from(u64::MAX)) as u64;
+    if span_ms <= 1 {
+        return floor;
+    }
+    floor + Duration::from_millis(job_hash(wid, name) % span_ms)
 }
 
 struct Retry {
@@ -486,13 +631,24 @@ fn install_job_hook() {
 async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job) -> Result<()> {
     let store = state.store()?;
     let revoked = store.revoked();
+    // Subscribe before startup stagger so live commit notices wake relevant
+    // jobs immediately if real user traffic arrives right after a restart.
+    let notices = job.uses_notices().then(|| {
+        if job.subscribes_state() {
+            store.subscribe()
+        } else {
+            store.subscribe_topics()
+        }
+    });
     let stagger = startup_stagger(context.wid(), job.name, &job.schedule);
     if !stagger.is_zero() {
+        let wake = notices.as_ref().map(Notices::resubscribe);
         tokio::select! {
             biased;
             () = revoked.cancelled() => return Err(CoreError::StaleFence),
             () = state.shutdown.cancelled() => return Ok(()),
             () = sleep(stagger) => {},
+            _ = notified(wake, context.wid(), job) => {},
         }
     }
     let mut retry = Retry::with_jitter(context.wid(), job.name);
@@ -519,13 +675,6 @@ async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job
             }
         }
     };
-    let notices = job.uses_notices().then(|| {
-        if job.subscribes_state() {
-            store.subscribe()
-        } else {
-            store.subscribe_topics()
-        }
-    });
     run_loop_inner(state, context, fence, job, revoked, notices, true).await
 }
 
@@ -539,35 +688,7 @@ async fn acquire_job_permit(
     if !job.uses_concurrency_limit() {
         return Ok(None);
     }
-    let Some(limiter) = state.optional_service::<JobConcurrency>() else {
-        return Ok(None);
-    };
-    // Wait cooperatively in FIFO order so contention queues cleanly instead of
-    // timing out into fake `CoreError::Busy` 250ms retry storms.
-    let acquire = limiter.permits.clone().acquire_owned();
-    tokio::pin!(acquire);
-    let slow_warn = limiter.acquire_timeout.max(JobConcurrency::MIN_SLOW_WAIT_WARN);
-    let mut warned = false;
-    loop {
-        tokio::select! {
-            biased;
-            () = revoked.cancelled() => return Err(CoreError::StaleFence),
-            () = state.shutdown.cancelled() => return Ok(None),
-            result = &mut acquire => {
-                return match result {
-                    Ok(permit) => Ok(Some(permit)),
-                    Err(_) => Err(CoreError::Busy),
-                };
-            }
-            () = sleep(slow_warn), if !warned => {
-                warned = true;
-                eprintln!(
-                    "WARN: job {} waiting over {slow_warn:?} for concurrency permit",
-                    job.name
-                );
-            }
-        }
-    }
+    acquire_db_permit(state, job.name, revoked).await
 }
 
 #[cfg(test)]

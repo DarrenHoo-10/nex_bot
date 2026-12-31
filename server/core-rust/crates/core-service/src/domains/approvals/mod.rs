@@ -158,15 +158,22 @@ pub const JOBS: &[jobs::Job] = &[
 async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
     use futures_util::{StreamExt, stream};
     let store = run.state.store()?;
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    let restart = matches!(run.phase, jobs::Phase::Recover);
-    let released = tx.recover_reviews(restart).await?;
-    if run.stop.is_cancelled() {
-        return Ok(None);
-    }
-    let attempts = tx.claim_due(REVIEW, 12).await?;
-    let full = attempts.len() == 12;
-    tx.commit().await?;
+    let (released, attempts, full) = {
+        let _permit = jobs::acquire_db_permit(&run.state, REVIEW, &store.revoked()).await?;
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        let restart = matches!(run.phase, jobs::Phase::Recover);
+        let released = tx.recover_reviews(restart).await?;
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let attempts = tx.claim_due(REVIEW, 12).await?;
+        let full = attempts.len() == 12;
+        tx.commit().await?;
+        (released, attempts, full)
+    };
     let hub = run.state.optional_service::<super::cli_sessions::Hub>();
     if let Some(h) = &hub {
         for key in released {
