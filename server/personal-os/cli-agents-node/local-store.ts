@@ -7,6 +7,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseCliAccountApi, parseCliAgyPool, type CliAccountApi, type CliAgyPool } from "../../../shared/cli-accounts.ts";
+import { MAX_SESSIONS, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { LaunchProvenance, TerminalOriginSource } from "./ownership.ts";
 
 /** Operation rows older than this are deleted. */
@@ -14,6 +15,9 @@ export const OPS_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS archived_sessions (ref TEXT PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS worker_archive_hints (
+  scope_key TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY(scope_key, ref)
+) STRICT;
 CREATE TABLE IF NOT EXISTS scan_files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL,
   engine TEXT NOT NULL, native_id TEXT NOT NULL, head_json TEXT NOT NULL, updated_at INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS terminals (address TEXT PRIMARY KEY, engine TEXT NOT NULL, native_id TEXT NOT NULL,
@@ -920,6 +924,25 @@ export class CliLocalStore {
 
   setArchived(ref: string, archived: boolean): void {
     this.db.prepare(archived ? "INSERT OR IGNORE INTO archived_sessions(ref) VALUES (?)" : "DELETE FROM archived_sessions WHERE ref=?").run(ref);
+  }
+
+  /** A bounded scan hint only. Native files remain authoritative for archive
+   * state, and Core independently verifies worker ownership on every action. */
+  workerArchiveHints(scope: string): Set<CliSessionRef> {
+    const rows = this.db.prepare("SELECT ref FROM worker_archive_hints WHERE scope_key=? ORDER BY rowid DESC LIMIT ?")
+      .all(scope, MAX_SESSIONS);
+    return new Set(rows.map(row => String(row.ref) as CliSessionRef));
+  }
+
+  hintWorkerArchive(scope: string, ref: CliSessionRef, retain: boolean): void {
+    if (retain) {
+      this.db.prepare("INSERT OR REPLACE INTO worker_archive_hints(scope_key,ref) VALUES(?,?)").run(scope, ref);
+      this.db.prepare(`DELETE FROM worker_archive_hints WHERE rowid IN (
+        SELECT rowid FROM worker_archive_hints WHERE scope_key=? ORDER BY rowid DESC LIMIT -1 OFFSET ?
+      )`).run(scope, MAX_SESSIONS);
+    } else {
+      this.db.prepare("DELETE FROM worker_archive_hints WHERE scope_key=? AND ref=?").run(scope, ref);
+    }
   }
 
   putScanFile(row: ScanFileRow): void {

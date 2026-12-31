@@ -314,6 +314,12 @@ describe("constants and tables", () => {
 });
 
 describe("parseCliSessionWire", () => {
+  it("keeps worker storage separate from archive state", () => {
+    const item = wire({ workerSpace: true, archived: true });
+    expect(parseCliSessionWire(item)).toEqual(item);
+    expect(parseCliSessionWire(wire({ workerSpace: "true" }))).toBeNull();
+  });
+
   it("accepts a minimal row", () => {
     expect(parseCliSessionWire(wire())).toEqual(wire());
   });
@@ -544,6 +550,16 @@ describe("parseCliAgentsCapability", () => {
 });
 
 describe("parseCliOpArgs", () => {
+  it("keeps the bulk history guard across the wire without changing ordinary archives", () => {
+    const op = { ref: cliRef("claude", UUID), archived: true };
+    expect(parseCliOpArgs("archive", op)).toEqual(op);
+    const guarded = { ...op, workerHistoryAt: 123 };
+    expect(parseCliOpArgs("archive", guarded)).toEqual(guarded);
+    for (const invalid of [-1, "123", 1.5]) {
+      expect(parseCliOpArgs("archive", { ...op, workerHistoryAt: invalid })).toBeNull();
+    }
+  });
+
   it("restricts dispatch checks to session-scoped, read-only predicates", () => {
     const ref = `codex:${UUID}`;
     expect(CLI_OP_MUTATING.has("dispatch_checks")).toBe(false);

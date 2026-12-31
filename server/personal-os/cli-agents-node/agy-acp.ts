@@ -50,6 +50,8 @@ interface InternalProxiedInit {
 }
 
 export class AgyAcp {
+  /** Dispose process-local files only after confirmed exit, never on detach. */
+  onClosed?: () => Promise<void>;
   private readonly child?: ReturnType<typeof spawnCli>;
   private proc?: ProxiedProcess;
   private readonly proxyClient?: StdioProxyClient;
@@ -376,7 +378,7 @@ export class AgyAcp {
 
   close(): Promise<void> {
     if (!this.stopped) {
-      const attempt = this.stop();
+      const attempt = this.stop().then(() => this.onClosed?.());
       let result!: Promise<void>;
       result = attempt.catch((error) => {
         if (this.stopped === result) this.stopped = undefined;

@@ -131,8 +131,41 @@ impl Candidate {
                     && device["teamResumeV1"] == true
                     && device["online"] == true
                     && device["syncing"] != true
+                    // Auto reuse must not bump a legacy thread back to the
+                    // top of a personal harness. Carry its accepted report
+                    // into a fresh worker instead. An explicit worker ID
+                    // still means resume that exact thread or fail.
+                    && (device["workerHistoryV1"] != true
+                        || explicit(s(spec, "reuse"))
+                        || facts.sessions.get(s(&self.row, "key"))
+                            .is_some_and(|session| session["workerSpace"] == true))
             })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_resume_only_reopens_private_workers_on_upgraded_devices() {
+    let key = "dev:codex:old";
+    let candidate = Candidate {
+        row: json!({"key":key}),
+        resume: true,
+    };
+    let mut snapshot = Snapshot {
+        devices: vec![json!({"id":"dev","online":true,"teamResumeV1":true,"workerHistoryV1":true})],
+        ..Default::default()
+    };
+    let auto = json!({"deviceId":"dev","reuse":"auto"});
+    assert!(!candidate.ready(&snapshot, &auto));
+    snapshot
+        .sessions
+        .insert(key.into(), json!({"state":"stopped"}));
+    assert!(!candidate.ready(&snapshot, &auto));
+    assert!(candidate.ready(&snapshot, &json!({"deviceId":"dev","reuse":"W0123AB"})));
+    snapshot
+        .sessions
+        .insert(key.into(), json!({"state":"stopped","workerSpace":true}));
+    assert!(candidate.ready(&snapshot, &auto));
 }
 
 // Only a bounded, same-lead set can participate. Check current device and

@@ -581,6 +581,7 @@ mod tests {
         let paths = core_service::compose::workspace_paths();
         let routes = workspace_routes();
         for pair in [
+            ("POST", "/api/cli-agents/sessions/worker-history"),
             ("POST", "/api/groups/board/list"),
             ("POST", "/api/groups/board/write"),
             ("POST", "/api/groups/work"),
@@ -590,7 +591,7 @@ mod tests {
         ] {
             assert!(
                 routes.contains(&pair),
-                "missing group proxy method {pair:?}"
+                "missing workspace proxy method {pair:?}"
             );
         }
         let mut matcher = matchit::Router::new();

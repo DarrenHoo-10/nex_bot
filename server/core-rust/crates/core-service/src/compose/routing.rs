@@ -414,6 +414,7 @@ fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
         "/api/cli-agents/queue/resume",
         "/api/cli-agents/sessions/archive",
         "/api/cli-agents/sessions/restore",
+        "/api/cli-agents/sessions/worker-history",
         "/api/cli-agents/sessions/delete",
         "/api/cli-agents/attach",
         "/api/cli-agents/images",

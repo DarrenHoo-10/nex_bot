@@ -22,6 +22,19 @@ afterEach(() => {
 });
 
 describe("CliLocalStore operations", () => {
+  it("persists worker archive discovery hints without changing native state or crossing scopes", () => {
+    const ref = "claude:old-worker";
+    const store = open();
+    store.hintWorkerArchive("one", ref, true);
+    expect(store.isArchived(ref)).toBe(false);
+    store.close();
+    const next = open();
+    expect(next.workerArchiveHints("one")).toEqual(new Set([ref]));
+    expect(next.workerArchiveHints("two").size).toBe(0);
+    next.hintWorkerArchive("one", ref, false);
+    expect(next.workerArchiveHints("one").size).toBe(0);
+  });
+
   it("claims an opId once and replays its stored reply", () => {
     const store = open();
     expect(store.beginOp("op-1", "send")).toEqual({ state: "new" });

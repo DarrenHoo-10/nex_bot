@@ -25,12 +25,14 @@ function directory(dir: string): string {
 
 /** Match the effective login too. The built-in account id survives logout
  * and a different user's login. Do not persist any native account data. */
-export function workerContext(account: ResolvedAccount, cwd: string, leadRef?: CliSessionRef): string {
+export function workerContext(account: ResolvedAccount, cwd: string, leadRef?: CliSessionRef, loginHome = account.effectiveDir): string {
   const { row, effectiveDir } = account;
   if (row.engine !== "codex" || (!row.team && !row.isDefault)) throw new Error("Account unavailable");
   let login: string | undefined;
   if (!row.api) {
-    const file = path.join(effectiveDir, "auth.json");
+    // The login belongs to the original account. The worker directory is
+    // independently bound below, and can contain a link to that login.
+    const file = path.join(loginHome, "auth.json");
     const info = lstatSync(file);
     if (!info.isFile() || info.size > 1024 * 1024) throw new Error("Unknown login");
     const auth = JSON.parse(readFileSync(file, "utf8"));

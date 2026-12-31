@@ -46,6 +46,7 @@ pub use core_store::domains::cli_sessions::TeamReceipts;
 pub use teams::TeamHooks;
 mod terminal;
 mod timeline;
+mod worker_history;
 use super::devices::Gateway;
 use crate::http::jobs;
 use axum::extract::ws::Message;
@@ -591,6 +592,7 @@ impl Hub {
                     "forkOf",
                     "sideOf",
                     "archived",
+                    "workerSpace",
                 ] {
                     if let Some(x) = live.get(k) {
                         s[k] = x.clone()

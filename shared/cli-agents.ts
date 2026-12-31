@@ -299,6 +299,8 @@ interface CliSessionFields {
   lastActivityAt: number;
   /** True when the native harness has archived this session. */
   archived?: boolean;
+  /** Stored in a dedicated worker space, independent of current team membership. */
+  workerSpace?: true;
   /** The device could not verify who writes the native session. */
   writerUnknown?: boolean;
   /** Resolved per-device account id on nodes with the `accounts` feature. */
@@ -923,16 +925,17 @@ export interface CliError {
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
+ * `workerHistoryV1`: a bulk archive rechecks the stopped worker and its preview timestamp locally.
  * `teamResumeV1`: the executor verifies a Codex worker checkpoint and echoes the new team binding on start.
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up.
  * `accountApi`: an account can be a custom endpoint and key, kept on that computer (`account_upsert.api`).
  * `accountShell`: the executor reads such configurations from the user's shell aliases (`account_shell_scan`), and `agyPool` enables the AGY account-pool form. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "teamResumeV1" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell" | "agyPool";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "workerHistoryV1" | "team" | "teamResumeV1" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell" | "agyPool";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "teamResumeV1", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell", "agyPool"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "workerHistoryV1", "team", "teamResumeV1", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell", "agyPool"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1373,7 +1376,7 @@ export interface CliOpArgs {
   /** local Git branches and working-tree cleanliness for `cwd` */
   branches: { cwd: string };
   /** natively archive or unarchive (restore) a session on the computer */
-  archive: { ref: CliSessionRef; archived: boolean };
+  archive: { ref: CliSessionRef; archived: boolean; workerHistoryAt?: number };
   /** permanently delete a native session on the computer */
   delete: { ref: CliSessionRef };
   /** read-only: the first `maxBytes` of a file. `path` is absolute or relative to the
@@ -2062,6 +2065,7 @@ function sessionFields(o: Rec): CliSessionFields {
     createdAt: optInt(o, "createdAt", 0, COUNTER_MAX),
     lastActivityAt,
     archived: optBool(o, "archived") === true ? true : undefined,
+    workerSpace: optBool(o, "workerSpace") === true ? true as const : undefined,
     writerUnknown: optBool(o, "writerUnknown"),
     accountId: present(o, "accountId") && isCliAccountId(o.accountId) ? o.accountId : undefined,
   });
@@ -2654,7 +2658,10 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (!isAbsoluteCwd(cwd)) fail();
     return { cwd };
   },
-  archive: (o) => ({ ref: ref(o.ref), archived: bool(o.archived) }),
+  archive: (o) => pick({
+    ref: ref(o.ref), archived: bool(o.archived),
+    workerHistoryAt: optInt(o, "workerHistoryAt", 0, COUNTER_MAX),
+  }),
   delete: (o) => ({ ref: ref(o.ref) }),
   file: (o) => {
     const path = str(o.path, CLI_LIMITS.cwd, 1);
