@@ -66,11 +66,14 @@ must **never** be committed to the repository:
     (`vps_list`/`vps_get` and local `~/.config/nex_cli/private/manage-vps.md`);
     never commit host keys or secrets.
 - **Server code boundaries.** `server/core-rust/` is the production cloud Core
-  (Rust + PG17 migrations under `server/core-rust/migrations/` + `pi-runner/`).
-  `server/personal-os/cli-agents-node/` remains the desktop/Linux **client
-  daemon runtime** bundled into Windows/Mac/Linux clients (and
-  `server/personal-os/` is used for local/dev tooling and tests, not production
-  Core).
+  (Rust + PG17 migrations under `server/core-rust/migrations/` + `pi-runner/` +
+  built-in `skills/`). `server/personal-os/` has been stripped of the retired
+  Node Core server and now holds only the desktop/Linux **client daemon
+  runtime** (`cli-agents-node/`, `desktop-daemon.ts`, `client-node.ts`,
+  `node.ts`, `linux-node.ts`, `computer*.ts`, etc.) bundled into
+  Windows/Mac/Linux clients. Local web development (`pnpm dev` / `pnpm dev:ui`)
+  and packaged Electron shell smoke checks (`scripts/smoke-shell-login.mjs`)
+  use the lightweight `scripts/mock-core.mjs`.
 
 线上架构说明（2026-12-31 起）：生产 Core 已全量切换为 **`server/core-rust/` + PostgreSQL 17** 独立运行（`core-edge` + `core-service` + Node 24 `pi-runner`）；**Tokyo、Mac Air Node Core 与旧 `gcp-tw` NexBot 实例均已退役**，严禁再向这些旧节点部署线上 Core（Mac Air 仅作为 macOS/iOS 打包机；`gcp-tw` 仅保留冷备与无关服务 `nex-stock`/`xray`）。公网 `bot.nexorai.com.cn` 直连首尔中转 Nginx（无 CF 代理），再经公网白名单 TLS 1.3 mTLS（无 ZeroTier）回源至 GCP 台湾 4c16g 源站 `tw-n2d-01` 的 `/srv/nexbot-rust`（部署前仍以首尔 `nexbot-relay.conf` 的 `upstream nexbot_unified` 为准）。
 

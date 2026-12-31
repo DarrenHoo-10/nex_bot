@@ -13,8 +13,12 @@ import {
   type NativeResult,
   type WindowInspection,
 } from "./computer.ts";
+import { readFileSync } from "node:fs";
+import type { TSchema } from "typebox";
 import { createPlatformDesktopTargetInspector, extractDesktopTargetCoords } from "./desktop-inspect.ts";
-import { computerUseParameters } from "./pi-extensions/computer-use.ts";
+
+const runnerTools = JSON.parse(readFileSync(new URL("../core-rust/crates/core-runner/src/tools.json", import.meta.url), "utf8")) as Array<{ name: string; inputSchema: TSchema & { properties: Record<string, { description?: string }> } }>;
+const computerUseParameters = runnerTools.find((t) => t.name === "computer_use")!.inputSchema;
 
 function fixture(options: ComputerExecutorOptions = {}) {
   let desktopTarget: DesktopFocusSnapshot | null = {
