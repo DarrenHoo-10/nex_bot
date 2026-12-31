@@ -150,6 +150,7 @@ impl PgWrite {
              .bind(&c.provider_id).bind(c.endpoint.trim_end_matches('/')).bind(models.as_ref().map(|m|json!(m).to_string())).bind(ver+1)
              .execute(self.connection()).await.map_err(db_error)?;
                 if !images {
+                    self.wake_model_maintenance(Some(&c.id)).await?;
                     change.summary = Some(v["connectionId"].as_str());
                 }
                 result = json!({"models":models,"version":ver+1});
@@ -358,6 +359,12 @@ impl PgWrite {
                 }
             }
             _ => return Err(CoreError::Invalid),
+        }
+        if matches!(action, Action::Save | Action::Config | Action::Options | Action::Default)
+            && (action != Action::Save || v["enabled"] != false)
+            && let Some((_, id, _)) = &change.audit
+        {
+            self.wake_model_maintenance(Some(*id)).await?;
         }
         links.changed(self, change).await?;
         sqlx::query("SELECT app.emit(app.current_wid(),'state',$1)")

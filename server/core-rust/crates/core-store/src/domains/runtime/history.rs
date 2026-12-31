@@ -264,12 +264,15 @@ impl PgRead {
                 pending_input_ids.push(id)
             }
         }
+        let mut prepared_candidate = self.prepared(&run.conversation).await?;
         start.prepared_handover = if start.mode == Mode::Maintain {
             None
         } else {
-            self.prepared(&run.conversation).await?
+            prepared_candidate.clone()
         };
-        start.blocked_ranges = self.blocked(&run.runtime).await?;
+        // Unified cooldown is delivered via `start.compaction_state`; keep `blocked_ranges`
+        // empty so legacy range locks never collide with shrunken shared retries.
+        start.blocked_ranges = Vec::new();
         let mut history = Snapshot {
             schema_version: 1,
             events,
@@ -298,8 +301,31 @@ impl PgRead {
         // Keep the full structure so Supervisor can independently validate
         // input identities, reject reused IDs and stamp the actual snapshot.
         let mut view = history.clone();
-        view.project_for(&mut start.prepared_handover)
+        view.project_for(&mut prepared_candidate)
             .map_err(|_| CoreError::Invalid)?;
+        if start.mode != Mode::Maintain {
+            start.prepared_handover = prepared_candidate.clone();
+        }
+        let conn_id: Option<String> = if run.task.is_some() {
+            get!(
+                self,
+                "SELECT model_connection_id FROM app.task_runs WHERE id=$1",
+                &run.id
+            )
+            .and_then(|(c,): (Option<String>,)| c)
+        } else {
+            None
+        };
+        start.compaction_state = Some(
+            self.compaction_state_for_model(
+                &run.conversation,
+                Some(&run.runtime),
+                Some(&start.model),
+                conn_id.as_deref(),
+                prepared_candidate.as_ref(),
+            )
+            .await?,
+        );
         let hydrate: Vec<i64> = view
             .events
             .iter()

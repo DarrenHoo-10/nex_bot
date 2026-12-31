@@ -34,6 +34,13 @@ public struct ModelVisibility: Sendable, Hashable, Codable {
 /// `memory/summary` and `memory/settings`: the account-wide long-term memory switch, the memory model
 /// (empty follows the account default model), the backup model (empty: none) and lifetime memory token usage.
 public struct MemorySummary: Sendable, Hashable, Codable {
+    public struct PlatformMemory: Sendable, Hashable, Codable {
+        public let available: Bool
+        public let label: String?
+        public let model: String?
+    }
+    public var memoryModelSource: String = "custom"
+    public var platformMemory: PlatformMemory?
     public var enabled: Bool
     public var model: String
     public var modelConnectionId: String?
@@ -51,9 +58,11 @@ public struct MemorySummary: Sendable, Hashable, Codable {
     public var totalTokens: Int
     /// Some usage could not be measured: show the total as "≥ n".
     public var incomplete: Bool
-    public init(enabled: Bool = false, model: String = "", modelConnectionId: String? = nil, fallbackModel: String = "", fallbackConnectionId: String? = nil, version: Int = 0, totalTokens: Int = 0, incomplete: Bool = false) {
+    /// Optional staged Bot latency, cache, and compaction statistics (`botLatency`).
+    public var botLatency: JSONValue?
+    public init(enabled: Bool = false, model: String = "", modelConnectionId: String? = nil, fallbackModel: String = "", fallbackConnectionId: String? = nil, version: Int = 0, totalTokens: Int = 0, incomplete: Bool = false, botLatency: JSONValue? = nil) {
         self.enabled = enabled; self.model = model; self.modelConnectionId = modelConnectionId
-        self.fallbackConnectionId = fallbackConnectionId; self.fallbackModel = fallbackModel; self.version = version; self.totalTokens = totalTokens; self.incomplete = incomplete
+        self.fallbackConnectionId = fallbackConnectionId; self.fallbackModel = fallbackModel; self.version = version; self.totalTokens = totalTokens; self.incomplete = incomplete; self.botLatency = botLatency
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: AnyKey.self)
@@ -67,6 +76,9 @@ public struct MemorySummary: Sendable, Hashable, Codable {
         version = c.lenient(.init("version"))?.intValue ?? 0
         totalTokens = c.lenient(.init("totalTokens"))?.intValue ?? 0
         incomplete = c.lenient(.init("incomplete"))?.boolValue ?? false
+        botLatency = c.lenient(.init("botLatency"))
+        memoryModelSource = c.lenient(.init("memoryModelSource"))?.stringValue ?? "custom"
+        platformMemory = try? c.decodeIfPresent(PlatformMemory.self, forKey: .init("platformMemory"))
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: AnyKey.self)
@@ -76,6 +88,9 @@ public struct MemorySummary: Sendable, Hashable, Codable {
         try c.encode(enabled, forKey: .init("enabled")); try c.encode(model, forKey: .init("model")); try c.encode(fallbackModel, forKey: .init("fallbackModel"))
         try c.encode(version, forKey: .init("version"))
         try c.encode(totalTokens, forKey: .init("totalTokens")); try c.encode(incomplete, forKey: .init("incomplete"))
+        try c.encodeIfPresent(botLatency, forKey: .init("botLatency"))
+        try c.encode(memoryModelSource, forKey: .init("memoryModelSource"))
+        try c.encodeIfPresent(platformMemory, forKey: .init("platformMemory"))
     }
     /// "1,234" or "≥ 1,234" when ``incomplete``.
     public var totalLabel: String {
@@ -94,7 +109,7 @@ struct ModelVisibilityBody: Encodable {
         try c.encode(version, forKey: .init("version"))
     }
 }
-struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let organizerBotId: String?; let version: Int }
+struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let organizerBotId: String?; let memoryModelSource: String?; let version: Int }
 
 extension CoreClient {
     /// `POST /api/bots/model`. An empty model follows the selected provider's default for new tasks.
@@ -113,7 +128,7 @@ extension CoreClient {
     public func memorySummary() async throws -> MemorySummary { try await post("/api/memory/summary", body: EmptyBody()) }
     /// `POST /api/memory/settings` (owner only). `model == nil` keeps the stored memory model; `""` follows the default model.
     /// `fallbackModel == nil` keeps the stored backup model; `""` removes it. The same goes for `organizerBotId`.
-    public func saveMemorySettings(enabled: Bool, model: String?, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, version: Int) async throws -> MemorySummary {
-        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId, version: version))
+    public func saveMemorySettings(enabled: Bool, model: String?, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, memoryModelSource: String? = nil, version: Int) async throws -> MemorySummary {
+        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId, memoryModelSource: memoryModelSource, version: version))
     }
 }

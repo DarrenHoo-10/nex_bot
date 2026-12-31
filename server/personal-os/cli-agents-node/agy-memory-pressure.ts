@@ -1,7 +1,7 @@
 // Low-overhead cross-platform host memory pressure evaluation for AgyRuntime.
 // Prefers externally supplied host telemetry (e.g. DeviceNode's existing 10s
 // DeviceTelemetry) and falls back to non-blocking OS sampling only when
-// evictable idle non-worker AGY sessions exist:
+// evictable idle AGY sessions exist:
 //   - macOS: async `/usr/bin/vm_stat` with Activity Monitor's "Memory Used"
 //     formula (excluding reclaimable file-backed & purgeable cache; never
 //     falling back to `os.freemem()` which misreports cached Macs as ~98% full).
@@ -60,7 +60,7 @@ export interface AgyMemoryPressureThresholds {
 }
 
 export interface AgyMemoryPressureOptions {
-  /** Background check interval while live idle non-worker sessions exist. Default 60_000 ms. */
+  /** Background check interval while live idle sessions exist. Default 60_000 ms. */
   checkIntervalMs?: number;
   /** Recheck interval while pressure stays elevated and victims remain. Default 30_000 ms. */
   recheckIntervalMs?: number;
@@ -68,9 +68,9 @@ export interface AgyMemoryPressureOptions {
   evictCooldownMs?: number;
   /** Maximum age of an externally reported host memory sample before re-sampling. Default 60_000 ms. */
   sampleTtlMs?: number;
-  /** Minimum idle time before evicting a non-worker session under `"high"` pressure. Default 5 min. */
+  /** Minimum idle time before evicting an idle session under `"high"` pressure. Default 5 min. */
   highMinIdleMs?: number;
-  /** Minimum idle time before evicting a non-worker session under `"critical"` pressure. Default 30 s. */
+  /** Minimum idle time before evicting an idle session under `"critical"` pressure. Default 30 s. */
   criticalMinIdleMs?: number;
   /** Maximum idle sessions evicted per `"high"` pressure sweep. Default 1. */
   highMaxEvictPerSweep?: number;
@@ -107,6 +107,8 @@ export interface AgyEvictionCandidate {
   id: string;
   idleSince: number;
   lastActivityAt: number;
+  isWorker?: boolean;
+  activityEpoch?: number;
 }
 
 export interface AgyHostMemorySamplerDeps {
@@ -346,8 +348,15 @@ export function selectPressureEvictionCandidates(
   const minIdleMs = level === "critical" ? policy.criticalMinIdleMs : policy.highMinIdleMs;
   const maxEvict = level === "critical" ? policy.criticalMaxEvictPerSweep : policy.highMaxEvictPerSweep;
   if (maxEvict <= 0) return [];
+  // Include sessions below the idle floor when identifying the two most recent
+  // conversations. Otherwise every sweep protects two *additional* old sessions.
+  const warm = new Set(level === "high" ? candidates
+    .filter(c => !c.isWorker)
+    .sort((a, b) => b.lastActivityAt - a.lastActivityAt || b.idleSince - a.idleSince || b.id.localeCompare(a.id))
+    .slice(0, 2).map(c => c.id) : []);
   return candidates
-    .filter((candidate) => now - candidate.idleSince >= minIdleMs)
-    .sort((a, b) => (a.idleSince - b.idleSince) || (a.lastActivityAt - b.lastActivityAt) || a.id.localeCompare(b.id))
+    .filter(c => !warm.has(c.id) && now - c.idleSince >= minIdleMs)
+    .sort((a, b) => Number(!!b.isWorker) - Number(!!a.isWorker) ||
+      a.idleSince - b.idleSince || a.lastActivityAt - b.lastActivityAt || a.id.localeCompare(b.id))
     .slice(0, maxEvict);
 }

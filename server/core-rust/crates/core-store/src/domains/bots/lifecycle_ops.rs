@@ -340,10 +340,21 @@ impl PgWrite {
             .map_err(db_error)?;
         }
 
-        // Clear any maintenance lease or active inbox pointer for this bot.
+        // Clear any maintenance lease, pending auto-event batches, or active inbox pointer for this bot.
         sqlx::query(
-            "UPDATE app.maintenance_runs SET status='interrupted', ended_at=$3
+            "UPDATE app.maintenance_runs SET status='interrupted', outcome='interrupted', ended_at=$3
              WHERE wid=$1 AND bot_id=$2 AND status='active'",
+        )
+        .bind(wid)
+        .bind(bot)
+        .bind(at)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+
+        sqlx::query(
+            "UPDATE app.auto_event_batches SET status='cancelled', updated_at=$3, version=version+1
+             WHERE wid=$1 AND bot_id=$2 AND status='pending'",
         )
         .bind(wid)
         .bind(bot)
@@ -1155,6 +1166,14 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 }
                 CleanupOwner::D17 => {
                     sqlx::query(
+                        "DELETE FROM app.auto_event_batches WHERE wid=$1 AND bot_id=$2",
+                    )
+                    .bind(wid)
+                    .bind(bot)
+                    .execute(tx.connection())
+                    .await
+                    .map_err(db_error)?;
+                    sqlx::query(
                         "DELETE FROM app.personal_connector_monitors WHERE wid=$1 AND bot_id=$2",
                     )
                     .bind(wid)
@@ -1460,7 +1479,8 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .await
                 .map_err(db_error)?,
                 CleanupOwner::D17 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND bot_id=$2)",
+                    "SELECT NOT EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.auto_event_batches WHERE wid=$1 AND bot_id=$2)",
                 )
                 .bind(wid)
                 .bind(bot)

@@ -762,6 +762,18 @@ async fn hook_poll_delivery_once_after_takeover() {
         x.expect("scan");
         y.expect("hook");
         webhook().await.expect("replay");
+        // Ordinary PR opened buffers in the 5-second auto-event window and deduplicates hook/poll;
+        // once the window matures, a single task is delivered.
+        assert_eq!(mock.0.load(Ordering::SeqCst), 0);
+        sqlx::query("UPDATE app.auto_event_batches SET due_at=0 WHERE wid=$1 AND status='pending'")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .expect("mature window");
+        store
+            .connector_tick(&worker, &f, &svc, &stop)
+            .await
+            .expect("flush matured auto-event batch");
         assert_eq!(mock.0.load(Ordering::SeqCst), 1);
         let mut tx = store.read(&ctx).await.expect("history snapshot");
         let rows = tx
@@ -1834,6 +1846,565 @@ async fn failing_expiry_cannot_rollback_rotation_or_starve_any_cleanup() {
             .connector_tick(&ctx, &f, &svc, &Default::default())
             .await
             .expect("resume");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handles_overflow_and_disable() {
+    use core_domain::domains::auto_events::{AggregationPolicy, AutoEvent};
+    use std::sync::Mutex;
+
+    struct CaptureDeliver {
+        deliveries: Mutex<Vec<(String, String, String)>>,
+        next_task: AtomicUsize,
+    }
+    impl CaptureDeliver {
+        fn new() -> Self {
+            Self {
+                deliveries: Mutex::new(Vec::new()),
+                next_task: AtomicUsize::new(1),
+            }
+        }
+    }
+    impl<M: Send> SessionCheck<PgTx<M>> for CaptureDeliver {
+        fn session<'a>(&'a self, _: &'a mut PgTx<M>, id: &'a str, v: i64) -> Pending<'a, bool> {
+            Box::pin(async move { Ok(id == "owner" && v == 1) })
+        }
+    }
+    impl Runtime<PgWrite, PgRead> for CaptureDeliver {
+        fn active<'a>(
+            &'a self,
+            _: &'a core_domain::access::WorkspaceContext,
+            id: &'a str,
+            v: i64,
+        ) -> Pending<'a, bool> {
+            Box::pin(async move { Ok(id == "owner" && v == 1) })
+        }
+        fn route<'a>(&'a self, _: &'a mut PgWrite, _: RouteChange<'a>) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn deliver<'a>(&'a self, _: &'a mut PgWrite, d: Delivery<'a>) -> Pending<'a, Option<String>> {
+            let n = self.next_task.fetch_add(1, Ordering::SeqCst);
+            let task_id = format!("task-{n}");
+            self.deliveries.lock().unwrap().push((
+                d.source.to_owned(),
+                d.title.to_owned(),
+                d.content.to_owned(),
+            ));
+            Box::pin(async move { Ok(Some(task_id)) })
+        }
+        fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'static str, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn finance_test<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, Value> {
+            Box::pin(async { Err(CoreError::Forbidden) })
+        }
+    }
+
+    async fn scenario(db: Database) {
+        let user = context(db.wid, Principal::User("local-owner".into())).await;
+        let worker = context(db.wid, Principal::Job(WORK.into())).await;
+        let store = db.store().await;
+        let f = user.claim(&store, &call()).await.expect("fence");
+        db.seed(&store, &user, &f, SEED).await;
+        let capture = CaptureDeliver::new();
+        let cfg = config();
+        let key = VaultKey::from_root(&[2; 32], None).expect("key");
+        let svc = Services {
+            config: &cfg,
+            key: &key,
+            port: &capture,
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+
+        // Create GitHub connector + enabled task-delivery monitor.
+        let mut tx = store.write(&user, &f).await.expect("tx");
+        let Answer::Done(c) = tx
+            .connector_command(
+                &svc,
+                "save",
+                &json!({"provider":"github","name":"gh","token":"ghp_fixture_token_1234567890"}),
+            )
+            .await
+            .expect("connector")
+        else {
+            panic!("connector")
+        };
+        let m = tx
+            .monitor_command(
+                &svc,
+                "save",
+                &json!({
+                    "connectorId": c["id"],
+                    "botId": "b",
+                    "name": "repo-watch",
+                    "repos": ["org/repo"],
+                    "delivery": "task",
+                    "ciMode": "all",
+                    "enableWebhook": true
+                }),
+            )
+            .await
+            .expect("monitor");
+        tx.commit().await.expect("commit setup");
+        let mid = m["id"].as_str().expect("mid");
+        let secret = m["webhookSecret"].as_str().expect("secret");
+        let hook = context(db.wid, Principal::Callback(format!("github.hook:{mid}"))).await;
+
+        let send_hook = |event: &'static str, delivery: &'static str, raw: &'static [u8]| {
+            let sig = monitor::fixture_signature(secret, raw);
+            let h = Hook {
+                monitor: mid,
+                event,
+                delivery,
+                hook: Some(1),
+                signature: &sig,
+                form: false,
+                raw,
+            };
+            let store = store.clone();
+            let hook = hook.clone();
+            let f = f.clone();
+            async move {
+                let mut tx = store.write(&hook, &f).await.expect("hook tx");
+                assert_eq!(
+                    tx.github_hook(&svc, &h).await.expect("hook"),
+                    HookAnswer::Reply(Ok(monitor::accepted("")))
+                );
+                tx.commit().await.expect("hook commit");
+            }
+        };
+
+        // 1) PR #42 opened buffers in the 5s window (no task created yet).
+        send_hook(
+            "pull_request",
+            "del-pr42-open",
+            br#"{"action":"opened","repository":{"full_name":"org/repo"},"pull_request":{"number":42,"title":"Add feature","html_url":"https://github.com/org/repo/pull/42","user":{"login":"alice"},"head":{"ref":"feat"},"base":{"ref":"dev"}}}"#,
+        )
+        .await;
+        assert_eq!(capture.deliveries.lock().unwrap().len(), 0);
+
+        // 2) PR #43 opened goes into a separate pending batch (cross-PR isolation).
+        send_hook(
+            "pull_request",
+            "del-pr43-open",
+            br#"{"action":"opened","repository":{"full_name":"org/repo"},"pull_request":{"number":43,"title":"Other PR","html_url":"https://github.com/org/repo/pull/43","user":{"login":"bob"},"head":{"ref":"other"},"base":{"ref":"dev"}}}"#,
+        )
+        .await;
+        assert_eq!(capture.deliveries.lock().unwrap().len(), 0);
+
+        // 3) PR #42 closed arrives within the window -> immediately merges & flushes PR #42 ONLY!
+        send_hook(
+            "pull_request",
+            "del-pr42-close",
+            br#"{"action":"closed","repository":{"full_name":"org/repo"},"pull_request":{"number":42,"title":"Add feature","merged":false,"html_url":"https://github.com/org/repo/pull/42","user":{"login":"alice"},"head":{"ref":"feat"},"base":{"ref":"dev"}}}"#,
+        )
+        .await;
+        {
+            let delivered = capture.deliveries.lock().unwrap();
+            assert_eq!(delivered.len(), 1, "only PR #42 should flush immediately");
+            assert!(delivered[0].0.starts_with(&format!("github-monitor:{mid}:batch:")));
+            assert!(delivered[0].2.contains("#42"));
+            assert!(delivered[0].2.contains("2 条"));
+            assert!(!delivered[0].2.contains("#43"));
+        }
+        // Both PR #42 delivery records must be linked to the single merged task_id ("task-1").
+        let linked: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT task_id FROM app.personal_connector_deliveries
+             WHERE wid=$1 AND monitor_id=$2 AND kind IN ('pr_opened','pr_closed') AND summary LIKE '%#42%'
+             ORDER BY legacy_seq",
+        )
+        .bind(db.wid)
+        .bind(mid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("linked deliveries");
+        assert_eq!(linked.len(), 2);
+        assert!(linked.iter().all(|(t,)| t.as_deref() == Some("task-1")));
+
+        // 4) Urgent CI failure passes through immediately without waiting in a window.
+        send_hook(
+            "check_suite",
+            "del-ci-fail",
+            br#"{"action":"completed","repository":{"full_name":"org/repo"},"check_suite":{"id":9001,"conclusion":"failure","head_branch":"dev"}}"#,
+        )
+        .await;
+        assert_eq!(capture.deliveries.lock().unwrap().len(), 2);
+
+        // 5) Insert an active app.tasks row for task-1 so PR #42 stays genuinely running.
+        //    Enqueueing 3 more events for the same key with max_batch=2 must NOT touch running task-1,
+        //    keeps max 1 running + 1 pending, and rolls overflow losslessly after task-1 finishes.
+        sqlx::query(
+            "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id,next_input_seq)
+             VALUES($1,'c-agg','b','local-owner','open','personal',1)",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .expect("conversation row");
+        sqlx::query(
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+             VALUES($1,'task-1','b','local-owner','c-agg','running',100,999999999,'personal')",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .expect("running task row");
+
+        let pr42_key = format!("gh:b:{mid}:org/repo:pr:42");
+        let overflow_policy = AggregationPolicy::KeyedWindow {
+            window_ms: 5_000,
+            max_wait_ms: 10_000,
+            max_batch: 2,
+        };
+        let mut tx = store.write(&user, &f).await.expect("overflow tx");
+        let now = tx.connector_now().await.expect("now");
+        for idx in 1..=3 {
+            let ev = AutoEvent {
+                domain: "github_monitor".into(),
+                policy: overflow_policy,
+                agg_key: pr42_key.clone(),
+                bot_id: "b".into(),
+                monitor_id: Some(mid.into()),
+                monitor_version: Some(1),
+                connector_version: None,
+                event_id: format!("ev-ov-{idx}"),
+                event_kind: "pr_opened".into(),
+                title: format!("Event {idx}"),
+                summary: format!("Summary {idx}"),
+                body: format!("Body {idx}"),
+                source_key: format!("src-ov-{idx}"),
+                occurred_at: now + idx,
+                flush_now: false,
+            };
+            let out = tx.enqueue_auto_event(&ev, now).await.expect("enqueue");
+            assert!(matches!(out, EnqueueOutcome::Buffered { .. }));
+        }
+        tx.commit().await.expect("commit overflow");
+
+        // While task-1 is still running, connector_tick must NOT dispatch the queued PR #42 batch.
+        sqlx::query(
+            "UPDATE app.auto_event_batches SET due_at=0 WHERE wid=$1 AND status='pending' AND agg_key=$2",
+        )
+        .bind(db.wid)
+        .bind(&pr42_key)
+        .execute(&db.admin)
+        .await
+        .expect("due");
+        store
+            .connector_tick(&worker, &f, &svc, &stop)
+            .await
+            .expect("tick while running");
+        assert_eq!(capture.deliveries.lock().unwrap().len(), 2);
+
+        // Settle task-1 -> body is scrubbed immediately on terminal completion, and next tick dispatches
+        // first 2 items while rolling the 3rd item losslessly into a new pending batch!
+        sqlx::query(
+            "UPDATE app.tasks SET status='succeeded', ended_at=200 WHERE wid=$1 AND id='task-1'",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .expect("end task-1");
+        let mut tx = store.write(&worker, &f).await.expect("settle tx");
+        tx.settle_auto_event_batch("task-1").await.expect("settle");
+        tx.commit().await.expect("commit settle");
+        let scrubbed_bodies: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.auto_event_items i
+             JOIN app.auto_event_batches b ON (b.wid, b.id) = (i.wid, i.batch_id)
+             WHERE b.wid=$1 AND b.task_id='task-1' AND i.body<>''",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("scrubbed");
+        assert_eq!(scrubbed_bodies, 0, "completed batch bodies must be scrubbed immediately");
+
+        // 5b) Monitor repo/filter edit bumps monitor_version and cancels stale pending batches.
+        let mut tx = store.write(&user, &f).await.expect("save edit tx");
+        let cur_ver: i64 = sqlx::query_scalar(
+            "SELECT version FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(mid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("cur ver");
+        let edited = tx
+            .monitor_command(
+                &svc,
+                "save",
+                &json!({
+                    "id": mid,
+                    "version": cur_ver,
+                    "connectorId": c["id"],
+                    "botId": "b",
+                    "name": "repo-watch",
+                    "repos": ["org/other-repo"],
+                    "delivery": "task",
+                    "ciMode": "all"
+                }),
+            )
+            .await
+            .expect("edit repos");
+        tx.commit().await.expect("commit edit");
+        assert_eq!(edited["version"].as_i64(), Some(cur_ver + 1));
+        let pending_after_edit: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.auto_event_batches WHERE wid=$1 AND monitor_id=$2 AND status='pending'",
+        )
+        .bind(db.wid)
+        .bind(mid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("pending after edit");
+        assert_eq!(pending_after_edit, 0, "repo/filter edit must cancel stale pending batches");
+
+        // Re-enqueue 3 items under the new monitor_version so overflow rollover runs cleanly.
+        let mut tx = store.write(&user, &f).await.expect("re-enqueue tx");
+        let now = tx.connector_now().await.expect("now");
+        for idx in 4..=6 {
+            let ev = AutoEvent {
+                domain: "github_monitor".into(),
+                policy: overflow_policy,
+                agg_key: pr42_key.clone(),
+                bot_id: "b".into(),
+                monitor_id: Some(mid.into()),
+                monitor_version: Some(cur_ver + 1),
+                connector_version: None,
+                event_id: format!("ev-ov-{idx}"),
+                event_kind: "pr_opened".into(),
+                title: format!("Event {idx}"),
+                summary: format!("Summary {idx}"),
+                body: format!("Body {idx}"),
+                source_key: format!("src-ov-{idx}"),
+                occurred_at: now + idx,
+                flush_now: false,
+            };
+            let out = tx.enqueue_auto_event(&ev, now).await.expect("enqueue");
+            assert!(matches!(out, EnqueueOutcome::Buffered { .. }));
+        }
+        tx.commit().await.expect("commit re-enqueue");
+        sqlx::query(
+            "UPDATE app.auto_event_batches SET due_at=0 WHERE wid=$1 AND status='pending' AND agg_key=$2",
+        )
+        .bind(db.wid)
+        .bind(&pr42_key)
+        .execute(&db.admin)
+        .await
+        .expect("due");
+        store
+            .connector_tick(&worker, &f, &svc, &stop)
+            .await
+            .expect("dispatch cap=2 batch");
+        assert_eq!(capture.deliveries.lock().unwrap().len(), 3);
+        let overflow_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.auto_event_items i
+             JOIN app.auto_event_batches b ON (b.wid, b.id) = (i.wid, i.batch_id)
+             WHERE b.wid=$1 AND b.agg_key=$2 AND b.status='pending' AND NOT i.superseded",
+        )
+        .bind(db.wid)
+        .bind(&pr42_key)
+        .fetch_one(&db.admin)
+        .await
+        .expect("overflow count");
+        assert_eq!(overflow_left, 1, "3rd item must roll over losslessly");
+
+        // 6) Disabling the monitor cancels pending batches (PR #43 and PR #42 overflow) without cancelling running batches.
+        let mut tx = store.write(&user, &f).await.expect("disable tx");
+        let m_ver: i64 = sqlx::query_scalar(
+            "SELECT version FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(mid)
+        .fetch_one(tx.connection())
+        .await
+        .expect("ver");
+        tx.monitor_command(
+            &svc,
+            "toggle",
+            &json!({"id": mid, "version": m_ver, "enabled": false}),
+        )
+        .await
+        .expect("disable");
+        tx.commit().await.expect("commit disable");
+        let pending_after_disable: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.auto_event_batches WHERE wid=$1 AND monitor_id=$2 AND status='pending'",
+        )
+        .bind(db.wid)
+        .bind(mid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("pending after disable");
+        assert_eq!(pending_after_disable, 0);
+
+        // 7) LatestOnly supersedes older pending item; duplicate source_key does NOT supersede live item
+        //    or mutate item_count; IdempotentDedup drops duplicate source_key.
+        let mut tx = store.write(&user, &f).await.expect("policies tx");
+        let now = tx.connector_now().await.expect("now");
+        for (i, body) in [(1, "old-state"), (2, "new-state")] {
+            let ev = AutoEvent {
+                domain: "custom_watch".into(),
+                policy: AggregationPolicy::LatestOnly {
+                    window_ms: 1_000,
+                    max_wait_ms: 5_000,
+                },
+                agg_key: "b:status:1".into(),
+                bot_id: "b".into(),
+                monitor_id: None,
+                monitor_version: None,
+                connector_version: None,
+                event_id: format!("lo-{i}"),
+                event_kind: "status".into(),
+                title: format!("Status {i}"),
+                summary: format!("Status {i}"),
+                body: body.into(),
+                source_key: format!("latest-src-{i}"),
+                occurred_at: now + i,
+                flush_now: false,
+            };
+            tx.enqueue_auto_event(&ev, now).await.expect("latest only");
+        }
+        // Re-sending the same source_key MUST return Duplicate without superseding `new-state`.
+        let dup_latest = AutoEvent {
+            domain: "custom_watch".into(),
+            policy: AggregationPolicy::LatestOnly {
+                window_ms: 1_000,
+                max_wait_ms: 5_000,
+            },
+            agg_key: "b:status:1".into(),
+            bot_id: "b".into(),
+            monitor_id: None,
+            monitor_version: None,
+            connector_version: None,
+            event_id: "lo-2".into(),
+            event_kind: "status".into(),
+            title: "Status 2".into(),
+            summary: "Status 2".into(),
+            body: "new-state".into(),
+            source_key: "latest-src-2".into(),
+            occurred_at: now + 3,
+            flush_now: false,
+        };
+        assert_eq!(
+            tx.enqueue_auto_event(&dup_latest, now)
+                .await
+                .expect("dup latest"),
+            EnqueueOutcome::Duplicate
+        );
+        let dedup_ev = AutoEvent {
+            domain: "custom_dedup".into(),
+            policy: AggregationPolicy::IdempotentDedup,
+            agg_key: "b:dedup:1".into(),
+            bot_id: "b".into(),
+            monitor_id: None,
+            monitor_version: None,
+            connector_version: None,
+            event_id: "dd-1".into(),
+            event_kind: "ping".into(),
+            title: "Dedup".into(),
+            summary: "Dedup".into(),
+            body: "once".into(),
+            source_key: "dedup-key-1".into(),
+            occurred_at: now,
+            flush_now: false,
+        };
+        assert!(matches!(
+            tx.enqueue_auto_event(&dedup_ev, now).await.expect("first"),
+            EnqueueOutcome::Buffered {
+                flush_now: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            tx.enqueue_auto_event(&dedup_ev, now).await.expect("dup"),
+            EnqueueOutcome::Duplicate
+        );
+        tx.commit().await.expect("commit policies");
+
+        let active_latest: Vec<(String,)> = sqlx::query_as(
+            "SELECT i.body FROM app.auto_event_items i
+             JOIN app.auto_event_batches b ON (b.wid, b.id) = (i.wid, i.batch_id)
+             WHERE b.wid=$1 AND b.agg_key='b:status:1' AND NOT i.superseded",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("latest active");
+        assert_eq!(active_latest, vec![("new-state".to_string(),)]);
+
+        // 8) Busy delivery applies bounded retry_not_before backoff across flush_now & next_auto_event_delay
+        //    (preventing 1ms spin loops) and ages out old terminal batches cleanly.
+        struct BusyDeliver;
+        impl<M: Send> SessionCheck<PgTx<M>> for BusyDeliver {
+            fn session<'a>(&'a self, _: &'a mut PgTx<M>, id: &'a str, v: i64) -> Pending<'a, bool> {
+                Box::pin(async move { Ok(id == "owner" && v == 1) })
+            }
+        }
+        impl Runtime<PgWrite, PgRead> for BusyDeliver {
+            fn active<'a>(
+                &'a self,
+                _: &'a core_domain::access::WorkspaceContext,
+                id: &'a str,
+                v: i64,
+            ) -> Pending<'a, bool> {
+                Box::pin(async move { Ok(id == "owner" && v == 1) })
+            }
+            fn route<'a>(&'a self, _: &'a mut PgWrite, _: RouteChange<'a>) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn deliver<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: Delivery<'a>,
+            ) -> Pending<'a, Option<String>> {
+                Box::pin(async { Err(CoreError::Busy) })
+            }
+            fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'static str, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn finance_test<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+        }
+        let busy_svc = Services {
+            config: &cfg,
+            key: &key,
+            port: &BusyDeliver,
+        };
+        // Isolate `b:dedup:1` so `next_connector_tick` measures its `retry_not_before` deterministically.
+        sqlx::query(
+            "UPDATE app.auto_event_batches SET status='cancelled' WHERE wid=$1 AND agg_key='b:status:1'",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .expect("isolate dedup");
+        // Set dedup batch as due with flush_now=true, hit Busy -> must set retry_count=1 and retry_not_before > now.
+        sqlx::query(
+            "UPDATE app.auto_event_batches SET max_wait_at=0, due_at=0 WHERE wid=$1 AND agg_key='b:dedup:1'",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .expect("mature dedup");
+        let (_, delay_after_busy) = store
+            .connector_tick(&worker, &f, &busy_svc, &stop)
+            .await
+            .expect("busy tick");
+        let (retries, not_before): (i32, Option<i64>) = sqlx::query_as(
+            "SELECT retry_count, retry_not_before FROM app.auto_event_batches WHERE wid=$1 AND agg_key='b:dedup:1'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("retry state");
+        assert_eq!(retries, 1);
+        assert!(not_before.is_some());
+        assert!(
+            delay_after_busy >= 500,
+            "next_connector_tick must honor retry_not_before instead of 1ms spin (got {delay_after_busy})"
+        );
     }
     isolated(scenario).await;
 }
