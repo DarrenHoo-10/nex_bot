@@ -26,6 +26,8 @@ struct NexActivityAttributes: ActivityAttributes, Sendable {
             var quick: Bool?
             /// `preview` is a command line.
             var command: Bool?
+            /// Optional Bot approval argument hash carried by Core (`activityItems[].request.hash`).
+            var hash: String?
         }
 
         /// Workers of a collaboration. Counts only, never names.

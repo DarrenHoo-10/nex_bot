@@ -58,6 +58,12 @@ final class NotificationActionRunner {
         await execute(action: input, context: context, notificationIdentifier: notificationIdentifier)
     }
 
+    private struct LiveActivityTarget {
+        let activity: Activity<NexActivityAttributes>
+        let key: String
+        let requestID: String
+    }
+
     func handleLiveActivityDecision(key: String, requestID: String, allow: Bool) async {
         guard !key.isEmpty, !requestID.isEmpty else { return }
         guard let matched = findLiveActivityItem(key: key, requestID: requestID) else {
@@ -69,7 +75,8 @@ final class NotificationActionRunner {
             id: req.id,
             kind: req.kind,
             quick: req.quick,
-            command: req.command
+            command: req.command,
+            hash: req.hash
         )
         let isBot = (item.source ?? matched.activity.content.state.source) == "bot"
         let botID = isBot ? (item.botId ?? matched.activity.content.state.botId) : nil
@@ -84,7 +91,13 @@ final class NotificationActionRunner {
             title: item.title,
             category: NotificationCategoryID.approval
         )
-        await execute(action: allow ? .allow : .deny, context: context, notificationIdentifier: nil)
+        let target = LiveActivityTarget(activity: matched.activity, key: key, requestID: requestID)
+        await execute(
+            action: allow ? .allow : .deny,
+            context: context,
+            notificationIdentifier: nil,
+            liveActivityTarget: target
+        )
     }
 
     private func findLiveActivityItem(
@@ -116,7 +129,8 @@ final class NotificationActionRunner {
     private func execute(
         action: NotificationActionPolicy.ActionInput,
         context: NotificationActionContext,
-        notificationIdentifier: String?
+        notificationIdentifier: String?,
+        liveActivityTarget: LiveActivityTarget? = nil
     ) async {
         let credential = activeCredential()
         let plan = NotificationActionPolicy.planExecution(
@@ -138,6 +152,7 @@ final class NotificationActionRunner {
 
         case .answerCli(let requestID, let key, let allow):
             guard let credential else { return }
+            let optimistic = await applyOptimisticLiveActivity(liveActivityTarget)
             do {
                 let client = try CoreClient(origin: CoreOrigin(credential.origin), token: credential.token)
                 // Always one-shot (`always: false`); never grant session-wide approval from notifications or Live Activity.
@@ -148,6 +163,12 @@ final class NotificationActionRunner {
                 )
             } catch {
                 let notice = NotificationActionPolicy.failureNotice(for: error, action: action.kind, targetTitle: context.title)
+                if !notice.isStale, let liveActivityTarget, let optimistic {
+                    await AgentActivity.shared.restoreStateIfUnchanged(
+                        activity: liveActivityTarget.activity,
+                        update: optimistic
+                    )
+                }
                 if notice.isStale {
                     await removeNotifications(
                         identifier: notificationIdentifier,
@@ -159,6 +180,7 @@ final class NotificationActionRunner {
 
         case .decideBotApproval(let requestID, let hash, let botID, let allow):
             guard let credential else { return }
+            let optimistic = await applyOptimisticLiveActivity(liveActivityTarget)
             do {
                 let client = try CoreClient(origin: CoreOrigin(credential.origin), token: credential.token)
                 let resolvedHash: String
@@ -192,6 +214,12 @@ final class NotificationActionRunner {
                 )
             } catch {
                 let notice = NotificationActionPolicy.failureNotice(for: error, action: action.kind, targetTitle: context.title)
+                if !notice.isStale, let liveActivityTarget, let optimistic {
+                    await AgentActivity.shared.restoreStateIfUnchanged(
+                        activity: liveActivityTarget.activity,
+                        update: optimistic
+                    )
+                }
                 if notice.isStale {
                     await removeNotifications(
                         identifier: notificationIdentifier,
@@ -235,6 +263,15 @@ final class NotificationActionRunner {
                 postFeedbackNotice(notice, context: context, sessionID: credential.sessionId)
             }
         }
+    }
+
+    private func applyOptimisticLiveActivity(_ target: LiveActivityTarget?) async -> AgentActivity.OptimisticUpdate? {
+        guard let target else { return nil }
+        return await AgentActivity.shared.applyOptimisticDecisionSettled(
+            activity: target.activity,
+            key: target.key,
+            requestID: target.requestID
+        )
     }
 
     private func removeNotifications(identifier: String?, payload: NotificationWithdrawPayload) async {
