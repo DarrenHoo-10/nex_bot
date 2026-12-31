@@ -653,11 +653,6 @@ pub const TABLES: &[Mapping] = &[
                 },
                 Column::new("turn_by_bot", Kind::Integer),
                 Column::new("seen_at", Kind::Integer),
-                Column::new("asked", Kind::Boolean),
-                Column {
-                    nullable: true,
-                    ..Column::new("reply", Kind::Ciphertext)
-                },
             ],
         )
     },
