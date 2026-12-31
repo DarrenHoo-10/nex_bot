@@ -22,16 +22,48 @@ impl PgWrite {
     /// Reserve in the same transaction as the caller's durable request.
     /// False indicates an existing request; the caller must not send again.
     pub async fn reserve_usage(&mut self, r: Reservation<'_>) -> Result<bool> {
+        self.reserve_attributed(r, None, None).await
+    }
+
+    /// Record the source and selected platform version on the very first insert.
+    pub async fn reserve_memory_usage(
+        &mut self,
+        r: Reservation<'_>,
+        platform: Option<(&str, i64)>,
+    ) -> Result<bool> {
+        if r.task.is_some() || r.conversation.is_some() {
+            return Err(CoreError::Invalid);
+        }
+        let provider = if platform.is_some() {
+            "platform"
+        } else {
+            "custom"
+        };
+        self.reserve_attributed(r, Some(provider), platform).await
+    }
+
+    async fn reserve_attributed(
+        &mut self,
+        r: Reservation<'_>,
+        provider: Option<&str>,
+        platform: Option<(&str, i64)>,
+    ) -> Result<bool> {
+        let (profile, version) = platform.unzip();
+        let source = provider.map(|_| "memory");
         if r.tokens < 0 || r.request.is_empty() {
             return Err(CoreError::Invalid);
         }
         let boot = self.fence().owner_boot();
-        let n=sqlx::query("INSERT INTO app.assistant_usage(wid,id,bot_id,task_id,conversation_id,purpose,model,status,reserved_tokens,created_at,owner_boot)
-             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'running',$7,$8,$9) ON CONFLICT(wid,id) DO NOTHING")
+        let n=sqlx::query("INSERT INTO app.assistant_usage(wid,id,bot_id,task_id,conversation_id,purpose,model,status,reserved_tokens,created_at,owner_boot,provider_source,call_source,platform_profile,platform_version)
+             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'running',$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(wid,id) DO NOTHING")
             .bind(r.request).bind(r.bot).bind(r.task).bind(r.conversation).bind(r.purpose).bind(r.model).bind(r.tokens).bind(now()).bind(boot)
+            .bind(provider).bind(source).bind(profile).bind(version)
             .execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        if n==0&&!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.assistant_usage WHERE wid=app.current_wid() AND id=$1 AND bot_id=$2 AND task_id IS NOT DISTINCT FROM $3 AND conversation_id IS NOT DISTINCT FROM $4 AND purpose=$5 AND model=$6 AND reserved_tokens=$7)")
-            .bind(r.request).bind(r.bot).bind(r.task).bind(r.conversation).bind(r.purpose).bind(r.model).bind(r.tokens).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::InputMismatch)}
+        if n==0&&!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.assistant_usage WHERE wid=app.current_wid() AND id=$1 AND bot_id=$2 AND task_id IS NOT DISTINCT FROM $3 AND conversation_id IS NOT DISTINCT FROM $4 AND purpose=$5 AND model=$6 AND reserved_tokens=$7
+                AND provider_source IS NOT DISTINCT FROM $8 AND call_source IS NOT DISTINCT FROM $9
+                AND platform_profile IS NOT DISTINCT FROM $10 AND platform_version IS NOT DISTINCT FROM $11)")
+            .bind(r.request).bind(r.bot).bind(r.task).bind(r.conversation).bind(r.purpose).bind(r.model).bind(r.tokens)
+            .bind(provider).bind(source).bind(profile).bind(version).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::InputMismatch)}
         if n == 1 {
             self.notify_on_commit("models.recover");
         }

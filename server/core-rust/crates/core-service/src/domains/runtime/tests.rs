@@ -66,6 +66,9 @@ impl TaskModels<PgWrite> for Fake {
             if bot != "b" || task.is_empty() {
                 return Err(CoreError::Forbidden);
             }
+            if selection["connectionId"] == "disabled-fixture" {
+                return Err(core_domain::domains::models::fail("单轮模型连接不可用"));
+            }
             Ok(TaskModel {
                 selection: core_wire::domains::models::Selection {
                     connection_id: selection["connectionId"]
@@ -358,6 +361,9 @@ async fn usage_is_single_and_superseded_generation_cannot_commit() {
             cache_read: 9,
             cache_write: 2,
             estimated_tokens: None,
+            first_valid_text_ms: None,
+            context_prep_ms: None,
+            empty_heartbeat_count: None,
         };
         let receipt = UsageReceipt {
             run: &run,
@@ -599,7 +605,7 @@ async fn compact_proof_backoff_and_background_preemption() {
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
         tx.usage(&bg,&Usage{invoke_id:invoke_id.clone(),purpose:Purpose::Compact,status:ModelStatus::Succeeded,input_tokens:10,
-            output_tokens:1,cache_read:0,cache_write:0,estimated_tokens:None}).await.unwrap();
+            output_tokens:1,cache_read:0,cache_write:0,estimated_tokens:None,first_valid_text_ms:None,context_prep_ms:None,empty_heartbeat_count:None}).await.unwrap();
         compact.compact_mode=CompactMode::Prepare;
         let head = d.store.read(&d.ctx).await.unwrap().load_run(&bg,bg_start.clone()).await.unwrap().history.checkpoint;
         compact.branch_head=head.branch_head.clone();
@@ -1190,6 +1196,45 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
 }
 
 #[tokio::test]
+async fn invalid_model_selection_parks_only_useful_maintenance_and_never_rearms_a_failed_digest() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        db.seed(
+            &d.store, &d.ctx, &d.fence,
+            r#"UPDATE app.tasks SET status='failed',ended_at=101 WHERE id='t';
+               INSERT INTO app.task_model_selections(wid,task_id,selection_json)
+               VALUES(app.current_wid(),'t','{"connectionId":"disabled-fixture"}');
+               INSERT INTO app.runtime_maintenance_due(wid,conversation_id,due_ms,reason,estimate)
+               VALUES(app.current_wid(),'c',0,'digest',0)"#,
+        ).await;
+        let mut tx = d.tx().await;
+        assert!(tx.claim_run(true, &Fake).await.unwrap().is_none());
+        tx.recover_runs(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let scheduled: i64 = sqlx::query_scalar("SELECT count(*) FROM app.runtime_maintenance_due")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(scheduled, 0);
+
+        db.seed(
+            &d.store, &d.ctx, &d.fence,
+            "UPDATE app.tasks SET status='succeeded' WHERE id='t';
+             INSERT INTO app.runtime_maintenance_due(wid,conversation_id,due_ms,reason,estimate)
+             VALUES(app.current_wid(),'c',0,'budget',90000)",
+        ).await;
+        let mut tx = d.tx().await;
+        assert!(tx.claim_run(true, &Fake).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let row: (String, i64, i64) = sqlx::query_as(
+            "SELECT paused_connection, due_ms, (SELECT count(*) FROM app.maintenance_runs)
+             FROM app.runtime_maintenance_due WHERE conversation_id='c'",
+        ).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(row, ("disabled-fixture".into(), i64::MAX, 0));
+        assert!(d.tx().await.claim_run(true, &Fake).await.unwrap().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn selected_connection_and_limits_are_pinned_before_runner_start() {
     isolated(|db|async move{
         let d=driver(&db).await;
@@ -1707,3 +1752,1243 @@ async fn job_and_group_permissions_follow_the_locked_source_not_the_owner_link_a
 mod broker;
 
 mod stale_start;
+
+#[tokio::test]
+async fn shared_compaction_cooldown_persists_across_tail_appends_and_preserves_retryable_due() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, start) = d.claim(false).await;
+        assert_eq!(d.run_one(&run, start).await.unwrap(), Some(RunOutcome::Completed));
+
+        // 1) Shared cooldown keyed by conversation/checkpoint/strategy shrinks batch scale and survives tail append.
+        // Raise context work_tokens past 60% of 100k window so `prepare` maintenance is eligible to claim.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.session_event SET work_tokens=65000 WHERE conversation_id='c' AND seq>0;
+             UPDATE app.runtime_maintenance_due SET due_ms=0, reason='prepare'",
+        )
+        .await;
+        let (bg, bg_start) = d.claim(true).await;
+        assert!(bg.task.is_none());
+
+        let mut fail: Compact = serde_json::from_value(json!({
+            "compactMode": "record_failure",
+            "firstEntry": "i",
+            "lastEntry": "i",
+            "startedAt": 0,
+            "endedAt": 0,
+            "failure": "model_timeout",
+            "strategy": "incremental"
+        }))
+        .unwrap();
+        let mut tx = d.tx().await;
+        tx.compact_run(&bg, &fail, 1, &Fake).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let state1 = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state("c", Some("r"), None)
+            .await
+            .unwrap();
+        let cool1 = state1.cooldown.expect("cooldown recorded");
+        assert_eq!(cool1.attempts, 1);
+        assert_eq!(cool1.batch_scale_pct, 75);
+        assert!(!cool1.exhausted);
+
+        // Unified cooldown: load_run sends empty blocked_ranges (no conflicting 30m legacy range row)
+        // so shrunken retries from the same first_entry are never blocked once cooldown expires.
+        let loaded = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .load_run(&bg, bg_start.clone())
+            .await
+            .unwrap();
+        assert!(loaded.start.blocked_ranges.is_empty());
+        assert_eq!(
+            loaded
+                .start
+                .compaction_state
+                .as_ref()
+                .and_then(|s| s.cooldown.as_ref())
+                .map(|c| (c.attempts, c.batch_scale_pct)),
+            Some((1, 75))
+        );
+
+        // Appending a new entry at the tail + rescheduling pressure must NOT invalidate cooldown
+        // or pull due_ms earlier than cooldown.next_at.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,conversation_id,through+1,'tail-new',branch_head,1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"new\"}]}'::jsonb,999,50
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1",
+        )
+        .await;
+        let mut tx = d.tx().await;
+        tx.schedule_maintenance_with_pressure("c", None, Some(85_000), Some(100_000))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let due_after_tail: i64 = sqlx::query_scalar(
+            "SELECT due_ms FROM app.runtime_maintenance_due WHERE conversation_id='c'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(
+            due_after_tail >= cool1.next_at,
+            "tail append must not pull maintenance due ahead of active cooldown"
+        );
+        let state_after_tail = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state("c", Some("r"), None)
+            .await
+            .unwrap();
+        assert_eq!(state_after_tail.cooldown.as_ref().unwrap().attempts, 1);
+
+        // Second failure shrinks batch_scale_pct to 50%.
+        fail.failure = Some(FailureCode::ServiceBusy);
+        let mut tx = d.tx().await;
+        tx.compact_run(&bg, &fail, 2, &Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let state2 = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state("c", Some("r"), None)
+            .await
+            .unwrap();
+        assert_eq!(state2.cooldown.as_ref().unwrap().batch_scale_pct, 50);
+
+        // 2) Finishing maintenance with RetryableFailure preserves runtime_maintenance_due + retry_at.
+        let retry_outcome = MaintenanceOutcome {
+            status: MaintenanceOutcomeKind::RetryableFailure,
+            retry_at: Some(state2.cooldown.as_ref().unwrap().next_at),
+            error_class: Some("service_busy".into()),
+            has_more: true,
+            batch_input_tokens: None,
+            batch_output_tokens: None,
+            saved_tokens: None,
+        };
+        let mut tx = d.tx().await;
+        tx.finish_run_with_details(&bg, &[], Some(&retry_outcome), None, None, None, &Fake)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let (m_status, m_outcome, m_retry, due_exists): (String, Option<String>, Option<i64>, bool) =
+            sqlx::query_as(
+                "SELECT status, outcome, retry_at,
+                        EXISTS(SELECT FROM app.runtime_maintenance_due WHERE conversation_id='c')
+                 FROM app.maintenance_runs WHERE id=$1",
+            )
+            .bind(&bg.id)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(m_status, "failed");
+        assert_eq!(m_outcome.as_deref(), Some("retryable_failure"));
+        assert!(m_retry.is_some());
+        assert!(due_exists, "retryable_failure must preserve runtime_maintenance_due");
+
+        // 3) Reaching max_attempts (4) exhausts retries, deletes due, and prevents endless rescheduling.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.runtime_maintenance_due SET due_ms=0, reason='prepare'",
+        )
+        .await;
+        let (bg2, _) = d.claim(true).await;
+        for seq in 3..=4 {
+            let mut tx = d.tx().await;
+            tx.compact_run(&bg2, &fail, seq, &Fake).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let state4 = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state("c", Some("r"), None)
+            .await
+            .unwrap();
+        assert!(state4.cooldown.as_ref().unwrap().exhausted);
+        assert_eq!(state4.cooldown.as_ref().unwrap().batch_scale_pct, 25);
+
+        let mut tx = d.tx().await;
+        tx.finish_run_with_details(&bg2, &[], Some(&retry_outcome), None, None, None, &Fake)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let (final_outcome, due_after_exhaust): (Option<String>, bool) = sqlx::query_as(
+            "SELECT outcome, EXISTS(SELECT FROM app.runtime_maintenance_due WHERE conversation_id='c')
+             FROM app.maintenance_runs WHERE id=$1",
+        )
+        .bind(&bg2.id)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(final_outcome.as_deref(), Some("failed"));
+        assert!(!due_after_exhaust);
+
+        // Exhausted checkpoint must not be re-scheduled by further pressure ticks.
+        let mut tx = d.tx().await;
+        tx.schedule_maintenance_with_pressure("c", None, Some(90_000), Some(100_000))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let due_recreated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.runtime_maintenance_due WHERE conversation_id='c')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(!due_recreated, "exhausted checkpoint must not loop endlessly");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn staged_latency_excludes_compact_from_first_answer_and_separates_answer_compact_cache_stats() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, _) = d.claim(false).await;
+
+        // 1) A compact permit BEFORE the first answer permit must NOT claim first_answer_call_ms.
+        let mut tx = d.tx().await;
+        let (compact_permit, compact_first) = tx
+            .model_permit_with_position(&run, "p-compact", Purpose::Compact, "mock", 128, &Fake)
+            .await
+            .unwrap();
+        assert!(!compact_first, "compact must not be marked first_permit for answer");
+        let Message::ModelPermit {
+            invoke_id: compact_id,
+            ..
+        } = compact_permit
+        else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: compact_id,
+                purpose: Purpose::Compact,
+                status: ModelStatus::Succeeded,
+                input_tokens: 1000,
+                output_tokens: 150,
+                cache_read: 800,
+                cache_write: 0,
+                estimated_tokens: Some(980),
+                first_valid_text_ms: Some(210),
+                context_prep_ms: None,
+                empty_heartbeat_count: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Failed compact call with zero tokens must NOT be counted as a confirmed cache miss.
+        let (compact_fail_permit, _) = tx
+            .model_permit_with_position(&run, "p-compact-fail", Purpose::Compact, "mock", 128, &Fake)
+            .await
+            .unwrap();
+        let Message::ModelPermit {
+            invoke_id: compact_fail_id,
+            ..
+        } = compact_fail_permit
+        else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: compact_fail_id,
+                purpose: Purpose::Compact,
+                status: ModelStatus::Failed,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read: 0,
+                cache_write: 0,
+                estimated_tokens: None,
+                first_valid_text_ms: None,
+                context_prep_ms: None,
+                empty_heartbeat_count: Some(2),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Real answer permit sets first_answer_call_ms and records staged context/model_first_text timings.
+        let (answer_permit, answer_first) = tx
+            .model_permit_with_position(&run, "p-answer", Purpose::Answer, "mock", 128, &Fake)
+            .await
+            .unwrap();
+        assert!(answer_first);
+        let Message::ModelPermit {
+            invoke_id: answer_id,
+            ..
+        } = answer_permit
+        else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: answer_id,
+                purpose: Purpose::Answer,
+                status: ModelStatus::Succeeded,
+                input_tokens: 2000,
+                output_tokens: 80,
+                cache_read: 1800,
+                cache_write: 0,
+                estimated_tokens: Some(1950),
+                first_valid_text_ms: Some(340),
+                context_prep_ms: Some(45),
+                empty_heartbeat_count: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // Without any client timing report, client_first_visible_ms MUST remain NULL (never fabricated).
+        let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT first_answer_call_ms, context_ms, model_first_text_ms, client_first_visible_ms
+             FROM app.task_runs WHERE id=$1",
+        )
+        .bind(&run.id)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(row.0.is_some());
+        assert_eq!(row.1, Some(45));
+        assert_eq!(row.2, Some(340));
+        assert_eq!(row.3, None);
+
+        // Verify memory_statistics botLatency separates answer vs compact cache reads cleanly.
+        let mut read = d.store.read(&d.ctx).await.unwrap();
+        let zone = core_domain::zone::Zone::parse("UTC").unwrap();
+        let stats = read
+            .memory_statistics("fixture", Some("b"), 7, &zone)
+            .await
+            .unwrap();
+        let cache = &stats["botLatency"]["cache"];
+        assert_eq!(cache["answer"]["knownSamples"], json!(1));
+        assert_eq!(cache["answer"]["cacheHitSamples"], json!(1));
+        assert_eq!(cache["answer"]["cacheReadTokens"], json!(1800));
+        assert_eq!(cache["answer"]["totalInputTokens"], json!(2000));
+        assert_eq!(cache["compact"]["knownSamples"], json!(1));
+        assert_eq!(cache["compact"]["cacheHitSamples"], json!(1));
+        assert_eq!(cache["compact"]["unmeasuredOrFailedSamples"], json!(1));
+        assert_eq!(stats["botLatency"]["stages"]["clientFirstVisibleMs"]["samples"], json!(0));
+        drop(read);
+
+        // Write-once client timing report succeeds once and ignores overwrites.
+        let mut tx = d.tx().await;
+        assert!(
+            tx.record_client_first_visible("b", "t", 512, "windows")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.record_client_first_visible("b", "t", 999, "web")
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        let saved: (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT client_first_visible_ms, client_platform FROM app.task_runs WHERE id=$1",
+        )
+        .bind(&run.id)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(saved, (Some(512), Some("windows".into())));
+    })
+    .await;
+}
+
+async fn fetch_active_rules(
+    pool: &sqlx::PgPool,
+) -> Vec<(String, String, String, String, Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT id, scope, status, text, quote, source FROM app.conversation_note_items
+         WHERE conversation_id='c' AND kind='rule' AND deleted_at IS NULL AND status='active'
+         ORDER BY seq",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn stable_segmented_handover_persists_validates_and_hydrates_across_restart() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        // Seed multi-turn history events (3 turns) so segment ranges map to real ordered session_event rows.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',1,'i','root',1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 1\"}]}'::jsonb,100,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',2,'a1','i',1,'assistant','{\"content\":[{\"type\":\"text\",\"text\":\"reply 1\"}]}'::jsonb,110,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',3,'u2','a1',1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 2\"}]}'::jsonb,200,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',4,'a2','u2',1,'assistant','{\"content\":[{\"type\":\"text\",\"text\":\"reply 2\"}]}'::jsonb,210,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',5,'u3','a2',1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 3\"}]}'::jsonb,300,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',6,'a3','u3',1,'assistant','{\"content\":[{\"type\":\"text\",\"text\":\"reply 3\"}]}'::jsonb,310,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             UPDATE app.session_checkpoint SET through=6, branch_head='a3' WHERE conversation_id='c';
+             UPDATE app.session_branch SET head_id='a3' WHERE conversation_id='c';",
+        )
+        .await;
+        let (run, start) = d.claim(false).await;
+
+        let mut tx = d.tx().await;
+        let (permit, _) = tx
+            .model_permit_with_position(&run, "p-seg-1", Purpose::Compact, "mock", 512, &Fake)
+            .await
+            .unwrap();
+        let Message::ModelPermit { invoke_id, .. } = permit else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: invoke_id.clone(),
+                purpose: Purpose::Compact,
+                status: ModelStatus::Succeeded,
+                input_tokens: 16_000,
+                output_tokens: 300,
+                cache_read: 12_000,
+                cache_write: 0,
+                estimated_tokens: Some(15_800),
+                first_valid_text_ms: Some(150),
+                context_prep_ms: None,
+                empty_heartbeat_count: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+
+        let seg1 = SummarySegment {
+            id: "seg:1:i..a1".into(),
+            index: 1,
+            first_entry: "i".into(),
+            last_entry: "a1".into(),
+            started_at: 100,
+            ended_at: 110,
+            original_tokens: 16_000,
+            summary_tokens: 60,
+            body: "## 段1\n- 已确认基线 (entry:i)".into(),
+            archived: false,
+        };
+        let seg2 = SummarySegment {
+            id: "seg:2:u2..a2".into(),
+            index: 2,
+            first_entry: "u2".into(),
+            last_entry: "a2".into(),
+            started_at: 200,
+            ended_at: 210,
+            original_tokens: 16_000,
+            summary_tokens: 60,
+            body: "## 段2\n- 新增实现 (entry:u2)".into(),
+            archived: false,
+        };
+        let seg3 = SummarySegment {
+            id: "seg:3:u3..a3".into(),
+            index: 3,
+            first_entry: "u3".into(),
+            last_entry: "a3".into(),
+            started_at: 300,
+            ended_at: 310,
+            original_tokens: 16_000,
+            summary_tokens: 60,
+            body: "## 段3\n- 第三阶段 (entry:u3)".into(),
+            archived: false,
+        };
+
+        // 1a) Missing / fabricated boundary ID MUST be rejected (never silently skipped).
+        let mut bad_missing: Compact = serde_json::from_value(json!({
+            "compactMode": "prepare",
+            "firstEntry": "ghost-first",
+            "lastEntry": "a2",
+            "startedAt": 100,
+            "endedAt": 210,
+            "originalTokens": 32000,
+            "text": format!("{}\n\n---\n\n{}", seg1.body, seg2.body),
+            "invokeId": &invoke_id,
+            "segments": [
+                SummarySegment { first_entry: "ghost-first".into(), ..seg1.clone() },
+                &seg2
+            ]
+        }))
+        .unwrap();
+        bad_missing.history_through = run.through as u64;
+        bad_missing.privacy_epoch = 0;
+        bad_missing.branch_head = "a3".into();
+        assert!(matches!(
+            tx.compact_run(&run, &bad_missing, 1, &Fake).await,
+            Err(CoreError::Invalid)
+        ));
+
+        // 1b) Overlapping segment chain MUST be rejected.
+        let mut bad_overlap: Compact = serde_json::from_value(json!({
+            "compactMode": "prepare",
+            "firstEntry": "i",
+            "lastEntry": "a2",
+            "startedAt": 100,
+            "endedAt": 210,
+            "originalTokens": 32000,
+            "text": format!("{}\n\n---\n\n{}", seg1.body, seg2.body),
+            "invokeId": &invoke_id,
+            "segments": [
+                &seg1,
+                SummarySegment { first_entry: "a1".into(), ..seg2.clone() }
+            ]
+        }))
+        .unwrap();
+        bad_overlap.history_through = run.through as u64;
+        bad_overlap.privacy_epoch = 0;
+        bad_overlap.branch_head = "a3".into();
+        assert!(matches!(
+            tx.compact_run(&run, &bad_overlap, 2, &Fake).await,
+            Err(CoreError::Invalid)
+        ));
+
+        // 1c) Uncovered substantive hole (skipping u2..a2 between S1 and S3) MUST be rejected!
+        let mut bad_hole: Compact = serde_json::from_value(json!({
+            "compactMode": "prepare",
+            "firstEntry": "i",
+            "lastEntry": "a3",
+            "startedAt": 100,
+            "endedAt": 310,
+            "originalTokens": 48000,
+            "text": format!("{}\n\n---\n\n{}", seg1.body, seg3.body),
+            "invokeId": &invoke_id,
+            "segments": [&seg1, &seg3]
+        }))
+        .unwrap();
+        bad_hole.history_through = run.through as u64;
+        bad_hole.privacy_epoch = 0;
+        bad_hole.branch_head = "a3".into();
+        assert!(matches!(
+            tx.compact_run(&run, &bad_hole, 3, &Fake).await,
+            Err(CoreError::Invalid)
+        ));
+
+        // 2) Valid two-segment prepare succeeds and persists segments_json + rule_revision.
+        let mut prep: Compact = serde_json::from_value(json!({
+            "compactMode": "prepare",
+            "firstEntry": "i",
+            "lastEntry": "a2",
+            "startedAt": 100,
+            "endedAt": 210,
+            "originalTokens": 32000,
+            "savedTokens": 31800,
+            "text": format!("{}\n\n---\n\n{}", seg1.body, seg2.body),
+            "invokeId": &invoke_id,
+            "segments": [&seg1, &seg2],
+            "ruleRevision": 0,
+            "decisionReason": "cold_session"
+        }))
+        .unwrap();
+        prep.history_through = run.through as u64;
+        prep.privacy_epoch = 0;
+        prep.branch_head = "a3".into();
+        tx.compact_run(&run, &prep, 4, &Fake).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // 3) Fresh read (simulating restart) hydrates prepared_segments intact.
+        let loaded = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .load_run(&run, start.clone())
+            .await
+            .unwrap();
+        let hydrated = loaded
+            .start
+            .prepared_handover
+            .expect("prepared handover hydrated after restart");
+        assert_eq!(hydrated.segments.len(), 2);
+        assert_eq!(hydrated.segments[0].body, seg1.body);
+        assert_eq!(hydrated.segments[1].body, seg2.body);
+        assert_eq!(hydrated.rule_revision, Some(0));
+
+        // 4) ActivatePrepared copies segments_json into context_checkpoints.
+        let mut act: Compact = serde_json::from_value(json!({
+            "compactMode": "activate_prepared",
+            "firstEntry": "i",
+            "lastEntry": "a2",
+            "startedAt": 100,
+            "endedAt": 210,
+            "originalTokens": 32000,
+            "savedTokens": 31800,
+            "ruleRevision": 0,
+            "decisionReason": "cold_session"
+        }))
+        .unwrap();
+        act.history_through = run.through as u64;
+        act.privacy_epoch = 0;
+        act.branch_head = "a3".into();
+        let mut tx = d.tx().await;
+        let msg = tx.compact_run(&run, &act, 5, &Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(msg, Message::Activated { .. }));
+
+        // 5) Next sequential activation appends S3 onto immutable S1+S2 via real `compact_run`.
+        let mut tx = d.tx().await;
+        let (permit2, _) = tx
+            .model_permit_with_position(&run, "p-seg-2", Purpose::Compact, "mock", 512, &Fake)
+            .await
+            .unwrap();
+        let Message::ModelPermit { invoke_id: id2, .. } = permit2 else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: id2.clone(),
+                purpose: Purpose::Compact,
+                status: ModelStatus::Succeeded,
+                input_tokens: 16_000,
+                output_tokens: 200,
+                cache_read: 13_000,
+                cache_write: 0,
+                estimated_tokens: Some(15_900),
+                first_valid_text_ms: Some(120),
+                context_prep_ms: None,
+                empty_heartbeat_count: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        let mut act3: Compact = serde_json::from_value(json!({
+            "compactMode": "activate",
+            "firstEntry": "i",
+            "lastEntry": "a3",
+            "startedAt": 100,
+            "endedAt": 310,
+            "originalTokens": 48000,
+            "savedTokens": 47600,
+            "text": format!("{}\n\n---\n\n{}\n\n---\n\n{}", seg1.body, seg2.body, seg3.body),
+            "invokeId": &id2,
+            "segments": [&seg1, &seg2, &seg3],
+            "ruleRevision": 0,
+            "decisionReason": "headroom_low"
+        }))
+        .unwrap();
+        act3.history_through = run.through as u64;
+        act3.privacy_epoch = 0;
+        act3.branch_head = "a3".into();
+        tx.compact_run(&run, &act3, 6, &Fake).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let saved_segs: Option<String> = sqlx::query_scalar(
+            "SELECT segments_json FROM app.context_checkpoints
+             WHERE conversation_id='c' ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        let parsed: Vec<SummarySegment> =
+            serde_json::from_str(saved_segs.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed, vec![seg1, seg2, seg3]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn independent_constraints_survive_three_compactions_handle_exception_correction_revocation_and_block_non_user() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        // Seed ordered turns so real `compact_run` activations exercise 3 consecutive compactions.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',1,'i','root',1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 1\"}]}'::jsonb,100,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',2,'a1','i',1,'assistant','{\"content\":[{\"type\":\"text\",\"text\":\"reply 1\"}]}'::jsonb,110,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',3,'u2','a1',1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 2\"}]}'::jsonb,200,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',4,'a2','u2',1,'assistant','{\"content\":[{\"type\":\"text\",\"text\":\"reply 2\"}]}'::jsonb,210,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',5,'u3','a2',1,'notice','{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"turn 3\"}]}'::jsonb,300,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,work_tokens)
+             SELECT wid,'c',6,'a3','u3',1,'assistant','{\"content\":[{\"type\":\"text\",\"text\":\"reply 3\"}]}'::jsonb,310,8000
+             FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+             UPDATE app.session_checkpoint SET through=6, branch_head='a3' WHERE conversation_id='c';
+             UPDATE app.session_branch SET head_id='a3' WHERE conversation_id='c';
+             INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+             SELECT wid,'m-owner-1','personal','b','fixture',1,'user','message','后续实现注意两条：增加悲观锁先讨论；不要弹审批卡。','u:m1','t',100,'c'
+             FROM app.tasks WHERE id='t' ON CONFLICT DO NOTHING;",
+        )
+        .await;
+
+        let (run, start) = d.claim(false).await;
+
+        // 1) Same-turn extraction records both verified owner constraints with verbatim quote & source.
+        let mut tx = d.tx().await;
+        assert!(tx.sync_explicit_user_constraints("b", "c", "t").await.unwrap());
+        // Re-running on the same task message is strictly idempotent (no duplicate rules).
+        assert!(!tx.sync_explicit_user_constraints("b", "c", "t").await.unwrap());
+
+        // memory_context_changes must reject a forged quote not present in `source`, and leave quote NULL when omitted.
+        let forged = json!([{
+            "op": "add",
+            "kind": "rule",
+            "text": "模型总结版本",
+            "quote": "这段原话根本不在用户消息里",
+            "source": "message:m-owner-1"
+        }]);
+        assert!(
+            tx.memory_context_changes("b", "t", &forged, true)
+                .await
+                .is_err()
+        );
+        let no_quote = json!([{
+            "op": "add",
+            "kind": "rule",
+            "text": "仅出处无原话摘要",
+            "source": "message:m-owner-1"
+        }]);
+        let added = tx
+            .memory_context_changes("b", "t", &no_quote, true)
+            .await
+            .unwrap();
+        let added_id = added["added"][0].as_str().unwrap().to_owned();
+        tx.commit().await.unwrap();
+        // Verify omitted `quote` stays NULL (never defaults to model-written `text`).
+        let stored_quote: Option<String> = sqlx::query_scalar(
+            "SELECT quote FROM app.conversation_note_items WHERE conversation_id='c' AND id=$1",
+        )
+        .bind(&added_id)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(stored_quote, None);
+        // Remove helper item so remaining assertions check exact two standing rules.
+        let mut tx = d.tx().await;
+        tx.memory_context_changes(
+            "b",
+            "t",
+            &json!([{"op":"remove","id":added_id,"reason":"测试清理","source":"message:m-owner-1"}]),
+            true,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let rules_initial = fetch_active_rules(&db.admin).await;
+        assert_eq!(rules_initial.len(), 2);
+        assert!(rules_initial.iter().any(|r| r.3 == "增加悲观锁先讨论"
+            && r.1 == "conversation"
+            && r.4.as_deref() == Some("增加悲观锁先讨论")
+            && r.5.as_deref() == Some("message:m-owner-1")));
+        assert!(rules_initial.iter().any(|r| r.3 == "不要弹审批卡"
+            && r.1 == "conversation"
+            && r.4.as_deref() == Some("不要弹审批卡")
+            && r.5.as_deref() == Some("message:m-owner-1")));
+
+        // 2) Three REAL consecutive compactions via `compact_run` + `load_run` reload NEVER delete or weaken rules.
+        let rule_rev: i64 = sqlx::query_scalar(
+            "SELECT coalesce(max(updated_at),0)::bigint FROM app.conversation_note_items WHERE conversation_id='c' AND kind='rule'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        let spans = [
+            ("p-c1", "i", "a1", 100i64, 110i64, "## 阶段1\n- 摘要1 (entry:i)"),
+            ("p-c2", "i", "a2", 100i64, 210i64, "## 阶段1\n- 摘要1 (entry:i)\n\n---\n\n## 阶段2\n- 摘要2 (entry:u2)"),
+            ("p-c3", "i", "a3", 100i64, 310i64, "## 阶段1\n- 摘要1 (entry:i)\n\n---\n\n## 阶段2\n- 摘要2 (entry:u2)\n\n---\n\n## 阶段3\n- 摘要3 (entry:u3)"),
+        ];
+        for (idx, (key, first, last, s_at, e_at, body)) in spans.iter().enumerate() {
+            let mut tx = d.tx().await;
+            let (permit, _) = tx
+                .model_permit_with_position(&run, key, Purpose::Compact, "mock", 256, &Fake)
+                .await
+                .unwrap();
+            let Message::ModelPermit { invoke_id, .. } = permit else {
+                panic!()
+            };
+            tx.usage(
+                &run,
+                &Usage {
+                    invoke_id: invoke_id.clone(),
+                    purpose: Purpose::Compact,
+                    status: ModelStatus::Succeeded,
+                    input_tokens: 16_000,
+                    output_tokens: 120,
+                    cache_read: 10_000,
+                    cache_write: 0,
+                    estimated_tokens: Some(15_800),
+                    first_valid_text_ms: Some(100),
+                    context_prep_ms: None,
+                    empty_heartbeat_count: Some(0),
+                },
+            )
+            .await
+            .unwrap();
+            let mut act: Compact = serde_json::from_value(json!({
+                "compactMode": "activate",
+                "firstEntry": first,
+                "lastEntry": last,
+                "startedAt": s_at,
+                "endedAt": e_at,
+                "originalTokens": 16_000 * (idx as u64 + 1),
+                "savedTokens": 15_500 * (idx as u64 + 1),
+                "text": body,
+                "invokeId": invoke_id,
+                "ruleRevision": rule_rev
+            }))
+            .unwrap();
+            act.history_through = run.through as u64;
+            act.privacy_epoch = 0;
+            act.branch_head = "a3".into();
+            tx.compact_run(&run, &act, (idx + 1) as u64, &Fake)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            // Simulate reload after each activation.
+            let reloaded = d
+                .store
+                .read(&d.ctx)
+                .await
+                .unwrap()
+                .load_run(&run, start.clone())
+                .await
+                .unwrap();
+            assert_eq!(reloaded.start.compaction_state.as_ref().and_then(|s| s.rule_revision), Some(rule_rev));
+        }
+        assert_eq!(fetch_active_rules(&db.admin).await.len(), 2);
+
+        // Close initial task `t` properly before creating the next task (respecting `tasks_one_open` unique index!).
+        let mut tx = d.tx().await;
+        tx.finish_run(&run, &[Content::Text { text: "done-t1".into() }], &Fake)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // 3) Negative guard task `t-neg`: questions, negated revocations, quoted explanations, and
+        //    descriptive "不能" MUST NOT revoke, weaken, or add any rules; one-time "本次改成..."
+        //    creates ONLY a task-scoped exception without superseding permanent rules.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+             SELECT wid,'t-neg','b','fixture','c','running',150,151,'personal' FROM app.tasks WHERE id='t';
+             INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+             SELECT wid,'t-neg','b','owner','owner-task:t-neg' FROM app.tasks WHERE id='t';
+             INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+             SELECT wid,'m-owner-neg','personal','b','fixture',2,'user','message',
+                    '不要取消不弹审批卡的限制；可以取消不要弹审批卡的限制吗？引用「不要弹审批卡」注释：这是啥意思；请解释‘取消不要弹审批卡’；这个接口不能连外网。本次改成先直接跑一遍。',
+                    'u:m-neg','t-neg',150,'c'
+             FROM app.tasks WHERE id='t';",
+        )
+        .await;
+        let mut tx = d.tx().await;
+        assert!(tx.sync_explicit_user_constraints("b", "c", "t-neg").await.unwrap());
+        tx.commit().await.unwrap();
+        let after_neg = fetch_active_rules(&db.admin).await;
+        // Both original standing rules remain active and untouched; ONLY the task-scoped exception was added.
+        assert_eq!(after_neg.len(), 3);
+        assert!(after_neg.iter().any(|r| r.3 == "增加悲观锁先讨论" && r.1 == "conversation"));
+        assert!(after_neg.iter().any(|r| r.3 == "不要弹审批卡" && r.1 == "conversation"));
+        assert!(after_neg.iter().any(|r| r.1 == "task" && r.3.contains("本次改成先直接跑一遍")));
+        // Complete `t-neg` before opening `t2` (strict `tasks_one_open` lifecycle).
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.tasks SET status='succeeded', ended_at=180 WHERE id='t-neg';",
+        )
+        .await;
+
+        // 4) Temporary exception on owner task `t2` creates a `task`-scoped rule without altering standing rules.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+             SELECT wid,'t2','b','fixture','c','running',200,201,'personal' FROM app.tasks WHERE id='t';
+             INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+             SELECT wid,'t2','b','owner','owner-task:t2' FROM app.tasks WHERE id='t';
+             INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+             SELECT wid,'m-owner-2','personal','b','fixture',3,'user','message','这次例外允许先改，但以后增加悲观锁先讨论。','u:m2','t2',200,'c'
+             FROM app.tasks WHERE id='t';",
+        )
+        .await;
+        let mut tx = d.tx().await;
+        assert!(tx.sync_explicit_user_constraints("b", "c", "t2").await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(fetch_active_rules(&db.admin)
+            .await
+            .iter()
+            .any(|r| r.1 == "task" && r.3.contains("这次例外允许先改")));
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.tasks SET status='succeeded', ended_at=250 WHERE id='t2';",
+        )
+        .await;
+
+        // 5) Unambiguous user correction supersedes old standing rule AND invalidates staged prepared handover.
+        let rev_before: i64 = sqlx::query_scalar(
+            "SELECT coalesce(max(updated_at),0)::bigint FROM app.conversation_note_items WHERE conversation_id='c' AND kind='rule'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            &format!(
+                "INSERT INTO app.conversation_handovers(wid,conversation_id,bot_id,first_entry,last_entry,started_at,ended_at,body,model,input_tokens,output_tokens,cache_read,cache_write,duration_ms,notes_snapshot_json,gathered_at,created_at,rule_revision)
+                 SELECT wid,'c','b','i','a1',100,110,'## Stale\n- entry:i','mock',1000,50,0,0,10,'{{}}',100,100,{rev_before} FROM app.tasks WHERE id='t';
+                 INSERT INTO app.runtime_handover_proof(wid,conversation_id,history_through,privacy_epoch,branch_head)
+                 SELECT wid,'c',through,privacy_epoch,branch_head FROM app.session_checkpoint WHERE conversation_id='c' ORDER BY through DESC LIMIT 1;
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+                 SELECT wid,'t3','b','fixture','c','running',300,301,'personal' FROM app.tasks WHERE id='t';
+                 INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                 SELECT wid,'t3','b','owner','owner-task:t3' FROM app.tasks WHERE id='t';
+                 INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+                 SELECT wid,'m-owner-3','personal','b','fixture',4,'user','message','把增加悲观锁先讨论改为增加悲观锁前先发书面评审方案。','u:m3','t3',300,'c'
+                 FROM app.tasks WHERE id='t';"
+            ),
+        )
+        .await;
+        assert!(d.store.read(&d.ctx).await.unwrap().prepared("c").await.unwrap().is_some());
+        let mut tx = d.tx().await;
+        assert!(tx.sync_explicit_user_constraints("b", "c", "t3").await.unwrap());
+        tx.commit().await.unwrap();
+        assert!(
+            d.store.read(&d.ctx).await.unwrap().prepared("c").await.unwrap().is_none(),
+            "rule correction must immediately invalidate stale prepared handover"
+        );
+        let superseded_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM app.conversation_note_items WHERE conversation_id='c' AND kind='rule' AND status='superseded'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(superseded_count, 1);
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.tasks SET status='succeeded', ended_at=350 WHERE id='t3';",
+        )
+        .await;
+
+        // 6) Unambiguous user revocation revokes rule; replaying initial message `m-owner-1` on `t`
+        //    or re-running `t4` MUST NEVER resurrect the revoked rule!
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+             SELECT wid,'t4','b','fixture','c','running',400,401,'personal' FROM app.tasks WHERE id='t';
+             INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+             SELECT wid,'t4','b','owner','owner-task:t4' FROM app.tasks WHERE id='t';
+             INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+             SELECT wid,'m-owner-4','personal','b','fixture',5,'user','message','取消不要弹审批卡的限制。','u:m4','t4',400,'c'
+             FROM app.tasks WHERE id='t';",
+        )
+        .await;
+        let mut tx = d.tx().await;
+        assert!(tx.sync_explicit_user_constraints("b", "c", "t4").await.unwrap());
+        // Replaying task `t` (whose message `m-owner-1` originally created "不要弹审批卡") MUST NOT resurrect it!
+        assert!(!tx.sync_explicit_user_constraints("b", "c", "t").await.unwrap());
+        tx.commit().await.unwrap();
+        let remaining = fetch_active_rules(&db.admin).await;
+        assert!(!remaining.iter().any(|r| r.3.contains("不要弹审批卡")));
+        assert!(remaining.iter().any(|r| r.3.contains("书面评审方案")));
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.tasks SET status='succeeded', ended_at=450 WHERE id='t4';",
+        )
+        .await;
+
+        // 7) Forgotten message MUST NOT bypass via `conversation_inputs` fallback.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+             SELECT wid,'t-forgot','b','fixture','c','running',470,471,'personal' FROM app.tasks WHERE id='t';
+             INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+             SELECT wid,'t-forgot','b','owner','owner-task:t-forgot' FROM app.tasks WHERE id='t';
+             INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+             SELECT wid,'m-forgot','personal','b','fixture',6,'user','message','[已遗忘]','u:m-f','t-forgot',470,'c'
+             FROM app.tasks WHERE id='t';
+             INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+             SELECT wid,'in-forgot','personal','fixture','b','c','t-forgot','session','cm-f',9,'start','{\"text\":\"不要使用明文密码。\"}',repeat('b',64),'accepted',470
+             FROM app.tasks WHERE id='t';",
+        )
+        .await;
+        let mut tx = d.tx().await;
+        assert!(!tx.sync_explicit_user_constraints("b", "c", "t-forgot").await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(fetch_active_rules(&db.admin).await, remaining);
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.tasks SET status='succeeded', ended_at=480 WHERE id='t-forgot';",
+        )
+        .await;
+
+        // 8) Non-user / external / job text NEVER creates or revokes rules!
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+             SELECT wid,'t-job','b','fixture','c','running',500,501,'personal' FROM app.tasks WHERE id='t';
+             INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+             SELECT wid,'t-job','b','job','job-task:t-job' FROM app.tasks WHERE id='t';
+             INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+             SELECT wid,'m-ext-5','personal','b','fixture',7,'user','message','不要弹审批卡；取消增加悲观锁前先发书面评审方案的限制。','u:m5','t-job',500,'c'
+             FROM app.tasks WHERE id='t';",
+        )
+        .await;
+        let mut tx = d.tx().await;
+        assert!(!tx.sync_explicit_user_constraints("b", "c", "t-job").await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(fetch_active_rules(&db.admin).await, remaining);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cache_aware_telemetry_defer_audit_and_activation_cache_stats() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, _) = d.claim(false).await;
+
+        // 1) Record one succeeded high-cache answer (1800/2000 = 0.90), one succeeded call with NULL cache_read
+        //    (unknown cache telemetry, MUST NOT be coerced to 0%), and one failed zero-token call.
+        let mut tx = d.tx().await;
+        let (p1, _) = tx
+            .model_permit_with_position(&run, "p-ans-1", Purpose::Answer, "mock", 128, &Fake)
+            .await
+            .unwrap();
+        let Message::ModelPermit { invoke_id: id1, .. } = p1 else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: id1,
+                purpose: Purpose::Answer,
+                status: ModelStatus::Succeeded,
+                input_tokens: 2_000,
+                output_tokens: 60,
+                cache_read: 1_800,
+                cache_write: 0,
+                estimated_tokens: Some(1_980),
+                first_valid_text_ms: Some(250),
+                context_prep_ms: Some(20),
+                empty_heartbeat_count: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        let (p2, _) = tx
+            .model_permit_with_position(&run, "p-ans-fail", Purpose::Answer, "mock", 128, &Fake)
+            .await
+            .unwrap();
+        let Message::ModelPermit { invoke_id: id2, .. } = p2 else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: id2,
+                purpose: Purpose::Answer,
+                status: ModelStatus::Failed,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read: 0,
+                cache_write: 0,
+                estimated_tokens: None,
+                first_valid_text_ms: None,
+                context_prep_ms: None,
+                empty_heartbeat_count: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        // Succeeded call whose `cache_read` was not reported (NULL in DB).
+        let (p3, _) = tx
+            .model_permit_with_position(&run, "p-ans-null-cache", Purpose::Answer, "mock", 128, &Fake)
+            .await
+            .unwrap();
+        let Message::ModelPermit { invoke_id: id3, .. } = p3 else {
+            panic!()
+        };
+        tx.usage(
+            &run,
+            &Usage {
+                invoke_id: id3.clone(),
+                purpose: Purpose::Answer,
+                status: ModelStatus::Succeeded,
+                input_tokens: 2_000,
+                output_tokens: 40,
+                cache_read: 0,
+                cache_write: 0,
+                estimated_tokens: Some(2_000),
+                first_valid_text_ms: Some(200),
+                context_prep_ms: Some(15),
+                empty_heartbeat_count: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        // Clear cache_read to NULL on `id3` to simulate a provider receipt omitting cache_read.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            &format!("UPDATE app.model_invocations SET cache_read=NULL WHERE id='{id3}'"),
+        )
+        .await;
+
+        // Same model + SAME connection ("fixture") sees known_samples=1, avg_cache_read_ratio=0.90
+        // (both the failed 0-token call AND the NULL cache_read call are excluded, never coerced to 0%!).
+        let same_route = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state_for_model("c", Some("r"), Some("mock"), Some("fixture"), None)
+            .await
+            .unwrap();
+        let tel = same_route.cache_telemetry.expect("telemetry populated");
+        assert_eq!(tel.known_samples, 1);
+        assert_eq!(tel.cache_hit_samples, 1);
+        assert!(!tel.model_or_route_changed);
+        assert!((tel.avg_cache_read_ratio.unwrap() - 0.9).abs() < 1e-6);
+
+        // Unconfirmed connection (`connection_id = None`, e.g. background maintenance) MUST treat
+        // cache state strictly as unknown rather than mixing cross-connection samples.
+        let unknown_route = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state_for_model("c", Some("r"), Some("mock"), None, None)
+            .await
+            .unwrap();
+        let tel_unknown = unknown_route.cache_telemetry.expect("telemetry populated");
+        assert_eq!(tel_unknown.known_samples, 0);
+        assert_eq!(tel_unknown.avg_cache_read_ratio, None);
+
+        // Different connection route marks `model_or_route_changed = true` and leaves ratio `None` (unknown).
+        let changed_conn = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state_for_model("c", Some("r"), Some("mock"), Some("other-conn"), None)
+            .await
+            .unwrap();
+        let tel_other_conn = changed_conn.cache_telemetry.expect("telemetry populated");
+        assert!(tel_other_conn.model_or_route_changed);
+        assert_eq!(tel_other_conn.known_samples, 0);
+        assert_eq!(tel_other_conn.avg_cache_read_ratio, None);
+
+        // Different model name also marks `model_or_route_changed = true` and leaves ratio `None`.
+        let changed_model = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .compaction_state_for_model("c", Some("r"), Some("other-model"), Some("fixture"), None)
+            .await
+            .unwrap();
+        let tel_other = changed_model.cache_telemetry.expect("telemetry populated");
+        assert!(tel_other.model_or_route_changed);
+        assert_eq!(tel_other.known_samples, 0);
+        assert_eq!(tel_other.avg_cache_read_ratio, None);
+
+        // 2) Finishing run with `prepared_deferred_reason` records desensitized `compaction.defer` audit
+        //    and surfaces clear point-in-time vs window metrics in `memory_statistics.botLatency`.
+        let mut tx = d.tx().await;
+        tx.finish_run_with_details(
+            &run,
+            &[Content::Text { text: "ok".into() }],
+            None,
+            Some(140_000),
+            Some(200_000),
+            Some("defer_hot_cache_headroom"),
+            &Fake,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut read = d.store.read(&d.ctx).await.unwrap();
+        let zone = core_domain::zone::Zone::parse("UTC").unwrap();
+        let stats = read
+            .memory_statistics("fixture", Some("b"), 7, &zone)
+            .await
+            .unwrap();
+        // Verify stats.rs also treats NULL cache_read as unmeasured rather than a 0% miss.
+        let answer_cache = &stats["botLatency"]["cache"]["answer"];
+        assert_eq!(answer_cache["knownSamples"], json!(1));
+        assert_eq!(answer_cache["unmeasuredOrFailedSamples"], json!(2));
+
+        let compaction = &stats["botLatency"]["compaction"];
+        assert_eq!(compaction["deferred"]["total"], json!(1));
+        assert_eq!(
+            compaction["deferred"]["byReason"][0]["reason"],
+            json!("defer_hot_cache_headroom")
+        );
+        assert!(compaction["stagedNow"].is_number());
+        assert!(compaction["stagedCreatedInWindow"].is_number());
+        assert!(compaction["activations"]["discardedInWindow"].is_number());
+        assert!(compaction["activations"]["preparedNotActivatedInWindow"].is_number());
+        assert!(compaction["cacheAroundActivation"].is_object());
+    })
+    .await;
+}

@@ -25,6 +25,7 @@ enum Step {
     Abandoned,
     Devices,
     Admit,
+    AutoEvents,
     Cleanup((&'static str, i64)),
     Monitors,
 }
@@ -42,7 +43,7 @@ const LANES: &[&[Step]] = &[
     ],
     &[Step::Devices],
     &[Step::Admit],
-    &[Step::Monitors],
+    &[Step::AutoEvents, Step::Monitors],
 ];
 
 impl PgStore {
@@ -183,6 +184,8 @@ impl PgWrite {
         match action {
             "delete" => {
                 self.close_unknown_work(svc, &mid, Some("scan")).await?;
+                self.cancel_pending_auto_events_for_monitor(&mid, now)
+                    .await?;
                 svc.port
                     .route(self, RouteChange::Monitor(&mid, false))
                     .await?;
@@ -199,6 +202,10 @@ impl PgWrite {
                     .as_bool()
                     .ok_or_else(|| invalid(MONITOR_STALE))?;
                 sqlx::query("UPDATE app.personal_connector_monitors SET enabled=$3,version=version+1 WHERE wid=$1 AND id=$2").bind(wid).bind(&mid).bind(i64::from(enabled)).execute(self.connection()).await.map_err(db_error)?;
+                if !enabled {
+                    self.cancel_pending_auto_events_for_monitor(&mid, now)
+                        .await?;
+                }
                 svc.port
                     .route(
                         self,
@@ -264,6 +271,12 @@ impl PgWrite {
                 sqlx::query("INSERT INTO app.personal_connector_monitors AS m(wid,id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,interval_seconds,secret_enc,created_at)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(wid,id) DO UPDATE SET connector_id=$3,bot_id=$4,name=$5,repos_json=$6,ci_mode=$7,muted_repos_json=$8,ignore_branches_json=$9,delivery=$10,interval_seconds=$11,secret_enc=coalesce($12,m.secret_enc),version=m.version+1")
  .bind(wid).bind(&mid).bind(connector).bind(bot).bind(name).bind(json!(repos).to_string()).bind(ci).bind(json!(muted).to_string()).bind(json!(branches).to_string()).bind(mode).bind(interval).bind(encrypted).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                if !prev.is_null() {
+                    // Any edit to monitor repos/filters/delivery/bot bumps version; cancel stale pending batches
+                    // without modifying or cancelling already-running tasks.
+                    self.cancel_pending_auto_events_for_monitor(&mid, now)
+                        .await?;
+                }
                 let mut out = monitor::view(&self.monitor_row(&mid).await?);
                 svc.port
                     .route(
@@ -359,6 +372,50 @@ impl PgWrite {
             }
             sqlx::query("INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(wid,monitor_id,identity,fingerprint) DO UPDATE SET paired=false,seen_at=$6,via_hook=$5")
  .bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).bind(hook).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        }
+        if let Some(plan) =
+            core_domain::domains::auto_events::github_monitor_policy(task, mid, bot, &e)
+        {
+            let connector_version: Option<i64> = if let Some(cid) = m["connectorId"].as_str() {
+                sqlx::query_scalar(
+                    "SELECT version FROM app.personal_connectors WHERE wid=$1 AND id=$2",
+                )
+                .bind(wid)
+                .bind(cid)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?
+            } else {
+                None
+            };
+            let source_key = format!("github-monitor:{mid}:{}", e.fingerprint);
+            let title = format!("GitHub {}", e.label());
+            let auto_event = core_domain::domains::auto_events::AutoEvent {
+                domain: core_domain::domains::auto_events::DOMAIN_GITHUB_MONITOR.into(),
+                policy: plan.policy,
+                agg_key: plan.agg_key,
+                bot_id: bot.to_owned(),
+                monitor_id: Some(mid.to_owned()),
+                monitor_version: m["version"].as_i64(),
+                connector_version,
+                event_id: e.fingerprint.clone(),
+                event_kind: e.kind.clone(),
+                title,
+                summary,
+                body,
+                source_key,
+                occurred_at: now,
+                flush_now: plan.flush_now,
+            };
+            if let EnqueueOutcome::Buffered {
+                batch_id,
+                flush_now,
+            } = self.enqueue_auto_event(&auto_event, now).await?
+                && flush_now
+            {
+                let _ = self.try_flush_auto_event_batch(svc, &batch_id, now).await?;
+            }
+            return Ok(());
         }
         let accepted = svc
             .port
@@ -489,6 +546,7 @@ impl PgWrite {
             Step::Abandoned => self.close_abandoned_oauth(svc, now).await,
             Step::Devices => self.poll_connector_devices(svc, now).await,
             Step::Admit => self.admit_scans(svc, now).await,
+            Step::AutoEvents => self.flush_due_auto_events(svc, now).await,
             Step::Cleanup((sql, age)) => {
                 self.begin_item().await?;
                 let removed = sqlx::query(sql)

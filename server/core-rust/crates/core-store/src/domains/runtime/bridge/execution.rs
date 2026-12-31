@@ -517,7 +517,14 @@ impl Dependencies<PgWrite> for Workspace {
                     Event::ToolRequest(c) if masks.contains(&json!(c.arguments).to_string()) => {
                         return Err(CoreError::Forbidden);
                     }
-                    Event::Handover { summary, .. } => *summary = masks.redact(summary),
+                    Event::Handover {
+                        summary, segments, ..
+                    } => {
+                        *summary = masks.redact(summary);
+                        for seg in segments {
+                            seg.body = masks.redact(&seg.body);
+                        }
+                    }
                     _ => (),
                 }
             }
@@ -609,6 +616,7 @@ impl Dependencies<PgWrite> for Workspace {
             let bridge = self.bridge();
             tx.settle_job(&bridge, &self.vault, task).await?;
             tx.settle_routine(&bridge, task).await?;
+            tx.settle_auto_event_batch(task).await?;
             // Follow-up turns may have no task link (or an owner link).
             // The job owns settlement for the entire conversation.
             let origin: Option<String> = val!(tx,

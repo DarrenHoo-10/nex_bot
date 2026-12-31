@@ -68,9 +68,9 @@ impl<M: Send> PgTx<M> {
         self.check_owner(owner)?;
         let config: Option<Value> = opt!(
             self,
-            "SELECT jsonb_build_object('enabled',enabled,'model',model,'modelConnectionId',model_connection_id,'fallbackModel',fallback_model,'fallbackConnectionId',fallback_connection_id,'organizerBotId',organizer_bot_id,'version',version) FROM app.workspace_memory_settings WHERE id=1"
+            "SELECT jsonb_build_object('enabled',enabled,'memoryModelSource',memory_model_source,'model',model,'modelConnectionId',model_connection_id,'fallbackModel',fallback_model,'fallbackConnectionId',fallback_connection_id,'organizerBotId',organizer_bot_id,'version',version) FROM app.workspace_memory_settings WHERE id=1"
         );
-        Ok(config.unwrap_or_else(||json!({"enabled":0,"model":"","version":0,"fallbackModel":"","organizerBotId":null,"modelConnectionId":null,"fallbackConnectionId":null})))
+        Ok(config.unwrap_or_else(||json!({"enabled":0,"memoryModelSource":"custom","model":"","version":0,"fallbackModel":"","organizerBotId":null,"modelConnectionId":null,"fallbackConnectionId":null})))
     }
     pub async fn memory_enabled(&mut self, owner: &str, bot: &str) -> Result<bool> {
         self.memory_bot(owner, bot).await?;
@@ -393,9 +393,32 @@ impl PgWrite {
             return Err(error("记忆设置已变化，请刷新"));
         }
         let enabled = i64::from(v["enabled"].as_bool().ok_or(error("记忆开关无效"))?);
-        let book = self.model_book(None).await?;
-        let primary = selection(&book, owner, &old, v, false)?;
-        let backup = selection(&book, owner, &old, v, true)?;
+        let model_source = v
+            .get("memoryModelSource")
+            .unwrap_or(&old["memoryModelSource"])
+            .as_str()
+            .filter(|s| matches!(*s, "custom" | "platform"))
+            .ok_or_else(|| error("无效的记忆模型来源"))?;
+        // A platform switch does not depend on the availability of an old personal
+        // provider. Ignore stale model fields echoed by a client in platform mode.
+        let (primary, backup) = if model_source == "platform" {
+            let saved = |name: &str, link: &str| {
+                (
+                    string(&old, name).to_owned(),
+                    old[link].as_str().map(str::to_owned),
+                )
+            };
+            (
+                saved("model", "modelConnectionId"),
+                saved("fallbackModel", "fallbackConnectionId"),
+            )
+        } else {
+            let book = self.model_book(None).await?;
+            (
+                selection(&book, owner, &old, v, false)?,
+                selection(&book, owner, &old, v, true)?,
+            )
+        };
         let get = |k| {
             v.get(k)
                 .unwrap_or(&old[k])
@@ -417,13 +440,13 @@ impl PgWrite {
         }
         let version = old["version"].as_i64().ok_or(CoreError::Internal)?;
         let sql = if version == 0 {
-            "INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version)
-             VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1) ON CONFLICT(wid,id) DO UPDATE
+            "INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version,memory_model_source)
+             VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1,$8) ON CONFLICT(wid,id) DO UPDATE
              SET enabled=$1,model=$2,model_connection_id=$3,fallback_model=$4,fallback_connection_id=$5,
-                 organizer_bot_id=$6,version=1 WHERE workspace_memory_settings.version=$7"
+                 organizer_bot_id=$6,version=1,memory_model_source=$8 WHERE workspace_memory_settings.version=$7"
         } else {
             "UPDATE app.workspace_memory_settings SET enabled=$1,model=$2,model_connection_id=$3,
-                fallback_model=$4,fallback_connection_id=$5,organizer_bot_id=$6,version=version+1
+                fallback_model=$4,fallback_connection_id=$5,organizer_bot_id=$6,memory_model_source=$8,version=version+1
              WHERE id=1 AND version=$7"
         };
         if exec!(
@@ -435,7 +458,8 @@ impl PgWrite {
             backup.0,
             backup.1,
             get("organizerBotId"),
-            version
+            version,
+            model_source
         ) != 1
         {
             return Err(error("记忆设置已变化，请刷新"));

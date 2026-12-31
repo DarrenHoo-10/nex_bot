@@ -495,6 +495,7 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
                     from: first.seq,
                     through: last.seq,
                     summary: string(&row, "summary")?.into(),
+                    segments: Vec::new(),
                     checkpoint: string(details, "checkpoint")?.into(),
                     episode: details["episode"].as_str().map(String::from),
                     keep_from: keep.event_id.clone(),

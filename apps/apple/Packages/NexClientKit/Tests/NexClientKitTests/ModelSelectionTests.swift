@@ -97,5 +97,13 @@ final class ModelSelectionTests: XCTestCase {
         let backup = core.recorded("/api/memory/settings")[3].json
         XCTAssertEqual(backup["fallbackConnectionId"] as? String, "other")
         XCTAssertNil(backup["modelConnectionId"])
+        XCTAssertEqual(s.memoryModelSource, "custom")
+        XCTAssertNil(s.platformMemory)
+        XCTAssertNil(backup["memoryModelSource"])
+        _ = try await store.saveMemorySettings(enabled: true, memoryModelSource: "platform", version: 6)
+        let source = core.recorded("/api/memory/settings")[4].json
+        XCTAssertEqual(source["memoryModelSource"] as? String, "platform")
+        XCTAssertNil(source["modelConnectionId"])
+        XCTAssertNil(source["model"])
     }
 }

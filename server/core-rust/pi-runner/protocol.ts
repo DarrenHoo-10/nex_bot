@@ -10,6 +10,66 @@ export type Part = { type: "text"; text: string } | ({ type: "media" } & Media);
 export type Input = { eventId: string; seq: number; delivery: "prompt" | "steer" | "supplement"; requestHash: string; content: Part[] };
 type Block = Part | ({ type: "tool_request" } & Call);
 type Tool = { name: string; description: string; inputSchema: Record<string, unknown>; promptSnippet?: string; promptGuidelines?: string[] };
+export type CompactionCooldown = {
+  checkpointId: string;
+  strategy: string;
+  attempts: number;
+  maxAttempts: number;
+  nextAt: number;
+  batchScalePct: number;
+  exhausted: boolean;
+  lastErrorClass?: string;
+};
+export type SummarySegment = {
+  id: string;
+  index: number;
+  firstEntry: string;
+  lastEntry: string;
+  startedAt: number;
+  endedAt: number;
+  originalTokens: number;
+  summaryTokens: number;
+  body: string;
+  archived?: boolean;
+};
+export type CacheTelemetry = {
+  model: string;
+  connectionId?: string;
+  knownSamples: number;
+  cacheHitSamples: number;
+  avgCacheReadRatio?: number;
+  lastCacheReadTokens?: number;
+  lastInputTokens?: number;
+  lastAnswerAt?: number;
+  modelOrRouteChanged?: boolean;
+};
+export type CompactionState = {
+  lastCheckpointId?: string;
+  preparedFirstEntry?: string;
+  preparedLastEntry?: string;
+  preparedBody?: string;
+  preparedSegments?: SummarySegment[];
+  ruleRevision?: number;
+  cacheTelemetry?: CacheTelemetry;
+  cooldown?: CompactionCooldown;
+  explicitTopicBoundaryEntry?: string;
+};
+export type MaintenanceOutcomeKind =
+  | "succeeded"
+  | "local_only"
+  | "not_needed"
+  | "interrupted"
+  | "retryable_failure"
+  | "failed";
+export type MaintenanceOutcome = {
+  status: MaintenanceOutcomeKind;
+  retryAt?: number;
+  errorClass?: string;
+  hasMore?: boolean;
+  batchInputTokens?: number;
+  batchOutputTokens?: number;
+  savedTokens?: number;
+};
 export type Start = {
   mode: "maintain" | "answer"; maintainReason?: "budget" | "prepare"; taskId?: string; taskInputIds: string[];
   inputs: Input[]; tools: Tool[]; policyRef: string; deadline: number; committedThrough: number;
@@ -20,7 +80,20 @@ export type Start = {
   contextBudget?: number; calibration?: number; calibrationTrusted?: boolean;
   blockedRanges: { firstEntry: string; lastEntry: string }[];
   openingGap?: { inputId: string; gapMs: number; topic: boolean };
-  preparedHandover?: { branchHead: string; historyThrough: number; privacyEpoch: number; firstEntry: string; lastEntry: string; startedAt: number; endedAt: number; body: string; createdAt: number };
+  preparedHandover?: {
+    branchHead: string;
+    historyThrough: number;
+    privacyEpoch: number;
+    firstEntry: string;
+    lastEntry: string;
+    startedAt: number;
+    endedAt: number;
+    body: string;
+    segments?: SummarySegment[];
+    ruleRevision?: number;
+    createdAt: number;
+  };
+  compactionState?: CompactionState;
   handoverIdleTimeoutMs?: number; handoverTotalTimeoutMs?: number; handoverExtendedTimeoutMs?: number;
   restrictPrivateNetwork?: boolean; allowedPrivateModelHosts?: string[];
 };
@@ -35,7 +108,7 @@ export type RecordBody =
   | { kind: "branch"; payload: { from_event_id: string; branch_id: string } }
   | { kind: "summary"; payload: { history_through?: number; from: number; through: number; content: Part[] } }
   | { kind: "handover"; payload: { history_through?: number; source_first_id: string; source_first_ms: number;
-      source_last_id: string; source_last_ms: number; from: number; through: number; keep_from: string; summary: string; checkpoint: string; episode?: string } }
+      source_last_id: string; source_last_ms: number; from: number; through: number; keep_from: string; summary: string; segments?: SummarySegment[]; checkpoint: string; episode?: string } }
   | { kind: "redaction"; payload: { reason: "forgotten" | "deleted" | "replaced"; event_ids: string[]; privacy_epoch: number } };
 export type Entry = RecordBody & {
   event_id: string; seq: number; parent_id: string | null; conversation_id: string;
