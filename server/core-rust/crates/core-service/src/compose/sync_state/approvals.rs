@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::LazyLock};
 
 pub(super) async fn cards(tx: &mut PgRead, key: &VaultKey) -> Result<Value> {
     let mut rows = tx.state_approval_cards(key).await?;
+    let masks = tx.vault_masks(key).await?;
     let mut labels = HashMap::new();
     if rows.iter().any(|r| {
         r["arguments_json"]
@@ -25,11 +26,21 @@ pub(super) async fn cards(tx: &mut PgRead, key: &VaultKey) -> Result<Value> {
         }
     }
     for row in &mut rows {
+        let raw_args = row["arguments_json"].as_str().ok_or(CoreError::Internal)?;
+        let tool_name = row["tool_name"].as_str().ok_or(CoreError::Internal)?;
+        let auth_snap = row["authorization_snapshot_json"]
+            .as_str()
+            .unwrap_or("{}");
+        let assessed = core_domain::domains::sync_push::preview::assess_bot_approval(
+            &masks, tool_name, raw_args, auth_snap,
+        );
         let mut args: Value =
-            serde_json::from_str(row["arguments_json"].as_str().ok_or(CoreError::Internal)?)
-                .map_err(|_| CoreError::Internal)?;
+            serde_json::from_str(raw_args).map_err(|_| CoreError::Internal)?;
         display(&mut args, &labels, 0);
         row["display_arguments_json"] = Value::String(args.to_string());
+        row["quick"] = json!(assessed.quick);
+        row["command"] = json!(assessed.command);
+        row["mobile_preview"] = json!(assessed.preview);
     }
     Ok(json!({"approvals":rows}))
 }
@@ -93,6 +104,9 @@ async fn pending_card_includes_the_origin_and_the_rendered_arguments() {
         assert_eq!(card["remember_label"],"执行终端命令 · dev");
         assert_eq!(card["remember_disabled"],false);
         assert!(card.get("review_reason").is_none());
+        assert!(card["quick"].is_boolean());
+        assert!(card["command"].is_boolean());
+        assert!(card["mobile_preview"].is_string());
         let mut args=json!({"v":["{{secret:sec_abcdefghijkl.pin}}","sec_abcdefghijkl.pin"]});
         display(&mut args,&HashMap::from([("sec_abcdefghijkl.pin".into(),"🔑 示例 · 口令".into())]),0);
         assert_eq!(args["v"],json!(["🔑 示例 · 口令","🔑 示例 · 口令"]));

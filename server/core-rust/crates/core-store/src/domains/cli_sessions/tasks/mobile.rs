@@ -133,6 +133,18 @@ impl PgWrite {
              SELECT d.session_key, d.ended_at, d.preview AS legacy_preview,
                     a.phase AS att_phase, a.turn_reason, a.turn_error, a.turn_device_ended_at,
                     COALESCE(a.asked, false) AS asked, a.reply AS reply_enc,
+                    COALESCE(
+                      (SELECT GREATEST(0::bigint, COALESCE(t.ended_at, d.ended_at) - t.started_at)
+                       FROM app.cli_agent_turns t
+                       WHERE t.wid = d.wid AND t.session_key = d.session_key
+                         AND t.started_at <= d.ended_at
+                       ORDER BY t.started_at DESC, t.legacy_seq DESC LIMIT 1),
+                      (SELECT GREATEST(0::bigint, COALESCE(sp.ended_at, d.ended_at) - sp.started_at)
+                       FROM app.cli_agent_spans sp
+                       WHERE sp.wid = d.wid AND sp.session_key = d.session_key
+                         AND sp.started_at <= d.ended_at
+                       ORDER BY sp.started_at DESC, sp.id DESC LIMIT 1)
+                    ) AS turn_duration_ms,
                     s.title AS session_title, s.device_id,
                     (SELECT w.title FROM app.cli_agent_workbench w
                      WHERE w.wid=d.wid AND w.session_key=d.session_key
@@ -191,6 +203,8 @@ impl PgWrite {
                 row.try_get("turn_device_ended_at").map_err(db_error)?;
             let mut asked: bool = row.try_get("asked").map_err(db_error)?;
             let mut reply_enc: Option<String> = row.try_get("reply_enc").map_err(db_error)?;
+            let turn_duration_ms: Option<i64> =
+                row.try_get("turn_duration_ms").map_err(db_error)?;
             let session_title: String = row.try_get("session_title").map_err(db_error)?;
             let wb_title: Option<String> = row.try_get("wb_title").map_err(db_error)?;
             let device_id: String = row.try_get("device_id").map_err(db_error)?;
@@ -291,6 +305,9 @@ impl PgWrite {
             }
             if let Some(prev) = mobile_preview {
                 item["mobilePreview"] = json!(prev);
+            }
+            if let Some(dur) = turn_duration_ms {
+                item["turnDurationMs"] = json!(dur);
             }
             if is_error
                 && let Some(err) = turn_error.as_deref()

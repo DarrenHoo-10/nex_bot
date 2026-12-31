@@ -184,7 +184,13 @@ impl Authoritative {
             return Ok(None);
         };
         let title = format_bot_title(masks, &row.bot_name, None);
-        let body = format_approval_line(&row.tool_name, "", false);
+        let assessed = assess_bot_approval(
+            masks,
+            &row.tool_name,
+            &row.arguments_json,
+            &row.authorization_snapshot_json,
+        );
+        let body = assessed.preview;
         let look = bot_look(tx, &row.bot_id).await?;
         Ok(Some(sounds.payload(
             Alert {
@@ -395,18 +401,13 @@ impl Authoritative {
             Some(raw) => self.cipher.decrypt_json(raw)?,
             None => Value::Null,
         };
-        let raw_body = request_preview(masks, &row.kind, &row.tool, &summary_val, &extra);
-        let body = if let Some(worker) = row.worker_name.as_deref() {
-            let clean_name = notification_text(masks, worker, false, false);
-            let prefix = if clean_name.is_empty() {
-                "工人：".to_owned()
-            } else {
-                format!("工人 {clean_name}：")
-            };
-            clip_preview(&format!("{prefix}{raw_body}"), 140)
+        let base = assess_cli_request(masks, &row.kind, &row.tool, &summary_val, &extra);
+        let assessed = if row.worker_name.is_some() {
+            assess_worker_request(masks, row.worker_name.as_deref(), &base)
         } else {
-            raw_body
+            base
         };
+        let body = assessed.preview;
         let title = mobile_session_title(masks, row.session_title.as_deref().unwrap_or(""));
         let subtitle = row
             .device_name
@@ -604,6 +605,21 @@ impl Authoritative {
             if let Some(jid) = row.job_id {
                 represented_jobs.insert(jid);
             }
+            let assessed = assess_bot_approval(
+                masks,
+                &row.tool_name,
+                &row.arguments_json,
+                &row.authorization_snapshot_json,
+            );
+            let mut req = json!({
+                "id": row.id,
+                "kind": assessed.kind,
+                "quick": assessed.quick,
+                "command": assessed.command,
+            });
+            if !row.argument_hash.is_empty() {
+                req["hash"] = json!(row.argument_hash);
+            }
             out.push(ActivityItem {
                 key: format!("bot:{}:approval:{}", row.bot_id, row.id),
                 phase: "needs_you",
@@ -613,11 +629,12 @@ impl Authoritative {
                     &row.bot_name,
                     row.job_title.as_deref().or(row.routine_name.as_deref()),
                 ),
-                preview: format_approval_line(&row.tool_name, "", false),
+                preview: assessed.preview,
                 since: row.created_at,
                 source: "bot",
                 bot_id: Some(row.bot_id),
                 team: None,
+                request: Some(req),
             });
         }
 
@@ -651,6 +668,7 @@ impl Authoritative {
                 source: "bot",
                 bot_id: Some(row.bot_id),
                 team: None,
+                request: None,
             });
         }
 
@@ -725,6 +743,7 @@ impl Authoritative {
                 source: "bot",
                 bot_id: Some(row.bot_id),
                 team: None,
+                request: None,
             });
         }
 
@@ -763,6 +782,7 @@ impl Authoritative {
                 source: "bot",
                 bot_id: Some(row.bot_id),
                 team: None,
+                request: None,
             });
         }
         Ok(())
@@ -855,6 +875,9 @@ impl Authoritative {
                 source: "agent",
                 bot_id: None,
                 team: v.get("mobileTeam").cloned(),
+                request: (phase == "needs_you")
+                    .then(|| v.get("request").cloned())
+                    .flatten(),
             });
         }
         Ok(())
@@ -872,6 +895,7 @@ struct ActivityItem {
     source: &'static str,
     bot_id: Option<String>,
     team: Option<Value>,
+    request: Option<Value>,
 }
 
 fn build_activity_state(
@@ -914,6 +938,11 @@ fn build_activity_state(
             }
             if let Some(team) = &v.team {
                 row["team"] = team.clone();
+            }
+            if v.phase == "needs_you"
+                && let Some(req) = &v.request
+            {
+                row["request"] = req.clone();
             }
             row
         })

@@ -14,9 +14,13 @@ pub struct PushAlertDevice {
 }
 
 pub struct PushApprovalAlert {
+    pub id: String,
+    pub argument_hash: String,
     pub bot_id: String,
     pub bot_name: String,
     pub tool_name: String,
+    pub arguments_json: String,
+    pub authorization_snapshot_json: String,
 }
 
 pub struct PushReplyAlert {
@@ -67,9 +71,12 @@ pub struct PushActivityDevice {
 
 pub struct PushActivityApproval {
     pub id: String,
+    pub argument_hash: String,
     pub created_at: i64,
     pub bot_id: String,
     pub tool_name: String,
+    pub arguments_json: String,
+    pub authorization_snapshot_json: String,
     pub bot_name: String,
     pub job_id: Option<String>,
     pub job_title: Option<String>,
@@ -148,8 +155,9 @@ impl<M: Send> PgTx<M> {
         at: i64,
     ) -> Result<Option<PushApprovalAlert>> {
         let wid = self.context().wid();
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT b.id, b.name, t.tool_name
+        let row = sqlx::query(
+            "SELECT a.id, a.argument_hash, b.id AS bot_id, b.name AS bot_name,
+                    t.tool_name, t.arguments_json, t.authorization_snapshot_json
              FROM app.approvals a
              JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
              JOIN app.tasks tk ON (tk.wid,tk.id)=(t.wid,t.task_id)
@@ -166,10 +174,20 @@ impl<M: Send> PgTx<M> {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        Ok(row.map(|(bot_id, bot_name, tool_name)| PushApprovalAlert {
-            bot_id,
-            bot_name,
-            tool_name,
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(PushApprovalAlert {
+            id: row.try_get("id").map_err(db_error)?,
+            argument_hash: row.try_get("argument_hash").map_err(db_error)?,
+            bot_id: row.try_get("bot_id").map_err(db_error)?,
+            bot_name: row.try_get("bot_name").map_err(db_error)?,
+            tool_name: row.try_get("tool_name").map_err(db_error)?,
+            arguments_json: row.try_get("arguments_json").map_err(db_error)?,
+            authorization_snapshot_json: row
+                .try_get::<Option<String>, _>("authorization_snapshot_json")
+                .map_err(db_error)?
+                .unwrap_or_default(),
         }))
     }
 
@@ -529,7 +547,8 @@ impl<M: Send> PgTx<M> {
     pub async fn push_activity_approvals(&mut self, at: i64) -> Result<Vec<PushActivityApproval>> {
         let wid = self.context().wid();
         let rows = sqlx::query(
-            "SELECT a.id, a.created_at, t.bot_id, t.tool_name, b.name AS bot_name,
+            "SELECT a.id, a.argument_hash, a.created_at, t.bot_id, t.tool_name,
+                    t.arguments_json, t.authorization_snapshot_json, b.name AS bot_name,
                     j.id AS job_id, j.title AS job_title, o.name AS routine_name
              FROM app.approvals a
              JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
@@ -553,9 +572,15 @@ impl<M: Send> PgTx<M> {
             .map(|row| {
                 Ok(PushActivityApproval {
                     id: row.try_get("id").map_err(db_error)?,
+                    argument_hash: row.try_get("argument_hash").map_err(db_error)?,
                     created_at: row.try_get("created_at").map_err(db_error)?,
                     bot_id: row.try_get("bot_id").map_err(db_error)?,
                     tool_name: row.try_get("tool_name").map_err(db_error)?,
+                    arguments_json: row.try_get("arguments_json").map_err(db_error)?,
+                    authorization_snapshot_json: row
+                        .try_get::<Option<String>, _>("authorization_snapshot_json")
+                        .map_err(db_error)?
+                        .unwrap_or_default(),
                     bot_name: row.try_get("bot_name").map_err(db_error)?,
                     job_id: row.try_get("job_id").map_err(db_error)?,
                     job_title: row.try_get("job_title").map_err(db_error)?,

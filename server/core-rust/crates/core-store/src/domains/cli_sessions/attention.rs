@@ -3,8 +3,9 @@
 use super::*;
 use core_domain::domains::{
     sync_push::preview::{
-        NotificationTextOptions, clip_preview, mobile_device_subtitle, mobile_session_title,
-        notification_text, notification_text_with_options, request_preview,
+        NotificationTextOptions, RequestAssessment, assess_cli_request, assess_worker_request,
+        mobile_device_subtitle, mobile_session_title, notification_text,
+        notification_text_with_options,
     },
     vault::Masks,
 };
@@ -143,7 +144,7 @@ struct LeadAttention {
     working_since: Option<i64>,
     workers: i64,
     completed: i64,
-    cards: Vec<(String, String, i64)>, // (card_id, preview, created_at)
+    cards: Vec<(String, RequestAssessment, i64)>, // (card_id, assessment, created_at)
 }
 
 struct CandidateSession {
@@ -162,6 +163,7 @@ struct CandidateSession {
     seen_at: i64,
     asked: bool,
     reply_enc: Option<String>,
+    turn_duration_ms: Option<i64>,
     span_state: Option<String>,
     span_started_at: Option<i64>,
     mobile_pending_due: Option<i64>,
@@ -232,13 +234,13 @@ fn cap_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn pending_card_preview(
+fn assess_pending_card(
     card: &PendingCard,
     cipher: Option<&WorkspaceCipher>,
     masks: &Masks,
-) -> String {
+) -> RequestAssessment {
     if card.kind.starts_with("secret-") || card.tool.starts_with("nexbot:secret:") {
-        return request_preview(masks, &card.kind, &card.tool, &Value::Null, &Value::Null);
+        return assess_cli_request(masks, &card.kind, &card.tool, &Value::Null, &Value::Null);
     }
     let summary_val = cipher
         .and_then(|c| {
@@ -254,7 +256,7 @@ fn pending_card_preview(
                 .and_then(|enc| c.decrypt_json::<Value>(enc).ok())
         })
         .unwrap_or(Value::Null);
-    request_preview(masks, &card.kind, &card.tool, &summary_val, &extra_val)
+    assess_cli_request(masks, &card.kind, &card.tool, &summary_val, &extra_val)
 }
 
 impl<M> PgTx<M> {
@@ -449,12 +451,14 @@ impl<M> PgTx<M> {
             let kind = card["kind"].as_str().unwrap_or("");
             let tool = card["tool"].as_str().unwrap_or("");
             let summary_obj = json!({"summary": card["summary"].as_str().unwrap_or("")});
-            let preview = request_preview(masks, kind, tool, &summary_obj, card);
+            let assessed = assess_cli_request(masks, kind, tool, &summary_obj, card);
             card["mobileTitle"] = json!(title);
             if let Some(sub) = subtitles.get(&key) {
                 card["mobileSubtitle"] = json!(sub);
             }
-            card["mobilePreview"] = json!(preview);
+            card["mobilePreview"] = json!(assessed.preview);
+            card["quick"] = json!(assessed.quick);
+            card["command"] = json!(assessed.command);
         }
         Ok(())
     }
@@ -1174,6 +1178,18 @@ impl<M> PgTx<M> {
                     a.phase AS att_phase, a.phase_since, a.turn_ended_at,
                     a.turn_reason, a.turn_error, a.turn_by_bot, a.seen_at,
                     COALESCE(a.asked, false) AS att_asked, a.reply AS att_reply,
+                    CASE WHEN a.turn_ended_at IS NOT NULL THEN COALESCE(
+                      (SELECT GREATEST(0::bigint, COALESCE(t.ended_at, a.turn_ended_at) - t.started_at)
+                       FROM app.cli_agent_turns t
+                       WHERE t.wid = s.wid AND t.session_key = s.key
+                         AND t.started_at <= a.turn_ended_at
+                       ORDER BY t.started_at DESC, t.legacy_seq DESC LIMIT 1),
+                      (SELECT GREATEST(0::bigint, COALESCE(sp2.ended_at, a.turn_ended_at) - sp2.started_at)
+                       FROM app.cli_agent_spans sp2
+                       WHERE sp2.wid = s.wid AND sp2.session_key = s.key
+                         AND sp2.started_at <= a.turn_ended_at
+                       ORDER BY sp2.started_at DESC, sp2.id DESC LIMIT 1)
+                    ) END AS turn_duration_ms,
                     sp.state AS span_state, sp.started_at AS span_started_at,
                     mp.due_at AS mp_due_at, mp.ended_at AS mp_ended_at,
                     COALESCE(mp.desktop_seen, false) AS mp_desktop_seen
@@ -1237,6 +1253,7 @@ impl<M> PgTx<M> {
                         .unwrap_or(0),
                     asked: row.try_get("att_asked").map_err(db_error)?,
                     reply_enc: row.try_get("att_reply").map_err(db_error)?,
+                    turn_duration_ms: row.try_get("turn_duration_ms").map_err(db_error)?,
                     span_state: row.try_get("span_state").map_err(db_error)?,
                     span_started_at: row.try_get("span_started_at").map_err(db_error)?,
                     mobile_pending_due: row.try_get("mp_due_at").map_err(db_error)?,
@@ -1305,18 +1322,9 @@ impl<M> PgTx<M> {
                     if card.expires_at <= at {
                         continue;
                     }
-                    let clean_name = worker_name
-                        .as_deref()
-                        .map(|n| notification_text(masks, n, false, false))
-                        .unwrap_or_default();
-                    let prefix = if clean_name.is_empty() {
-                        "工人：".to_owned()
-                    } else {
-                        format!("工人 {clean_name}：")
-                    };
-                    let body = pending_card_preview(card, input.cipher, masks);
-                    let preview = clip_preview(&format!("{prefix}{body}"), 140);
-                    team.cards.push((card.id.clone(), preview, card.created_at));
+                    let base = assess_pending_card(card, input.cipher, masks);
+                    let wrapped = assess_worker_request(masks, worker_name.as_deref(), &base);
+                    team.cards.push((card.id.clone(), wrapped, card.created_at));
                     any = true;
                 }
                 if any {
@@ -1813,7 +1821,15 @@ impl<M> PgTx<M> {
                         let cards: Vec<Value> = team
                             .cards
                             .iter()
-                            .map(|(id, preview, _)| json!({"id": id, "preview": preview}))
+                            .map(|(id, assessed, _)| {
+                                json!({
+                                    "id": id,
+                                    "preview": assessed.preview,
+                                    "kind": assessed.kind,
+                                    "quick": assessed.quick,
+                                    "command": assessed.command,
+                                })
+                            })
                             .collect();
                         obj["workerCards"] = json!(cards);
                     }
@@ -1824,21 +1840,42 @@ impl<M> PgTx<M> {
                 if v.since < input.boot_ms && matches!(v.phase, "done" | "error" | "asked") {
                     obj["mobileSilent"] = json!(true);
                 }
+                if matches!(v.phase, "done" | "error" | "asked")
+                    && let Some(dur) = sessions.get(&v.key).and_then(|s| s.turn_duration_ms)
+                {
+                    obj["turnDurationMs"] = json!(dur);
+                }
+                let mut active_request: Option<Value> = None;
                 let detail = match v.phase {
                     "error" => v
                         .error
                         .as_deref()
                         .map(|e| notification_text(masks, e, false, false)),
-                    "needs_you" => leads
-                        .get(&v.key)
-                        .and_then(|t| t.cards.first())
-                        .map(|c| c.1.clone())
-                        .or_else(|| {
-                            visible_reqs
-                                .get(&v.key)
-                                .and_then(|c| c.first())
-                                .map(|card| pending_card_preview(card, input.cipher, masks))
-                        }),
+                    "needs_you" => {
+                        if let Some((cid, assessed, _)) =
+                            leads.get(&v.key).and_then(|t| t.cards.first())
+                        {
+                            active_request = Some(json!({
+                                "id": cid,
+                                "kind": assessed.kind,
+                                "quick": assessed.quick,
+                                "command": assessed.command,
+                            }));
+                            Some(assessed.preview.clone())
+                        } else if let Some(card) = visible_reqs.get(&v.key).and_then(|c| c.first())
+                        {
+                            let assessed = assess_pending_card(card, input.cipher, masks);
+                            active_request = Some(json!({
+                                "id": card.id,
+                                "kind": assessed.kind,
+                                "quick": assessed.quick,
+                                "command": assessed.command,
+                            }));
+                            Some(assessed.preview)
+                        } else {
+                            None
+                        }
+                    }
                     "decide" => team_decides.get(&v.key).and_then(|d| {
                         let enc = d.reason_enc.as_deref()?;
                         let raw = input.cipher?.decrypt(enc).ok()?;
@@ -1861,6 +1898,9 @@ impl<M> PgTx<M> {
                     }),
                     _ => None,
                 };
+                if let Some(req) = active_request {
+                    obj["request"] = req;
+                }
                 if let Some(p) = detail.filter(|s| !s.is_empty()) {
                     obj["mobilePreview"] = json!(p);
                 }

@@ -736,8 +736,12 @@ async fn team_lifecycle_dispatch_working_parked_worker_summary_and_worker_cards(
         assert_eq!(lead_card_view["workerCards"][0]["id"], "wcard-1");
         assert_eq!(
             lead_card_view["workerCards"][0]["preview"],
-            "工人 前端工人：需要执行终端命令，允许吗？"
+            "工人 前端工人：npm test"
         );
+        assert_eq!(lead_card_view["request"]["id"], "wcard-1");
+        assert_eq!(lead_card_view["request"]["kind"], "permission");
+        assert_eq!(lead_card_view["request"]["quick"], true);
+        assert_eq!(lead_card_view["request"]["command"], false);
         let card_target = tx.push_cli_card("wcard-1", now + 26_000).await.unwrap().expect("worker card routes to lead");
         assert_eq!(card_target.session_key, MAIN);
         assert_eq!(card_target.worker_name.as_deref(), Some("前端工人"));

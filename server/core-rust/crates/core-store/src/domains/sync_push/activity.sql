@@ -3,7 +3,8 @@ WITH active AS (
     SELECT id,name FROM app.bots WHERE owner_user_id='local-owner' AND workspace_id='personal' AND status='active'
 ), approvals AS (
     SELECT 'approval' AS kind,a.id,c.bot_id,b.name,coalesce(j.title,o.name) AS title,
-           c.tool_name AS state,NULL::text AS content,a.created_at AS since,j.id AS job
+           c.tool_name AS state,NULL::text AS content,a.created_at AS since,j.id AS job,
+           a.argument_hash,c.arguments_json,c.authorization_snapshot_json
     FROM app.approvals a JOIN app.tool_calls c ON c.id=a.tool_call_id
     JOIN app.tasks t ON t.id=c.task_id JOIN active b ON b.id=c.bot_id
     LEFT JOIN app.agent_jobs j ON j.conversation_id=c.conversation_id AND j.stopped_at IS NULL
@@ -14,7 +15,8 @@ WITH active AS (
       AND NOT EXISTS(SELECT FROM app.approval_reviews WHERE source='NexBot' AND request_id=a.id AND deadline>$1)
 ), jobs AS (
     SELECT 'job',j.id,j.bot_id,b.name,j.title,t.status,NULL::text,
-       CASE WHEN t.status IN ('paused','needs_reconciliation') THEN greatest(t.created_at,j.progress_at,j.created_at) ELSE t.created_at END,j.id AS job
+       CASE WHEN t.status IN ('paused','needs_reconciliation') THEN greatest(t.created_at,j.progress_at,j.created_at) ELSE t.created_at END,j.id AS job,
+       NULL::text,NULL::text,NULL::text
     FROM app.agent_jobs j JOIN active b ON b.id=j.bot_id
     JOIN LATERAL (SELECT id,created_at,ended_at,status FROM app.tasks
        WHERE conversation_id=j.conversation_id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1) t ON true
@@ -35,7 +37,8 @@ WITH active AS (
 ), routines AS (
     SELECT DISTINCT ON (o.routine_id,CASE WHEN o.routine_id IS NULL THEN m.id END)
        'report',m.id,m.bot_id,m.name,o.name AS title,
-       CASE WHEN m.kind='error' OR t.status='failed' THEN 'error' ELSE 'ready' END,m.content,m.created_at,NULL::text
+       CASE WHEN m.kind='error' OR t.status='failed' THEN 'error' ELSE 'ready' END,m.content,m.created_at,NULL::text,
+       NULL::text,NULL::text,NULL::text
     FROM unread m LEFT JOIN app.tasks t ON t.id=m.task_id
     LEFT JOIN app.routine_occurrences o ON o.task_id=m.task_id
     WHERE m.source_key LIKE 'routine-report:%' AND t.status IS DISTINCT FROM 'cancelled'
@@ -47,7 +50,7 @@ WITH active AS (
     UNION ALL SELECT * FROM routines
     UNION ALL SELECT 'report',m.id,j.bot_id,b.name,j.title,r.state,
         CASE WHEN r.state='question' THEN coalesce(nullif(r.question,''),r.summary) ELSE r.summary END,
-        m.created_at,j.id
+        m.created_at,j.id,NULL::text,NULL::text,NULL::text
     FROM app.agent_jobs j JOIN active b ON b.id=j.bot_id
     JOIN LATERAL (SELECT * FROM app.agent_job_reports WHERE job_id=j.id
                   ORDER BY created_at DESC,legacy_seq DESC LIMIT 1) r ON true
