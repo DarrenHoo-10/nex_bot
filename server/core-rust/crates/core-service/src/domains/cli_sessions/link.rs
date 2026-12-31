@@ -5,6 +5,10 @@ use core_domain::domains::{
 };
 use tokio::sync::Semaphore;
 
+// Bounded retry window for transient DB contention/timeouts on live CLI
+// socket operations so brief PG pressure does not kick healthy devices off.
+const CONSUME_RETRY_WINDOW: Duration = Duration::from_secs(8);
+
 // Construct a fresh future per attempt so large history frames can be
 // borrowed mutably across retries without cloning their contents.
 macro_rules! retry_connected {
@@ -207,7 +211,14 @@ impl Cli for Hub {
         let h = self.clone();
         let device = d.to_owned();
         tokio::spawn(async move {
-            let _ = h.consume(&device, socket, round, rx).await;
+            if let Err(error) = h.consume(&device, socket, round, rx).await
+                && h.current(&device, socket)
+            {
+                eprintln!(
+                    "WARN: CLI device lane disconnected after error ({:?})",
+                    error.public().code
+                );
+            }
             h.disconnect(&device, socket);
         });
     }
@@ -306,15 +317,21 @@ impl Hub {
         mut rx: mpsc::Receiver<Value>,
     ) -> Result<()> {
         let job = &self.0.job;
-        retry_busy!(async {
-            let mut tx = self.write(job, &self.call()).await?;
-            tx.cli_link(d, socket).await?;
-            if !self.current(d, socket) {
-                return Ok(());
+        retry_connected!(
+            self,
+            d,
+            socket,
+            Some(Instant::now() + CONSUME_RETRY_WINDOW),
+            async {
+                let mut tx = self.write(job, &self.call()).await?;
+                tx.cli_link(d, socket).await?;
+                if !self.current(d, socket) {
+                    return Ok(());
+                }
+                tx.commit().await?;
+                Ok(())
             }
-            tx.commit().await?;
-            Ok(())
-        })?;
+        )?;
         if let Some(link) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
             link.installed = true;
         } else {
@@ -324,8 +341,13 @@ impl Hub {
         if let Ok(devices) = self.devices(job).await {
             self.emit(json!({"type":"list.delta","upserts":[],"removes":[],"devices":devices}));
         }
-        let page =
-            retry_busy!(async { self.0.store.read(job).await?.cli_unknown(d, &round).await })?;
+        let page = retry_connected!(
+            self,
+            d,
+            socket,
+            Some(Instant::now() + CONSUME_RETRY_WINDOW),
+            async { self.0.store.read(job).await?.cli_unknown(d, &round).await }
+        )?;
         self.frame(d, socket, round.page(page))?;
         let keys = self
             .0
@@ -338,13 +360,20 @@ impl Hub {
             .cloned()
             .collect::<Vec<_>>();
         for key in keys {
-            let epoch = self
-                .0
-                .store
-                .read(job)
-                .await?
-                .cli_history_epoch(&key)
-                .await?;
+            let epoch = retry_connected!(
+                self,
+                d,
+                socket,
+                Some(Instant::now() + CONSUME_RETRY_WINDOW),
+                async {
+                    self.0
+                        .store
+                        .read(job)
+                        .await?
+                        .cli_history_epoch(&key)
+                        .await
+                }
+            )?;
             self.watch_socket(&key, socket, epoch)?;
         }
         let mut frames = IncomingFrames::new(round);
@@ -362,29 +391,39 @@ impl Hub {
                     event,
                 } in frames.deferred.drain(..)
                 {
-                    if !self.current(d, socket) {
+                    if !self.current(d, socket) || stop.is_cancelled() {
                         return Ok(());
                     }
-                    self.frame_result(retry_busy!(async {
-                        let current = self
-                            .0
-                            .store
-                            .read(job)
-                            .await?
-                            .cli_board_ref(&key)
-                            .await?
-                            .map(|b| b["id"].clone());
-                        if board == current
-                            && self.links()?.get(d).is_some_and(|l| {
-                                l.socket == socket
-                                    && l.sessions.contains_key(&key)
-                                    && l.generations.get(&key).copied() == generation
-                            })
-                        {
-                            self.ingest(d, socket, &key, &event).await?;
+                    let result = retry_connected!(
+                        self,
+                        d,
+                        socket,
+                        Some(Instant::now() + CONSUME_RETRY_WINDOW),
+                        async {
+                            let current = self
+                                .0
+                                .store
+                                .read(job)
+                                .await?
+                                .cli_board_ref(&key)
+                                .await?
+                                .map(|b| b["id"].clone());
+                            if board == current
+                                && self.links()?.get(d).is_some_and(|l| {
+                                    l.socket == socket
+                                        && l.sessions.contains_key(&key)
+                                        && l.generations.get(&key).copied() == generation
+                                })
+                            {
+                                self.ingest(d, socket, &key, &event).await?;
+                            }
+                            Ok(())
                         }
-                        Ok(())
-                    }))?;
+                    );
+                    if !self.current(d, socket) || stop.is_cancelled() {
+                        return Ok(());
+                    }
+                    self.frame_result(result)?;
                 }
                 if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
                     l.ready = true
@@ -403,8 +442,17 @@ impl Hub {
             ) {
                 self.receive_frame(d, socket, &mut frames, &mut v).await
             } else {
-                retry_busy!(self.receive_frame(d, socket, &mut frames, &mut v))
+                retry_connected!(
+                    self,
+                    d,
+                    socket,
+                    Some(Instant::now() + CONSUME_RETRY_WINDOW),
+                    self.receive_frame(d, socket, &mut frames, &mut v)
+                )
             };
+            if !self.current(d, socket) || stop.is_cancelled() {
+                break;
+            }
             self.frame_result(result)?;
         }
         Ok(())
