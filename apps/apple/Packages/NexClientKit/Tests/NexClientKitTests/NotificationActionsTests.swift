@@ -165,6 +165,18 @@ final class NotificationActionsTests: XCTestCase {
         XCTAssertNil(NotificationWithdrawPayload(userInfo: ["withdraw": ["requests": []]]))
     }
 
+    func testLateWithdrawKeepsNotificationsSentAfterIt() throws {
+        let payload = try XCTUnwrap(NotificationWithdrawPayload(userInfo: [
+            "withdraw": ["at": 1_000, "requests": ["req-1"], "sessions": ["dev:s1"], "bots": ["bot-9"]] as [String: Any],
+        ]))
+        XCTAssertTrue(payload.matches(userInfo: ["cliSessionKey": "dev:s1", "sentAt": 1_000]))
+        XCTAssertFalse(payload.matches(userInfo: ["cliSessionKey": "dev:s1", "sentAt": 1_001]))
+        XCTAssertFalse(payload.matches(userInfo: ["botID": "bot-9", "sentAt": 2_000]))
+        // A settled card never comes back under the same ID, and local notifications carry no send time.
+        XCTAssertTrue(payload.matches(userInfo: ["request": ["id": "req-1"], "cliSessionKey": "dev:s1", "sentAt": 2_000]))
+        XCTAssertTrue(payload.matches(userInfo: ["cliSessionKey": "dev:s1"]))
+    }
+
     func testMobileNotificationPreferenceRulesMigrationAndRegistrationPayload() throws {
         // v2 JSON without `rules` and `enabled: false` migrates to all three categories off while keeping muted bots.
         let legacyOffJSON = #"{"enabled":false,"cliEnabled":true,"replyScope":"all","replyBotIDs":[],"mutedBotIDs":["b-mute"],"legacyCustomScope":false}"#

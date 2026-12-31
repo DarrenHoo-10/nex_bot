@@ -350,15 +350,19 @@ public enum NotificationActionPolicy {
     }
 }
 
-/// Silent-push withdraw payload (`{"aps":{"content-available":1},"withdraw":{"requests":[...],"sessions":[...],"bots":[...]}}`).
+/// Silent-push withdraw payload (`{"aps":{"content-available":1},"withdraw":{"at":ms,"requests":[...],"sessions":[...],"bots":[...]}}`).
 public struct NotificationWithdrawPayload: Equatable, Sendable {
     public static let maxIDsPerKind = 40
 
     public let requests: Set<String>
     public let sessions: Set<String>
     public let bots: Set<String>
+    /// Core time the batch was closed. iOS may hold a silent push for minutes, so a session or Bot
+    /// notification sent after it is a newer one and stays.
+    public let at: Int64?
 
-    public init(requests: [String] = [], sessions: [String] = [], bots: [String] = []) {
+    public init(requests: [String] = [], sessions: [String] = [], bots: [String] = [], at: Int64? = nil) {
+        self.at = at
         self.requests = Set(requests.filter { !$0.isEmpty }.prefix(Self.maxIDsPerKind))
         self.sessions = Set(sessions.filter { !$0.isEmpty }.prefix(Self.maxIDsPerKind))
         self.bots = Set(bots.filter { !$0.isEmpty }.prefix(Self.maxIDsPerKind))
@@ -369,7 +373,7 @@ public struct NotificationWithdrawPayload: Equatable, Sendable {
         let reqs = (withdraw["requests"] as? [String]) ?? []
         let sess = (withdraw["sessions"] as? [String]) ?? []
         let bots = (withdraw["bots"] as? [String]) ?? []
-        self.init(requests: reqs, sessions: sess, bots: bots)
+        self.init(requests: reqs, sessions: sess, bots: bots, at: (withdraw["at"] as? NSNumber)?.int64Value)
         if isEmpty { return nil }
     }
 
@@ -393,6 +397,7 @@ public struct NotificationWithdrawPayload: Equatable, Sendable {
         if !requests.isEmpty, let id = Self.requestID(in: userInfo), requests.contains(id) {
             return true
         }
+        if let at, let sentAt = (userInfo["sentAt"] as? NSNumber)?.int64Value, sentAt > at { return false }
         if !sessions.isEmpty, let key = userInfo["cliSessionKey"] as? String, !key.isEmpty, sessions.contains(key) {
             return true
         }
