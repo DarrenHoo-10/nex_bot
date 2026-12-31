@@ -624,10 +624,7 @@ struct AgentSessionList: View {
     }
 
     private func remoteDeviceLabel(for session: CliSession) -> String {
-        if let name = model.device(session.deviceId)?.name.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            return name
-        }
-        return session.deviceId
+        model.deviceDisplayName(for: session.deviceId)
     }
 
     private func matches(_ session: CliSession, folderLabel: String = "", root: String = "") -> Bool {
@@ -1625,6 +1622,7 @@ struct AgentSessionList: View {
         let owner: ObjectIdentifier
         let workspaceGeneration: Int
         let devices: [CliDevice]
+        let deviceNames: [String: String]
         let sessions: [CliSession]
         let launches: [CliLaunch]
         let removals: Set<CliSessionKey>
@@ -1707,7 +1705,7 @@ struct AgentSessionList: View {
         let sessions = model.sessions
         #endif
         let source = GroupKey(owner: ObjectIdentifier(model), workspaceGeneration: model.workspaceGeneration,
-                              devices: model.devices, sessions: sessions,
+                              devices: model.devices, deviceNames: model.managedDeviceNames, sessions: sessions,
                               launches: model.launches, removals: model.pendingRemovalKeys, pending: pending)
         let showActive = !byTime && !archivedMode
         let attention: CliAttentionSnapshot? = showActive ? model.attention : nil
@@ -1742,7 +1740,7 @@ struct AgentSessionList: View {
             #else
             let displayed = model.displaySessions
             #endif
-            groups = CliSessions.group(devices: source.devices, sessions: displayed, showHidden: true)
+            groups = CliSessions.group(devices: source.devices, sessions: displayed, showHidden: true, deviceNames: source.deviceNames)
         }
         let single = groups.count == 1 && groups.first?.device.online == true
         let activeDeviceID: String? = single ? nil : selectedDeviceID.flatMap { id in
@@ -3115,7 +3113,13 @@ struct AgentSessionList: View {
                 let binding = model.teamIndex.workerBySession[node.id]
                 let summary = teamActivity(node.id, sessions: sessions, pending: pending)
                 let projectPart: String? = CliSessions.projectLabel(session)
-                let devicePart = showDevice ? model.device(session.deviceId).map { $0.online ? $0.name : "\($0.name) · \($0.wakeable ? "休眠" : "离线")" } : nil
+                let devicePart: String? = showDevice ? {
+                    let name = model.deviceDisplayName(for: session.deviceId)
+                    if let dev = model.device(session.deviceId) {
+                        return dev.online ? name : "\(name) · \(dev.wakeable ? "休眠" : "离线")"
+                    }
+                    return session.online ? name : "\(name) · 离线"
+                }() : nil
                 let joined = [projectPart, devicePart].compactMap { $0 }.joined(separator: " · ")
                 let context = node.depth == 0 && binding == nil && !joined.isEmpty ? joined : nil
                 let remoteDevice: String? = {
@@ -3274,8 +3278,13 @@ struct AgentSessionList: View {
         let project = CliSessions.projectLabel(session)
         var parts: [String] = []
         if !project.isEmpty { parts.append(project) }
-        if showDevice, let dev = model.device(session.deviceId) {
-            parts.append(dev.online ? dev.name : "\(dev.name) · \(dev.wakeable ? "休眠" : "离线")")
+        if showDevice {
+            let name = model.deviceDisplayName(for: session.deviceId)
+            if let dev = model.device(session.deviceId) {
+                parts.append(dev.online ? name : "\(name) · \(dev.wakeable ? "休眠" : "离线")")
+            } else {
+                parts.append(session.online ? name : "\(name) · 离线")
+            }
         } else if !session.online {
             parts.append("离线")
         }

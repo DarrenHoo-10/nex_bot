@@ -189,13 +189,24 @@ public enum CliSessions {
     public static func isArchived(_ s: CliSession) -> Bool { s.archived || s.hidden }
 
     /// Computer, then folder, then session. A computer without sessions stays so a new session can start on it.
-    public static func group(devices: [CliDevice], sessions: [CliSession], showHidden: Bool = false) -> [CliDeviceGroup] {
+    public static func group(
+        devices: [CliDevice],
+        sessions: [CliSession],
+        showHidden: Bool = false,
+        deviceNames: [String: String] = [:]
+    ) -> [CliDeviceGroup] {
         var known: [String: CliDevice] = [:]
         var order: [String] = []
-        for d in devices where known[d.id] == nil { known[d.id] = d; order.append(d.id) }
+        for d in devices where known[d.id] == nil {
+            var sanitized = d
+            sanitized.name = deviceNames[d.id] ?? CliDeviceCatalog.deviceDisplayName(d)
+            known[d.id] = sanitized
+            order.append(d.id)
+        }
         let visible = sessions.filter { showHidden || !isArchived($0) }
         for s in visible where known[s.deviceId] == nil {
-            known[s.deviceId] = CliDevice(id: s.deviceId, name: s.deviceId, online: s.online)
+            let name = deviceNames[s.deviceId] ?? (UUID(uuidString: s.deviceId) != nil ? CliDeviceCatalog.unknownDeviceName : s.deviceId)
+            known[s.deviceId] = CliDevice(id: s.deviceId, name: name, online: s.online)
             order.append(s.deviceId)
         }
         let byDevice = Dictionary(grouping: visible, by: \.deviceId)

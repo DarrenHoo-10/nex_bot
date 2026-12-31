@@ -1,4 +1,5 @@
 import { usePhoneWidth } from "./use-phone-width";
+import { deviceDisplayName } from "./device-directory";
 import { userErrorText } from "../../lib/http-errors";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -732,7 +733,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       const rails = depth > 0 && depth <= 4 && continues
         ? [...guides, depth] : guides;
       const isRemoteHosted=s.deviceId!==orderCtx.deviceId;
-      const remoteDeviceName=isRemoteHosted?(deviceOf(s.deviceId)?.name?.trim()||s.deviceId):undefined;
+      const remoteDeviceName=isRemoteHosted?deviceDisplayName(deviceOf(s.deviceId)):undefined;
       const movableSession=!byTime && !filter && !archived && !historyStyle && !isLaunchKey(s.key) && editing?.key!==s.key && ordered.length>1 && !isRemoteHosted && !hasCrossDeviceSibling;
       const canDropSession=movableSession && !!sessionDrag && sessionDrag.device===orderCtx.deviceId && sessionDrag.project===orderCtx.projectKey && sessionDrag.parent===parent && sessionDrag.key!==s.key;
       const dropHere=canDropSession && sessionDrop?.key===s.key;
@@ -972,7 +973,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
   const haystack=useCallback((s:CliSessionView,project:{label:string;root:string})=>{
     const binding=workerBinding(s.key);
     const leadDeviceId=binding?parseCliKey(binding.run.leadKey)?.deviceId:undefined;
-    const remoteDevName=leadDeviceId&&leadDeviceId!==s.deviceId?(deviceOf(s.deviceId)?.name?.trim()||s.deviceId):undefined;
+    const remoteDevName=leadDeviceId&&leadDeviceId!==s.deviceId?deviceDisplayName(deviceOf(s.deviceId)):undefined;
     return [label(s),project.label,project.root,s.cwd,AGENT_LABEL[s.engine],checkout(s).worktree,checkout(s).branch,binding?.worker.role,binding?.worker.name,binding?.run.title,remoteDevName].filter(Boolean).join(" ");
   },[workerBinding,label,checkout,deviceOf]);
   // A visible result can be acknowledged as soon as it opens. Keep that row
@@ -1431,8 +1432,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       const parentKey = depth > 0 ? allParents.get(session.key) : null;
       const parentSession = parentKey ? allSessionsByKey.get(parentKey) : undefined;
       const remoteDeviceName = depth > 0
-        ? (parentSession && parentSession.deviceId !== session.deviceId ? (deviceOf(session.deviceId)?.name?.trim() || session.deviceId) : undefined)
-        : (isWorker(session) && !single && !activeDeviceId ? (deviceOf(session.deviceId)?.name?.trim() || session.deviceId) : undefined);
+        ? (parentSession && parentSession.deviceId !== session.deviceId ? deviceDisplayName(deviceOf(session.deviceId)) : undefined)
+        : (isWorker(session) && !single && !activeDeviceId ? deviceDisplayName(deviceOf(session.deviceId)) : undefined);
       out.push(
         <div key={session.key} className="na-node">
           {row(session, totalChildren > 0, depth === 0 ? sessionContext(session) : undefined, { childCount: totalChildren, depth, guides, historyStyle, remoteDeviceName })}

@@ -139,6 +139,9 @@ private struct ConnectedWorkspace: View {
             .task(id: workspace.connection) { syncAgentStream() }
             .onChange(of: chatVisible, initial: true, handleChatVisibleChange)
             .onChange(of: workspace.agentWorkspaceScope, initial: false, handleCacheScopeChange)
+            .onChange(of: workspace.managedDevices, initial: true) { _, next in
+                agents.syncManagedDevices(next)
+            }
     }
 
     private func handleScenePhaseChange(_ previous: ScenePhase, _ next: ScenePhase) {

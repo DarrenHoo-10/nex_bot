@@ -612,7 +612,7 @@ struct AgentTeamSwitcher: View {
     private func row(_ peer: Peer) -> some View {
         let worker = peer.worker
         let selected = peer.key == selectedKey
-        let remoteDevice = run.remoteDeviceName(for: worker, deviceName: { model.device($0)?.name })
+        let remoteDevice = run.remoteDeviceName(for: worker, deviceName: { model.deviceDisplayName(for: $0) })
         let info = [worker.name, worker.role, remoteDevice].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
                                           : AnyLayout(HStackLayout(spacing: 8))

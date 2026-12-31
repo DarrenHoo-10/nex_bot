@@ -434,11 +434,11 @@ const byRecent = (a: CliSessionView, b: CliSessionView) => b.lastActivityAt - a.
 
 /** Computer -> agent (Claude Code, Codex) -> session. A device with no sessions stays in the list
  * so a new session can be started on it. Hidden rows only appear on request. */
-export function groupSessions(devices: readonly CliDeviceView[], sessions: readonly CliSessionView[], showHidden = false): DeviceGroup[] {
+export function groupSessions(devices: readonly CliDeviceView[], sessions: readonly CliSessionView[], showHidden = false, deviceNames?: ReadonlyMap<string, string>): DeviceGroup[] {
   const known = new Map<string, CliDeviceView>(devices.map((device) => [device.id, device]));
   const visible = sessions.filter((session) => showHidden || (!session.hidden && !session.archived));
   for (const session of visible) {
-    if (!known.has(session.deviceId)) known.set(session.deviceId, { id: session.deviceId, name: session.deviceId, online: session.online, cliAgents: null });
+    if (!known.has(session.deviceId)) known.set(session.deviceId, { id: session.deviceId, name: deviceNames?.get(session.deviceId) || "未知设备", online: session.online, cliAgents: null });
   }
   const groups: DeviceGroup[] = [];
   for (const device of known.values()) {

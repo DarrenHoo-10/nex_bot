@@ -2,6 +2,7 @@ import {useContext,useEffect,useMemo,useRef,useState} from "react";
 import {Activity,CheckCircle2,ChevronDown,Circle,FileDiff,GitBranch,Layers,ListChecks,Monitor,Network,RefreshCw,SquareTerminal} from "lucide-react";
 import type {CliDeviceView,CliItem,CliSessionView} from "../../../shared/cli-agents";
 import {AGENT_LABEL,folderLabel,samePath,worktreeName} from "./session-model";
+import { deviceDisplayName } from "./device-directory";
 import { terminalLabels } from "./terminal-i18n";
 import { sessionActivity, type ActivityEntry } from "../../../shared/cli-session-activity";
 import {useReview} from "./WorkbenchReview";
@@ -173,7 +174,7 @@ export function SessionInfoCard({session,device,items,open,onTerminalOpen,stream
     ? (mainRoot && samePath(mainRoot,git.worktree) ? "主工作树" : folderLabel(git.worktree))
     : checkout ? (checkout.worktree===checkout.project?"主工作树":folderLabel(checkout.worktree))
     : linked ?? (branch ? "主工作树" : "");
-  const deviceName = device?.name?.trim() || session.deviceId;
+  const deviceName = deviceDisplayName(device);
   const labels = terminalLabels();
   return <aside className="na-info" aria-label="工作区信息">
     {summary && <section className="na-info-card"><header><strong>会话摘要</strong></header><SummaryText summary={summary}/></section>}

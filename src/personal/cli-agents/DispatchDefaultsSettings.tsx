@@ -22,6 +22,7 @@ import {
   type CliDispatchTarget,
 } from "../../../shared/cli-dispatch";
 import { userErrorText } from "../../lib/http-errors";
+import { useManagedDevices } from "../managed-devices";
 import { Select } from "../ui";
 import { SegmentedControl } from "../ui/motion";
 import {
@@ -31,6 +32,7 @@ import {
   saveGlobalDispatchDefaults,
 } from "./api";
 import { CliModelMenu, EFFORT_LABEL, useModelCatalog, type LaunchChoice } from "./CliModelMenu";
+import { mergeCliDevices } from "./device-directory";
 import { ENGINE_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import "./dispatch-defaults.css";
@@ -71,13 +73,21 @@ export function useDispatchDefaultsState(active: boolean) {
     }).catch(() => {
       if (alive) setLoaded(true);
     });
-    void fetchSnapshot().then((snapshot) => {
+    const controller = new AbortController();
+    void fetchSnapshot(controller.signal).then((snapshot) => {
       if (alive) setDevices(snapshot.devices);
-    }).catch(() => { /* fallback catalog works offline */ });
-    return () => { alive = false; };
+    }).catch(() => { /* Managed computers remain selectable without a live CLI catalog. */ });
+    return () => { alive = false; controller.abort(); };
   }, [active]);
 
   return { defaults, setDefaults, devices, loaded };
+}
+
+function useDispatchEditor(active: boolean, open: boolean) {
+  const { devices: cli, ...settings } = useDispatchDefaultsState(active);
+  const managed = useManagedDevices(active, open ? "editor" : "summary");
+  const devices = useMemo(() => mergeCliDevices(cli, managed, "dispatch"), [cli, managed]);
+  return { ...settings, devices };
 }
 
 function useSaveFlash() {
@@ -109,7 +119,7 @@ export function pickCatalogDevice(
 
 function deviceLabel(devices: readonly CliDeviceView[], deviceId: string | null): string {
   if (!deviceId) return "";
-  return devices.find((device) => device.id === deviceId)?.name || deviceId;
+  return devices.find((device) => device.id === deviceId)?.name || "设备不可用";
 }
 
 function targetSummary(target: CliDispatchTarget | null | undefined, devices: readonly CliDeviceView[]): string {
@@ -151,20 +161,16 @@ function TargetEditor({
   }, [catalog.models, target.engine, target.model]);
 
   const deviceOptions = useMemo(() => {
-    const list = [
+    return [
       { value: "", label: deviceAutoLabel },
       ...devices.map((device) => {
         const suffix = device.online
           ? (device.cliAgents?.engines?.length ? device.cliAgents.engines.join("/") : "在线")
-          : "离线";
+          : device.wakeable ? "休眠" : "离线";
         return { value: device.id, label: `${device.name}（${suffix}）` };
       }),
     ];
-    if (target.deviceId && !devices.some((device) => device.id === target.deviceId)) {
-      list.push({ value: target.deviceId, label: target.deviceId });
-    }
-    return list;
-  }, [deviceAutoLabel, devices, target.deviceId]);
+  }, [deviceAutoLabel, devices]);
 
   const note = live || catalog.models.length > 0
     ? undefined
@@ -192,6 +198,7 @@ function TargetEditor({
         <Select
           aria-label="默认设备"
           value={target.deviceId ?? ""}
+          placeholder="设备不可用"
           options={deviceOptions}
           disabled={disabled}
           onChange={(value) => onChange({ ...target, deviceId: value || null })}
@@ -420,9 +427,9 @@ function DispatchDefaultsModal({
 }
 
 export function GlobalDispatchDefaults({ active, variant = "default" }: { active: boolean; variant?: "default" | "row" }) {
-  const { defaults, setDefaults, devices, loaded } = useDispatchDefaultsState(active);
-  const { saveState, begin, done, fail } = useSaveFlash();
   const [open, setOpen] = useState(false);
+  const { defaults, setDefaults, devices, loaded } = useDispatchEditor(active, open);
+  const { saveState, begin, done, fail } = useSaveFlash();
   const [error, setError] = useState("");
   const current = defaults.global;
   const summary = loaded ? targetSummary(current.primary, devices) : "读取中…";
@@ -510,9 +517,9 @@ export function BotDispatchDefaults({
   active: boolean;
   onOpenGlobalSettings?: () => void;
 }) {
-  const { defaults, setDefaults, devices } = useDispatchDefaultsState(active);
-  const { saveState, begin, done, fail } = useSaveFlash();
   const [modalScope, setModalScope] = useState<"bot" | "global" | null>(null);
+  const { defaults, setDefaults, devices } = useDispatchEditor(active, modalScope !== null);
+  const { saveState, begin, done, fail } = useSaveFlash();
   const [error, setError] = useState("");
   // A Bot that only sets its team still follows the global device and Harness.
   const saved = defaults.bots[botId];

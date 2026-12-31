@@ -489,7 +489,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
+  const { devices, deviceNames, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
     paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, keepAlive);
   const attention = review ? undefined : snapshot;
   const attentionRef = useRef(attention);
@@ -904,6 +904,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [active, listNeedsSync, launcher.launches, sessions, pendingRemoval]);
   const groupsCacheRef = useRef<{
     devices: typeof devices;
+    deviceNames: typeof deviceNames;
     listed: typeof listed;
     value: ReturnType<typeof groupSessions>;
   } | null>(null);
@@ -914,13 +915,13 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     }
     const cached = groupsCacheRef.current;
     if (!listNeedsSync) return cached?.value ?? EMPTY_GROUPS;
-    if (cached && cached.devices === devices && cached.listed === listed) {
+    if (cached && cached.devices === devices && cached.deviceNames === deviceNames && cached.listed === listed) {
       return cached.value;
     }
-    const value = groupSessions(devices, listed, true);
-    groupsCacheRef.current = { devices, listed, value };
+    const value = groupSessions(devices, listed, true, deviceNames);
+    groupsCacheRef.current = { devices, deviceNames, listed, value };
     return value;
-  }, [active, listNeedsSync, devices, listed]);
+  }, [active, listNeedsSync, devices, deviceNames, listed]);
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;

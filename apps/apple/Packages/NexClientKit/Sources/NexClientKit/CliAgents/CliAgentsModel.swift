@@ -101,6 +101,11 @@ public final class CliAgentsModel {
     public private(set) var devices: [CliDevice] = [] {
         didSet { syncDevicesDerived() }
     }
+    public private(set) var managedDeviceNames: [String: String] = [:]
+    @ObservationIgnored private var rawCliDevices: [CliDevice] = []
+    @ObservationIgnored private var managedDevices: [ManagedDevice]?
+    @ObservationIgnored private var clientsRequest = 0
+    @ObservationIgnored private var lastClientsRefreshAt = 0
     public var pendingTerminalKey: CliSessionKey?
     public private(set) var activeAuthFlows: [String: CliAuthFlowView] = [:]
     public private(set) var summarySettingsRevision = 0
@@ -1028,8 +1033,8 @@ public final class CliAgentsModel {
             return s.nativeSideParentKey == parentKey
         }.sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
-    public var allGroups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: true) }
-    public var groups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: showHidden) }
+    public var allGroups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: true, deviceNames: managedDeviceNames) }
+    public var groups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: showHidden, deviceNames: managedDeviceNames) }
     public var hiddenCount: Int { CliSessions.hiddenCount(sessions) }
     public var waitingCount: Int {
         let visible = sessions.filter { !isDeleted($0) && !isArchived($0) && !isSideSession($0) }
@@ -1041,6 +1046,62 @@ public final class CliAgentsModel {
     }
     public var selected: CliSession? { selectedKey.flatMap { key in displaySessions.first { $0.key == key && !isDeleted($0) } } }
     public func device(_ id: String) -> CliDevice? { devices.first { $0.id == id } }
+    public func deviceDisplayName(for deviceId: String) -> String {
+        if let dev = device(deviceId) { return CliDeviceCatalog.deviceDisplayName(dev) }
+        if let name = managedDeviceNames[deviceId], !name.isEmpty { return name }
+        return CliDeviceCatalog.unknownDeviceName
+    }
+    /// Syncs `/api/clients` computer names from `WorkspaceStore` without replacing CLI online/capability state.
+    public func syncManagedDevices(_ incoming: [ManagedDevice]) {
+        guard authorized, incoming.contains(where: { $0.deviceId?.isEmpty == false }) else { return }
+        clientsRequest += 1
+        managedDevices = incoming
+        lastClientsRefreshAt = Self.currentMs()
+        recomputeMergedDevices()
+    }
+    private func setRawCliDevices(_ incoming: [CliDevice]) {
+        let previousNames = Dictionary(rawCliDevices.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        rawCliDevices = incoming.map { device in
+            let trimmed = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (trimmed.isEmpty || trimmed == device.id),
+               let prev = previousNames[device.id]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !prev.isEmpty, prev != device.id {
+                var copy = device
+                copy.name = prev
+                return copy
+            }
+            return device
+        }
+        recomputeMergedDevices()
+    }
+    private func recomputeMergedDevices() {
+        let merged = CliDeviceCatalog.mergeDevices(cli: rawCliDevices, managed: managedDevices, purpose: .sessions)
+        if devices != merged { devices = merged }
+        let names = CliDeviceCatalog.managedComputerNames(from: managedDevices)
+        if managedDeviceNames != names { managedDeviceNames = names }
+    }
+    private func refreshManagedDevices(force: Bool = false) async {
+        guard authorized else { return }
+        let nowMs = Self.currentMs()
+        if !force, lastClientsRefreshAt > 0, nowMs - lastClientsRefreshAt < 30_000 { return }
+        let capturedWorkspace = workspaceGeneration
+        clientsRequest += 1
+        let req = clientsRequest
+        lastClientsRefreshAt = nowMs
+        guard let list = try? await clientProvider().clientSessions(),
+              let fresh = list.devices,
+              authorized,
+              workspaceGeneration == capturedWorkspace,
+              clientsRequest == req else { return }
+        managedDevices = fresh
+        recomputeMergedDevices()
+    }
+    private func maybeRefreshManagedDevices(for incomingDevices: [CliDevice]) {
+        guard authorized else { return }
+        if managedDevices == nil || incomingDevices.contains(where: { managedDeviceNames[$0.id] == nil }) {
+            Task { [weak self] in await self?.refreshManagedDevices(force: false) }
+        }
+    }
     /// The cards of a session: open ones and the ones closed lately, oldest first.
     public func cards(_ key: CliSessionKey) -> [CliRequestRecord] {
         keyedBox(in: &cardsBoxes, key: key, initial: rawCardsByKey[key] ?? []).value
@@ -1226,6 +1287,7 @@ public final class CliAgentsModel {
         directorySaveScope = nil
         hasServerList = false
         translationVersion = 0
+        rawCliDevices = []; managedDevices = nil; managedDeviceNames = [:]; clientsRequest += 1; lastClientsRefreshAt = 0
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll(); suggestions.removeAll()
         previousRequestIds = nil; previousStates = nil
@@ -1286,6 +1348,7 @@ public final class CliAgentsModel {
         snapshotRequest += 1
         let waitingEpoch = tracksWaitingSnapshot && connected && !waitingConnection.ready ? waitingConnection.beginSnapshot() : nil
         let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration, reqMine = requestsGeneration
+        Task { [weak self] in await self?.refreshManagedDevices(force: true) }
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
@@ -1320,7 +1383,7 @@ public final class CliAgentsModel {
             }
             guard mine == generation, !tracksWaitingSnapshot || listBatch == nil else { return }
             touch()
-            if devices != snapshot.devices { devices = snapshot.devices }
+            setRawCliDevices(snapshot.devices)
             if sessions != snapshot.sessions { sessions = snapshot.sessions }
             if waitingEpoch != nil { waitingConnection.finishDirectory() }
             else if reqMine == requestsGeneration { requests.reconcilePending(snapshot.requests) }
@@ -2676,7 +2739,10 @@ public final class CliAgentsModel {
     public func probe(deviceId: String) async throws {
         let device = try await clientProvider().cliProbe(deviceId: deviceId)
         invalidateCatalogs(forDevice: deviceId)
-        if let device, let index = devices.firstIndex(where: { $0.id == device.id }) { devices[index] = device }
+        if let device, let index = rawCliDevices.firstIndex(where: { $0.id == device.id }) {
+            rawCliDevices[index] = device
+            recomputeMergedDevices()
+        }
     }
 
     /// Observable invalidation counter for `(deviceId, engine)` model catalogs so views automatically
@@ -3611,14 +3677,14 @@ public final class CliAgentsModel {
             else if let run { mergeTeamRun(run) }
             scheduleBoardRefresh()
         case .accounts(let deviceId, let accounts):
-            let previousAccounts: [CliAccountView]?
-            if let idx = devices.firstIndex(where: { $0.id == deviceId }) {
-                previousAccounts = devices[idx].accounts
+            let previousAccounts = devices.first { $0.id == deviceId }?.accounts
+            if let idx = rawCliDevices.firstIndex(where: { $0.id == deviceId }) {
+                rawCliDevices[idx].accounts = accounts
+                recomputeMergedDevices()
+            } else if let idx = devices.firstIndex(where: { $0.id == deviceId }) {
                 var copy = devices
                 copy[idx].accounts = accounts
                 devices = copy
-            } else {
-                previousAccounts = nil
             }
             let affectedEngines = Self.changedAccountEngines(previous: previousAccounts, next: accounts)
             if !affectedEngines.isEmpty {
@@ -3648,7 +3714,8 @@ public final class CliAgentsModel {
             timelineRevision &+= 1
             generation += 1
             requestsGeneration += 1
-            if devices != newDevices { devices = newDevices }
+            setRawCliDevices(newDevices)
+            maybeRefreshManagedDevices(for: newDevices)
             if sessions != newSessions { sessions = newSessions }
             if !suggestions.isEmpty {
                 let validKeys = Set(newSessions.filter { $0.online && $0.state != .running && !$0.archived && !$0.hidden }.map(\.key))
@@ -3697,7 +3764,10 @@ public final class CliAgentsModel {
                 next.removeAll { gone.contains($0.key) }
             }
             if sessions != next { sessions = next }
-            if let newDevices, devices != newDevices { devices = newDevices }
+            if let newDevices {
+                setRawCliDevices(newDevices)
+                maybeRefreshManagedDevices(for: newDevices)
+            }
             directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
@@ -4011,7 +4081,7 @@ public final class CliAgentsModel {
             teams = cachedTeams
             teamIndex = CliTeamIndex.build(cachedTeams)
         }
-        devices = cached.devices
+        setRawCliDevices(cached.devices)
         sessions = cached.sessions
         directoryDidUpdate(fromServer: false)
     }
