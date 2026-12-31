@@ -580,6 +580,7 @@ mod tests {
     fn legacy_and_workspace_templates_are_complete() {
         let paths = core_service::compose::workspace_paths();
         let routes = workspace_routes();
+        assert!(routes.contains(&("POST", "/api/cli-agents/sessions/worker-history")));
         let mut matcher = matchit::Router::new();
         for path in &paths {
             matcher.insert(*path, *path).unwrap();

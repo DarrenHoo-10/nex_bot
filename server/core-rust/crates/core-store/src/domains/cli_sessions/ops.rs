@@ -155,6 +155,7 @@ fn op_args_meta(args: &Value, human: bool) -> Value {
     for k in [
         "ref",
         "archived",
+        "workerHistoryAt",
         "forkFrom",
         "id",
         "engine",
@@ -371,6 +372,14 @@ impl PgWrite {
                     && !matches!(result["outcome"].as_str(), None | Some("ok" | "queued")))
         } else {
             serde_json::from_value::<CliErrorCode>(v["error"]["code"].clone()).is_ok()
+        };
+        // Never publish a successful history receipt without its guarded
+        // workbench update. A mismatched guard stays unresolved.
+        let valid = if valid && ok && op == "archive" && args.get("workerHistoryAt").is_some() {
+            self.cli_settle_worker_history(id, device, key.as_deref(), &args, result)
+                .await?
+        } else {
+            valid
         };
         let uncertain = !valid
             || (!ok && v["error"]["code"] == "unknown")

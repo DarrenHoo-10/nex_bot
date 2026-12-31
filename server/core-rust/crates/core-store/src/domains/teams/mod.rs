@@ -655,6 +655,8 @@ mod life;
 mod lifecycle;
 mod mail;
 mod panel;
+mod worker_history;
+pub use worker_history::WorkerHistory;
 mod receipts;
 mod recover;
 mod report;

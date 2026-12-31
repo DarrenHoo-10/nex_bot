@@ -2061,6 +2061,144 @@ async fn media_references_distinguish_absence_from_query_failure() {
 }
 
 #[tokio::test]
+async fn worker_history_late_success_and_reconnect_settle_board_and_queue_once() {
+    async fn scenario(mut tx: PgWrite, archive: bool, reconnect: bool) {
+        let c = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
+        let mut socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d", &directory("stopped")).await.unwrap();
+        let key = "d:pi:sample";
+        let board = tx.cli_board_id(key).await.unwrap();
+        sqlx::query("UPDATE app.cli_agent_workbench SET kind='worker',archived=$2 WHERE wid=app.current_wid() AND id=$1")
+            .bind(&board).bind(i64::from(!archive)).execute(tx.connection()).await.unwrap();
+        let plan = [json!({"id":board,"version":1})];
+        let producer = Uuid::new_v4();
+        let guard = format!("board:{}", Uuid::new_v4());
+        let source = format!("lifecycle:{guard}");
+        tx.cli_own_boards(&guard, &plan, producer, std::slice::from_ref(&source))
+            .await
+            .unwrap();
+        let req = Operation {
+            source: &source,
+            device: "d",
+            actor: "user",
+            op: "archive",
+            socket,
+            args: &json!({"ref":"pi:sample","archived":archive,"workerHistoryAt":1000}),
+            via: None,
+            timeout: 20000,
+        };
+        let Reservation::New(id) = tx.cli_reserve(&req, &c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_end_producer(Some(producer), 0).await.unwrap();
+        assert!(tx.cli_changing(&board).await.unwrap());
+        let success = json!({"opId":id,"ok":true,"result":{}});
+        if reconnect {
+            socket = Uuid::new_v4();
+            connect(&mut tx, socket).await;
+            tx.cli_missing("d", &[(id.clone(), "missing_local_record".into())])
+                .await
+                .unwrap();
+            tx.cli_reconcile_changes("d", socket, &Default::default(), &c)
+                .await
+                .unwrap();
+            assert!(tx.cli_changing(&board).await.unwrap());
+            let evidence =
+                std::collections::HashMap::from([(key.to_owned(), ("stopped".into(), archive))]);
+            let mut changed = directory("stopped");
+            changed["upserts"][0]["lastActivityAt"] = json!(1001);
+            tx.cli_directory("d", &changed).await.unwrap();
+            tx.cli_reconcile_changes("d", socket, &evidence, &c)
+                .await
+                .unwrap();
+            assert!(tx.cli_changing(&board).await.unwrap());
+            tx.cli_directory("d", &directory("stopped")).await.unwrap();
+            tx.cli_reconcile_changes("d", socket, &evidence, &c)
+                .await
+                .unwrap();
+            assert_eq!(
+                tx.cli_receipt_by_op(&id, &c).await.unwrap().unwrap()["archived"],
+                archive
+            );
+        } else {
+            sqlx::query("UPDATE app.cli_op_receipts SET deadline=0 WHERE wid=app.current_wid() AND op_id=$1")
+                .bind(&id).execute(tx.connection()).await.unwrap();
+            tx.cli_recover(false, &c).await.unwrap();
+            assert_eq!(
+                tx.cli_op_status(&id).await.unwrap().as_deref(),
+                Some("unknown")
+            );
+            assert!(tx.cli_changing(&board).await.unwrap());
+            if !archive {
+                // A delayed restore may not unlock or rewrite a replacement.
+                for stale in [
+                    "UPDATE app.cli_board_changes SET source='board:replacement' WHERE wid=app.current_wid() AND workbench_id=$1",
+                    "UPDATE app.cli_agent_workbench SET version=version+1 WHERE wid=app.current_wid() AND id=$1",
+                    "UPDATE app.cli_agent_workbench SET session_key='d:pi:replacement' WHERE wid=app.current_wid() AND id=$1",
+                    "UPDATE app.cli_agent_workbench SET kind='main' WHERE wid=app.current_wid() AND id=$1",
+                ] {
+                    tx.begin_item().await.unwrap();
+                    sqlx::query(stale)
+                        .bind(&board)
+                        .execute(tx.connection())
+                        .await
+                        .unwrap();
+                    let before = tx.cli_view(&board).await.unwrap();
+                    assert!(!tx.cli_reply("d", &success, &c).await.unwrap());
+                    assert_eq!(tx.cli_view(&board).await.unwrap(), before);
+                    assert!(tx.cli_changing(&board).await.unwrap());
+                    assert_eq!(
+                        tx.end_item(Err::<(), _>(CoreError::Conflict))
+                            .await
+                            .unwrap(),
+                        Err(CoreError::Conflict)
+                    );
+                }
+            }
+            assert!(tx.cli_reply("d", &success, &c).await.unwrap());
+        }
+        assert!(!tx.cli_changing(&board).await.unwrap());
+        assert_eq!(
+            tx.cli_op_status(&id).await.unwrap().as_deref(),
+            Some("succeeded")
+        );
+        // A replay after settlement cannot increment the board version again.
+        assert!(tx.cli_reply("d", &success, &c).await.unwrap());
+        let view = tx.cli_view(&board).await.unwrap();
+        assert_eq!(view["version"], 2);
+        assert_eq!(view["archived"], archive);
+
+        tx.cli_directory("d", &directory("idle")).await.unwrap();
+        tx.cli_submit(key, &queued("after", "hello"), &c)
+            .await
+            .unwrap();
+        let heads = tx.cli_heads(&["d".into()]).await.unwrap();
+        let claimed = tx.cli_claim(key, socket, Some("rpc"), &c).await.unwrap();
+        if archive {
+            assert!(heads.is_empty());
+            assert!(claimed.is_none());
+        } else {
+            assert_eq!(heads, [key]);
+            assert_eq!(claimed.unwrap().op, "send");
+        }
+    }
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        for reconnect in [false, true] {
+            for archive in [false, true] {
+                // Roll back each isolated scenario before reserving the next.
+                scenario(store.write(&ctx, &fence).await.unwrap(), archive, reconnect).await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn producer_loss_releases_only_unadmitted_changes_and_late_failure_unlocks() {
     async fn run(db: Database) {
         let store = db.store().await;

@@ -9,6 +9,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { CLI_IMAGE_PREFIX, mapCliImageLinks, videoExtensionForMime } from "../../../shared/cli-images.ts";
 import { writeFileAtomicIfChanged } from "../../atomic.ts";
+import { workerAccountRoot, workerDirectory } from "./agy-pi-worker-space.ts";
 import { downloadCliMedia } from "./attachment-download.ts";
 import type { HarnessSessionSource, PageableChat } from "./harness.ts";
 import {
@@ -37,7 +38,7 @@ interface PiOptions {
   executable(): Promise<string>;
   proxy(): Promise<Record<string, string>>;
   teamConfig(): CliTeamDeviceConfig;
-  teamEnv(id: string): Promise<Record<string, string>>;
+  teamEnv(id: string, worker: boolean): Promise<Record<string, string>>;
   origin(): string;
   fetch?: typeof fetch;
   changed(): void;
@@ -68,6 +69,8 @@ interface Session {
   cwd: string;
   file: string;
   worker: boolean;
+  /** Kept separate from the role so historical workers stay in the original profile. */
+  workerSpace?: true;
   settings: CliLaunchOptions;
   allowed: Set<string>;
   rpc?: PiRpcClient;
@@ -131,6 +134,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   private readonly processes = new Set<PiRpcClient>();
   private readonly leaves = new Map<string, string>();
   private readonly catalog: PiCatalog;
+  private readonly workerDir: string;
   private native = new Map<string, LocalSession>();
   private writers: Awaited<ReturnType<typeof piWriters>> = [];
   private writersAt = 0;
@@ -146,7 +150,16 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   private readonly pages = new Map<string, { stamp: string; items: CliItem[]; last: number }>();
 
   constructor(private readonly opt: PiOptions) {
+    this.workerDir = workerAccountRoot(opt.dataDir, "pi", opt.dir, opt.platform);
     this.catalog = new PiCatalog(opt.dir, path.join(opt.dataDir, "pi-models-cache.json"), () => this.command());
+  }
+
+  private async historyDir(workerSpace?: true, create = false) {
+    if (!workerSpace) return this.opt.dir;
+    if (!await workerDirectory(this.opt.dataDir, path.join(this.workerDir, "sessions"), create)) {
+      throw new PiError("invalid", "Pi 工人会话目录不可用");
+    }
+    return this.workerDir;
   }
 
   setVersion(version: string | null) {
@@ -204,7 +217,9 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     if (this.disposed) return;
     const n = ++this.scanNumber;
     await this.catalog.readWindows();
-    const rows = await scanPiHistory(this.opt.dir, this.opt.store, this.catalog.windows, this.leaves);
+    const exists = await workerDirectory(this.opt.dataDir, path.join(this.workerDir, "sessions")).catch(() => false);
+    const workerDir = exists ? this.workerDir : undefined;
+    const rows = await scanPiHistory(this.opt.dir, this.opt.store, this.catalog.windows, this.leaves, workerDir);
     if (rows.size && Date.now() - this.writersAt >= 5000) await this.refreshWriters().catch(() => {});
     if (n === this.scanNumber && !this.disposed) this.native = rows;
   }
@@ -221,10 +236,12 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       } : row);
     }
     for (const [id, s] of this.sessions) {
-      const row = this.native.get(id);
+      const candidate = this.native.get(id);
+      const row = candidate?.workerSpace === s.workerSpace ? candidate : undefined;
       const waiting = [...this.requests.values()].some(p => p.session === s);
       all.set(id, {
         ...row, nativeId: id, engine: "pi", configDir: this.opt.dir, cwd: s.cwd,
+        ...(s.workerSpace ? { workerSpace: true } : {}),
         transcript: s.file, liveIn: "background", sendVia: "rpc",
         ...(s.rpc?.pid ? { localProcess: { pids: [s.rpc.pid] } } : {}),
         title: row?.title || s.title || path.basename(s.cwd) || "Pi",
@@ -238,12 +255,18 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   }
 
   private async history(id: string, images = false): Promise<PiHistory | undefined> {
-    const file = this.sessions.get(id)?.file || this.native.get(id)?.transcript;
+    const active = this.sessions.get(id);
+    const row = this.native.get(id);
+    const file = active ? active.file : row?.transcript;
     if (!file) return;
     try {
-      const data = await readPiHistory(this.opt.dir, file, this.leaves.get(file), this.catalog.windows, images);
+      const workerSpace = (active ?? row)?.workerSpace;
+      const data = await readPiHistory(await this.historyDir(workerSpace), file, this.leaves.get(file), this.catalog.windows, images, workerSpace);
       if (data.row.nativeId !== id) throw new PiError("conflict", "Pi 会话文件已变化");
-      const active = this.sessions.get(id);
+      if (workerSpace) {
+        data.row.workerSpace = true;
+        data.row.configDir = this.opt.dir;
+      }
       if (active) active.persisted = true;
       return data;
     } catch (e) {
@@ -301,10 +324,11 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   async start(cwd: string, settings: CliLaunchOptions, worker = false, parent?: string, itemId?: string) {
     const id = randomUUID();
     const s = this.session(id, cwd, "", worker, settings);
+    if (worker) s.workerSpace = true;
     if (parent) {
       const source = await this.history(parent);
       if (!source) throw new PiError("not_found", "未找到 Pi 分叉记录");
-      s.file = await forkPiHistory(source, cwd, id, itemId);
+      s.file = await forkPiHistory(source, cwd, id, itemId, await this.historyDir(s.workerSpace, true));
       s.forkOf = parent;
     }
     try {
@@ -323,9 +347,10 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     const id = row.nativeId;
     let s = this.sessions.get(id);
     if (!s) {
-      const file = this.native.get(id)?.transcript;
-      if (!file) throw new PiError("not_found", "未找到 Pi 会话");
-      s = this.session(id, row.cwd, file, false, { permissions: "full" });
+      const native = this.native.get(id);
+      if (!native?.transcript) throw new PiError("not_found", "未找到 Pi 会话");
+      s = this.session(id, native.cwd, native.transcript, !!native.workerSpace, { permissions: "full" });
+      s.workerSpace = native.workerSpace;
     }
     if (this.connecting.has(id) || s.busy || s.active || s.compacting) throw new PiError("busy", "Pi 会话正在运行");
     this.connecting.add(id);
@@ -367,29 +392,34 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     if (this.disposed) throw new PiError("paused", "本机控制已暂停");
     const args = ["--mode", "rpc"];
     const bin = path.resolve(this.opt.dataDir, "cli-agents-bin");
+    const dir = await this.historyDir(s.workerSpace, !s.persisted);
     const resume = !!s.file && !!await lstat(s.file).catch(() => null);
     let createdSessionFile = "";
     let expectsFile = resume;
     if (resume) {
       s.persisted = true;
-      await checkPiPath(this.opt.dir, s.file);
+      await checkPiPath(dir, s.file, s.workerSpace);
       args.push("--session", s.file);
     } else if (s.persisted) throw new PiError("not_found", "未找到 Pi 会话");
     else {
-      const hasSessionId = await this.supportsFlag("--session-id", executable, env);
+      // Pin the exact file for workers even on versions with --session-id.
+      // This also prevents id lookup from opening a file in another tree.
+      const hasSessionId = !s.workerSpace && await this.supportsFlag("--session-id", executable, env);
       if (hasSessionId) {
         args.push("--session-id", s.id);
       } else {
         // Upstream @mariozechner/pi-coding-agent (<0.83) lacks --session-id; pre-create a v3
         // session header so --session preserves s.id and stays aligned with teamEnv(s.id).
-        createdSessionFile = await createPiSessionFile(this.opt.dir, s.cwd, s.id);
+        createdSessionFile = await createPiSessionFile(dir, s.cwd, s.id);
         s.file = createdSessionFile;
         expectsFile = true;
-        await checkPiPath(this.opt.dir, s.file);
         args.push("--session", s.file);
       }
     }
     try {
+      if (createdSessionFile) await checkPiPath(dir, s.file, s.workerSpace);
+      // --session-dir takes the immediate parent, not the agent or sessions root.
+      if (s.workerSpace) args.push("--session-dir", path.dirname(s.file));
       if (fresh && !s.worker && !resume) {
         const { dispatchMode } = this.opt.teamConfig();
         const instruction = sessionInstruction(dispatchMode);
@@ -400,7 +430,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
           args.push("--append-system-prompt", file);
         }
       }
-      Object.assign(env, await this.opt.teamEnv(s.id));
+      Object.assign(env, await this.opt.teamEnv(s.id, s.worker));
       const token = randomUUID();
       let ready = false;
       const guarded = mode === "ask" || mode === "edits";
@@ -460,7 +490,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
         throw new PiError("conflict", "Pi 会话标识不匹配");
       }
       // Keep the discovered spelling under the configured agent directory.
-      if (!resume) s.file = reported;
+      if (!expectsFile) s.file = reported;
       if (createdSessionFile) s.persisted = true;
       if (string(state.leafId)) this.leaves.set(s.file, string(state.leafId));
       await this.configure(s, rpc, s.settings, state);
@@ -927,6 +957,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       cwd: s.cwd,
       file: s.file,
       worker: s.worker,
+      ...(s.workerSpace ? { workerSpace: true } : {}),
       settings: s.settings,
       persisted: Boolean(s.persisted),
       allowed: [...s.allowed],
@@ -996,9 +1027,12 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       }
       const cwd = string(meta.cwd) || this.opt.dir;
       const file = string(meta.file);
-      const worker = meta.worker === true;
+      const workerSpace = meta.workerSpace === true;
+      if (workerSpace && path.dirname(path.dirname(file)) !== path.join(this.workerDir, "sessions")) continue;
+      const worker = workerSpace || meta.worker === true;
       const settings = object(meta.settings) as CliLaunchOptions;
       const s = this.session(id, cwd, file, worker, settings);
+      if (workerSpace) s.workerSpace = true;
       s.persisted = meta.persisted === true || Boolean(file);
       s.turns = typeof meta.turns === "number" && Number.isFinite(meta.turns) ? meta.turns : 0;
       s.model = string(meta.model) || undefined;
@@ -1153,7 +1187,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     await this.stopSession(id);
     const row = await this.available(id);
     if (!row) throw new PiError("not_found", "未找到 Pi 会话");
-    await checkPiPath(this.opt.dir, row.transcript);
+    await checkPiPath(await this.historyDir(row.workerSpace), row.transcript, row.workerSpace);
     await unlink(row.transcript);
     this.opt.store.setArchived(cliRef("pi", id), false);
     this.native.delete(id);

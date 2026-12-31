@@ -1243,6 +1243,8 @@ struct AgentTeamMessageCard: View {
 struct AgentTeamSettingsView: View {
     let workspace: WorkspaceStore
     var active = true
+    var onSessionsChanged: (@MainActor @Sendable () async -> Void)? = nil
+    @Environment(\.locale) private var locale
     @State private var settings = CliTeamSettings.defaults
     @State private var scriptDraft = ""
     @State private var loaded = false
@@ -1252,6 +1254,7 @@ struct AgentTeamSettingsView: View {
     @State private var scriptSaved = false
     @State private var error = ""
     @State private var scriptError = ""
+    @State private var workerHistoryOpen = false
 
     private let workerCounts = Array(1...CliTeamSettings.maxWorkerLimit)
     private let supportedEngines: [CliEngine] = [.claude, .codex, .agy, .pi]
@@ -1376,6 +1379,24 @@ struct AgentTeamSettingsView: View {
                     .labelsHidden()
                     .disabled(saving)
                 }
+
+                Divider().overlay(Theme.border)
+
+                Button {
+                    workerHistoryOpen = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(CliWorkerHistoryLabels.forLocale(locale).entry)
+                            .font(Theme.font(13, weight: .medium))
+                            .foregroundStyle(Theme.foreground)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .padding(16)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1534,6 +1555,12 @@ struct AgentTeamSettingsView: View {
         .task(id: active) {
             guard active else { return }
             await load()
+        }
+        .sheet(isPresented: $workerHistoryOpen) {
+            AgentWorkerHistorySheet(
+                client: workspace.client,
+                onSessionsChanged: onSessionsChanged
+            )
         }
     }
 

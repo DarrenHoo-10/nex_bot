@@ -81,6 +81,18 @@ import {
   type CliTeamSettings,
 } from "./team";
 import {
+  applyWorkerHistoryBatches,
+  parseWorkerHistoryBatchResult,
+  parseWorkerHistoryPreview,
+  WORKER_HISTORY_BATCH_LIMIT,
+  type WorkerHistoryBatchOutcome,
+  type WorkerHistoryBatchResult,
+  type WorkerHistoryItem,
+  type WorkerHistoryMutationAction,
+  type WorkerHistoryTarget,
+} from "./worker-history";
+import { workerHistoryText } from "./worker-history-i18n";
+import {
   parseDispatchDefaults,
   type CliDispatchConfig,
   type CliDispatchDefaults,
@@ -155,7 +167,7 @@ export function cliErrorText(error: unknown, fallback = "操作失败"): string 
 }
 
 /** A caller can cancel any request. The deadline covers response headers and the entire body. */
-async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal): Promise<T> {
+async function call<T>(path: string, body?: unknown, method = "POST", signal?: AbortSignal, timeoutMs?: number): Promise<T> {
   signal?.throwIfAborted();
   const reqVersion = getSessionAuthVersion();
   const controller = new AbortController();
@@ -164,7 +176,7 @@ async function call<T>(path: string, body?: unknown, method = "POST", signal?: A
   const timeout = new CliApiError(httpErrorText(408), undefined, 408);
   // The Android bridge executes prepare, OSS POST and completion as one native request.
   const nativeUpload = desktop?.platform === "android" && body instanceof Blob && body.size > CLI_OSS_UPLOAD_THRESHOLD;
-  const timer = setTimeout(() => controller.abort(timeout), nativeUpload ? 360_000 : cliRequestTimeoutMs(path));
+  const timer = setTimeout(() => controller.abort(timeout), nativeUpload ? 360_000 : (timeoutMs ?? cliRequestTimeoutMs(path)));
   // Electron protocol.handle creates a new Request without the renderer signal.
   // This token belongs to one HTTP attempt, independent of the durable send IDs.
   const token = desktop?.cancelCliRequest ? crypto.randomUUID() : undefined;
@@ -1048,6 +1060,40 @@ export const archiveWorkbenchSession = (ref: WorkbenchRef, archived: boolean) =>
   call<{ session: unknown }>(archived ? "/sessions/archive" : "/sessions/restore", ref);
 export const deleteWorkbenchSession = (ref: WorkbenchRef) =>
   call<{ session: unknown; deletedKeys?: CliSessionKey[] }>("/sessions/delete", ref);
+
+const WORKER_HISTORY_PATH = "/sessions/worker-history";
+
+export async function previewWorkerHistory(signal?: AbortSignal): Promise<WorkerHistoryItem[]> {
+  const data = await call<unknown>(WORKER_HISTORY_PATH, { action: "preview" }, "POST", signal, 60_000);
+  const items = parseWorkerHistoryPreview(data);
+  if (!items) throw new CliApiError(workerHistoryText("workerHistory.invalidResponse"));
+  return items;
+}
+
+export async function mutateWorkerHistory(
+  action: WorkerHistoryMutationAction,
+  items: readonly WorkerHistoryTarget[],
+  signal?: AbortSignal,
+): Promise<WorkerHistoryBatchResult> {
+  if (!items.length) return { succeeded: [], failed: [] };
+  if (items.length > WORKER_HISTORY_BATCH_LIMIT) {
+    throw new CliApiError(workerHistoryText("workerHistory.actionFailed"), "invalid", 400);
+  }
+  const payload = items.map(({ key, lastActivityAt }) => ({ key, lastActivityAt }));
+  const timeoutMs = Math.min(330_000, Math.max(120_000, payload.length * 10_000));
+  const data = await call<unknown>(WORKER_HISTORY_PATH, { action, items: payload }, "POST", signal, timeoutMs);
+  const parsed = parseWorkerHistoryBatchResult(data, payload.map((item) => item.key));
+  if (!parsed) throw new CliApiError(workerHistoryText("workerHistory.invalidResponse"));
+  return parsed;
+}
+
+export function applyWorkerHistory(
+  action: WorkerHistoryMutationAction,
+  items: readonly WorkerHistoryTarget[],
+  options?: { signal?: AbortSignal; onProgress?: (completed: number, total: number) => void },
+): Promise<WorkerHistoryBatchOutcome> {
+  return applyWorkerHistoryBatches(action, items, mutateWorkerHistory, options);
+}
 
 /** `triage` classifies finished turns with a model; `decide` and `wake` only act on its verdict. */
 export interface SupervisionSettings { transientRetry: boolean; usageLimit: boolean; wakeup: boolean; triage: boolean; decide: boolean; wake: boolean }

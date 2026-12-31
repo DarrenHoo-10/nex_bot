@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DeviceCliMessage } from "../../../shared/cli-agents.ts";
+import { AGY_UNIFIED_MARKER_FILE, AGY_UNIFIED_TOKEN_FILE, readAgyTokenFile } from "./agy-profile.ts";
 import {
   AGY_IDLE_MS,
   AGY_WORKER_IDLE_MS,
@@ -36,6 +37,7 @@ interface SpawnLogEntry {
   event: string;
   pid: number;
   sessionId?: string;
+  profile?: string;
 }
 
 function createFakeAgyHarness(prefix: string) {
@@ -56,7 +58,7 @@ function createFakeAgyHarness(prefix: string) {
       'import path from "node:path";',
       'import readline from "node:readline";',
       `const eventsLog = ${JSON.stringify(eventsLog)};`,
-      `const agyDir = ${JSON.stringify(agyDir)};`,
+      `const agyDir = process.env.ANTIGRAVITY_CLI_CONFIG_DIR || ${JSON.stringify(agyDir)};`,
       "const logEvent = (entry) => appendFileSync(eventsLog, JSON.stringify({ pid: process.pid, ...entry }) + '\\n');",
       "const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');",
       "const reply = (id, result = {}) => send({ id, result });",
@@ -94,7 +96,7 @@ function createFakeAgyHarness(prefix: string) {
       "  }",
       "  switch (msg.method) {",
       "    case 'initialize':",
-      "      logEvent({ event: 'initialize' });",
+      "      logEvent({ event: 'initialize', profile: agyDir });",
       "      reply(msg.id, { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } } });",
       "      break;",
       "    case 'session/new': {",
@@ -526,6 +528,140 @@ describe("AgyRuntime idle retirement across proxy handoff", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(kill).toHaveBeenCalledTimes(1);
     expect(agy.hasManagedSession(RECLAIM_ID)).toBe(false);
+  });
+});
+
+describe("AGY team worker storage", () => {
+  const team = { runId: "run-1", workerName: "agy-1", role: "worker" } as const;
+
+  it("separates pool and direct workers sharing a single AGY login directory", async () => {
+    const h = createFakeAgyHarness("agy-worker-shared-login-");
+    const gateway = await createFakePoolGateway();
+    const agy = new AgyRuntime({
+      dir: h.agyDir, dataDir: h.root, platform: process.platform,
+      env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },
+      workerProfiles: () => ["direct", "pooled"].map(accountId => ({ dir: h.agyDir, accountId, identity: accountId })),
+      poolProxy: async () => createLivePoolProxy(gateway, "isolated-pool-worker"),
+      writers: async () => ({ sessions: new Set(), unknown: false }),
+      executable: async () => h.executable, memoryPressure: false,
+      origin: () => "", changed: () => {}, emit: () => true, ended: () => {},
+    });
+    agy.enable();
+    cleanups.push(() => agy.close());
+    const direct = { dir: h.agyDir, builtIn: true, accountId: "direct" };
+    const pooled = { dir: h.agyDir, builtIn: false, accountId: "pooled", usesPool: true };
+    const first = await agy.start(h.workDir, {}, team, direct);
+    const second = await agy.start(h.workDir, {}, team, pooled);
+    const directDir = agy.rows().find(r => r.nativeId === first)!.configDir;
+    const pooledRow = agy.rows().find(r => r.nativeId === second)!;
+    expect(agy.workerAccountId(directDir)).toBe("direct");
+    expect(agy.workerAccountId(pooledRow.configDir)).toBe("pooled");
+    expect(pooledRow.configDir).not.toBe(directDir);
+    expect(pooledRow.workerSpace).toBe(true);
+    await agy.stopSession(second);
+    await expect(agy.resume(pooledRow, {}, direct)).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("uses the verified account for login and a disposable ACP profile for persistent worker history", async () => {
+    const h = createFakeAgyHarness("agy-worker-history-");
+    const account = path.join(h.root, "account", "antigravity-cli");
+    const target = { dir: account, builtIn: false, accountId: "account" };
+    mkdirSync(account, { recursive: true });
+    const settings = path.join(account, "settings.json");
+    writeFileSync(settings, '{"model":"fixture"}', { mode: 0o600 });
+    writeFileSync(path.join(account, AGY_UNIFIED_TOKEN_FILE), '{"fixture":1}');
+    writeFileSync(path.join(account, AGY_UNIFIED_MARKER_FILE), "");
+    const verified = vi.fn(async (_dir: string, _id?: string) => {});
+    const canConnect = vi.fn(), ended = vi.fn();
+    const teamEnv = vi.fn(async (_id: string, _worker?: boolean) => ({}));
+    const open = (identity = "account-v1") => {
+      const agy = new AgyRuntime({
+        dir: h.agyDir, dataDir: h.root, platform: process.platform,
+        env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir, AGY_UNIFIED_LOGIN: "1" },
+        workerProfiles: () => [{ dir: account, accountId: "account", identity }],
+        verifyIsolatedDir: verified, assertCanConnectDir: canConnect, teamEnv,
+        writers: async () => ({ sessions: new Set(), unknown: false }),
+        executable: async () => h.executable, memoryPressure: false,
+        origin: () => "", changed: () => {}, emit: () => true, ended,
+      });
+      agy.setExtraDirs([account]);
+      agy.enable();
+      cleanups.push(() => agy.close());
+      return agy;
+    };
+    const agy = open();
+    const id = await agy.start(h.workDir, {}, team, target);
+    const row = agy.rows()[0];
+    expect(row.workerSpace).toBe(true);
+    expect(row.configDir.startsWith(path.join(h.root, "workers", "agy") + path.sep)).toBe(true);
+    expect(agy.workerAccountDir(row.configDir)).toBe(account);
+    expect(agy.workerAccountDir(account)).toBeUndefined();
+    expect(agy.hasActiveSessionForDir(account)).toBe(true);
+    expect(canConnect).toHaveBeenCalledWith(account);
+    expect(verified.mock.calls.every(([dir, ref]) => dir === account && ref === "account")).toBe(true);
+    expect(verified).toHaveBeenCalled();
+    const profile = h.readEvents().find(e => e.event === "initialize")!.profile!;
+    expect(realpathSync(path.join(profile, "brain"))).toBe(realpathSync(path.join(row.configDir, "brain")));
+    expect((await readAgyTokenFile(profile, { AGY_UNIFIED_LOGIN: "1" }))?.unified).toBe(true);
+    expect(existsSync(path.join(row.configDir, AGY_UNIFIED_TOKEN_FILE))).toBe(false);
+    expect(existsSync(path.join(row.configDir, AGY_UNIFIED_MARKER_FILE))).toBe(false);
+    expect(readFileSync(path.join(profile, "settings.json"), "utf8")).toBe(readFileSync(settings, "utf8"));
+    writeFileSync(path.join(profile, "settings.json"), "{}");
+    await agy.send(id, "worker task");
+    await vi.waitFor(() => expect(ended).toHaveBeenCalledTimes(1));
+    await agy.close();
+    expect(existsSync(profile)).toBe(false);
+    expect(existsSync(path.join(account, "brain"))).toBe(false);
+    expect(readFileSync(settings, "utf8")).toBe('{"model":"fixture"}');
+
+    const replaced = open("account-v2");
+    await replaced.scan();
+    expect(replaced.rows()).toHaveLength(0);
+    await expect(replaced.resume(row, {}, target)).rejects.toMatchObject({ code: "conflict" });
+    const next = open();
+    await next.scan();
+    expect(next.rows()[0]).toMatchObject({ nativeId: id, workerSpace: true, configDir: row.configDir });
+    expect(next.rows()[0].transcript).toContain(id);
+    await expect(next.resume(row, {}, { dir: h.agyDir, builtIn: true })).rejects.toMatchObject({ code: "conflict" });
+    teamEnv.mockClear();
+    await next.resume(row, {}, target);
+    expect(teamEnv).toHaveBeenCalledWith(id, true);
+    await next.archiveSession(id, row.configDir, true);
+    expect(next.rows()[0]).toMatchObject({ workerSpace: true, archived: true });
+    expect(existsSync(path.join(account, "annotations"))).toBe(false);
+    await next.deleteSession(id, row.configDir);
+    expect(next.rows()).toHaveLength(0);
+    expect(existsSync(path.join(row.configDir, "brain", id))).toBe(false);
+  });
+
+  it("keeps ordinary and existing sessions in place and refuses a redirected worker root", async () => {
+    const h = createFakeAgyHarness("agy-worker-legacy-");
+    const agy = new AgyRuntime({
+      dir: h.agyDir, dataDir: h.root, platform: process.platform,
+      env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },
+      writers: async () => ({ sessions: new Set(), unknown: false }), isWorker: () => true,
+      executable: async () => h.executable, memoryPressure: false,
+      origin: () => "", changed: () => {}, emit: () => true, ended: () => {},
+    });
+    agy.enable();
+    cleanups.push(() => agy.close());
+    const original = await agy.start(h.workDir, {});
+    const row = agy.rows()[0];
+    await agy.stopSession(original);
+    await agy.resume(row, {});
+    expect(agy.rows()[0].workerSpace).toBeUndefined();
+    expect(agy.rows()[0].configDir).toBe(h.agyDir);
+    expect(existsSync(path.join(h.root, "workers"))).toBe(false);
+    const worker = await agy.start(h.workDir, {}, team);
+    const workerRow = agy.rows().find(r => r.nativeId === worker)!;
+    expect(workerRow.workerSpace).toBe(true);
+    expect(agy.workerAccountDir(workerRow.configDir)).toBe(h.agyDir);
+    await agy.stopSession(worker);
+    const child = path.join(workerRow.configDir, "annotations");
+    rmSync(child, { recursive: true });
+    symlinkSync(h.agyDir, child, process.platform === "win32" ? "junction" : "dir");
+    await expect(agy.start(h.workDir, {}, team)).rejects.toMatchObject({ code: "conflict" });
+    await expect(agy.archiveSession(worker, workerRow.configDir, true)).rejects.toMatchObject({ code: "conflict" });
   });
 });
 
@@ -1037,6 +1173,7 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     const completed: string[] = [];
     const diagnostics: string[] = [];
     const agy = new AgyRuntime({
+      dataDir: h.root,
       dir: h.agyDir, platform: process.platform,
       env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },
       writers: async () => ({ sessions: new Set(), unknown: false }),
@@ -1072,6 +1209,7 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     const ended: string[] = [];
 
     const agy = new AgyRuntime({
+      dataDir: h.root,
       dir: h.agyDir,
       platform: process.platform,
       env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },

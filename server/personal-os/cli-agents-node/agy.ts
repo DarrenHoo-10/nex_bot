@@ -17,6 +17,8 @@ import {
 } from "./team-cli.ts";
 import { execCli } from "../../procs.ts";
 import { AgyAcp, AgyAcpError } from "./agy-acp.ts";
+import { workerAccountRoot } from "./agy-pi-worker-space.ts";
+import { agyWorkerDirectory, createAgyWorkerProfile, forgetAgyWorker, recordAgyWorker, removeAgyWorkerProfile } from "./agy-worker.ts";
 import { ElicitationAnswerError, elicitationContent, elicitationFields, elicitationQuestions } from "./agy-elicitation.ts";
 import {
   agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
@@ -93,6 +95,10 @@ export interface AgyAccountTarget {
 
 interface AgyOptions {
   dir: string;
+  /** Device data directory, separate from the AGY account directory. */
+  dataDir?: string;
+  /** Distinguish a re-created account from its predecessor at the same path. */
+  workerProfiles?: () => readonly { dir: string; accountId: string; identity: string }[];
   desktopDir?: string;
   /** Optional JSON file persisting the last successful `agy models` catalog per account/dir. */
   modelCacheFile?: string;
@@ -137,6 +143,9 @@ interface AgyOptions {
 interface Session {
   id: string;
   dir: string;
+  /** Set only for sessions in a separate worker store, never for legacy workers. */
+  readonly workerAccount?: string;
+  workerProfile?: string;
   readonly builtIn?: boolean;
   readonly accountId?: string;
   readonly usesPool?: boolean;
@@ -400,6 +409,7 @@ export class AgyRuntime {
   private readonly connectingDirs = new Map<string, number>();
   private readonly openingSessions = new Set<Session>();
   private extraDirs: string[] = [];
+  private readonly workerAccounts = new Map<string, { dir: string; account: string; accountId?: string }>();
   private scans?: Promise<void>;
   private readonly scanErrors = new Map<string, unknown>();
   private readonly memoryConfig: AgyResolvedMemoryPressureConfig | null;
@@ -420,12 +430,66 @@ export class AgyRuntime {
 
   constructor(private readonly options: AgyOptions) {
     this.memoryConfig = resolveMemoryPressureConfig(options.memoryPressure);
+    this.setExtraDirs([]);
   }
 
   enable(): void { this.enabled = true; }
 
   setExtraDirs(dirs: string[]): void {
     this.extraDirs = dirs.filter((d) => d && d !== this.options.dir && d !== this.options.desktopDir);
+    this.workerAccounts.clear();
+    const { dataDir, platform, workerProfiles } = this.options;
+    if (dataDir) {
+      // Pool accounts can borrow the same login directory as the built-in
+      // account. Register each history separately, including on cold start.
+      const profiles = workerProfiles?.() ?? [this.options.dir, ...this.extraDirs].map(dir => ({
+        dir, accountId: undefined, identity: undefined,
+      }));
+      for (const { dir: account, accountId, identity } of profiles) {
+        const dir = workerAccountRoot(dataDir, "agy", account, platform, identity);
+        this.workerAccounts.set(normalizeFsKey(dir, platform), { dir, account, accountId });
+      }
+    }
+  }
+
+  private workerDir(account: string, accountId?: string): string | undefined {
+    const key = normalizeFsKey(account, this.options.platform);
+    const matches = [...this.workerAccounts.values()].filter(profile =>
+      normalizeFsKey(profile.account, this.options.platform) === key &&
+      (!profile.accountId || !accountId || profile.accountId === accountId));
+    return matches.length === 1 ? matches[0].dir : undefined;
+  }
+
+  workerAccountId(dir: string): string | undefined {
+    return this.workerAccounts.get(normalizeFsKey(dir, this.options.platform))?.accountId;
+  }
+
+  /** Derive ownership exclusively from the configured account roots. */
+  workerAccountDir(dir: string): string | undefined {
+    return this.workerAccounts.get(normalizeFsKey(dir, this.options.platform))?.account;
+  }
+
+  private accountForHistory(dir: string): string | undefined {
+    const { dataDir, platform } = this.options;
+    const account = this.workerAccountDir(dir);
+    if (!account && dataDir && isInsideDir(path.resolve(dataDir, "workers", "agy"), dir, platform)) {
+      throw new AgyError("conflict", "无法确认 Antigravity 工人会话的原账号");
+    }
+    return account;
+  }
+
+  private async checkHistoryDir(dir: string) {
+    const worker = this.accountForHistory(dir);
+    if (worker && !await agyWorkerDirectory(this.options.dataDir!, dir)) {
+      throw new AgyError("conflict", "Antigravity 工人会话目录不可用");
+    }
+    return worker;
+  }
+
+  private mutationDir(id: string, requested: string): string {
+    const discovered = this.sessionDir(id);
+    if (this.accountForHistory(discovered)) return discovered;
+    return requested || discovered;
   }
 
   /**
@@ -486,7 +550,7 @@ export class AgyRuntime {
     if (this.disposed || (!this.enabled && !this.options.desktopDir)) return;
     this.scans ??= (async () => {
       const { dir, desktopDir, platform } = this.options;
-      const scanDirs = [dir, ...this.extraDirs];
+      const scanDirs = [dir, ...this.extraDirs, ...Array.from(this.workerAccounts.values(), entry => entry.dir)];
       this.scanErrors.clear();
       let firstError: unknown;
       const recordDirErr = (scanDir: string) => (error: unknown) => {
@@ -495,9 +559,13 @@ export class AgyRuntime {
         if (!this.scanErrors.has(resolved)) this.scanErrors.set(resolved, error);
       };
       const [cliLists, desktop] = await Promise.all([
-        this.enabled ? Promise.all(scanDirs.map((d) => {
+        this.enabled ? Promise.all(scanDirs.map(async (d) => {
           const onErr = recordDirErr(d);
-          return scanAgyHistory(d, platform, false, onErr).catch((error) => { onErr(error); return []; });
+          try {
+            const worker = !!this.accountForHistory(d);
+            if (worker && !await agyWorkerDirectory(this.options.dataDir!, d)) return [];
+            return await scanAgyHistory(d, platform, false, onErr, worker);
+          } catch (error) { onErr(error); return []; }
         })) : Promise.resolve([]),
         desktopDir ? (() => {
           const onErr = recordDirErr(desktopDir);
@@ -507,7 +575,11 @@ export class AgyRuntime {
       const cli = cliLists.flat();
       // The CLI also indexes desktop-only IDs. Prefer the App's actual history
       // over a CLI summary with no local transcript.
-      this.native = new Map(cli.map(entry => [entry.row.nativeId, entry]));
+      this.native = new Map();
+      for (const entry of cli) {
+        const id = entry.row.nativeId;
+        if (!entry.row.workerSpace || !this.native.has(id)) this.native.set(id, entry);
+      }
       for (const entry of desktop) {
         const id = entry.row.nativeId;
         const owner = this.sessions.get(id);
@@ -549,10 +621,12 @@ export class AgyRuntime {
       rows.set(id, next);
     }
     for (const [id, session] of this.sessions) {
-      const row = rows.get(id);
+      const candidate = rows.get(id);
+      const row = candidate?.configDir === session.dir ? candidate : undefined;
       const waiting = [...this.requests.values()].some((request) => request.session === session);
       rows.set(id, {
         engine: "agy", nativeId: id, cwd: session.cwd, configDir: session.dir,
+        ...(session.workerAccount ? { workerSpace: true } : {}),
         title: row?.title || session.title || path.basename(session.cwd),
         state: waiting ? "waiting" : session.active ? "running" : "idle",
         sendVia: "acp", liveIn: "background", transcript: row?.transcript ?? "",
@@ -589,6 +663,7 @@ export class AgyRuntime {
     return {
       sessionId: session.id,
       dir: session.dir,
+      ...(session.workerProfile ? { workerProfile: session.workerProfile } : {}),
       ...(session.builtIn !== undefined ? { builtIn: session.builtIn } : {}),
       ...(session.accountId ? { accountId: session.accountId } : {}),
       ...(session.usesPool ? { usesPool: true } : {}),
@@ -692,8 +767,11 @@ export class AgyRuntime {
       }
       const id = agyString(metadata.sessionId);
       if (!isAgyId(id)) {
-        if (!summary.exited && !id && !this.connectingDirs.size) {
-          await proxy.killProc(summary.id, 500).catch(() => {});
+        if (!id && !this.connectingDirs.size) {
+          // A controller may disappear during session/new, before it has an id.
+          const profile = agyString(metadata.workerProfile);
+          const stopped = summary.exited ? Promise.resolve(true) : proxy.killProc(summary.id, 500);
+          void stopped.then(exited => exited && profile ? removeAgyWorkerProfile(profile) : undefined).catch(() => {});
         }
         continue;
       }
@@ -793,6 +871,7 @@ export class AgyRuntime {
     const isWorker = meta.isWorker === true || Boolean(this.options.isWorker?.(sessionId));
     const now = this.now();
     const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId);
+    if (session.workerAccount) session.workerProfile = agyString(meta.workerProfile);
     const savedAt = typeof meta.lastActivityAt === "number" && Number.isFinite(meta.lastActivityAt) && meta.lastActivityAt > 0
       ? Math.min(now, meta.lastActivityAt)
       : undefined;
@@ -816,6 +895,7 @@ export class AgyRuntime {
       () => this.disconnected(session, acp),
     );
     session.acp = acp;
+    this.bindWorkerProfile(session, acp);
 
     if (activeMeta) {
       const rawItems = Array.isArray(activeMeta.items) ? (activeMeta.items as CliItem[]) : [];
@@ -923,7 +1003,7 @@ export class AgyRuntime {
     const target = normalizeFsKey(dir, this.options.platform);
     if ((this.connectingDirs.get(target) ?? 0) > 0) return true;
     for (const session of this.sessions.values()) {
-      if (normalizeFsKey(session.dir, this.options.platform) === target) return true;
+      if (normalizeFsKey(session.workerAccount ?? session.dir, this.options.platform) === target) return true;
     }
     return false;
   }
@@ -1390,10 +1470,12 @@ export class AgyRuntime {
 
   async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta, target?: string | AgyAccountTarget): Promise<string> {
     const resolved = this.normalizeTarget(target);
-    const session = this.session("", cwd, settings, resolved.dir, Boolean(team), resolved.builtIn, resolved.accountId, resolved.usesPool);
+    const dir = team ? this.workerDir(resolved.dir, resolved.accountId) : resolved.dir;
+    if (!dir) throw new AgyError("conflict", "无法确认 Antigravity 工人账号");
+    const session = this.session("", cwd, settings, dir, Boolean(team), resolved.builtIn, resolved.accountId, resolved.usesPool);
     const scopeEpoch = this.options.scopeEpoch?.() ?? 0;
     await this.withSessionOp(session, async () => {
-      await this.withConnectingDir(session.dir, async () => {
+      await this.withConnectingDir(resolved.dir, async () => {
         const acp = await this.connect(session, false);
         if (this.disposed || (session.usesPool && (session.cancelled || scopeEpoch !== (this.options.scopeEpoch?.() ?? 0)))) {
           this.processes.delete(acp);
@@ -1418,6 +1500,17 @@ export class AgyRuntime {
     if (!isAgyId(row.nativeId)) throw new AgyError("not_found", "找不到 Antigravity CLI 会话");
     const scopeEpoch = this.options.scopeEpoch?.() ?? 0;
     const known = this.sessions.get(row.nativeId);
+    const workerAccount = this.accountForHistory(row.configDir);
+    const ownedDir = known?.dir ?? this.native.get(row.nativeId)?.row.configDir;
+    if (workerAccount || (ownedDir && this.accountForHistory(ownedDir))) {
+      const key = (dir: string) => normalizeFsKey(dir, this.options.platform);
+      if (!workerAccount || (ownedDir && key(ownedDir) !== key(row.configDir)) ||
+          (this.workerAccountId(row.configDir) && this.workerAccountId(row.configDir) !== target?.accountId) ||
+          (target && key(target.dir) !== key(workerAccount)) ||
+          (target?.accountId && known?.accountId && target.accountId !== known.accountId)) {
+        throw new AgyError("conflict", "Antigravity 工人会话与账号不匹配");
+      }
+    }
     if (known) {
       if (known.cancelled || this.sessions.get(row.nativeId) !== known) {
         throw new AgyError("stopped", "请先继续此 Antigravity CLI 会话");
@@ -1458,14 +1551,14 @@ export class AgyRuntime {
       row.nativeId,
       row.cwd,
       settings,
-      target?.dir || row.configDir,
+      workerAccount ? row.configDir : target?.dir || row.configDir,
       Boolean(this.options.isWorker?.(row.nativeId)),
       target?.builtIn,
       target?.accountId,
       target?.usesPool,
     );
     await this.withSessionOp(session, async () => {
-      await this.withConnectingDir(session.dir, async () => {
+      await this.withConnectingDir(session.workerAccount ?? session.dir, async () => {
         const acp = await this.connect(session, true);
         if (this.disposed || (session.usesPool && (session.cancelled || scopeEpoch !== (this.options.scopeEpoch?.() ?? 0)))) {
           this.processes.delete(acp);
@@ -1500,6 +1593,7 @@ export class AgyRuntime {
     if (this.options.stdioProxy) await this.readySession(id);
     if (!isAgyId(id)) throw new AgyError("not_found", "找不到 Antigravity 会话");
     const session = this.sessions.get(id);
+    const targetDir = this.mutationDir(id, dir);
     if (archived) {
       if (session?.active) throw new AgyError("busy", "会话正在运行，请先停止后再归档");
       if (session) {
@@ -1512,7 +1606,7 @@ export class AgyRuntime {
         this.syncMemoryMonitor();
       }
     }
-    const targetDir = dir || this.sessionDir(id);
+    await this.checkHistoryDir(targetDir);
     await setAgyArchived(targetDir, id, archived);
     await this.refreshAfterMutation(targetDir);
     this.options.changed();
@@ -1524,7 +1618,7 @@ export class AgyRuntime {
     if (!isAgyId(id)) throw new AgyError("not_found", "找不到 Antigravity 会话");
     const session = this.sessions.get(id);
     if (session?.active) throw new AgyError("busy", "会话正在运行，请先停止后再删除");
-    const targetDir = dir || this.sessionDir(id);
+    const targetDir = this.mutationDir(id, dir);
     await this.requireAvailableWriter(id, targetDir);
     if (session) {
       session.cancelled = true;
@@ -1535,7 +1629,9 @@ export class AgyRuntime {
       });
       this.syncMemoryMonitor();
     }
+    const worker = await this.checkHistoryDir(targetDir);
     await deleteAgyConversation(targetDir, id);
+    if (worker) forgetAgyWorker(targetDir, id);
     await this.refreshAfterMutation(targetDir);
     this.options.changed();
   }
@@ -1635,15 +1731,17 @@ export class AgyRuntime {
     accountId?: string,
     usesPool?: boolean,
   ): Session {
+    const workerAccount = this.accountForHistory(dir);
     return {
       id,
       dir,
+      workerAccount,
       ...(builtIn !== undefined ? { builtIn } : {}),
       ...(accountId ? { accountId } : {}),
       ...(usesPool ? { usesPool: true } : {}),
       cwd,
       settings,
-      isWorker,
+      isWorker: isWorker || !!workerAccount,
       at: this.now(),
       activityEpoch: 0,
       inFlightOps: 0,
@@ -1696,6 +1794,15 @@ export class AgyRuntime {
     try { this.options.onLifecycle?.(message); } catch { /* Telemetry is best effort. */ }
   }
 
+  private bindWorkerProfile(session: Session, acp: AgyAcp) {
+    const id = session.workerProfile;
+    if (!id) return;
+    acp.onClosed = async () => {
+      if (session.workerProfile === id) session.workerProfile = undefined;
+      await removeAgyWorkerProfile(id);
+    };
+  }
+
   private async connect(session: Session, resume: boolean): Promise<AgyAcp> {
     if (session.reclaiming || session.acp?.needsReattach) throw new AgyError("busy", "会话正在恢复");
     const scopeEpoch = this.options.scopeEpoch?.() ?? 0;
@@ -1715,16 +1822,17 @@ export class AgyRuntime {
       this.clearIdleTimer(session);
       this.syncMemoryMonitor();
       try {
-        return await this.withConnectingDir(session.dir, async () => {
+        const account = session.workerAccount ?? session.dir;
+        return await this.withConnectingDir(account, async () => {
           await session.closing;
           if (session.acp) return session.acp;
           if (!scopeValid()) throw new AgyError("paused", "会话作用域已变更");
           if (!this.enabled) throw new AgyError("cli_missing", "请安装或更新到 Antigravity CLI 1.5.15 以上");
-          const isolated = this.isIsolatedTarget(session.dir, session);
+          const isolated = this.isIsolatedTarget(account, session);
           const verifyDirNow = async (): Promise<AgyVerifiedDirIdentity | undefined> => {
             if (!this.options.verifyIsolatedDir) return undefined;
             try {
-              const id = await this.options.verifyIsolatedDir(session.dir, session.accountId);
+              const id = await this.options.verifyIsolatedDir(account, session.accountId);
               return id ?? undefined;
             } catch (error) {
               if (error instanceof AgyError) throw error;
@@ -1735,7 +1843,7 @@ export class AgyRuntime {
           let initialIdentity: AgyVerifiedDirIdentity | undefined;
           if (isolated) {
             initialIdentity = await verifyDirNow();
-            const token = await readAgyTokenFile(initialIdentity?.effectiveReal ?? session.dir, this.options.env, this.options.platform);
+            const token = await readAgyTokenFile(initialIdentity?.effectiveReal ?? account, this.options.env, this.options.platform);
             if (!token) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
           }
           const pendingId = session.id || randomUUID();
@@ -1745,30 +1853,57 @@ export class AgyRuntime {
             this.options.teamEnv ? this.options.teamEnv(pendingId, session.isWorker).catch(() => ({})) : Promise.resolve({}),
           ]);
           if (!scopeValid()) throw new AgyError("paused", "会话作用域已变更");
-          let launchDir = session.dir;
+          let launchDir = account;
           if (isolated) {
             const finalIdentity = await verifyDirNow();
             if ((initialIdentity || finalIdentity) && !sameAgyDirIdentity(initialIdentity, finalIdentity)) {
               throw new AgyError("conflict", "账号目录发生变更，请重试");
             }
-            launchDir = finalIdentity?.effectiveReal ?? initialIdentity?.effectiveReal ?? session.dir;
-            const finalToken = await readAgyTokenFile(launchDir, this.options.env, this.options.platform);
-            if (!finalToken) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
+            launchDir = finalIdentity?.effectiveReal ?? initialIdentity?.effectiveReal ?? account;
           }
+          if (!scopeValid()) throw new AgyError("paused", "会话作用域已变更");
+          const token = isolated || session.workerAccount || session.usesPool
+            ? await readAgyTokenFile(launchDir, this.options.env, this.options.platform) : null;
+          if (isolated && !token) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
           if (!scopeValid()) throw new AgyError("paused", "会话作用域已变更");
           // The first command notification may share a read with the session/new reply.
           let initialCommands: AgyRecord | undefined;
           let acp: AgyAcp;
           let poolProxy: AgyPoolSessionProxy | undefined;
           try {
-            const hostTokenFile = session.usesPool && !isolated
-              ? await readAgyTokenFile(launchDir, this.options.env, this.options.platform)
-              : null;
-            const poolAuthEnv: Record<string, string> = hostTokenFile
+            if (session.workerAccount) {
+              if (this.accountForHistory(session.dir) !== account ||
+                  !await agyWorkerDirectory(this.options.dataDir!, session.dir, !resume)) {
+                throw new AgyError("conflict", "Antigravity 工人会话目录不可用");
+              }
+              const source = launchDir;
+              const profile = await createAgyWorkerProfile(session.dir, source, token);
+              session.workerProfile = profile.id;
+              launchDir = profile.app;
+              if (isolated) {
+                const latest = await verifyDirNow();
+                if ((initialIdentity || latest) && !sameAgyDirIdentity(initialIdentity, latest)) {
+                  throw new AgyError("conflict", "账号目录发生变更，请重试");
+                }
+              }
+              if (token) {
+                const current = await readAgyTokenFile(source, this.options.env, this.options.platform);
+                if (current?.fileName !== token.fileName || current.fingerprint !== token.fingerprint) {
+                  throw new AgyError("conflict", "Antigravity 登录已变化，请重试");
+                }
+              }
+              if (this.accountForHistory(session.dir) !== account) throw new AgyError("conflict", "账号目录发生变更，请重试");
+              if (!scopeValid()) throw new AgyError("paused", "本机控制已暂停");
+            }
+            const poolAuthEnv: Record<string, string> = session.usesPool && token
               ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_ACP_FORCE_FILE_STORAGE: "1" }
               : {};
             const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...poolAuthEnv, ...teamEnv }, isolated);
-            const args = this.profileArgs(launchDir, isolated);
+            if (session.workerAccount) {
+              stripEnvVars(acpEnv, ["ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_APP_DATA_DIR"], this.options.platform);
+              assignEnvVars(acpEnv, { GEMINI_HOME: path.dirname(launchDir), ANTIGRAVITY_CLI_CONFIG_DIR: launchDir }, this.options.platform);
+            }
+            const args = this.profileArgs(launchDir, isolated || !!session.workerAccount);
             if (session.usesPool && session.accountId && this.options.poolProxy) {
               poolProxy = await this.options.poolProxy(session.accountId, session.id || pendingId);
               if (!scopeValid()) {
@@ -1798,7 +1933,12 @@ export class AgyRuntime {
                   onDisc,
                 )
               : AgyAcp.spawnDirect(executable, session.cwd, acpEnv, onInbound, onDisc, args, poolProxy);
+            this.bindWorkerProfile(session, acp);
           } catch (error) {
+            if (session.workerProfile) {
+              await removeAgyWorkerProfile(session.workerProfile);
+              session.workerProfile = undefined;
+            }
             throw operationError(error);
           }
           const spawned = this.now();
@@ -1845,6 +1985,7 @@ export class AgyRuntime {
             if (resume) {
               this.lifecycle(`resume worker=${session.isWorker} prepareAndSpawnMs=${spawned - started} handshakeMs=${initialized - spawned} loadMs=${opened - initialized} totalMs=${this.now() - started}`);
             }
+            if (!resume && session.workerAccount) recordAgyWorker(session);
             void this.syncProxyMetadata(session);
             return acp;
           } catch (error) {
@@ -2427,6 +2568,9 @@ export class AgyRuntime {
     turn.endedAt = endedAt;
     session.active = undefined;
     session.at = endedAt;
+    if (session.workerAccount) {
+      try { recordAgyWorker(session); } catch { /* The initial record still permits cold discovery. */ }
+    }
     session.idleSince = session.acp ? endedAt : undefined;
     session.activityEpoch += 1;
     void this.syncProxyMetadata(session);

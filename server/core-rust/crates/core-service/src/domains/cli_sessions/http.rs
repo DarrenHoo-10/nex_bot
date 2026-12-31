@@ -126,6 +126,7 @@ pub const ROUTES: &[Route] = &[
     write!("sessions/reorder"),
     write!("sessions/archive"),
     write!("sessions/restore"),
+    write!("sessions/worker-history"),
     write!("sessions/delete"),
 ];
 pub(super) fn response(v: Result<Value>) -> Reply {
@@ -834,6 +835,7 @@ impl Hub {
                 }
                 Ok(v)
             }
+            "sessions/worker-history" => self.worker_history(ctx, &b, call).await,
             "sessions/archive" | "sessions/restore" | "sessions/delete" => {
                 self.lifecycle(ctx, &source, path, &b, call).await
             }

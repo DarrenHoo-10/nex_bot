@@ -536,10 +536,12 @@ struct AgentSessionList: View {
     @State private var copyNotice: (id: UUID, text: String)?
     @State private var pendingFork: (parentKey: CliSessionKey, title: String)?
     @State private var pendingForkRequestId: [CliSessionKey: String] = [:]
+    @Environment(\.locale) private var locale
     @State private var actionBusy = false
     @State private var actionError = ""
     /// the device whose projects the manager sheet is open for
     @State private var managingDevice: String?
+    @State private var workerHistoryOpen = false
     @State private var selectionPin: CliAttentionPin?
     @State private var confirmingCancelDispatch: CliAttentionDispatch?
     @State private var attentionFilter: CliAttentionFilter?
@@ -1480,6 +1482,30 @@ struct AgentSessionList: View {
                 }
             }
 
+            if archivedMode {
+                Button { workerHistoryOpen = true } label: {
+                    #if os(iOS)
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.uturn.backward.circle")
+                        Text(CliWorkerHistoryLabels.forLocale(locale).entry)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.footnote.bold())
+                    }
+                    .font(.subheadline).foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 10).frame(minHeight: 48).contentShape(Rectangle())
+                    #else
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.uturn.backward.circle").font(.system(size: 12))
+                        Text(CliWorkerHistoryLabels.forLocale(locale).entry).font(Theme.font(12))
+                    }
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 6).padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                    #endif
+                }
+                .buttonStyle(.plain)
+            }
+
             #if os(iOS)
             let showArchive = archivedMode || archivedCount > 0
             #else
@@ -2001,7 +2027,7 @@ struct AgentSessionList: View {
 
     #if os(iOS)
     private var directoryCovered: Bool {
-        searchOpen || !shortcutsEnabled || peekSheetTarget != nil || managingDevice != nil || renaming != nil
+        searchOpen || !shortcutsEnabled || peekSheetTarget != nil || managingDevice != nil || workerHistoryOpen || renaming != nil
             || confirmingArchive != nil || confirmingDelete != nil || confirmingCancelDispatch != nil
     }
     #endif
@@ -2067,6 +2093,12 @@ struct AgentSessionList: View {
                     }
                 }
             }
+            .sheet(isPresented: $workerHistoryOpen) {
+                AgentWorkerHistorySheet(
+                    client: model.currentClient,
+                    onSessionsChanged: { await model.refresh() }
+                )
+            }
             .alert(
                 "取消派活",
                 isPresented: Binding(get: { confirmingCancelDispatch != nil }, set: { if !$0 { confirmingCancelDispatch = nil } }),
@@ -2108,6 +2140,7 @@ struct AgentSessionList: View {
     private var hasModalOpen: Bool {
         let base = renaming != nil || confirmingArchive != nil || confirmingDelete != nil
             || managingDevice != nil
+            || workerHistoryOpen
             || confirmingCancelDispatch != nil
         #if os(macOS)
         return base || fallbackPeek != nil

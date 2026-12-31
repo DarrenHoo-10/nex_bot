@@ -74,8 +74,8 @@ async function until(check: () => boolean, ms = 5000): Promise<void> {
   }
 }
 
-function claudeTranscript(id: string, text: string, ageMs = 60_000, cwd = workDir): string {
-  const folder = path.join(claudeDir, "projects", "proj");
+function claudeTranscript(id: string, text: string, ageMs = 60_000, cwd = workDir, home = claudeDir): string {
+  const folder = path.join(home, "projects", "proj");
   mkdirSync(folder, { recursive: true });
   const file = path.join(folder, `${id}.jsonl`);
   writeFileSync(
@@ -97,7 +97,7 @@ function claudeWritesTranscript(): void {
   hc.onRun = (terminal) => {
     const index = terminal.argv.findIndex((arg) => arg === "--session-id" || arg === "--resume");
     const id = terminal.argv[index + 1];
-    if (id && terminal.argv.includes("--session-id")) claudeTranscript(id, "worker session", 0, terminal.cwd);
+    if (id && terminal.argv.includes("--session-id")) claudeTranscript(id, "worker session", 0, terminal.cwd, terminal.env.CLAUDE_CONFIG_DIR || claudeDir);
   };
 }
 

@@ -11,6 +11,7 @@ import { dropMissingTranscripts, flushDirectoryCache, flushQueuedDirectoryCache,
 import { useCliRequests } from "./use-requests";
 import { mergeRun, useCliTeams } from "./use-teams";
 import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
+import { CLI_SESSIONS_REFRESH_EVENT } from "./worker-history";
 
 const BACKGROUND_GRACE_MS = 120_000;
 
@@ -373,6 +374,8 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
         revision.requests++;
       }
     });
+    const onExternalRefresh = () => { void reload(); };
+    window.addEventListener(CLI_SESSIONS_REFRESH_EVENT, onExternalRefresh);
     const release = stream.subscribeList();
     setPendingRemoval(new Set());
     setActionError("");
@@ -381,6 +384,7 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
       changing.current = new Set();
       currentRead.current?.abort();
       window.removeEventListener("nex-session-rotated", onRotated);
+      window.removeEventListener(CLI_SESSIONS_REFRESH_EVENT, onExternalRefresh);
       off();
       release();
       stream.stop();
