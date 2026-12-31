@@ -65,7 +65,7 @@ try {
   await click(`[data-agent='${bot.id}']`);
   await until(() => evaluate("!!document.querySelector('.composer')"));
   await click("[title='更换头像']");
-  await until(() => evaluate("document.querySelectorAll('[data-plush-option]').length===6"), "six plush avatars");
+  await until(() => evaluate("document.querySelectorAll('[data-plush-option]').length===9"), "nine plush avatars");
   await click("[data-plush-option='iris']"); await textButton("取消");
   if (await evaluate("document.querySelector('header .agent-glyph').dataset.avatar==='iris'")) throw new Error("Cancelled draft leaked");
   await click("[title='更换头像']");
@@ -81,7 +81,7 @@ try {
   const beforePlush = (await api("state")).bots.find(b => b.id === bot.id);
   const peerBeforePlush = (await api("state")).bots.find(b => b.id === peer.id);
   await click("[title='更换头像']");
-  await until(() => evaluate("document.querySelectorAll('[data-plush-option]').length===6"));
+  await until(() => evaluate("document.querySelectorAll('[data-plush-option]').length===9"));
   if (!await evaluate("document.querySelector('.custom-avatar-upload-btn') && document.querySelectorAll('.identity-state-picker button').length===8")) throw new Error("Missing avatar controls");
   await until(() => evaluate("[...document.querySelectorAll('[data-plush-option]')].every(el=>el.querySelectorAll('img').length===2 && [...el.querySelectorAll('img')].every(img=>img.complete&&img.naturalWidth>0))"), "body and eyes of each avatar load");
   const plushIds = await evaluate("[...document.querySelectorAll('[data-plush-option]')].map(el=>el.dataset.plushOption)");
@@ -91,6 +91,15 @@ try {
       await textButton(label, "document.querySelector('.identity-state-picker')");
       await until(() => evaluate(`getComputedStyle(document.querySelector('.identity-preview .plush-body')).animationName===${JSON.stringify(animation)}`), `${id} ${label} motion`);
     }
+    await textButton("离线", "document.querySelector('.identity-state-picker')");
+    if (!await evaluate(`(() => {
+      const body = document.querySelector('.identity-preview .plush-body');
+      const pose = getComputedStyle(body);
+      return pose.filter === 'grayscale(0.82)' && pose.opacity === '0.76'
+        && Math.abs(new DOMMatrix(pose.transform).d - 0.91) < 0.001
+        && Math.abs(new DOMMatrix(getComputedStyle(body.querySelector('.plush-gaze')).transform).d - 0.105) < 0.001
+        && !body.getAnimations({ subtree: true }).length;
+    })()`)) throw new Error(`${id} lost the offline pose`);
   }
   if (!await evaluate("[...document.querySelectorAll('[data-plush-option] .plush-body')].every(el=>getComputedStyle(el).animationName==='none')")) throw new Error("Picker thumbnails animate continuously");
   await click("[data-plush-option='petal']");
@@ -129,17 +138,17 @@ try {
   await until(() => evaluate("document.querySelector('header .plush-avatar')?.dataset.avatar==='petal'&&getComputedStyle(document.querySelector('header .plush-gaze img')).animationName==='plush-blink'"));
   await click("[title='更换头像']");
   if (!await evaluate("document.querySelector('[data-plush-option=petal]')?.getAttribute('aria-pressed')==='true'")) throw new Error("Saved plush not selected when reopening");
-  await click("[data-plush-option='slate']");
+  await click("[data-plush-option='berry']");
   await command("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:true});
   if (!await evaluate("[...document.querySelectorAll('[data-plush-option]')].every(el=>{const r=el.getBoundingClientRect();return r.width>=44&&r.left>=0&&r.right<=innerWidth;})")) throw new Error("Plush options overflow the mobile picker");
-  await evaluate("document.querySelector('[data-plush-option=slate]').scrollIntoView({block:'center'})");
-  if (!await evaluate("(()=>{const b=document.querySelector('.identity-editor-body').getBoundingClientRect(),s=document.querySelector('[data-plush-option=slate]').getBoundingClientRect(),f=document.querySelector('.avatar-picker-footer').getBoundingClientRect();return s.top>=b.top&&s.bottom<=b.bottom&&f.bottom<=innerHeight&&f.top>=0;})()")) throw new Error("Mobile selection or apply controls are not reachable");
+  await evaluate("document.querySelector('[data-plush-option=berry]').scrollIntoView({block:'center'})");
+  if (!await evaluate("(()=>{const b=document.querySelector('.identity-editor-body').getBoundingClientRect(),s=document.querySelector('[data-plush-option=berry]').getBoundingClientRect(),f=document.querySelector('.avatar-picker-footer').getBoundingClientRect();return s.top>=b.top&&s.bottom<=b.bottom&&f.bottom<=innerHeight&&f.top>=0;})()")) throw new Error("Mobile selection or apply controls are not reachable");
   await screenshot("plush-avatar-picker-mobile");
   await command("Emulation.setDeviceMetricsOverride", {width:1440,height:960,deviceScaleFactor:1,mobile:false});
   await textButton("应用形象");
-  await until(() => evaluate("!document.querySelector('.identity-picker')&&document.querySelector('header .plush-avatar')?.dataset.avatar==='slate'"));
-  const savedSlate = (await api("state")).bots.find(b => b.id === bot.id);
-  if (JSON.parse(savedSlate.appearance_json).id !== "slate") throw new Error("Slate plush was not saved");
+  await until(() => evaluate("!document.querySelector('.identity-picker')&&document.querySelector('header .plush-avatar')?.dataset.avatar==='berry'"));
+  const savedBerry = (await api("state")).bots.find(b => b.id === bot.id);
+  if (JSON.parse(savedBerry.appearance_json).id !== "berry") throw new Error("Berry plush was not saved");
   const peerAfterPlush = (await api("state")).bots.find(b => b.id === peer.id);
   if (peerAfterPlush.appearance_json !== peerBeforePlush.appearance_json || peerAfterPlush.appearance_version !== peerBeforePlush.appearance_version) throw new Error("Adding plush options changed another Agent");
   await screenshot("plush-avatar-workspace");
@@ -153,7 +162,7 @@ try {
   await until(() => evaluate("document.querySelector('header .plush-avatar')?.dataset.state==='idle'&&document.querySelector('.contact-item .plush-avatar').dataset.animate==='off'"), "plush completion returns to quiet sidebar");
   await click("[title='更换头像']"); await click("[data-plush-option='green']"); await textButton("应用形象");
   await until(() => evaluate("!document.querySelector('.identity-picker')&&document.querySelector('header .plush-avatar')?.dataset.avatar==='green'"));
-  cases.push("six-plush-avatars-render-draft-cancel-save-reload", "plush-mobile-layout", "unselected-agent-appearance-preserved", "eight-plush-states", "plush-reduced-motion-app-preference-and-visibility", "plush-real-thinking-done-and-quiet-sidebar");
+  cases.push("nine-plush-avatars-render-draft-cancel-save-reload", "plush-mobile-layout", "unselected-agent-appearance-preserved", "eight-plush-states", "plush-reduced-motion-app-preference-and-visibility", "plush-real-thinking-done-and-quiet-sidebar");
   let releaseReply; const heldReply = new Promise(resolve => { releaseReply = resolve; });
   model.scripts.push({ kind: "openai-text", waitFor: heldReply, text: "可以。我们先把今天最重要的工作整理清楚，再逐项推进。\n\n- 确认要完成的事项\n- 用连接器获取所需信息\n- 完成后向你汇报结果" });
   await send("帮我整理今天的工作，稍后用连接器查询资料。");

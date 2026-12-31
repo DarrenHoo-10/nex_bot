@@ -12,6 +12,9 @@ extension PlushAvatar {
         case .iris: (0.46, 0.56, 0.41, 4.9)
         case .petal: (0.52, 0.62, 0.38, 6.6)
         case .slate: (0.54, 0.56, 0.41, -2)
+        case .gold: (0.524, 0.509, 0.394, -6.5)
+        case .lagoon: (0.377, 0.584, 0.385, 5)
+        case .berry: (0.521, 0.458, 0.41, -4.1)
         }
     }
 
@@ -28,6 +31,9 @@ extension PlushAvatar {
         case .iris: Color(hex: 0x9655EB)
         case .petal: Color(hex: 0xFF7186)
         case .slate: Color(hex: 0x52698C)
+        case .gold: Color(hex: 0xFFBD16)
+        case .lagoon: Color(hex: 0x00BAD6)
+        case .berry: Color(hex: 0xDC1955)
         }
     }
 }

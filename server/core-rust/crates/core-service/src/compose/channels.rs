@@ -88,20 +88,15 @@ fn preset_avatar_filename(id: &str) -> Option<&'static str> {
         "iris" => Some("plush-iris.png"),
         "petal" => Some("plush-petal.png"),
         "slate" => Some("plush-slate.png"),
+        "gold" => Some("plush-gold.png"),
+        "lagoon" => Some("plush-lagoon.png"),
+        "berry" => Some("plush-berry.png"),
         _ => None,
     }
 }
 
 fn validate_preset_filename(name: &str) -> Option<&'static str> {
-    match name {
-        "plush-blue.png" => Some("plush-blue.png"),
-        "plush-green.png" => Some("plush-green.png"),
-        "plush-apricot.png" => Some("plush-apricot.png"),
-        "plush-iris.png" => Some("plush-iris.png"),
-        "plush-petal.png" => Some("plush-petal.png"),
-        "plush-slate.png" => Some("plush-slate.png"),
-        _ => None,
-    }
+    preset_avatar_filename(name.strip_prefix("plush-")?.strip_suffix(".png")?)
 }
 
 fn default_plush(bot_id: &str, first_id: &str) -> &'static str {
@@ -362,6 +357,19 @@ mod tests {
 
     #[test]
     fn resolve_preset_filename_matches_appearance_and_earliest_bot_default() {
+        for id in ["gold", "lagoon", "berry"] {
+            let saved = format!(r#"{{"kind":"plush","id":"{id}"}}"#);
+            let name = format!("plush-{id}.png");
+            assert_eq!(
+                resolve_preset_filename(Some(&saved), "b1", Some("b1")),
+                Some(name.as_str())
+            );
+            assert_eq!(validate_preset_filename(&name), Some(name.as_str()));
+        }
+        assert_eq!(
+            resolve_preset_filename(None, "c", Some("b1")),
+            Some("plush-iris.png")
+        );
         assert_eq!(
             resolve_preset_filename(Some(r#"{"kind":"plush","id":"iris"}"#), "b2", Some("b1")),
             Some("plush-iris.png")

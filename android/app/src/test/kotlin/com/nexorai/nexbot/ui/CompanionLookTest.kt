@@ -19,7 +19,7 @@ class CompanionLookTest {
     }
 
     @Test
-    fun `later agents use the shared plush order`() {
+    fun `unselected agents keep the original six hash slots`() {
         val looks = (0..40).map { CompanionLook.appearanceOf(bot("agent-$it"), "first").file }.toSet()
         assertEquals(setOf("blue", "green", "apricot", "iris", "petal", "slate"), looks)
         assertEquals(CompanionLook.Green, CompanionLook.appearanceOf(bot("a"), "first"))
@@ -33,6 +33,10 @@ class CompanionLookTest {
         assertEquals(CompanionLook.Blue, CompanionLook.chosen(oldest, bots))
         assertEquals(CompanionLook.Green, CompanionLook.chosen(pinned, bots))
         assertEquals(CompanionLook.Petal, CompanionLook.chosen(pinned.copy(appearanceJson = """{"kind":"plush","id":"petal"}"""), bots))
+        for (id in listOf("gold", "lagoon", "berry")) {
+            val selected = oldest.copy(appearanceJson = """{"kind":"plush","id":"$id"}""")
+            assertEquals(id, CompanionLook.chosen(selected, bots)?.file)
+        }
         for ((id, asset) in mapOf("grok" to "grok-bot.png", "muse" to "muse-jolly.png", "dot" to "openai-dot.png")) {
             val external = pinned.copy(appearanceJson = """{"kind":"external","id":"$id"}""")
             assertEquals(asset, CompanionLook.chosen(external, bots)?.externalAsset)

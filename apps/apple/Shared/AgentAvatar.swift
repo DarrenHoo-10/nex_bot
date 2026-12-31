@@ -5,6 +5,9 @@ import NexClientKit
 typealias AgentAppearance = AppearanceChoice
 
 extension AppearanceChoice {
+    // Match defaultPlushIds on the web even when the picker gains new choices.
+    private static let defaultPlush: [PlushAvatar] = [.blue, .green, .apricot, .iris, .petal, .slate]
+
     static func of(_ bot: Bot, in bots: [Bot]) -> Self {
         of(bot, firstID: Bot.firstCreatedID(in: bots))
     }
@@ -19,7 +22,7 @@ extension AppearanceChoice {
         }
         if bot.id.isEmpty || bot.id == firstID { return .plush(.blue) }
         let seed = bot.id.utf16.reduce(UInt32(0)) { $0 &* 31 &+ UInt32($1) }
-        return .plush(PlushAvatar.allCases[Int(seed) % PlushAvatar.allCases.count])
+        return .plush(defaultPlush[Int(seed) % defaultPlush.count])
     }
 }
 

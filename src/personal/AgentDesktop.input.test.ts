@@ -613,6 +613,35 @@ it("opens assistant details from its own button and switches assistants only aft
   expect(fixture.api.mock.calls.some(([route]) => route.startsWith("agents/messages?bot=other"))).toBe(true);
 });
 
+it("restores the selected plush avatar after a dropped connection without logging out", async () => {
+  const fallback = fixture.api.getMockImplementation()!;
+  const avatars = () => [...container.querySelectorAll("header .plush-avatar, .contact-item .plush-avatar, .welcome-stage .plush-avatar")];
+  const reconnect = () => act(async () => { window.dispatchEvent(new Event("online")); });
+  state = { ...state, bots: [{ ...state.bots[0], appearance_json: '{"kind":"plush","id":"gold"}' }] };
+  await reconnect();
+  expect(avatars().length).toBeGreaterThanOrEqual(3);
+  fixture.api.mockImplementation(async (route: string) => {
+    if (route.startsWith("state?view=workspace")) throw new TypeError("offline");
+    return fallback(route);
+  });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      sources.at(-1)!.onerror?.(new Event("error"));
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+  } finally { vi.useRealTimers(); }
+  expect(avatars().length).toBeGreaterThanOrEqual(3);
+  for (const avatar of avatars()) expect(avatar.getAttribute("data-state")).toBe("offline");
+  fixture.api.mockImplementation(fallback);
+  await reconnect();
+  expect(avatars().length).toBeGreaterThanOrEqual(3);
+  for (const avatar of avatars()) {
+    expect(avatar.getAttribute("data-state")).toBe("idle");
+    expect(avatar.getAttribute("data-avatar")).toBe("gold");
+  }
+});
+
 it("guides an empty workspace to create its first Agent", async () => {
   state = { ...state, bots: [] };
   await act(async () => { root.render(createElement(AgentDesktop, { key: "no-agents" })); });
@@ -621,6 +650,9 @@ it("guides an empty workspace to create its first Agent", async () => {
   await act(async () => { container.querySelector<HTMLButtonElement>(".welcome button.primary")!.click(); });
   const dialog = container.querySelector("dialog.create-hub-dialog")!;
   expect(dialog.getAttribute("aria-label")).toBe("创建助手");
+  expect([...dialog.querySelectorAll('.create-hub-dock [role="radio"]')].map(el => el.getAttribute("aria-label")))
+    .toEqual(["NexBot", "NexAgent", "杏糖", "紫苏", "桃桃", "墨团", "星砂", "泡泡", "丸子"]);
+  await act(async () => { dialog.querySelector<HTMLButtonElement>('.create-hub-chip[aria-label="泡泡"]')!.click(); });
   const name = dialog.querySelector<HTMLInputElement>('input[name="name"]')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "总管");
@@ -633,7 +665,7 @@ it("guides an empty workspace to create its first Agent", async () => {
     return { id: "new-agent" };
   });
   await act(async () => { dialog.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
-  expect(fixture.api).toHaveBeenCalledWith("bots", expect.objectContaining({ name: "总管" }));
+  expect(fixture.api).toHaveBeenCalledWith("bots", expect.objectContaining({ name: "总管", appearance: { kind: "plush", id: "lagoon" } }));
   expect(fixture.api.mock.calls.find(([route]) => route === "bots")?.[1]).not.toHaveProperty("main");
   expect(container.querySelector(".ds-welcome h1")?.textContent).toBe("总管");
 });

@@ -7,9 +7,25 @@ import { CoreStore } from "./store.ts";
 import { createPersonalApp } from "./index.ts";
 import { createWorkspaceService } from "./workspaces.ts";
 import { startFakeIdentity } from "./testing/fake-identity.ts";
-import { CUSTOM_AVATAR_MAX_BYTES, parseAppearance, parseUserAppearance, plushIds, storedUserAppearance, userPortraits, type Appearance } from "../../shared/personal-appearance.ts";
+import { CUSTOM_AVATAR_MAX_BYTES, defaultAppearance, parseAppearance, parseUserAppearance, plushIds, storedUserAppearance, userPortraits, type Appearance } from "../../shared/personal-appearance.ts";
+import { plushArt, plushEyes } from "../../shared/plush-art.ts";
 import { imageDimensions } from "../../shared/provider-icon.ts";
 import { backfillUserAvatars } from "../../scripts/backfill-user-avatars.ts";
+
+it("adds selectable companions without remapping the original six default slots", () => {
+  const original = ["blue", "green", "apricot", "iris", "petal", "slate"];
+  expect(plushIds).toEqual([...original, "gold", "lagoon", "berry"]);
+  expect(defaultAppearance("a", "a").id).toBe("blue");
+  // UTF-16 codes 96 through 101 cover the six original slots and differ modulo nine.
+  expect(original.map((_, index) => defaultAppearance(String.fromCharCode(96 + index)).id)).toEqual(original);
+  for (const id of plushIds) {
+    const body = readFileSync(new URL(`../../public/companions/plush/${id}.webp`, import.meta.url));
+    expect(imageDimensions(body, "image/webp")).toEqual({ width: 448, height: id === "green" ? 424 : 448 });
+    expect(plushEyes(id)).toBe(id === "green" ? "green-eyes" : "blue-eyes");
+    expect(plushArt[id].name).toBeTruthy();
+    if (!original.includes(id)) expect(() => storedUserAppearance({ kind: "plush", id })).toThrow();
+  }
+});
 
 it("keeps account portraits separate from assistants and ships each selectable preset", () => {
   expect(userPortraits.map(p => p.id)).toEqual(["shades", "cap", "hoops", "beanie", "breeze", "beat"]);

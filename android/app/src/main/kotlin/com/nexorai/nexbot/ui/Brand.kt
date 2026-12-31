@@ -48,16 +48,21 @@ enum class CompanionLook(
     Iris("iris", .46f, .56f, .41f, 4.9f),
     Petal("petal", .52f, .62f, .38f, 6.6f),
     Slate("slate", .54f, .56f, .41f, -2f),
+    Gold("gold", .524f, .509f, .394f, -6.5f),
+    Lagoon("lagoon", .377f, .584f, .385f, 5f),
+    Berry("berry", .521f, .458f, .41f, -4.1f),
     Grok("grok", externalAsset = "grok-bot.png"),
     Muse("muse", externalAsset = "muse-jolly.png"),
     Dot("dot", externalAsset = "openai-dot.png");
 
     companion object {
         private val plush = entries.filter { it.externalAsset == null }
+        // Unselected bots keep their original hash slots as the catalog grows.
+        private val defaults = listOf(Blue, Green, Apricot, Iris, Petal, Slate)
 
         fun appearanceOf(bot: BotRow?, firstId: String?): CompanionLook {
             if (bot == null || bot.id.isEmpty() || bot.id == firstId) return Blue
-            return plush[(bot.id.hashCode().toUInt() % plush.size.toUInt()).toInt()]
+            return defaults[(bot.id.hashCode().toUInt() % defaults.size.toUInt()).toInt()]
         }
 
         /** Match the workspace avatar. Uploaded and unknown external images have no bundled artwork. */
@@ -179,7 +184,9 @@ fun CompanionAvatar(
     state: CompanionState = CompanionState.Idle,
     modifier: Modifier = Modifier,
 ) {
-    val appearance = CompanionLook.appearanceOf(bot, allBots.firstOrNull()?.id)
+    // This reference view can draw only bundled body and eye layers.
+    val appearance = bot?.appearanceJson?.let { CompanionLook.chosen(bot, allBots) }
+        ?.takeIf { it.externalAsset == null } ?: CompanionLook.appearanceOf(bot, allBots.firstOrNull()?.id)
     val extra = LocalNexExtra.current
     val badgePx = with(androidx.compose.ui.platform.LocalDensity.current) { size.toPx() }
     Box(
