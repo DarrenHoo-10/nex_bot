@@ -274,6 +274,10 @@ The [Seoul HTTPS relay verification](seoul-relay.md) records the production
 entry-point cutover, certificate renewal, isolated message-loading measurements
 and the local DNS cache limitation.
 
+## Core 发布切换
+
+完成备份和迁移预演后直接切换，无需等待所有工作区的活跃任务清零。切换前记录运行中的模型进程、模型调用和设备操作数量，保留正常停服、端口关闭、租约释放、自动回滚与发布后观测。重启可能中断正在执行的任务，切换后检查连接恢复、遗留操作和异常重试，避免重复派发。
+
 ## Post-deploy live observability gate（发布后线上核心指标观测清单，硬门禁）
 
 Any agent responsible for deploying or cutting over Core, Nginx/relay ingress,
