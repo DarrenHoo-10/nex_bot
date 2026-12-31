@@ -864,9 +864,8 @@ impl Hub {
                     self.overview_mark_attention_dirty(None);
                     self.sync_overview_best_effort(ctx).await;
                 } else if path == "hide" {
-                    let upserts = self.sessions(ctx, Some(&key)).await?;
-                    self.emit(json!({"type":"list.delta","upserts":upserts,"removes":[]}));
                     let mut devices = std::collections::HashSet::new();
+                    let mut hide_keys = Vec::new();
                     let hidden = b["hidden"] == true;
                     if let Some(arr) = b["keys"].as_array() {
                         for item in arr.iter().filter_map(Value::as_str) {
@@ -876,12 +875,18 @@ impl Hub {
                             if let Some((d, _)) = session_key(item) {
                                 devices.insert(d.to_owned());
                             }
+                            hide_keys.push(item.to_owned());
                         }
                     } else if let Some((d, _)) = session_key(&key) {
                         if hidden {
                             self.forget_fresh_auto_context(&key);
                         }
                         devices.insert(d.to_owned());
+                        hide_keys.push(key.clone());
+                    }
+                    if self.0.events.receiver_count() > 0 {
+                        let upserts = self.sessions_by_keys(ctx, &hide_keys).await?;
+                        self.emit_list_delta(ctx, upserts, vec![], None).await;
                     }
                     if !devices.is_empty() {
                         self.overview_mark_sessions_dirty(devices);

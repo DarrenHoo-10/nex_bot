@@ -569,11 +569,39 @@ impl Hub {
     }
     async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
         let mut read = self.0.store.read(ctx).await?;
-        let mut list = match key {
+        let list = match key {
             Some(key) => read.cli_list(Some(key)).await?,
             None => read.cli_display_sessions().await?,
         };
+        let keys: Vec<String> = list
+            .iter()
+            .filter_map(|s| s["key"].as_str().map(str::to_owned))
+            .collect();
+        let roots = read.cli_mobile_roots(&keys).await?;
         drop(read);
+        self.merge_live_sessions(list, &roots)
+    }
+
+    async fn sessions_by_keys(
+        &self,
+        ctx: &WorkspaceContext,
+        keys: &[String],
+    ) -> Result<Vec<Value>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut read = self.0.store.read(ctx).await?;
+        let list = read.cli_list_keys(keys).await?;
+        let roots = read.cli_mobile_roots(keys).await?;
+        drop(read);
+        self.merge_live_sessions(list, &roots)
+    }
+
+    fn merge_live_sessions(
+        &self,
+        mut list: Vec<Value>,
+        roots: &std::collections::HashSet<String>,
+    ) -> Result<Vec<Value>> {
         let links = self.links()?;
         for s in &mut list {
             let unknown = s
@@ -610,7 +638,52 @@ impl Hub {
                 }
             }
         }
+        Self::apply_mobile_notify(&mut list, roots);
         Ok(list)
+    }
+
+    pub(super) fn apply_mobile_notify(
+        sessions: &mut [Value],
+        roots: &std::collections::HashSet<String>,
+    ) {
+        for s in sessions {
+            let eligible = s["hidden"] != true
+                && s["archived"] != true
+                && s.get("forkOf").is_none_or(Value::is_null)
+                && s.get("sideOf").is_none_or(Value::is_null)
+                && s["key"].as_str().is_some_and(|k| roots.contains(k));
+            s["mobileNotify"] = json!(eligible);
+        }
+    }
+
+    /// Single exit for every `list.delta` carrying session upserts.
+    /// Skips the DB query when nobody is subscribed to workspace stream events.
+    pub(super) async fn emit_list_delta(
+        &self,
+        ctx: &WorkspaceContext,
+        mut upserts: Vec<Value>,
+        removes: Vec<String>,
+        devices: Option<Vec<Value>>,
+    ) {
+        if self.0.events.receiver_count() == 0 {
+            return;
+        }
+        if !upserts.is_empty() {
+            let keys: Vec<String> = upserts
+                .iter()
+                .filter_map(|s| s["key"].as_str().map(str::to_owned))
+                .collect();
+            let roots = match self.0.store.read(ctx).await {
+                Ok(mut read) => read.cli_mobile_roots(&keys).await.unwrap_or_default(),
+                Err(_) => std::collections::HashSet::new(),
+            };
+            Self::apply_mobile_notify(&mut upserts, &roots);
+        }
+        let mut delta = json!({"type":"list.delta","upserts":upserts,"removes":removes});
+        if let Some(devices) = devices {
+            delta["devices"] = json!(devices);
+        }
+        self.emit(delta);
     }
     pub(super) async fn ensure_agy_desktop_takeover(
         &self,

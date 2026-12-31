@@ -117,15 +117,18 @@ impl PgWrite {
             AND (a.seen_at<d.ended_at OR d.desktop_seen) AND NOT s.derived AND s.hidden=0 AND s.state NOT IN ('running','waiting')
             AND NOT EXISTS(SELECT FROM app.cli_agent_requests r WHERE r.wid=d.wid AND r.session_key=d.session_key AND r.status='pending')
             AND NOT EXISTS(SELECT FROM app.cli_agent_supervision_actions c WHERE c.wid=d.wid AND c.session_key=d.session_key AND c.status='pending')
-            AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w WHERE w.wid=d.wid AND w.session_key=d.session_key AND (w.kind<>'main' OR w.parent_id IS NOT NULL OR w.archived=1 OR w.deleted_at IS NOT NULL))
-            AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments g JOIN app.cli_agent_workbench w ON w.wid=g.wid AND w.id=g.workbench_id
-                            WHERE g.wid=d.wid AND g.session_key=d.session_key AND w.session_key IS DISTINCT FROM d.session_key)
-            AND NOT EXISTS(SELECT FROM app.cli_agent_ops o WHERE o.wid=d.wid AND o.session_key=d.session_key AND o.op='start' AND o.status='succeeded'
-                            AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%' OR o.args_json::jsonb->>'forkFrom' IS NOT NULL))
             AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_agent_outbox q ON q.wid=w.wid AND q.workbench_id=w.id
                             WHERE w.wid=d.wid AND w.session_key=d.session_key AND q.status IN ('pending','claimed','uncertain'))
         ORDER BY (a.phase='error') DESC,d.ended_at DESC,d.session_key")
         .bind(at).bind(at-LATEST).fetch_all(self.connection()).await.map_err(db_error)?;
+        if !rows.is_empty() {
+            let keys: Vec<String> = rows
+                .iter()
+                .filter_map(|row| row["key"].as_str().map(str::to_owned))
+                .collect();
+            let roots = self.cli_mobile_roots(&keys).await?;
+            rows.retain(|row| row["key"].as_str().is_some_and(|k| roots.contains(k)));
+        }
         for row in &mut rows {
             // Inspect the complete error before truncation. Keep the original
             // in attention for supervision, never in a sensitive push frame.

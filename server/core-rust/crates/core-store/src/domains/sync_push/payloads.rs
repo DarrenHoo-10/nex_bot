@@ -252,20 +252,7 @@ impl<M: Send> PgTx<M> {
              JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(d.wid,d.id,d.connection)
              WHERE r.wid=$1 AND r.id=$2 AND r.status='pending' AND NOT r.team_held
                AND r.expires_at>$3 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
-               AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=r.wid AND ar.source<>'NexBot' AND ar.request_id=r.id AND ar.deadline>$3)
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
-                 WHERE w.wid=s.wid AND w.session_key=s.key
-                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
-                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
-                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
-               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
-               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
-                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
-                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
-                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
-               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND bd.status IN ('running','needs_user'))",
+               AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=r.wid AND ar.source<>'NexBot' AND ar.request_id=r.id AND ar.deadline>$3)",
         )
         .bind(wid)
         .bind(card_id)
@@ -276,8 +263,13 @@ impl<M: Send> PgTx<M> {
         let Some(row) = row else {
             return Ok(None);
         };
+        let session_key: String = row.try_get("session_key").map_err(db_error)?;
+        let roots = self.cli_mobile_roots(&[session_key.clone()]).await?;
+        if !roots.contains(&session_key) {
+            return Ok(None);
+        }
         Ok(Some(PushCliCard {
-            session_key: row.try_get("session_key").map_err(db_error)?,
+            session_key,
             kind: row.try_get("kind").map_err(db_error)?,
             tool: row.try_get("tool").map_err(db_error)?,
             summary_enc: row.try_get("summary_json").map_err(db_error)?,
@@ -293,6 +285,10 @@ impl<M: Send> PgTx<M> {
         key: &str,
         since: i64,
     ) -> Result<Option<PushCliAttention>> {
+        let roots = self.cli_mobile_roots(&[key.to_owned()]).await?;
+        if !roots.contains(key) {
+            return Ok(None);
+        }
         let wid = self.context().wid();
         let row = sqlx::query(
             "SELECT s.title, s.device_id, s.state, d.name AS device_name,
@@ -306,20 +302,8 @@ impl<M: Send> PgTx<M> {
              LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
              LEFT JOIN app.cli_mobile_pending p ON (p.wid,p.session_key)=(s.wid,s.key)
              WHERE s.wid=$1 AND s.key=$2 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
-                 WHERE w.wid=s.wid AND w.session_key=s.key
-                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
-                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
-                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
-               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
-               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
-                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
-                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
-                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND (bd.status IN ('running','needs_user')
-                      OR (bd.created_at<=$3 AND bd.updated_at>=$3)))",
+                 AND bd.created_at<=$3 AND bd.updated_at>=$3)",
         )
         .bind(wid)
         .bind(key)
@@ -615,19 +599,6 @@ impl<M: Send> PgTx<M> {
              FROM app.cli_agent_sessions s
              LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
              WHERE s.wid=$1 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
-                 WHERE w.wid=s.wid AND w.session_key=s.key
-                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
-                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
-                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
-               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
-               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
-                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
-                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
-                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
-               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND bd.status IN ('running','needs_user'))
              ORDER BY s.last_activity_at DESC, s.key
              LIMIT 200",
         )
@@ -636,31 +607,36 @@ impl<M: Send> PgTx<M> {
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(PushActivityCli {
-                    key: row.try_get("key").map_err(db_error)?,
-                    title: row.try_get("title").map_err(db_error)?,
-                    state: row.try_get("state").map_err(db_error)?,
-                    last_activity: row.try_get("last_activity_at").map_err(db_error)?,
-                    att_phase: row.try_get("att_phase").map_err(db_error)?,
-                    phase_since: row.try_get("phase_since").map_err(db_error)?,
-                    seen_at: row
-                        .try_get::<Option<i64>, _>("seen_at")
-                        .map_err(db_error)?
-                        .unwrap_or(0),
-                    turn_ended_at: row
-                        .try_get::<Option<i64>, _>("turn_ended_at")
-                        .map_err(db_error)?
-                        .unwrap_or(0),
-                    turn_reason: row.try_get("turn_reason").map_err(db_error)?,
-                    turn_error: row.try_get("turn_error").map_err(db_error)?,
-                    has_req: row.try_get("has_req").map_err(db_error)?,
-                    has_any_req: row.try_get("has_any_req").map_err(db_error)?,
-                    has_decide: row.try_get("has_decide").map_err(db_error)?,
-                })
-            })
-            .collect()
+        let mut out = Vec::with_capacity(rows.len());
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key: String = row.try_get("key").map_err(db_error)?;
+            keys.push(key.clone());
+            out.push(PushActivityCli {
+                key,
+                title: row.try_get("title").map_err(db_error)?,
+                state: row.try_get("state").map_err(db_error)?,
+                last_activity: row.try_get("last_activity_at").map_err(db_error)?,
+                att_phase: row.try_get("att_phase").map_err(db_error)?,
+                phase_since: row.try_get("phase_since").map_err(db_error)?,
+                seen_at: row
+                    .try_get::<Option<i64>, _>("seen_at")
+                    .map_err(db_error)?
+                    .unwrap_or(0),
+                turn_ended_at: row
+                    .try_get::<Option<i64>, _>("turn_ended_at")
+                    .map_err(db_error)?
+                    .unwrap_or(0),
+                turn_reason: row.try_get("turn_reason").map_err(db_error)?,
+                turn_error: row.try_get("turn_error").map_err(db_error)?,
+                has_req: row.try_get("has_req").map_err(db_error)?,
+                has_any_req: row.try_get("has_any_req").map_err(db_error)?,
+                has_decide: row.try_get("has_decide").map_err(db_error)?,
+            });
+        }
+        let roots = self.cli_mobile_roots(&keys).await?;
+        out.retain(|item| roots.contains(&item.key));
+        Ok(out)
     }
 
     pub async fn push_bot_appearance(

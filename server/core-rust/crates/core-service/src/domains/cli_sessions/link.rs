@@ -674,12 +674,12 @@ impl Hub {
                     if !initial && upserts.is_empty() && removes.is_empty() {
                         return Ok(());
                     }
-                    let mut delta =
-                        json!({"type":"list.delta","upserts":upserts,"removes":removes});
-                    if initial && let Ok(devices) = self.devices(job).await {
-                        delta["devices"] = json!(devices);
-                    }
-                    self.emit(delta);
+                    let devices = if initial {
+                        self.devices(job).await.ok()
+                    } else {
+                        None
+                    };
+                    self.emit_list_delta(job, upserts, removes, devices).await;
                     if initial {
                         self.send_team_config(d, socket).await?;
                     }
@@ -829,7 +829,7 @@ impl Hub {
                                 })
                         };
                         if let Some(view) = updated {
-                            self.emit(json!({"type":"list.delta","upserts":[view],"removes":[]}));
+                            self.emit_list_delta(job, vec![view], vec![], None).await;
                         }
                     }
                     if status == "succeeded"
