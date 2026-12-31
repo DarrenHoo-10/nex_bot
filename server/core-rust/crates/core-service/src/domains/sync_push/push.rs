@@ -119,6 +119,7 @@ enum Preflight {
 }
 async fn preflight(
     run: &jobs::Run,
+    sync: &Sync,
     push: &Push,
     p: &PushRef,
     call: &Call,
@@ -136,6 +137,12 @@ async fn preflight(
         None
     };
     let wid = run.context.wid();
+    if p.channel == Channel::Activity
+        && let Some(addr) = address.as_ref()
+        && sync.streams.has_active_session(wid, &addr.session)
+    {
+        return Ok(Preflight::Skip);
+    }
     let binding = Binding {
         target: wid,
         version: p.version,
@@ -176,10 +183,16 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             deadline: Instant::now() + Duration::from_secs(5),
             cancel: run.stop.child_token(),
         };
+        let foreground = sync.streams.active_sessions(run.context.wid());
         let _ = timeout_at(
             call.deadline,
-            push.provider
-                .refresh_activity(run.context.wid(), &run.fence, topic, &call),
+            push.provider.refresh_activity_with_foreground(
+                run.context.wid(),
+                &run.fence,
+                topic,
+                &foreground,
+                &call,
+            ),
         )
         .await;
     }
@@ -213,7 +226,7 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             deadline: Instant::now() + Duration::from_secs(12),
             cancel: run.stop.child_token(),
         };
-        let checked = timeout_at(call.deadline, preflight(&run, push, &p, &call)).await;
+        let checked = timeout_at(call.deadline, preflight(&run, &sync, push, &p, &call)).await;
         let mut tx = store.write(&run.context, &run.fence).await?;
         let delivery = match checked {
             Ok(Ok(Preflight::Send(d)))

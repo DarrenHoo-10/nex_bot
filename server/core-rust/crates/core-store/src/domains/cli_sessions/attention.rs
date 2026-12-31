@@ -47,6 +47,7 @@ pub struct AttentionOutput {
     pub needs_you: i64,
     pub unread: i64,
     pub next_grace_at: Option<i64>,
+    pub online_devices: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1167,6 +1168,7 @@ impl<M> PgTx<M> {
                 needs_you: 0,
                 unread: 0,
                 next_grace_at: None,
+                online_devices: online_devices.clone(),
             });
         }
 
@@ -1269,6 +1271,7 @@ impl<M> PgTx<M> {
                 needs_you: 0,
                 unread: 0,
                 next_grace_at: None,
+                online_devices: online_devices.clone(),
             });
         }
 
@@ -1919,6 +1922,7 @@ impl<M> PgTx<M> {
             needs_you,
             unread,
             next_grace_at,
+            online_devices: online_devices.clone(),
         })
     }
 }

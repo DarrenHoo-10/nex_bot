@@ -288,6 +288,75 @@ pub fn activity_with_priority(
     })
 }
 
+pub fn activity_start_status(phase: &str, request_kind: Option<&str>) -> &'static str {
+    if let Some(label) = status_label(Some(phase), request_kind) {
+        return label;
+    }
+    match phase {
+        "working" => "正在处理",
+        _ => "任务进行中",
+    }
+}
+
+pub fn activity_start(
+    state: Value,
+    at: i64,
+    session: &str,
+    title: &str,
+    body_text: &str,
+    digest: &str,
+) -> core_domain::Result<Payload> {
+    let scope = hash(session);
+    let mut aps = json!({
+        "timestamp": at,
+        "event": "start",
+        "stale-date": at + 1800,
+        "content-state": state,
+        "attributes-type": "NexActivityAttributes",
+        "attributes": { "scope": scope },
+        "alert": {
+            "title": push_line(title, "NexBot"),
+            "body": push_line(body_text, "正在处理"),
+        }
+    });
+    for limit in [usize::MAX, 80, 40, 0] {
+        if limit != usize::MAX
+            && let Some(items) = aps["content-state"]["items"].as_array_mut()
+        {
+            for item in items {
+                for (key, n) in [
+                    ("title", if limit == 0 { 24 } else { 40 }),
+                    ("preview", limit),
+                ] {
+                    if let Some(s) = item[key].as_str() {
+                        item[key] = json!(s.chars().take(n).collect::<String>())
+                    }
+                }
+            }
+        }
+        let body = json!({"aps": aps}).to_string();
+        if body.len() <= 4000 {
+            return Ok(Payload {
+                collapse_id: Some(hash(&format!("activity-start:{digest}"))),
+                body,
+                push_type: ApnsPushType::LiveActivity,
+                priority: 10,
+            });
+        }
+    }
+    aps["content-state"]["items"] = json!([]);
+    let body = json!({"aps": aps}).to_string();
+    if body.len() > 4000 {
+        return Err(CoreError::TooLarge);
+    }
+    Ok(Payload {
+        collapse_id: Some(hash(&format!("activity-start:{digest}"))),
+        body,
+        push_type: ApnsPushType::LiveActivity,
+        priority: 10,
+    })
+}
+
 /// The publishing domain supplies already vault-masked strings and stable
 /// event identifiers. Neither raw text nor a token goes into the outbox.
 pub enum Target<'a> {
@@ -903,6 +972,31 @@ mod tests {
         let end_body: Value = serde_json::from_str(&req_end.body).unwrap();
         assert_eq!(end_body["aps"]["event"], "end");
         assert_eq!(end_body["aps"]["dismissal-date"], 1_699_999_999);
+
+        // 7b. Live Activity remote push-to-start snapshot -> liveactivity, priority 10, NexActivityAttributes + SHA-256 scope + alert
+        let p_start = activity_start(
+            act_state.clone(),
+            1_700_000_000,
+            "sess-login-42",
+            "修复登录页",
+            activity_start_status("needs_you", Some("permission")),
+            "start-dig",
+        )
+        .unwrap();
+        let req_start = build(Channel::Activity, "live:start:1", p_start);
+        assert_eq!(req_start.apns_push_type, "liveactivity");
+        assert_eq!(req_start.apns_topic, "cn.nexorai.nexbot.ios.push-type.liveactivity");
+        assert_eq!(req_start.apns_priority, 10);
+        assert_eq!(req_start.apns_expiration, 1_700_003_600);
+        assert!(req_start.body.len() <= 4096);
+        let start_body: Value = serde_json::from_str(&req_start.body).unwrap();
+        assert_eq!(start_body["aps"]["event"], "start");
+        assert_eq!(start_body["aps"]["attributes-type"], "NexActivityAttributes");
+        assert_eq!(start_body["aps"]["attributes"]["scope"], hash("sess-login-42"));
+        assert_eq!(start_body["aps"]["alert"]["title"], "修复登录页");
+        assert_eq!(start_body["aps"]["alert"]["body"], "等你批准");
+        assert_eq!(start_body["aps"]["content-state"], act_state);
+        assert_eq!(start_body["aps"]["stale-date"], 1_700_001_800);
 
         // 8. Silent withdraw background push snapshot -> background, priority 5, <=4KB
         let p_withdraw = withdraw_payload(&[

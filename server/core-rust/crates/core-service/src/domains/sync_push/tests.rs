@@ -931,7 +931,7 @@ async fn dispatch_all_channels_once_without_network() {
         let cipher = WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap();
         let r=Registration::parse(&json!({"token":"ab".repeat(32),"activityToken":"ac".repeat(32),"platform":"ios","environment":"production","bundleId":"example","cliEnabled":true,"replyBotIds":[]}),"example").unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        let now = now_ms() - 2000;
+        let now = now_ms() - 3000;
         tx.register_push("fixture", &client(), &r, &cipher, Uuid::new_v4())
             .await
             .unwrap();

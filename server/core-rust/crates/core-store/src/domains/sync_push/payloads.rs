@@ -553,23 +553,48 @@ impl<M: Send> PgTx<M> {
         digest: &str,
         session: &str,
         seq: Option<i64>,
+        is_start: bool,
+        at: i64,
     ) -> Result<Option<PushActivityDevice>> {
         let wid = self.context().wid();
-        let row: Option<(bool, bool, String)> = sqlx::query_as(
-            "SELECT activity_bot_enabled, activity_cli_enabled, appearance
-             FROM app.apns_devices
-             WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND session_id=$4
-               AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
-               AND ($5::bigint IS NULL OR activity_seq=$5)",
-        )
-        .bind(wid)
-        .bind(version)
-        .bind(digest)
-        .bind(session)
-        .bind(seq)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?;
+        let row: Option<(bool, bool, String)> = if is_start {
+            sqlx::query_as(
+                "SELECT activity_bot_enabled, activity_cli_enabled, appearance
+                 FROM app.apns_devices
+                 WHERE wid=$1 AND binding=$2 AND start_hash=$3 AND session_id=$4
+                   AND start_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
+                   AND ($5::bigint IS NULL OR activity_seq=$5)
+                   AND retry_after <= $6
+                   AND (activity_hash IS NULL OR activity_token IS NULL
+                        OR (CASE WHEN activity_token_at > 0 THEN activity_token_at ELSE updated_at END) + $7 <= $6)",
+            )
+            .bind(wid)
+            .bind(version)
+            .bind(digest)
+            .bind(session)
+            .bind(seq)
+            .bind(at)
+            .bind(core_domain::domains::sync_push::LIVE_TOKEN_MAX_AGE_MS)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+        } else {
+            sqlx::query_as(
+                "SELECT activity_bot_enabled, activity_cli_enabled, appearance
+                 FROM app.apns_devices
+                 WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND session_id=$4
+                   AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
+                   AND ($5::bigint IS NULL OR activity_seq=$5)",
+            )
+            .bind(wid)
+            .bind(version)
+            .bind(digest)
+            .bind(session)
+            .bind(seq)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+        };
         Ok(row.map(
             |(bot_enabled, cli_enabled, appearance)| PushActivityDevice {
                 bot_enabled,

@@ -77,51 +77,88 @@ impl Payloads for Authoritative {
         topic: &'a str,
         call: &'a Call,
     ) -> Pending<'a, ()> {
+        let empty = HashSet::new();
         Box::pin(async move {
-            use core_store::WriteTx as _;
-            call.check()?;
-            let mut read = self.store.read(job).await?;
-            let devices = read.activity_devices(topic).await?;
-            if devices.is_empty() {
-                return Ok(());
-            }
-            let at = now_ms();
-            let masks = read.vault_masks(&self.vault).await?;
-            let mut bot_items = Vec::new();
-            if devices.iter().any(|d| d.bots) {
-                self.collect_bot_activity(&mut read, &masks, at, &mut bot_items)
-                    .await?;
-            }
-            let mut cli_items = Vec::new();
-            if devices.iter().any(|d| d.cli) {
-                self.collect_cli_activity(&mut read, &masks, at, &mut cli_items)
-                    .await?;
-            }
-            drop(read);
-            let mut updates = Vec::with_capacity(devices.len());
-            for device in devices {
-                let mut candidates = Vec::new();
-                if device.bots {
-                    candidates.extend(bot_items.iter().cloned());
-                }
-                if device.cli {
-                    candidates.extend(cli_items.iter().cloned());
-                }
-                let (state, _, _) = build_activity_state(candidates, &device.theme);
-                updates.push((device, state));
-            }
-            call.check()?;
-            let mut tx = self.store.write(job, fence).await?;
-            for (device, state) in &updates {
-                tx.schedule_activity(device, state, at).await?;
-            }
-            tx.commit().await?;
-            Ok(())
+            self.refresh_activity_inner(job, fence, topic, &empty, now_ms(), call)
+                .await
+        })
+    }
+
+    fn refresh_activity_with_foreground<'a>(
+        &'a self,
+        job: &'a WorkspaceContext,
+        fence: &'a WriteFence,
+        topic: &'a str,
+        foreground_sessions: &'a HashSet<String>,
+        call: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            self.refresh_activity_inner(job, fence, topic, foreground_sessions, now_ms(), call)
+                .await
         })
     }
 }
 
 impl Authoritative {
+    async fn refresh_activity_inner(
+        &self,
+        job: &WorkspaceContext,
+        fence: &WriteFence,
+        topic: &str,
+        foreground_sessions: &HashSet<String>,
+        at: i64,
+        call: &Call,
+    ) -> Result<()> {
+        use core_store::WriteTx as _;
+        call.check()?;
+        let mut read = self.store.read(job).await?;
+        let devices = read.activity_devices(topic).await?;
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let masks = read.vault_masks(&self.vault).await?;
+        let mut bot_items = Vec::new();
+        if devices.iter().any(|d| d.bots) {
+            self.collect_bot_activity(&mut read, &masks, at, &mut bot_items)
+                .await?;
+        }
+        let mut cli_items = Vec::new();
+        if devices.iter().any(|d| d.cli) {
+            self.collect_cli_activity(&mut read, &masks, at, &mut cli_items)
+                .await?;
+        }
+        drop(read);
+        let mut updates = Vec::with_capacity(devices.len());
+        for device in devices {
+            let mut candidates = Vec::new();
+            if device.bots {
+                candidates.extend(bot_items.iter().cloned());
+            }
+            if device.cli {
+                candidates.extend(cli_items.iter().cloned());
+            }
+            let (state, meta) = build_activity_state_meta(candidates, &device.theme);
+            let is_foreground = foreground_sessions.contains(&device.session);
+            updates.push((device, state, meta, is_foreground));
+        }
+        call.check()?;
+        let mut tx = self.store.write(job, fence).await?;
+        for (device, state, meta, is_foreground) in &updates {
+            tx.schedule_activity_with_context(
+                device,
+                &core_store::domains::sync_push::ActivityContext {
+                    state,
+                    waiting_sig: &meta.waiting_sig,
+                    has_online_active: meta.has_online_active,
+                    is_foreground: *is_foreground,
+                },
+                at,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     async fn alert(
         &self,
         tx: &mut PgRead,
@@ -657,6 +694,8 @@ impl Authoritative {
         session: &str,
         at: i64,
     ) -> Result<Option<Payload>> {
+        let is_start = event.event.starts_with("live:start:");
+        let is_urgent = event.event.starts_with("live:urgent:");
         let end = event.event.starts_with("live:end:");
         let seq = if event.event.starts_with("live:") {
             Some(
@@ -670,7 +709,7 @@ impl Authoritative {
             None
         };
         let Some(dev) = tx
-            .push_activity_device(event.version, &event.digest, session, seq)
+            .push_activity_device(event.version, &event.digest, session, seq, is_start, at)
             .await?
         else {
             return Ok(None);
@@ -685,11 +724,43 @@ impl Authoritative {
             self.collect_cli_activity(tx, masks, at, &mut candidates)
                 .await?;
         }
-        let (state, waiting, working) = build_activity_state(candidates, &dev.appearance);
-        if end && (waiting > 0 || working > 0) {
+        let (state, meta) = build_activity_state_meta(candidates, &dev.appearance);
+        if is_start {
+            if meta.waiting == 0 && meta.working == 0 {
+                return Ok(None);
+            }
+            let title = state["items"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v["title"].as_str())
+                .unwrap_or("NexBot")
+                .to_owned();
+            let status_text = {
+                let top = state["items"].as_array().and_then(|a| a.first());
+                let phase = state["phase"].as_str().unwrap_or("working");
+                let req_kind = top.and_then(|v| v["request"]["kind"].as_str());
+                apns::activity_start_status(phase, req_kind)
+            };
+            return Ok(Some(apns::activity_start(
+                state,
+                at / 1000,
+                session,
+                &title,
+                status_text,
+                &event.digest,
+            )?));
+        }
+        if end && (meta.waiting > 0 || meta.working > 0) {
             return Ok(None);
         }
-        Ok(Some(apns::activity(state, at / 1000, end, &event.digest)?))
+        let priority = if is_urgent { 10 } else { 5 };
+        Ok(Some(apns::activity_with_priority(
+            state,
+            at / 1000,
+            end,
+            &event.digest,
+            priority,
+        )?))
     }
 
     async fn collect_bot_activity(
@@ -736,6 +807,7 @@ impl Authoritative {
                 bot_id: Some(row.bot_id),
                 team: None,
                 request: Some(req),
+                online: true,
             });
         }
 
@@ -770,6 +842,7 @@ impl Authoritative {
                 bot_id: Some(row.bot_id),
                 team: None,
                 request: None,
+                online: true,
             });
         }
 
@@ -845,6 +918,7 @@ impl Authoritative {
                 bot_id: Some(row.bot_id),
                 team: None,
                 request: None,
+                online: true,
             });
         }
 
@@ -884,6 +958,7 @@ impl Authoritative {
                 bot_id: Some(row.bot_id),
                 team: None,
                 request: None,
+                online: true,
             });
         }
         Ok(())
@@ -966,6 +1041,8 @@ impl Authoritative {
                     }
                 }
             };
+            let device_id = key.split(':').next().unwrap_or("");
+            let is_online = output.online_devices.contains(device_id);
             out.push(ActivityItem {
                 key: key.to_owned(),
                 phase,
@@ -979,6 +1056,7 @@ impl Authoritative {
                 request: (phase == "needs_you")
                     .then(|| v.get("request").cloned())
                     .flatten(),
+                online: is_online,
             });
         }
         Ok(())
@@ -997,12 +1075,20 @@ struct ActivityItem {
     bot_id: Option<String>,
     team: Option<Value>,
     request: Option<Value>,
+    online: bool,
 }
 
-fn build_activity_state(
+struct ActivityStateMeta {
+    waiting: usize,
+    working: usize,
+    waiting_sig: String,
+    has_online_active: bool,
+}
+
+fn build_activity_state_meta(
     mut candidates: Vec<ActivityItem>,
     appearance: &str,
-) -> (Value, usize, usize) {
+) -> (Value, ActivityStateMeta) {
     candidates.sort_by(|a, b| {
         a.rank
             .cmp(&b.rank)
@@ -1013,14 +1099,34 @@ fn build_activity_state(
     let mut working: usize = 0;
     let mut unread: usize = 0;
     let mut waiting: usize = 0;
+    let mut has_online_active = false;
+    let mut waiting_parts: Vec<String> = Vec::new();
     for item in &candidates {
         match item.phase {
-            "working" => working += 1,
+            "working" => {
+                working += 1;
+                if item.online {
+                    has_online_active = true;
+                }
+            }
             "done" => unread += 1,
-            "error" | "needs_you" | "decide" | "asked" => waiting += 1,
+            "error" | "needs_you" | "decide" | "asked" => {
+                waiting += 1;
+                if item.online {
+                    has_online_active = true;
+                }
+                let req_id = item
+                    .request
+                    .as_ref()
+                    .and_then(|r| r["id"].as_str())
+                    .unwrap_or("");
+                waiting_parts.push(format!("{}:{}:{}", item.key, item.phase, req_id));
+            }
             _ => {}
         }
     }
+    waiting_parts.sort();
+    let waiting_sig = waiting_parts.join("|");
 
     let items: Vec<Value> = candidates
         .iter()
@@ -1066,7 +1172,15 @@ fn build_activity_state(
     if matches!(appearance, "light" | "dark") {
         state["theme"] = json!(appearance);
     }
-    (state, waiting, working)
+    (
+        state,
+        ActivityStateMeta {
+            waiting,
+            working,
+            waiting_sig,
+            has_online_active,
+        },
+    )
 }
 
 async fn bot_look(tx: &mut PgRead, bot_id: &str) -> Result<Option<String>> {
@@ -1746,7 +1860,7 @@ mod tests {
             let devs2 = tx.activity_devices("cn.example.app").await.unwrap();
             tx.schedule_activity(&devs2[0], state2, now + 5_000).await.unwrap();
             assert!(
-                tx.push_activity_device(version, &hash(&live_token), "sess-live", Some(1))
+                tx.push_activity_device(version, &hash(&live_token), "sess-live", Some(1), false, now)
                     .await
                     .unwrap()
                     .is_some(),
@@ -3498,6 +3612,399 @@ mod tests {
             .await
             .unwrap();
             assert!(after_cooldown.is_some(), "must schedule once 60s window passes");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn live_activity_pacing_keepalive_remote_start_and_foreground_suppression() {
+        use core_domain::domains::sync_push::{
+            ApnsPushType, LIVE_COALESCE_MS, LIVE_KEEPALIVE_MS, LIVE_MIN_INTERVAL_MS,
+            LIVE_START_COOLDOWN_MS, LIVE_TOKEN_MAX_AGE_MS, ProviderResult,
+        };
+        use core_store::domains::sync_push::ActivityContext;
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[29; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[29; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "cargo test"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','Mac','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','修复登录','running',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,seen_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','personal','local-owner','working',{now},0);"
+                ),
+            )
+            .await;
+
+            // 1. Register with startToken ONLY (no activityToken yet) -> remote push-to-start on empty -> active.
+            let dev_tok = "31".repeat(32);
+            let start_tok = "41".repeat(32);
+            let act_tok = "51".repeat(32);
+            let ver1 = Uuid::new_v4();
+            let reg_start = Registration::parse(
+                &json!({
+                    "token": dev_tok, "startToken": start_tok, "platform": "ios",
+                    "environment": "sandbox", "bundleId": "cn.example.app",
+                    "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_start, &cipher, ver1)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[29; 32], None).unwrap(),
+                vault,
+            );
+            // Foreground suppresses remote start completely.
+            let mut fg = HashSet::new();
+            fg.insert("sess-live-v3".to_owned());
+            reader
+                .refresh_activity_inner(&job, &fence, "cn.example.app", &fg, now, &call())
+                .await
+                .unwrap();
+            let outbox_fg: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(outbox_fg, 0, "foreground session must not trigger remote Live Activity push");
+
+            // Reset had_active to idle, then background refresh triggers remote start.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.apns_devices SET activity_had_active=false,activity_fingerprint='' WHERE wid=app.current_wid()",
+            )
+            .await;
+            reader
+                .refresh_activity_inner(&job, &fence, "cn.example.app", &HashSet::new(), now, &call())
+                .await
+                .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let start_attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(start_attempts.len(), 1);
+            let start_ref: PushRef = serde_json::from_str(&start_attempts[0].payload_ref).unwrap();
+            assert!(start_ref.event.starts_with("live:start:"));
+            assert_eq!(start_ref.digest, hash(&start_tok));
+            assert!(tx.push_address(&start_ref).await.unwrap().is_some());
+            tx.commit().await.unwrap();
+
+            let start_payload = reader
+                .current(&job, &start_ref, "sess-live-v3", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("start payload");
+            assert_eq!(start_payload.push_type, ApnsPushType::LiveActivity);
+            assert_eq!(start_payload.priority, 10);
+            let sb: Value = serde_json::from_str(&start_payload.body).unwrap();
+            assert_eq!(sb["aps"]["event"], "start");
+            assert_eq!(sb["aps"]["attributes-type"], "NexActivityAttributes");
+            assert_eq!(sb["aps"]["attributes"]["scope"], hash("sess-live-v3"));
+            assert_eq!(sb["aps"]["alert"]["title"], "修复登录");
+            assert_eq!(sb["aps"]["alert"]["body"], "正在处理");
+
+            // Mark start result as Unknown -> MUST be treated as sent (sets activity_start_at & round flag).
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.push_result(&start_ref, ProviderResult::Unknown)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            // Simulate round ending and a new round starting 15 min later WITHOUT ever receiving activityToken ->
+            // 8h no-token lockout MUST block a second remote start!
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.apns_devices SET activity_had_active=false,activity_start_round=false WHERE wid=app.current_wid()",
+            )
+            .await;
+            reader
+                .refresh_activity_inner(
+                    &job,
+                    &fence,
+                    "cn.example.app",
+                    &HashSet::new(),
+                    now + LIVE_START_COOLDOWN_MS + 300_000,
+                    &call(),
+                )
+                .await
+                .unwrap();
+            let starts_locked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push' AND payload_ref LIKE '%live:start:%'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(starts_locked, 1, "8h no-token lockout must block second start");
+
+            // 2. Now phone returns activityToken -> test urgent prio-10 vs normal 2.5s/30s prio-5 + 20-min keepalive.
+            let ver2 = Uuid::new_v4();
+            let reg_live = Registration::parse(
+                &json!({
+                    "token": dev_tok, "activityToken": act_tok, "startToken": start_tok,
+                    "platform": "ios", "environment": "sandbox", "bundleId": "cn.example.app",
+                    "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_live, &cipher, ver2)
+                .await
+                .unwrap();
+            // Cancel prior outbox entries cleanly via UPDATE (satisfies outbox_check).
+            tx.commit().await.unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND state IN ('ready','claimed','sending')",
+            )
+            .await;
+
+            // 2a. Non-waiting update -> coalesced 2.5s, prio 5.
+            let state_work1 = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[{"key":"dev1:pi:s1","phase":"working","title":"修复登录","preview":"","since":now,"source":"agent"}]});
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_work1,
+                    waiting_sig: "",
+                    has_online_active: true,
+                    is_foreground: false,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let (ev1, due1_ms): (String, i64) = sqlx::query_as(
+                "SELECT payload_ref::jsonb->>'event', (extract(epoch FROM due_at)*1000)::bigint
+                 FROM app.outbox WHERE wid=$1 AND kind='push' ORDER BY due_at DESC LIMIT 1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(ev1.starts_with("live:update:"));
+            assert!(due1_ms >= now + LIVE_COALESCE_MS - 500);
+
+            // Simulate update sent at `now` -> next non-waiting change must wait >= 30s!
+            let sent_at = now_ms();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.push_result(
+                &PushRef {
+                    channel: Channel::Activity,
+                    version: ver2,
+                    digest: hash(&act_tok),
+                    event: ev1.clone(),
+                    expires_ms: exp,
+                },
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            let state_work2 = json!({"working":2,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_work2,
+                    waiting_sig: "",
+                    has_online_active: true,
+                    is_foreground: false,
+                },
+                sent_at + 1_000,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let (ev2, due2_ms): (String, i64) = sqlx::query_as(
+                "SELECT payload_ref::jsonb->>'event', (extract(epoch FROM due_at)*1000)::bigint
+                 FROM app.outbox WHERE wid=$1 AND kind='push' AND payload_ref LIKE '%live:update:2%'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(ev2, "live:update:2");
+            assert!(
+                due2_ms >= sent_at + LIVE_MIN_INTERVAL_MS - 500,
+                "same-device non-waiting updates must be at least 30s apart"
+            );
+
+            // 2b. needs_you appears -> immediate live:urgent with priority 10!
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND state IN ('ready','claimed','sending');
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
+                       VALUES(app.current_wid(),'card-la1','dev1:pi:s1','permission','bash','{req_summary}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+            let state_wait = json!({"working":0,"waiting":1,"unread":0,"phase":"needs_you","key":"dev1:pi:s1","items":[{"key":"dev1:pi:s1","phase":"needs_you","title":"修复登录","preview":"cargo test","since":now,"source":"agent","request":{"id":"card-la1","kind":"permission","quick":true,"command":true}}]});
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_wait,
+                    waiting_sig: "dev1:pi:s1:needs_you:card-la1",
+                    has_online_active: true,
+                    is_foreground: false,
+                },
+                sent_at + 2_000,
+            )
+            .await
+            .unwrap();
+            let urgent_attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(urgent_attempts.len(), 1, "needs_you must be due immediately");
+            let urgent_ref: PushRef = serde_json::from_str(&urgent_attempts[0].payload_ref).unwrap();
+            assert!(urgent_ref.event.starts_with("live:urgent:"));
+            tx.commit().await.unwrap();
+            let urgent_payload = reader
+                .current(&job, &urgent_ref, "sess-live-v3", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("urgent payload");
+            assert_eq!(urgent_payload.priority, 10);
+
+            // 2c. 20-min keepalive: offline device -> NO keepalive; online device -> keepalive prio 5!
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND state IN ('ready','claimed','sending')",
+            )
+            .await;
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_wait,
+                    waiting_sig: "dev1:pi:s1:needs_you:card-la1",
+                    has_online_active: false,
+                    is_foreground: false,
+                },
+                sent_at + LIVE_KEEPALIVE_MS + 10_000,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let offline_ka: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push' AND state='ready'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(offline_ka, 0, "offline device must NOT trigger 20-min keepalive");
+
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_wait,
+                    waiting_sig: "dev1:pi:s1:needs_you:card-la1",
+                    has_online_active: true,
+                    is_foreground: false,
+                },
+                sent_at + LIVE_KEEPALIVE_MS + 10_000,
+            )
+            .await
+            .unwrap();
+            let ka_attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(ka_attempts.len(), 1, "online active task must keepalive at 20 min");
+            let ka_ref: PushRef = serde_json::from_str(&ka_attempts[0].payload_ref).unwrap();
+            assert!(ka_ref.event.starts_with("live:keepalive:"));
+            tx.commit().await.unwrap();
+            let ka_payload = reader
+                .current(&job, &ka_ref, "sess-live-v3", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("keepalive payload");
+            assert_eq!(ka_payload.priority, 5);
+
+            // 2d. User swipes away Live Activity (registers with activityToken=null while active) ->
+            // activity_dismissed_round=true blocks remote start in this round.
+            let ver3 = Uuid::new_v4();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_start, &cipher, ver3)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let dismissed: bool = sqlx::query_scalar(
+                "SELECT activity_dismissed_round FROM app.apns_devices WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(dismissed, "clearing activityToken during active round marks dismissed");
+
+            // 2e. Token older than 8h is treated as absent and cleared.
+            let ver4 = Uuid::new_v4();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_live, &cipher, ver4)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_work1,
+                    waiting_sig: "",
+                    has_online_active: true,
+                    is_foreground: false,
+                },
+                now + LIVE_TOKEN_MAX_AGE_MS + 60_000,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let cleared_hash: Option<String> = sqlx::query_scalar(
+                "SELECT activity_hash FROM app.apns_devices WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(cleared_hash.is_none(), "activity token >8h old must be treated as absent");
         })
         .await;
     }

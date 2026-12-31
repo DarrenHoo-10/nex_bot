@@ -7,8 +7,9 @@ use crate::{
 use core_domain::{
     CoreError, Result,
     domains::sync_push::{
-        Client, PUSH_DELIVERY_RETENTION_MS, ProviderResult, Registration, WITHDRAW_COALESCE_MS,
-        WITHDRAW_MIN_INTERVAL_MS, fit_withdraw_batch, now_ms,
+        Client, LIVE_COALESCE_MS, LIVE_KEEPALIVE_MS, LIVE_MIN_INTERVAL_MS,
+        LIVE_START_COOLDOWN_MS, LIVE_TOKEN_MAX_AGE_MS, PUSH_DELIVERY_RETENTION_MS, ProviderResult,
+        Registration, WITHDRAW_COALESCE_MS, WITHDRAW_MIN_INTERVAL_MS, fit_withdraw_batch, now_ms,
     },
     legacy_crypto::WorkspaceCipher,
     legacy_digest::{JsValue, hash, json_stringify},
@@ -77,7 +78,9 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn push_address(&mut self, p: &PushRef) -> Result<Option<Address>> {
         let wid = self.context().wid();
+        let now = now_ms();
         let live = p.channel == Channel::Activity;
+        let live_start = live && p.event.starts_with("live:start:");
         let is_withdraw = p.channel == Channel::Apns && p.event.starts_with("withdraw:");
         let seq = if live && p.event.starts_with("live:") {
             Some(live_seq(&p.event)?)
@@ -86,8 +89,12 @@ impl<M: Send> PgTx<M> {
         };
         let row = sqlx::query_as::<_, (String, bool, String)>(
             "SELECT session_id,environment='sandbox',
- CASE WHEN $4 THEN activity_token ELSE token_ciphertext END FROM app.apns_devices
- WHERE wid=$1 AND binding=$2 AND (CASE WHEN $4 THEN activity_hash=$3 AND activity_token IS NOT NULL AND ($6::bigint IS NULL OR activity_seq=$6)
+ CASE WHEN $8 THEN start_token WHEN $4 THEN activity_token ELSE token_ciphertext END FROM app.apns_devices
+ WHERE wid=$1 AND binding=$2 AND (CASE
+ WHEN $8 THEN start_hash=$3 AND start_token IS NOT NULL AND retry_after<=$5 AND ($6::bigint IS NULL OR activity_seq=$6)
+   AND (activity_hash IS NULL OR activity_token IS NULL
+        OR (CASE WHEN activity_token_at > 0 THEN activity_token_at ELSE updated_at END) + $9 <= $5)
+ WHEN $4 THEN activity_hash=$3 AND activity_token IS NOT NULL AND ($6::bigint IS NULL OR activity_seq=$6)
  WHEN $7 THEN token_hash=$3 AND retry_after<=$5 AND 'withdraw'=ANY(features)
  ELSE token_hash=$3 AND retry_after<=$5 AND alerts_enabled END)",
         )
@@ -95,9 +102,11 @@ impl<M: Send> PgTx<M> {
         .bind(p.version)
         .bind(&p.digest)
         .bind(live)
-        .bind(now_ms())
+        .bind(now)
         .bind(seq)
         .bind(is_withdraw)
+        .bind(live_start)
+        .bind(LIVE_TOKEN_MAX_AGE_MS)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
@@ -246,7 +255,7 @@ impl PgWrite {
         }
         if !prior.detached.is_empty() {
             let count = sqlx::query(
-                "UPDATE app.apns_devices SET activity_hash=NULL,activity_token=NULL,activity_token_at=0
+                "UPDATE app.apns_devices SET activity_hash=NULL,activity_token=NULL
                 WHERE wid=$1 AND activity_hash=$2 AND token_hash<>$3 AND binding=ANY($4)",
             )
             .bind(w)
@@ -285,7 +294,7 @@ impl PgWrite {
              cli_enabled=$10,reply_bot_ids=$11,updated_at=greatest(d.updated_at+1,$12),activity_token=$13,activity_hash=$14,
              activity_bot_enabled=$15,activity_cli_enabled=$16,alerts_enabled=$17,reply_all_bots=$18,muted_bot_ids=$19,appearance=$20,binding=$21,activity_seq=0,activity_fingerprint='',
              start_token=$22,start_hash=$23,rules_json=$24,features=$25,
-             activity_token_at=CASE WHEN $14 IS NULL THEN 0 WHEN d.activity_hash IS DISTINCT FROM $14 THEN $12 ELSE d.activity_token_at END,
+             activity_token_at=CASE WHEN $14 IS NOT NULL AND d.activity_hash IS DISTINCT FROM $14 THEN $12 ELSE d.activity_token_at END,
              activity_dismissed_round=CASE WHEN $14 IS NOT NULL THEN false WHEN d.activity_hash IS NOT NULL AND $14 IS NULL AND d.activity_had_active THEN true ELSE d.activity_dismissed_round END,
              last_error=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.last_error END,
              retry_after=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.retry_after ELSE 0 END
@@ -436,6 +445,110 @@ impl PgWrite {
             }
         }
 
+        if p.channel == Channel::Activity {
+            if p.event.starts_with("live:start:") {
+                let seq = live_seq(&p.event)?;
+                match result {
+                    // Unknown MUST be treated as sent so we never double-start or ignore cooldown/8h lockout.
+                    ProviderResult::Accepted | ProviderResult::Unknown => {
+                        sqlx::query(
+                            "UPDATE app.apns_devices
+                             SET activity_start_at=GREATEST(activity_start_at,$4),
+                                 activity_start_round=true,
+                                 activity_last_sent_at=GREATEST(activity_last_sent_at,$4)
+                             WHERE wid=$1 AND binding=$2 AND start_hash=$3",
+                        )
+                        .bind(w)
+                        .bind(p.version)
+                        .bind(&p.digest)
+                        .bind(now)
+                        .execute(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                    }
+                    ProviderResult::Gone => {
+                        sqlx::query(
+                            "UPDATE app.apns_devices SET start_token=NULL,start_hash=NULL
+                             WHERE wid=$1 AND binding=$2 AND start_hash=$3",
+                        )
+                        .bind(w)
+                        .bind(p.version)
+                        .bind(&p.digest)
+                        .execute(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                    }
+                    ProviderResult::NotExecuted => {
+                        sqlx::query(
+                            "UPDATE app.apns_devices SET activity_start_round=false
+                             WHERE wid=$1 AND binding=$2 AND start_hash=$3 AND activity_seq=$4",
+                        )
+                        .bind(w)
+                        .bind(p.version)
+                        .bind(&p.digest)
+                        .bind(seq)
+                        .execute(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                    }
+                    ProviderResult::Rejected(code) => {
+                        let retry = now + if code >= 500 { 900000 } else { 60000 };
+                        sqlx::query(
+                            "UPDATE app.apns_devices
+                             SET activity_start_at=GREATEST(activity_start_at,$4),
+                                 activity_start_round=true,
+                                 retry_after=GREATEST(retry_after,$5)
+                             WHERE wid=$1 AND binding=$2 AND start_hash=$3",
+                        )
+                        .bind(w)
+                        .bind(p.version)
+                        .bind(&p.digest)
+                        .bind(now)
+                        .bind(retry)
+                        .execute(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                    }
+                }
+                return Ok(());
+            }
+            match result {
+                ProviderResult::NotExecuted => return Ok(()),
+                ProviderResult::Gone => return self.remove_transferred(p).await,
+                ProviderResult::Accepted | ProviderResult::Unknown => {
+                    if p.event.starts_with("live:end:") {
+                        // Preserve activity_token_at so a prior token return is still remembered for the 8h no-token guard.
+                        sqlx::query(
+                            "UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL
+                             WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND activity_seq=$4",
+                        )
+                        .bind(w)
+                        .bind(p.version)
+                        .bind(&p.digest)
+                        .bind(live_seq(&p.event)?)
+                        .execute(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE app.apns_devices
+                             SET activity_last_sent_at=GREATEST(activity_last_sent_at,$4)
+                             WHERE wid=$1 AND binding=$2 AND activity_hash=$3",
+                        )
+                        .bind(w)
+                        .bind(p.version)
+                        .bind(&p.digest)
+                        .bind(now)
+                        .execute(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                    }
+                    return Ok(());
+                }
+                ProviderResult::Rejected(_) => return Ok(()),
+            }
+        }
+
         let status = match result {
             ProviderResult::Accepted => Some(200),
             ProviderResult::Gone => Some(410),
@@ -443,14 +556,6 @@ impl PgWrite {
             ProviderResult::NotExecuted => return Ok(()),
             ProviderResult::Unknown => None,
         };
-        if p.channel == Channel::Activity
-            && matches!(result, ProviderResult::Accepted | ProviderResult::Unknown)
-            && p.event.starts_with("live:end:")
-        {
-            sqlx::query("UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL,activity_token_at=0 WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND activity_seq=$4")
- .bind(w).bind(p.version).bind(&p.digest).bind(live_seq(&p.event)?).execute(self.connection()).await.map_err(db_error)?;
-            return Ok(());
-        }
         if status == Some(410) {
             return self.remove_transferred(p).await;
         }
@@ -683,6 +788,9 @@ impl PgWrite {
     pub async fn remove_transferred(&mut self, p: &PushRef) -> Result<()> {
         let w = self.context().wid();
         let sql = match p.channel {
+            Channel::Activity if p.event.starts_with("live:start:") => {
+                "UPDATE app.apns_devices SET start_token=NULL,start_hash=NULL WHERE wid=$1 AND binding=$2 AND start_hash=$3"
+            }
             Channel::Activity => {
                 "UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL WHERE wid=$1 AND binding=$2 AND activity_hash=$3"
             }
@@ -788,12 +896,30 @@ fn live_seq(event: &str) -> Result<i64> {
         .ok_or(CoreError::Invalid)
 }
 pub struct ActivityDevice {
+    pub token_hash: String,
     pub version: Uuid,
-    pub digest: String,
+    pub digest: Option<String>,
+    pub start_hash: Option<String>,
     pub session: String,
     pub bots: bool,
     pub cli: bool,
     pub theme: String,
+    pub updated_at: i64,
+    pub activity_fingerprint: String,
+    pub activity_last_sent_at: i64,
+    pub activity_token_at: i64,
+    pub activity_waiting_sig: String,
+    pub activity_had_active: bool,
+    pub activity_start_at: i64,
+    pub activity_start_round: bool,
+    pub activity_dismissed_round: bool,
+    pub retry_after: i64,
+}
+pub struct ActivityContext<'a> {
+    pub state: &'a serde_json::Value,
+    pub waiting_sig: &'a str,
+    pub has_online_active: bool,
+    pub is_foreground: bool,
 }
 impl<M: Send> PgTx<M> {
     pub async fn activity_devices(&mut self, topic: &str) -> Result<Vec<ActivityDevice>> {
@@ -801,20 +927,63 @@ impl<M: Send> PgTx<M> {
         let mut after = String::new();
         let mut devices = Vec::new();
         loop {
-            let rows=sqlx::query_as::<_,(String,Uuid,String,String,bool,bool,String)>("SELECT token_hash,binding,activity_hash,session_id,activity_bot_enabled,activity_cli_enabled,appearance FROM app.apns_devices
-              WHERE wid=$1 AND bundle_id=$2 AND activity_hash IS NOT NULL AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
-              AND token_hash>$3 ORDER BY token_hash LIMIT 128")
-              .bind(w).bind(topic).bind(&after).fetch_all(self.connection()).await.map_err(db_error)?;
+            let rows = sqlx::query(
+                "SELECT token_hash,binding,
+                        CASE WHEN activity_token IS NOT NULL THEN activity_hash END AS activity_hash,
+                        CASE WHEN start_token IS NOT NULL THEN start_hash END AS start_hash,
+                        session_id,activity_bot_enabled,activity_cli_enabled,appearance,updated_at,
+                        activity_fingerprint,activity_last_sent_at,activity_token_at,
+                        activity_waiting_sig,activity_had_active,activity_start_at,
+                        activity_start_round,activity_dismissed_round,retry_after
+                 FROM app.apns_devices
+                 WHERE wid=$1 AND bundle_id=$2
+                   AND (activity_bot_enabled OR activity_cli_enabled)
+                   AND ((activity_hash IS NOT NULL AND activity_token IS NOT NULL)
+                     OR (start_hash IS NOT NULL AND start_token IS NOT NULL))
+                   AND token_hash>$3
+                 ORDER BY token_hash LIMIT 128",
+            )
+            .bind(w)
+            .bind(topic)
+            .bind(&after)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
             let more = rows.len() == 128;
-            for (cursor, version, digest, session, bots, cli, theme) in rows {
-                after = cursor;
+            for row in rows {
+                let token_hash: String = row.try_get("token_hash").map_err(db_error)?;
+                after = token_hash.clone();
                 devices.push(ActivityDevice {
-                    version,
-                    digest,
-                    session,
-                    bots,
-                    cli,
-                    theme,
+                    token_hash,
+                    version: row.try_get("binding").map_err(db_error)?,
+                    digest: row.try_get("activity_hash").map_err(db_error)?,
+                    start_hash: row.try_get("start_hash").map_err(db_error)?,
+                    session: row.try_get("session_id").map_err(db_error)?,
+                    bots: row.try_get("activity_bot_enabled").map_err(db_error)?,
+                    cli: row.try_get("activity_cli_enabled").map_err(db_error)?,
+                    theme: row.try_get("appearance").map_err(db_error)?,
+                    updated_at: row.try_get("updated_at").map_err(db_error)?,
+                    activity_fingerprint: row
+                        .try_get("activity_fingerprint")
+                        .map_err(db_error)?,
+                    activity_last_sent_at: row
+                        .try_get("activity_last_sent_at")
+                        .map_err(db_error)?,
+                    activity_token_at: row.try_get("activity_token_at").map_err(db_error)?,
+                    activity_waiting_sig: row
+                        .try_get("activity_waiting_sig")
+                        .map_err(db_error)?,
+                    activity_had_active: row
+                        .try_get("activity_had_active")
+                        .map_err(db_error)?,
+                    activity_start_at: row.try_get("activity_start_at").map_err(db_error)?,
+                    activity_start_round: row
+                        .try_get("activity_start_round")
+                        .map_err(db_error)?,
+                    activity_dismissed_round: row
+                        .try_get("activity_dismissed_round")
+                        .map_err(db_error)?,
+                    retry_after: row.try_get("retry_after").map_err(db_error)?,
                 });
             }
             if !more {
@@ -825,40 +994,362 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    /// Call in the publication/CLI transition transaction with the device's masked
-    /// activity state. A later sequence supersedes both pending updates and ends.
+    /// Convenience wrapper for callers that only have the masked activity state.
     pub async fn schedule_activity(
         &mut self,
         device: &ActivityDevice,
         state: &serde_json::Value,
         at: i64,
     ) -> Result<()> {
+        let waiting = state["waiting"].as_u64().unwrap_or(0);
+        let fallback_sig = if waiting > 0 {
+            state["items"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|v| {
+                            matches!(
+                                v["phase"].as_str(),
+                                Some("error" | "needs_you" | "decide" | "asked")
+                            )
+                        })
+                        .map(|v| {
+                            format!(
+                                "{}:{}:{}",
+                                v["key"].as_str().unwrap_or(""),
+                                v["phase"].as_str().unwrap_or(""),
+                                v["request"]["id"].as_str().unwrap_or("")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("waiting:{waiting}"))
+        } else {
+            String::new()
+        };
+        self.schedule_activity_with_context(
+            device,
+            &ActivityContext {
+                state,
+                waiting_sig: &fallback_sig,
+                has_online_active: true,
+                is_foreground: false,
+            },
+            at,
+        )
+        .await
+    }
+
+    /// Call in the publication/CLI transition transaction with the device's masked
+    /// activity state. Handles urgent priority-10 waiting transitions, 2.5s coalesced
+    /// + 30s rate-limited priority-5 updates, 20-min online-only keepalives, remote
+    /// push-to-start with 10-min/round/dismissal/8h guards, and foreground suppression.
+    pub async fn schedule_activity_with_context(
+        &mut self,
+        device: &ActivityDevice,
+        ctx: &ActivityContext<'_>,
+        at: i64,
+    ) -> Result<()> {
         let w = self.context().wid();
+        let state = ctx.state;
         let ordered =
             serde_json::from_str::<JsValue>(&state.to_string()).map_err(|_| CoreError::Invalid)?;
         let fingerprint = hash(&json_stringify(&ordered).ok_or(CoreError::Invalid)?);
-        let seq:Option<i64>=sqlx::query_scalar("UPDATE app.apns_devices SET activity_fingerprint=$4,activity_seq=activity_seq+1
- WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND activity_fingerprint<>$4 RETURNING activity_seq")
- .bind(w).bind(device.version).bind(&device.digest).bind(&fingerprint).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let Some(seq) = seq else { return Ok(()) };
         let count = |field: &str| state[field].as_u64().ok_or(CoreError::Invalid);
-        let end = count("waiting")? == 0 && count("working")? == 0;
-        let delay = if count("unread")? > 0 { 180000 } else { 60000 };
-        for (action, due) in [("update", at + 1500), ("end", at + 1500 + delay)] {
-            if action == "end" && !end {
-                continue;
+        let waiting = count("waiting")?;
+        let working = count("working")?;
+        let unread = count("unread")?;
+        let has_active = waiting > 0 || working > 0;
+
+        // Tokens older than 8 hours are treated as absent.
+        let mut active_digest = device.digest.clone();
+        if active_digest.is_some() {
+            let token_at = if device.activity_token_at > 0 {
+                device.activity_token_at
+            } else {
+                device.updated_at
+            };
+            if token_at > 0 && at.saturating_sub(token_at) >= LIVE_TOKEN_MAX_AGE_MS {
+                sqlx::query(
+                    "UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL
+                     WHERE wid=$1 AND binding=$2 AND token_hash=$3",
+                )
+                .bind(w)
+                .bind(device.version)
+                .bind(&device.token_hash)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+                active_digest = None;
             }
-            self.queue_notification(
-                PushRef {
-                    channel: Channel::Activity,
-                    version: device.version,
-                    digest: device.digest.clone(),
-                    event: format!("live:{action}:{seq}"),
-                    expires_ms: due + 120000,
-                },
-                due,
+        }
+
+        // Foreground app updates locally; Core must not duplicate remote pushes.
+        if ctx.is_foreground {
+            sqlx::query(
+                "UPDATE app.apns_devices
+                 SET activity_fingerprint=$4,
+                     activity_waiting_sig=$5,
+                     activity_had_active=$6,
+                     activity_start_round=CASE WHEN $6 THEN activity_start_round ELSE false END,
+                     activity_dismissed_round=CASE WHEN $6 THEN activity_dismissed_round ELSE false END
+                 WHERE wid=$1 AND binding=$2 AND token_hash=$3",
             )
-            .await?;
+            .bind(w)
+            .bind(device.version)
+            .bind(&device.token_hash)
+            .bind(&fingerprint)
+            .bind(ctx.waiting_sig)
+            .bind(has_active)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            return Ok(());
+        }
+
+        if let Some(digest) = active_digest {
+            // Check DB fingerprint atomically so repeated calls with a stale ActivityDevice snapshot stay idempotent.
+            let changed: Option<(i64, String)> = sqlx::query_as(
+                "UPDATE app.apns_devices AS d
+                 SET activity_fingerprint=$4,
+                     activity_waiting_sig=$5,
+                     activity_had_active=$6,
+                     activity_start_round=CASE WHEN $6 THEN d.activity_start_round ELSE false END,
+                     activity_dismissed_round=CASE WHEN $6 THEN d.activity_dismissed_round ELSE false END,
+                     activity_seq=d.activity_seq+1
+                 FROM (SELECT activity_waiting_sig FROM app.apns_devices WHERE wid=$1 AND binding=$2 AND token_hash=$3) prev
+                 WHERE d.wid=$1 AND d.binding=$2 AND d.token_hash=$3 AND d.activity_hash=$7
+                   AND d.activity_fingerprint<>$4
+                 RETURNING d.activity_seq, prev.activity_waiting_sig",
+            )
+            .bind(w)
+            .bind(device.version)
+            .bind(&device.token_hash)
+            .bind(&fingerprint)
+            .bind(ctx.waiting_sig)
+            .bind(has_active)
+            .bind(&digest)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            if let Some((seq, prev_waiting_sig)) = changed {
+                let waiting_changed = ctx.waiting_sig != prev_waiting_sig;
+                let (action, due) = if waiting_changed {
+                    ("urgent", at.min(now_ms()))
+                } else {
+                    let floor = device
+                        .activity_last_sent_at
+                        .saturating_add(LIVE_MIN_INTERVAL_MS);
+                    ("update", at.saturating_add(LIVE_COALESCE_MS).max(floor))
+                };
+                self.queue_notification(
+                    PushRef {
+                        channel: Channel::Activity,
+                        version: device.version,
+                        digest: digest.clone(),
+                        event: format!("live:{action}:{seq}"),
+                        expires_ms: due.max(now_ms()) + 120_000,
+                    },
+                    due,
+                )
+                .await?;
+                if !has_active {
+                    let end_delay = if unread > 0 { 180_000 } else { 60_000 };
+                    let end_due = due.saturating_add(end_delay);
+                    self.queue_notification(
+                        PushRef {
+                            channel: Channel::Activity,
+                            version: device.version,
+                            digest,
+                            event: format!("live:end:{seq}"),
+                            expires_ms: end_due.max(now_ms()) + 120_000,
+                        },
+                        end_due,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+
+            // Fingerprint unchanged.
+            if !has_active {
+                if device.activity_had_active
+                    || device.activity_start_round
+                    || device.activity_dismissed_round
+                {
+                    sqlx::query(
+                        "UPDATE app.apns_devices
+                         SET activity_had_active=false,activity_start_round=false,activity_dismissed_round=false
+                         WHERE wid=$1 AND binding=$2 AND token_hash=$3",
+                    )
+                    .bind(w)
+                    .bind(device.version)
+                    .bind(&device.token_hash)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                }
+                return Ok(());
+            }
+
+            // Long-running task keepalive every 20 min while task is active AND device is online.
+            if ctx.has_online_active {
+                let last_sent = device.activity_last_sent_at.max(if device.activity_token_at > 0 {
+                    device.activity_token_at
+                } else {
+                    device.updated_at
+                });
+                if last_sent > 0 && at.saturating_sub(last_sent) >= LIVE_KEEPALIVE_MS {
+                    let inflight: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(
+                           SELECT 1 FROM app.outbox
+                           WHERE wid=$1 AND kind='push' AND state IN ('ready','claimed','sending')
+                             AND payload_ref IS JSON OBJECT
+                             AND payload_ref::jsonb->>'digest' = $2
+                         )",
+                    )
+                    .bind(w)
+                    .bind(&digest)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    if !inflight {
+                        let seq: Option<i64> = sqlx::query_scalar(
+                            "UPDATE app.apns_devices SET activity_seq=activity_seq+1
+                             WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND activity_hash=$4
+                             RETURNING activity_seq",
+                        )
+                        .bind(w)
+                        .bind(device.version)
+                        .bind(&device.token_hash)
+                        .bind(&digest)
+                        .fetch_optional(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                        if let Some(seq) = seq {
+                            let due = at.min(now_ms());
+                            self.queue_notification(
+                                PushRef {
+                                    channel: Channel::Activity,
+                                    version: device.version,
+                                    digest,
+                                    event: format!("live:keepalive:{seq}"),
+                                    expires_ms: at.max(now_ms()) + 120_000,
+                                },
+                                due,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // No valid card token.
+        if !has_active {
+            if device.activity_had_active
+                || device.activity_start_round
+                || device.activity_dismissed_round
+                || device.activity_fingerprint != fingerprint
+                || device.activity_waiting_sig != ctx.waiting_sig
+            {
+                sqlx::query(
+                    "UPDATE app.apns_devices
+                     SET activity_had_active=false,
+                         activity_start_round=false,
+                         activity_dismissed_round=false,
+                         activity_fingerprint=$4,
+                         activity_waiting_sig=$5
+                     WHERE wid=$1 AND binding=$2 AND token_hash=$3",
+                )
+                .bind(w)
+                .bind(device.version)
+                .bind(&device.token_hash)
+                .bind(&fingerprint)
+                .bind(ctx.waiting_sig)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            }
+            return Ok(());
+        }
+
+        // Remote push-to-start on empty -> active transition when startToken is available.
+        let no_token_returned =
+            device.activity_start_at > 0 && device.activity_token_at < device.activity_start_at;
+        let cooldown_ok = device.activity_start_at == 0
+            || at.saturating_sub(device.activity_start_at) >= LIVE_START_COOLDOWN_MS;
+        let lockout_ok =
+            !no_token_returned || at.saturating_sub(device.activity_start_at) >= LIVE_TOKEN_MAX_AGE_MS;
+        if let Some(start_hash) = device.start_hash.as_deref()
+            && !device.activity_had_active
+            && !device.activity_start_round
+            && !device.activity_dismissed_round
+            && device.retry_after <= at
+            && cooldown_ok
+            && lockout_ok
+        {
+            let seq: Option<i64> = sqlx::query_scalar(
+                "UPDATE app.apns_devices
+                 SET activity_had_active=true,
+                     activity_start_round=true,
+                     activity_fingerprint=$4,
+                     activity_waiting_sig=$5,
+                     activity_seq=activity_seq+1
+                 WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND start_hash=$6
+                   AND NOT activity_had_active AND NOT activity_start_round AND NOT activity_dismissed_round
+                 RETURNING activity_seq",
+            )
+            .bind(w)
+            .bind(device.version)
+            .bind(&device.token_hash)
+            .bind(&fingerprint)
+            .bind(ctx.waiting_sig)
+            .bind(start_hash)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            if let Some(seq) = seq {
+                let due = at.min(now_ms());
+                self.queue_notification(
+                    PushRef {
+                        channel: Channel::Activity,
+                        version: device.version,
+                        digest: start_hash.to_owned(),
+                        event: format!("live:start:{seq}"),
+                        expires_ms: at.max(now_ms()) + 120_000,
+                    },
+                    due,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+
+        // Cannot start (or already in active round); still record active round state.
+        if !device.activity_had_active
+            || device.activity_fingerprint != fingerprint
+            || device.activity_waiting_sig != ctx.waiting_sig
+        {
+            sqlx::query(
+                "UPDATE app.apns_devices
+                 SET activity_had_active=true,
+                     activity_fingerprint=$4,
+                     activity_waiting_sig=$5
+                 WHERE wid=$1 AND binding=$2 AND token_hash=$3",
+            )
+            .bind(w)
+            .bind(device.version)
+            .bind(&device.token_hash)
+            .bind(&fingerprint)
+            .bind(ctx.waiting_sig)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         }
         Ok(())
     }
