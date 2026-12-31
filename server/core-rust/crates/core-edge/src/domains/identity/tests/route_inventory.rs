@@ -26,44 +26,8 @@ const NAMED: &str = include_str!("../../../../../../fixtures/D01/compose-503.tsv
 const NOT_FOUND: &str = include_str!("../../../../../../fixtures/D01/legacy-404.tsv");
 const MARK: &str = "x-route-probe";
 
-// A new legacy path or a different method must break the regular Rust
-// suite even when the developer forgot to regenerate the fixture.
-#[test]
-fn legacy_route_manifest_is_current() {
-    let mut seen = std::collections::HashSet::new();
-    for source in MANIFEST
-        .lines()
-        .filter_map(|line| line.strip_prefix("# source "))
-    {
-        let (name, expected) = source.split_once(' ').unwrap();
-        assert!(seen.insert(name));
-        let content = crate::domains::public_assets::tests::source(name);
-        assert_eq!(
-            hash(&content),
-            expected,
-            "origin/dev:{name} changed, regenerate fixtures/D01/extract-public.py and review dispatch"
-        );
-    }
-    for required in [
-        "server/personal-os/index.ts",
-        "server/personal-os/upgrade.ts",
-        "server/personal-os/cli-agents/routes.ts",
-        "server/personal-os/workspaces.ts",
-        "server/personal-os/memory-bookshelf.ts",
-        "server/personal-os/memory-feed.ts",
-        "server/personal-os/devices.ts",
-        "server/personal-os/cli-agents/stream.ts",
-        "server/personal-os/computer-preview.ts",
-        "server/personal-os/dictation/stream.ts",
-        "server/personal-os/feishu/workspace-router.ts",
-        "server/personal-os/groups.ts",
-        "server/personal-os/cli-agents/files.ts",
-        "server/personal-os/feishu/module.ts",
-        "shared/personal-appearance.ts",
-    ] {
-        assert!(seen.contains(required));
-    }
-}
+// Frozen route inventory manifest is validated directly by the Rust router tests below
+// after retirement of the legacy Node Core server sources.
 
 fn annotations(input: &str) -> HashMap<(&str, &str), &str> {
     let mut entries = HashMap::new();

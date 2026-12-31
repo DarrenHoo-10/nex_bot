@@ -1,0 +1,11 @@
+[Unit]
+Description=Recompute NexBot usage every five minutes
+
+[Timer]
+OnBootSec=30
+OnCalendar=*-*-* *:0/5:00
+AccuracySec=3
+Unit=nexbot-admin-report.service
+
+[Install]
+WantedBy=timers.target

@@ -108,14 +108,14 @@ NexAgent 会话同样支持按运行工具切换权限模式（如计划模式�
 
 | 命令 | 用途 |
 | --- | --- |
-| `pnpm dev` | 启动本地 Core 与热更新网页（内置演示账号与模拟模型） |
-| `pnpm build` | 类型检查并构建 Core 与网页产物到 `dist-personal/server/` |
-| `pnpm preview` | 用临时数据预览构建产物 |
-| `pnpm package` | 打包当前平台 Core（输出到 `release/core/`） |
+| `pnpm dev` | 启动轻量本地模拟后端与热更新网页（内置演示账号与模拟模型） |
+| `pnpm build` | 类型检查并构建网页产物到 `dist-personal/server/ui/` |
+| `pnpm preview` | 用轻量本地模拟后端预览已构建的网页产物 |
 | `pnpm package:client:win` | 构建 Windows 桌面客户端安装包 |
 
 更多开发与部署文档：
 - [服务端部署说明](deploy/core/README.md)
+- [平台用户管理](server/bot-admin/README.md)（用户中心管理员专用）
 - [Android 构建说明](android/README.md)
 - [Mac／iPhone 原生客户端构建](apps/apple/README.md) 与 [验证记录](docs/verification/native-clients.md)
 - [Windows／Mac 客户端构建与验证](docs/verification/client-device-executor.md)

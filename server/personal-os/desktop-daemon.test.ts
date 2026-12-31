@@ -23,9 +23,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { inspectInstallProfilesForHandoff } from "./update-coordinator.ts";
-import { CoreStore } from "./store.ts";
 import { matchesMacHandoffProbe } from "./mac-handoff-probe.ts";
-import { DeviceGateway } from "./devices.ts";
 import {
   DaemonLockError,
   isStopDesired,
@@ -463,55 +461,6 @@ describe("Stage 2: Dual locks, IPC-offline stop & cleanup-only recovery (F01 / R
     expect(started2.mode).toBe("cleanup_only");
     expect(started2.verified).toBe(false);
     expect(started2.ledger.unverifiedTargets.some((u) => u.kind === "scope_unverifiable")).toBe(true);
-  });
-});
-
-describe("Stage 2: Cross-pair credentialId conditional revoke (F02)", () => {
-  it("rejects late self-revoke from an older pairing on the same deviceId and only revokes matching credentialId", () => {
-    const dir = makeTempDir("nex-f02-");
-    const store = new CoreStore(dir, randomBytes(32), "test-core-token");
-    cleanups.push(() => store.close());
-    const gateway = new DeviceGateway(store, () => {});
-    cleanups.push(() => gateway.close());
-
-    const machineId = "machine-unique-12345678";
-    const first = gateway.pair("My Mac", "sess-1", "macos", machineId);
-    expect(first.credentialId).toBeTruthy();
-
-    // Re-pair same machine in the same login: deviceId is reused, generation resets to 1, credentialId is NEW!
-    const second = gateway.pair("My Mac", "sess-1", "macos", machineId);
-    expect(second.deviceId).toBe(first.deviceId);
-    expect(second.credentialId).toBeTruthy();
-    expect(second.credentialId).not.toBe(first.credentialId);
-
-    // bindingStatus reports the active second credentialId.
-    expect(gateway.bindingStatus(first.deviceId)).toMatchObject({
-      deviceId: first.deviceId,
-      status: "bound",
-      credentialId: second.credentialId,
-    });
-
-    // Late self-revoke carrying OLD credentialId MUST fail with credential_mismatch and leave second bound!
-    expect(
-      gateway.revoke(first.deviceId, { selfRevoke: true, expectedCredentialId: first.credentialId }),
-    ).toEqual({ revoked: false, reason: "credential_mismatch" });
-    expect(gateway.bindingStatus(first.deviceId)?.status).toBe("bound");
-
-    // Self-revoke without proof MUST fail with proof_required (never falls back to unconditional delete).
-    expect(gateway.revoke(first.deviceId, { selfRevoke: true })).toEqual({
-      revoked: false,
-      reason: "proof_required",
-    });
-    expect(gateway.bindingStatus(first.deviceId)?.status).toBe("bound");
-
-    // Self-revoke carrying the CURRENT active credentialId succeeds.
-    expect(
-      gateway.revoke(first.deviceId, { selfRevoke: true, expectedCredentialId: second.credentialId }),
-    ).toEqual({ revoked: true });
-    expect(gateway.bindingStatus(first.deviceId)).toMatchObject({
-      status: "revoked",
-      credentialId: null,
-    });
   });
 });
 
@@ -1515,29 +1464,8 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(revokedIds).toContain("cred-A");
   });
 
-  it("verifies deviceToken in bindingStatus without leaking newer credentialId and retries legacy binding after transient network failure (R2.01 / S2.15)", async () => {
-    // 1. Valid >=8-char machineId reuses the SAME deviceId with a NEW credentialId (R2.01)!
-    const coreDir = makeTempDir("nex-s215-core-");
-    const store = new CoreStore(coreDir, randomBytes(32), "test-core-token");
-    cleanups.push(() => store.close());
-    const gateway = new DeviceGateway(store, () => {});
-    cleanups.push(() => gateway.close());
-    const p1 = gateway.pair("PC", "sess-1", "windows", "machine-s215-stable");
-    const p2 = gateway.pair("PC", "sess-1", "windows", "machine-s215-stable");
-    expect(p2.deviceId).toBe(p1.deviceId);
-    expect(p2.credentialId).not.toBe(p1.credentialId);
-    expect(gateway.bindingStatus(p1.deviceId, { deviceToken: p1.token })).toMatchObject({
-      status: "bound",
-      tokenMatchesActive: false,
-      credentialId: null,
-    });
-    expect(gateway.bindingStatus(p1.deviceId, { deviceToken: p2.token })).toMatchObject({
-      status: "bound",
-      tokenMatchesActive: true,
-      credentialId: p2.credentialId,
-    });
-
-    // 2. Legacy binding without credentialId: transient network timeout MUST NOT freeze retries or re-pair (S2.15)!
+  it("retries legacy binding after transient network failure without re-pairing (S2.15)", async () => {
+    // Legacy binding without credentialId: transient network timeout MUST NOT freeze retries or re-pair (S2.15)!
     const profileDir = makeTempDir("nex-s215-net-");
     const safeStorage = createAesKeySafeStorage(randomBytes(32));
     const { createHash } = await import("node:crypto");
