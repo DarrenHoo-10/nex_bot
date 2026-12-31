@@ -51,6 +51,8 @@ pub(super) struct MultiSettings {
     #[serde(default)]
     pub shared_pool_idle_timeout_secs: Option<u64>,
     #[serde(default)]
+    pub max_background_job_concurrency: Option<u32>,
+    #[serde(default)]
     pub state_file: Option<PathBuf>,
 }
 
@@ -388,6 +390,9 @@ pub(super) fn load(path: &Path) -> Result<(MultiSettings, Arc<MultiWorkspaceHost
             != 3
         || !(1..=MAX_SHARED_POOL_CONNECTIONS).contains(&max_connections)
         || !(1..=MAX_SHARED_POOL_IDLE_TIMEOUT_SECS).contains(&idle_timeout_secs)
+        || cfg
+            .max_background_job_concurrency
+            .is_some_and(|n| !(1..=MAX_SHARED_POOL_CONNECTIONS).contains(&n))
     {
         return Err(CoreError::Invalid);
     }
@@ -448,7 +453,12 @@ pub(super) fn load(path: &Path) -> Result<(MultiSettings, Arc<MultiWorkspaceHost
         admin: admin.clone(),
         shared_db,
         shared_pool: tokio::sync::OnceCell::new(),
-        job_concurrency: http::jobs::JobConcurrency::for_pool_size(max_connections),
+        job_concurrency: match cfg.max_background_job_concurrency {
+            Some(limit) => http::jobs::JobConcurrency::new(Arc::new(
+                tokio::sync::Semaphore::new(limit as usize),
+            )),
+            None => http::jobs::JobConcurrency::for_pool_and_cpus(max_connections),
+        },
     };
     let host =
         MultiWorkspaceHost::new_with_state(Arc::new(directory), incoming, bridge, admin, state)?;

@@ -448,6 +448,57 @@ fn concurrency_for_pool_size_enforces_floor_and_half_budget() {
     );
 }
 
+#[test]
+fn concurrency_for_host_caps_by_cpu_and_pool_budget() {
+    assert_eq!(
+        JobConcurrency::for_host(32, 2)
+            .semaphore()
+            .available_permits(),
+        4
+    );
+    assert_eq!(
+        JobConcurrency::for_host(32, 4)
+            .semaphore()
+            .available_permits(),
+        8
+    );
+    assert_eq!(
+        JobConcurrency::for_host(32, 16)
+            .semaphore()
+            .available_permits(),
+        16
+    );
+    assert_eq!(
+        JobConcurrency::for_host(4, 8)
+            .semaphore()
+            .available_permits(),
+        2
+    );
+    assert_eq!(
+        JobConcurrency::for_host(1, 1)
+            .semaphore()
+            .available_permits(),
+        2
+    );
+}
+
+#[test]
+fn startup_stagger_tiers_separate_interactive_and_deferred_jobs() {
+    for wid in [WID, Uuid::from_u128(10), Uuid::from_u128(11)] {
+        let dispatch = startup_stagger(wid, "runtime.dispatch", &Schedule::LongDue);
+        assert!(dispatch < MAX_INTERACTIVE_STARTUP_STAGGER);
+
+        let exact = startup_stagger(wid, "routines.due", &Schedule::ExactDue);
+        assert!(exact < MAX_INTERACTIVE_STARTUP_STAGGER);
+
+        let health = startup_stagger(wid, "memory.health", &Schedule::Every(Duration::from_secs(300)));
+        assert!(health >= MIN_DEFERRED_STARTUP_STAGGER && health < MAX_DEFERRED_STARTUP_STAGGER);
+
+        let matters = startup_stagger(wid, "library.matters", &Schedule::Due);
+        assert!(matters >= MIN_DEFERRED_STARTUP_STAGGER && matters < MAX_DEFERRED_STARTUP_STAGGER);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn wake_topics_filter_ignores_state_and_wakes_on_explicit_topics() {
     const JOBS: &[Job] = &[Job {
