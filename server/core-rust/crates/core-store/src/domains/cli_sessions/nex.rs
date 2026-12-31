@@ -114,19 +114,21 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         let choice = json!({"decision":if allow{"allow"}else{"deny"},"outcome":"ok"});
+        let now = now_ms();
         let n = sqlx::query(
             "UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot',decision_json=$2
             WHERE wid=app.current_wid() AND id=$1 AND expires_at>$3 AND status='pending'",
         )
         .bind(&card.id)
         .bind(c.encrypt_json(&choice)?)
-        .bind(now_ms())
+        .bind(now)
         .execute(self.connection())
         .await
         .map_err(db_error)?;
         if n.rows_affected() != 1 {
             return Err(CoreError::Timeout);
         }
+        self.queue_withdraw("request", &card.id, now).await?;
         if !allow {
             self.cli_record_denial(&card.receipt, card.digest).await?
         }
@@ -219,16 +221,25 @@ impl PgWrite {
             WHERE wid=app.current_wid() AND id=$1 AND status='pending'
             AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm','nexbot:message:confirm')")
             .bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
-        Ok(n.rows_affected() == 1)
+        if n.rows_affected() == 1 {
+            self.queue_withdraw("request", id, now_ms()).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
     /// The old process's oneshot waiters cannot survive a restart.
     pub async fn cli_reap_nex_cards(&mut self, boot: i64) -> Result<bool> {
-        let n=sqlx::query("WITH orphan AS (SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending'
+        let ids: Vec<String> = sqlx::query_scalar("WITH orphan AS (SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending'
               AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm','nexbot:message:confirm') AND created_at<$1
               ORDER BY created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED)
             UPDATE app.cli_agent_requests SET status='resolved',decided_by='gone'
-              WHERE wid=app.current_wid() AND id IN (SELECT id FROM orphan)")
-            .bind(boot).execute(self.connection()).await.map_err(db_error)?;
-        Ok(n.rows_affected() == 100)
+              WHERE wid=app.current_wid() AND id IN (SELECT id FROM orphan)
+            RETURNING id")
+            .bind(boot).fetch_all(self.connection()).await.map_err(db_error)?;
+        let now = now_ms();
+        for id in &ids {
+            self.queue_withdraw("request", id, now).await?;
+        }
+        Ok(ids.len() == 100)
     }
 }

@@ -220,6 +220,19 @@ pub(crate) struct ApnsRequest {
     pub body: String,
 }
 
+pub fn withdraw_payload(items: &[(String, String)]) -> Option<Payload> {
+    let (selected, body) = fit_withdraw_batch(items);
+    if selected.is_empty() || body.is_empty() {
+        return None;
+    }
+    Some(Payload {
+        collapse_id: None,
+        body,
+        push_type: ApnsPushType::Background,
+        priority: 5,
+    })
+}
+
 pub fn activity(state: Value, at: i64, end: bool, digest: &str) -> core_domain::Result<Payload> {
     activity_with_priority(state, at, end, digest, 5)
 }
@@ -890,5 +903,32 @@ mod tests {
         let end_body: Value = serde_json::from_str(&req_end.body).unwrap();
         assert_eq!(end_body["aps"]["event"], "end");
         assert_eq!(end_body["aps"]["dismissal-date"], 1_699_999_999);
+
+        // 8. Silent withdraw background push snapshot -> background, priority 5, <=4KB
+        let p_withdraw = withdraw_payload(&[
+            ("request".into(), "card-1".into()),
+            ("session".into(), "dev1:pi:s1".into()),
+            ("bot".into(), "b1".into()),
+        ])
+        .expect("non-empty withdraw payload");
+        let req_withdraw = build(Channel::Apns, "withdraw:batch-1", p_withdraw);
+        assert_eq!(req_withdraw.apns_push_type, "background");
+        assert_eq!(req_withdraw.apns_topic, "cn.nexorai.nexbot.ios");
+        assert_eq!(req_withdraw.apns_priority, 5);
+        assert_eq!(req_withdraw.apns_expiration, 1_700_003_600);
+        assert!(req_withdraw.apns_collapse_id.is_none());
+        assert!(req_withdraw.body.len() <= 4096);
+        let w_body: Value = serde_json::from_str(&req_withdraw.body).unwrap();
+        assert_eq!(
+            w_body,
+            json!({
+                "aps": {"content-available": 1},
+                "withdraw": {
+                    "requests": ["card-1"],
+                    "sessions": ["dev1:pi:s1"],
+                    "bots": ["b1"],
+                }
+            })
+        );
     }
 }

@@ -85,9 +85,7 @@ impl Registration for PushResult<'_> {
             .await?
         {
             tx.finish(a, outcome).await?;
-            if let Some(status) = status {
-                tx.push_result(&p, status).await?;
-            }
+            tx.push_result(&p, self.1).await?;
         }
         Ok(())
     }

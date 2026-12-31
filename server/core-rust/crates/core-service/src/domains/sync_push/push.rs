@@ -194,6 +194,9 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             .await?;
         if index == 0 {
             tx.retire_expired_pushes(now_ms()).await?;
+            if let Some(topic) = push.topic.as_deref() {
+                tx.schedule_due_withdraws(topic, now_ms()).await?;
+            }
         }
         let Some(attempt) = tx.claim_due("push", 1).await?.pop() else {
             let delay = if full { 0 } else { tx.push_delay().await? };

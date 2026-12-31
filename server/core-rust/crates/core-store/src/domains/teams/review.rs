@@ -110,6 +110,16 @@ impl PgWrite {
                 payload_json=CASE WHEN $4 THEN jsonb_set(payload_json::jsonb,'{decidedAt}',to_jsonb($3::bigint))::text ELSE payload_json END
                 WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND type='escalation'
                 AND payload_json::jsonb->>'assignmentId'=$2",s(gate,"run_id"),token,now,decided);
+            let lead_key: Option<String> = sqlx::query_scalar(
+                "SELECT lead_key FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1",
+            )
+            .bind(s(gate, "run_id"))
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            if let Some(lead) = lead_key {
+                self.queue_withdraw("session", &lead, now).await?;
+            }
         }
         Ok(())
     }

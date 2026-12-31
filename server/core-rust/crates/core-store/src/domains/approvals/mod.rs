@@ -227,17 +227,21 @@ impl PgWrite {
             details["rulesVersion"] = json!(version)
         }
         port.audit(self, "approval.decide", d.id, details).await?;
+        self.queue_withdraw("request", d.id, now).await?;
         self.notify_push_activity();
         self.notify_on_commit("approvals.decided");
         Ok(())
     }
     pub async fn cancel_approval(&mut self, call: &str) -> Result<bool> {
-        let cancelled = sqlx::query("UPDATE app.approvals SET status='cancelled',version=version+1 WHERE wid=$1 AND tool_call_id=$2 AND status IN ('pending','approved')")
-            .bind(self.context().wid()).bind(call).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
-        if cancelled {
+        let cancelled: Option<String> = sqlx::query_scalar("UPDATE app.approvals SET status='cancelled',version=version+1 WHERE wid=$1 AND tool_call_id=$2 AND status IN ('pending','approved') RETURNING id")
+            .bind(self.context().wid()).bind(call).fetch_optional(self.connection()).await.map_err(db_error)?;
+        if let Some(id) = cancelled {
+            self.queue_withdraw("request", &id, core_domain::domains::sync_push::now_ms())
+                .await?;
             self.notify_push_activity();
+            return Ok(true);
         }
-        Ok(cancelled)
+        Ok(false)
     }
     /// D08 locks the call and re-evaluates policy, grants and secrets.
     /// Commit the transition with its local operation or durable outbox entry. Never reopen consumed.
@@ -276,12 +280,13 @@ impl PgWrite {
         if self.retire_unprovable_cards(port).await? {
             return Ok(1);
         }
-        let calls:Vec<String>=sqlx::query_scalar("UPDATE app.approvals SET status='expired',version=version+1
+        let expired: Vec<(String, String)> = sqlx::query_as("UPDATE app.approvals SET status='expired',version=version+1
           WHERE wid=$1 AND id IN (SELECT id FROM app.approvals a WHERE wid=$1 AND expires_at<=$2 AND status IN ('pending','approved')
           AND NOT EXISTS(SELECT FROM app.legacy_approval_proof l WHERE (l.wid,l.approval_id)=(a.wid,a.id) AND l.disposition<>'resume')
-          ORDER BY expires_at,legacy_seq LIMIT 50 FOR UPDATE SKIP LOCKED) RETURNING tool_call_id")
+          ORDER BY expires_at,legacy_seq LIMIT 50 FOR UPDATE SKIP LOCKED) RETURNING id, tool_call_id")
             .bind(wid).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
-        for call in calls {
+        for (id, call) in expired {
+            self.queue_withdraw("request", &id, now).await?;
             port.expired(self, &call).await?
         }
         let next:Option<i64>=sqlx::query_scalar("SELECT min(expires_at) FROM app.approvals a WHERE wid=$1 AND status IN ('pending','approved')

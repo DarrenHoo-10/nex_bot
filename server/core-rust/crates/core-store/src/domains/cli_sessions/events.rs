@@ -228,11 +228,14 @@ impl PgWrite {
         let res = sqlx::query("UPDATE app.cli_agent_requests SET team_held=$3 WHERE wid=app.current_wid() AND session_key=$1 AND id=$2 AND status='pending' AND team_held<>$3 AND tool NOT LIKE 'nexbot:%'")
             .bind(key).bind(id).bind(held).execute(self.connection()).await.map_err(db_error)?;
         if res.rows_affected() == 1 {
-            if !held {
+            let now = now_ms();
+            if held {
+                self.queue_withdraw("request", id, now).await?;
+            } else {
                 self.queue_apple_if_enabled(
                     &format!("card:{id}"),
                     crate::domains::sync_push::Audience::Cli,
-                    now_ms(),
+                    now,
                 )
                 .await?;
             }
@@ -245,9 +248,13 @@ impl PgWrite {
           .bind(device).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_expire(&mut self) -> Result<Vec<(String, String)>> {
+        let now = now_ms();
         let expired: Vec<(String, String)> = sqlx::query_as("UPDATE app.cli_agent_requests SET status='expired',decided_by='timeout' WHERE wid=app.current_wid() AND id IN(SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending' AND expires_at<=$1 ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING session_key,id")
- .bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)?;
+ .bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
         if !expired.is_empty() {
+            for (_, id) in &expired {
+                self.queue_withdraw("request", id, now).await?;
+            }
             self.notify_push_activity();
         }
         Ok(expired)
@@ -299,6 +306,10 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         if !closed.is_empty() {
+            let now = now_ms();
+            for (_, id, _) in &closed {
+                self.queue_withdraw("request", id, now).await?;
+            }
             self.cli_card_closed();
         }
         Ok(closed)
@@ -336,6 +347,7 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         if resolved.is_some() {
+            self.queue_withdraw("request", id, now_ms()).await?;
             self.cli_card_closed();
         }
         Ok(resolved)
@@ -379,9 +391,44 @@ impl PgWrite {
                 if all {
                     sqlx::query("UPDATE app.cli_session_attention SET seen_at=$1 WHERE wid=app.current_wid() AND seen_at<$1")
                         .bind(now).execute(self.connection()).await.map_err(db_error)?;
+                    self.queue_withdraw_all_sessions(now).await?;
                 } else {
+                    let key = field(b, "key")?;
+                    let skip_withdraw = if source == "desktop-auto" {
+                        // Mirror cli_mobile_seen: desktop-auto within the 20s grace window
+                        // does not withdraw mobile notifications for non-asked completions.
+                        let in_grace: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(
+                               SELECT 1 FROM app.cli_mobile_pending
+                               WHERE wid=app.current_wid() AND session_key=$1
+                                 AND desktop_seen AND due_at>$2
+                             ) OR EXISTS(
+                               SELECT 1 FROM app.cli_session_attention a
+                               WHERE a.wid=app.current_wid() AND a.session_key=$1
+                                 AND a.turn_ended_at IS NOT NULL
+                                 AND a.turn_ended_at + 20000 > $2
+                                 AND NOT COALESCE(a.asked, false)
+                                 AND NOT EXISTS(
+                                   SELECT 1 FROM app.cli_agent_requests r
+                                   WHERE r.wid=a.wid AND r.session_key=a.session_key
+                                     AND r.kind='question' AND r.status='pending'
+                                 )
+                             )",
+                        )
+                        .bind(key)
+                        .bind(now)
+                        .fetch_one(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                        in_grace
+                    } else {
+                        false
+                    };
                     sqlx::query("UPDATE app.cli_session_attention SET seen_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND seen_at<$2")
-                        .bind(field(b,"key")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                        .bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                    if !skip_withdraw {
+                        self.queue_withdraw("session", key, now).await?;
+                    }
                 }
                 self.notify_push_activity();
             }
@@ -405,6 +452,9 @@ impl PgWrite {
                 if hidden {
                     sqlx::query("DELETE FROM app.cli_mobile_pending WHERE wid=app.current_wid() AND session_key=ANY($1)")
                         .bind(&ids).execute(self.connection()).await.map_err(db_error)?;
+                    for key in &ids {
+                        self.queue_withdraw("session", key, now).await?;
+                    }
                 }
                 self.notify_push_activity();
                 if b.get("keys").is_some() {
@@ -680,10 +730,15 @@ impl<M> PgTx<M> {
 
 impl PgWrite {
     pub async fn cli_close_orphans(&mut self, device: &str) -> Result<Vec<(String, String)>> {
-        sqlx::query_as("UPDATE app.cli_agent_requests r SET status='resolved',decided_by='gone'
+        let closed: Vec<(String, String)> = sqlx::query_as("UPDATE app.cli_agent_requests r SET status='resolved',decided_by='gone'
             WHERE r.wid=app.current_wid() AND r.status='pending' AND split_part(r.session_key,':',1)=$1
             AND NOT EXISTS(SELECT FROM app.cli_agent_sessions s WHERE s.wid=r.wid AND s.key=r.session_key)
-            RETURNING session_key,id").bind(device).fetch_all(self.connection()).await.map_err(db_error)
+            RETURNING session_key,id").bind(device).fetch_all(self.connection()).await.map_err(db_error)?;
+        let now = now_ms();
+        for (_, id) in &closed {
+            self.queue_withdraw("request", id, now).await?;
+        }
+        Ok(closed)
     }
 }
 
@@ -695,12 +750,14 @@ impl PgWrite {
         choice: &Value,
         c: &WorkspaceCipher,
     ) -> Result<()> {
+        let now = now_ms();
         let n=sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot',decision_json=$3
             WHERE wid=app.current_wid() AND id=$1 AND session_key=$2 AND tool='nexbot:triage' AND status='pending' AND expires_at>$4")
-            .bind(id).bind(key).bind(c.encrypt_json(choice)?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            .bind(id).bind(key).bind(c.encrypt_json(choice)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() != 1 {
             return Err(CoreError::Conflict);
         }
+        self.queue_withdraw("request", id, now).await?;
         Ok(())
     }
 }

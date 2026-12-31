@@ -300,6 +300,66 @@ pub trait Notifications: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 }
+pub const WITHDRAW_MAX_IDS: usize = 40;
+pub const WITHDRAW_MAX_BYTES: usize = 4096;
+pub const WITHDRAW_COALESCE_MS: i64 = 5_000;
+pub const WITHDRAW_MIN_INTERVAL_MS: i64 = 60_000;
+pub const PUSH_DELIVERY_RETENTION_MS: i64 = 7 * 86_400_000;
+
+/// Fits as many `(kind, target_id)` entries as possible into one APNs silent
+/// background withdraw payload respecting both the 40-ID cap and the 4KB limit.
+pub fn fit_withdraw_batch(items: &[(String, String)]) -> (Vec<usize>, String) {
+    let mut selected = Vec::new();
+    let mut requests: Vec<&str> = Vec::new();
+    let mut sessions: Vec<&str> = Vec::new();
+    let mut bots: Vec<&str> = Vec::new();
+    let mut best_body = String::new();
+
+    for (idx, (kind, id)) in items.iter().enumerate() {
+        if selected.len() >= WITHDRAW_MAX_IDS {
+            break;
+        }
+        if id.is_empty() {
+            continue;
+        }
+        let target_vec = match kind.as_str() {
+            "request" => &mut requests,
+            "session" => &mut sessions,
+            "bot" => &mut bots,
+            _ => continue,
+        };
+        target_vec.push(id.as_str());
+        let body = serde_json::json!({
+            "aps": { "content-available": 1 },
+            "withdraw": {
+                "requests": requests,
+                "sessions": sessions,
+                "bots": bots,
+            }
+        })
+        .to_string();
+        if body.len() > WITHDRAW_MAX_BYTES {
+            match kind.as_str() {
+                "request" => {
+                    requests.pop();
+                }
+                "session" => {
+                    sessions.pop();
+                }
+                "bot" => {
+                    bots.pop();
+                }
+                _ => {}
+            }
+            break;
+        }
+        selected.push(idx);
+        best_body = body;
+    }
+
+    (selected, best_body)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApnsPushType {
     Alert,
@@ -319,12 +379,40 @@ pub struct Delivery {
     pub token: Option<zeroize::Zeroizing<String>>,
     pub sandbox: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderResult {
     Accepted,
     Gone,
     Rejected(u16),
     NotExecuted,
     Unknown,
+}
+
+#[cfg(test)]
+mod withdraw_tests {
+    use super::*;
+
+    #[test]
+    fn fit_withdraw_batch_enforces_40_id_and_4kb_limits() {
+        let many: Vec<(String, String)> = (0..55)
+            .map(|i| ("request".to_owned(), format!("req-{i}")))
+            .collect();
+        let (indices, body) = fit_withdraw_batch(&many);
+        assert_eq!(indices.len(), 40);
+        assert!(body.len() <= WITHDRAW_MAX_BYTES);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["aps"]["content-available"], 1);
+        assert_eq!(parsed["withdraw"]["requests"].as_array().unwrap().len(), 40);
+
+        // Very long session keys hit the 4KB cap before 40 IDs.
+        let huge: Vec<(String, String)> = (0..30)
+            .map(|i| ("session".to_owned(), format!("dev:{}:{}", i, "x".repeat(300))))
+            .collect();
+        let (indices2, body2) = fit_withdraw_batch(&huge);
+        assert!(!indices2.is_empty());
+        assert!(indices2.len() < 30);
+        assert!(body2.len() <= WITHDRAW_MAX_BYTES);
+    }
 }
 
 impl Selection {

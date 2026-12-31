@@ -6,7 +6,10 @@ use crate::{
 };
 use core_domain::{
     CoreError, Result,
-    domains::sync_push::{Client, Registration, now_ms},
+    domains::sync_push::{
+        Client, PUSH_DELIVERY_RETENTION_MS, ProviderResult, Registration, WITHDRAW_COALESCE_MS,
+        WITHDRAW_MIN_INTERVAL_MS, fit_withdraw_batch, now_ms,
+    },
     legacy_crypto::WorkspaceCipher,
     legacy_digest::{JsValue, hash, json_stringify},
 };
@@ -28,8 +31,30 @@ pub enum Audience<'a> {
 impl<M: Send> PgTx<M> {
     pub async fn push_delay(&mut self) -> Result<u64> {
         let w = self.context().wid();
-        let ms=sqlx::query_scalar::<_,i64>("SELECT coalesce(ceil(extract(epoch FROM (min(due_at)-clock_timestamp()))*1000)::bigint,15000) FROM app.outbox WHERE wid=$1 AND state='ready' AND kind='push'").bind(w).fetch_one(self.connection()).await.map_err(db_error)?;
-        Ok(ms.clamp(1, 15000) as u64)
+        let now = now_ms();
+        let outbox_ms = sqlx::query_scalar::<_, i64>(
+            "SELECT coalesce(ceil(extract(epoch FROM (min(due_at)-clock_timestamp()))*1000)::bigint,15000)
+             FROM app.outbox WHERE wid=$1 AND state='ready' AND kind='push'",
+        )
+        .bind(w)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        let withdraw_due: Option<i64> = sqlx::query_scalar(
+            "SELECT min(GREATEST(q.due_at, d.withdraw_last_sent_at + $2))
+             FROM app.push_withdraw_queue q
+             JOIN app.apns_devices d ON (d.wid, d.token_hash) = (q.wid, q.token_hash)
+             WHERE q.wid=$1 AND q.batch_id IS NULL
+               AND 'withdraw' = ANY(d.features) AND d.retry_after <= $3",
+        )
+        .bind(w)
+        .bind(WITHDRAW_MIN_INTERVAL_MS)
+        .bind(now)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        let withdraw_ms = withdraw_due.map_or(15000, |due| due.saturating_sub(now).max(1));
+        Ok(outbox_ms.min(withdraw_ms).clamp(1, 15000) as u64)
     }
     pub async fn push_status(
         &mut self,
@@ -53,6 +78,7 @@ impl<M: Send> PgTx<M> {
     pub async fn push_address(&mut self, p: &PushRef) -> Result<Option<Address>> {
         let wid = self.context().wid();
         let live = p.channel == Channel::Activity;
+        let is_withdraw = p.channel == Channel::Apns && p.event.starts_with("withdraw:");
         let seq = if live && p.event.starts_with("live:") {
             Some(live_seq(&p.event)?)
         } else {
@@ -62,13 +88,16 @@ impl<M: Send> PgTx<M> {
             "SELECT session_id,environment='sandbox',
  CASE WHEN $4 THEN activity_token ELSE token_ciphertext END FROM app.apns_devices
  WHERE wid=$1 AND binding=$2 AND (CASE WHEN $4 THEN activity_hash=$3 AND activity_token IS NOT NULL AND ($6::bigint IS NULL OR activity_seq=$6)
+ WHEN $7 THEN token_hash=$3 AND retry_after<=$5 AND 'withdraw'=ANY(features)
  ELSE token_hash=$3 AND retry_after<=$5 AND alerts_enabled END)",
         )
         .bind(wid)
         .bind(p.version)
         .bind(&p.digest)
         .bind(live)
-        .bind(now_ms()).bind(seq)
+        .bind(now_ms())
+        .bind(seq)
+        .bind(is_withdraw)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
@@ -77,6 +106,26 @@ impl<M: Send> PgTx<M> {
             sandbox,
             ciphertext,
         }))
+    }
+
+    pub async fn push_withdraw_batch_items(
+        &mut self,
+        token_hash: &str,
+        batch_id: Uuid,
+    ) -> Result<Vec<(String, String)>> {
+        let wid = self.context().wid();
+        sqlx::query_as(
+            "SELECT kind, target_id
+             FROM app.push_withdraw_queue
+             WHERE wid=$1 AND token_hash=$2 AND batch_id=$3
+             ORDER BY queued_at ASC, kind ASC, target_id ASC",
+        )
+        .bind(wid)
+        .bind(token_hash)
+        .bind(batch_id)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)
     }
 }
 impl PgWrite {
@@ -295,30 +344,341 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub async fn push_result(&mut self, p: &PushRef, status: u16) -> Result<()> {
+    pub async fn push_result(&mut self, p: &PushRef, result: ProviderResult) -> Result<()> {
         let w = self.context().wid();
-        if p.channel == Channel::Activity && status == 200 && p.event.starts_with("live:end:") {
-            sqlx::query("UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND activity_seq=$4")
+        let now = now_ms();
+        if p.channel == Channel::Apns
+            && let Some(batch_str) = p.event.strip_prefix("withdraw:")
+        {
+            let batch_id = Uuid::parse_str(batch_str).map_err(|_| CoreError::Invalid)?;
+            match result {
+                // Unknown MUST be treated as sent so we never double-send or spin.
+                ProviderResult::Accepted | ProviderResult::Unknown => {
+                    sqlx::query(
+                        "DELETE FROM app.push_withdraw_queue
+                         WHERE wid=$1 AND token_hash=$2 AND batch_id=$3",
+                    )
+                    .bind(w)
+                    .bind(&p.digest)
+                    .bind(batch_id)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    sqlx::query(
+                        "UPDATE app.apns_devices
+                         SET withdraw_last_sent_at=GREATEST(withdraw_last_sent_at, $4)
+                         WHERE wid=$1 AND binding=$2 AND token_hash=$3",
+                    )
+                    .bind(w)
+                    .bind(p.version)
+                    .bind(&p.digest)
+                    .bind(now)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    sqlx::query(
+                        "UPDATE app.push_withdraw_queue
+                         SET due_at=GREATEST(due_at, $3)
+                         WHERE wid=$1 AND token_hash=$2 AND batch_id IS NULL",
+                    )
+                    .bind(w)
+                    .bind(&p.digest)
+                    .bind(now + WITHDRAW_MIN_INTERVAL_MS)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    return Ok(());
+                }
+                ProviderResult::NotExecuted => {
+                    sqlx::query(
+                        "UPDATE app.push_withdraw_queue SET batch_id=NULL
+                         WHERE wid=$1 AND token_hash=$2 AND batch_id=$3",
+                    )
+                    .bind(w)
+                    .bind(&p.digest)
+                    .bind(batch_id)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    return Ok(());
+                }
+                ProviderResult::Gone => {
+                    return self.remove_transferred(p).await;
+                }
+                ProviderResult::Rejected(code) => {
+                    sqlx::query(
+                        "DELETE FROM app.push_withdraw_queue
+                         WHERE wid=$1 AND token_hash=$2 AND batch_id=$3",
+                    )
+                    .bind(w)
+                    .bind(&p.digest)
+                    .bind(batch_id)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    let retry = now + if code >= 500 { 900000 } else { 60000 };
+                    sqlx::query(
+                        "UPDATE app.apns_devices
+                         SET withdraw_last_sent_at=GREATEST(withdraw_last_sent_at, $4),
+                             retry_after=GREATEST(retry_after, $5)
+                         WHERE wid=$1 AND binding=$2 AND token_hash=$3",
+                    )
+                    .bind(w)
+                    .bind(p.version)
+                    .bind(&p.digest)
+                    .bind(now)
+                    .bind(retry)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    return Ok(());
+                }
+            }
+        }
+
+        let status = match result {
+            ProviderResult::Accepted => Some(200),
+            ProviderResult::Gone => Some(410),
+            ProviderResult::Rejected(code) => Some(code),
+            ProviderResult::NotExecuted => return Ok(()),
+            ProviderResult::Unknown => None,
+        };
+        if p.channel == Channel::Activity
+            && matches!(result, ProviderResult::Accepted | ProviderResult::Unknown)
+            && p.event.starts_with("live:end:")
+        {
+            sqlx::query("UPDATE app.apns_devices SET activity_token=NULL,activity_hash=NULL,activity_token_at=0 WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND activity_seq=$4")
  .bind(w).bind(p.version).bind(&p.digest).bind(live_seq(&p.event)?).execute(self.connection()).await.map_err(db_error)?;
             return Ok(());
         }
-        if status == 410 {
+        if status == Some(410) {
             return self.remove_transferred(p).await;
         }
         match p.channel {
             Channel::Apns => {
-                let err = (status != 200).then(|| format!("HTTP {status}"));
-                let retry = if status == 200 {
-                    0
-                } else {
-                    now_ms() + if status >= 500 { 900000 } else { 60000 }
-                };
-                sqlx::query("UPDATE app.apns_devices SET last_error=$4,retry_after=$5 WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND (last_error IS DISTINCT FROM $4 OR retry_after<>$5)")
+                if matches!(result, ProviderResult::Accepted | ProviderResult::Unknown) {
+                    self.record_push_delivery(p, now).await?;
+                }
+                if let Some(status) = status {
+                    let err = (status != 200).then(|| format!("HTTP {status}"));
+                    let retry = if status == 200 {
+                        0
+                    } else {
+                        now + if status >= 500 { 900000 } else { 60000 }
+                    };
+                    sqlx::query("UPDATE app.apns_devices SET last_error=$4,retry_after=$5 WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND (last_error IS DISTINCT FROM $4 OR retry_after<>$5)")
  .bind(w).bind(p.version).bind(&p.digest).bind(err).bind(retry).execute(self.connection()).await.map_err(db_error)?;
+                }
                 Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    async fn record_push_delivery(&mut self, p: &PushRef, at: i64) -> Result<()> {
+        let w = self.context().wid();
+        let target: Option<(&'static str, String)> =
+            if let Some(id) = p.event.strip_prefix("approval:") {
+                (!id.is_empty()).then(|| ("request", id.to_owned()))
+            } else if let Some(id) = p.event.strip_prefix("card:") {
+                (!id.is_empty()).then(|| ("request", id.to_owned()))
+            } else if let Some(msg_id) = p.event.strip_prefix("reply:") {
+                let bot_id: Option<String> = sqlx::query_scalar(
+                    "SELECT bot_id FROM app.message WHERE wid=$1 AND id=$2 LIMIT 1",
+                )
+                .bind(w)
+                .bind(msg_id)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?;
+                bot_id.filter(|s| !s.is_empty()).map(|b| ("bot", b))
+            } else {
+                let parts: Vec<&str> = p.event.split(':').collect();
+                if parts.len() >= 5
+                    && !parts[0].is_empty()
+                    && !parts[1].is_empty()
+                    && !parts[2].is_empty()
+                {
+                    Some(("session", format!("{}:{}:{}", parts[0], parts[1], parts[2])))
+                } else {
+                    None
+                }
+            };
+        let Some((kind, target_id)) = target else {
+            return Ok(());
+        };
+        sqlx::query(
+            "INSERT INTO app.push_deliveries(wid,token_hash,kind,target_id,delivered_at,expires_at)
+             SELECT $1, d.token_hash, $3, $4, $5, $6
+             FROM app.apns_devices d
+             WHERE d.wid=$1 AND d.binding=$2 AND d.token_hash=$7
+             ON CONFLICT (wid,token_hash,kind,target_id) DO UPDATE
+             SET delivered_at=GREATEST(app.push_deliveries.delivered_at, excluded.delivered_at),
+                 expires_at=GREATEST(app.push_deliveries.expires_at, excluded.expires_at)",
+        )
+        .bind(w)
+        .bind(p.version)
+        .bind(kind)
+        .bind(target_id)
+        .bind(at)
+        .bind(at + PUSH_DELIVERY_RETENTION_MS)
+        .bind(&p.digest)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub async fn queue_withdraw(&mut self, kind: &str, target_id: &str, at: i64) -> Result<()> {
+        if target_id.is_empty() || !matches!(kind, "request" | "session" | "bot") {
+            return Ok(());
+        }
+        let w = self.context().wid();
+        let targets: Vec<(String, i64, Option<i64>)> = sqlx::query_as(
+            "WITH matched AS (
+               DELETE FROM app.push_deliveries
+               WHERE wid=$1 AND kind=$2 AND target_id=$3 AND expires_at>$4
+               RETURNING token_hash
+             )
+             SELECT d.token_hash, d.withdraw_last_sent_at,
+                    (SELECT min(q.due_at) FROM app.push_withdraw_queue q
+                     WHERE q.wid=d.wid AND q.token_hash=d.token_hash AND q.batch_id IS NULL)
+             FROM matched m
+             JOIN app.apns_devices d ON (d.wid, d.token_hash) = ($1, m.token_hash)
+             WHERE 'withdraw' = ANY(d.features)",
+        )
+        .bind(w)
+        .bind(kind)
+        .bind(target_id)
+        .bind(at)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        for (token_hash, last_sent, existing_due) in targets {
+            let floor = last_sent.saturating_add(WITHDRAW_MIN_INTERVAL_MS);
+            let due_at = existing_due
+                .unwrap_or_else(|| at.saturating_add(WITHDRAW_COALESCE_MS))
+                .max(floor);
+            sqlx::query(
+                "INSERT INTO app.push_withdraw_queue(wid,token_hash,kind,target_id,queued_at,due_at,batch_id)
+                 VALUES($1,$2,$3,$4,$5,$6,NULL)
+                 ON CONFLICT (wid,token_hash,kind,target_id) DO UPDATE
+                 SET queued_at=excluded.queued_at,
+                     due_at=LEAST(app.push_withdraw_queue.due_at, excluded.due_at),
+                     batch_id=NULL",
+            )
+            .bind(w)
+            .bind(&token_hash)
+            .bind(kind)
+            .bind(target_id)
+            .bind(at)
+            .bind(due_at)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
+        self.notify_on_commit("push.send");
+        Ok(())
+    }
+
+    pub async fn queue_withdraw_all_sessions(&mut self, at: i64) -> Result<()> {
+        let w = self.context().wid();
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT target_id FROM app.push_deliveries
+             WHERE wid=$1 AND kind='session' AND expires_at>$2",
+        )
+        .bind(w)
+        .bind(at)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for key in keys {
+            self.queue_withdraw("session", &key, at).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn schedule_due_withdraws(&mut self, topic: &str, at: i64) -> Result<()> {
+        let w = self.context().wid();
+        let devices: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT DISTINCT d.token_hash, d.binding
+             FROM app.push_withdraw_queue q
+             JOIN app.apns_devices d ON (d.wid, d.token_hash) = (q.wid, q.token_hash)
+             WHERE q.wid=$1 AND q.batch_id IS NULL AND q.due_at<=$2
+               AND d.bundle_id=$3 AND d.retry_after<=$2
+               AND 'withdraw' = ANY(d.features)
+               AND d.withdraw_last_sent_at + $4 <= $2
+               AND NOT EXISTS (
+                 SELECT 1 FROM app.push_withdraw_queue inflight
+                 WHERE inflight.wid=q.wid AND inflight.token_hash=q.token_hash
+                   AND inflight.batch_id IS NOT NULL
+               )
+             ORDER BY d.token_hash
+             LIMIT 64",
+        )
+        .bind(w)
+        .bind(at)
+        .bind(topic)
+        .bind(WITHDRAW_MIN_INTERVAL_MS)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for (token_hash, binding) in devices {
+            let items: Vec<(String, String)> = sqlx::query_as(
+                "SELECT kind, target_id
+                 FROM app.push_withdraw_queue
+                 WHERE wid=$1 AND token_hash=$2 AND batch_id IS NULL
+                 ORDER BY queued_at ASC, kind ASC, target_id ASC
+                 LIMIT 40",
+            )
+            .bind(w)
+            .bind(&token_hash)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            let (selected, _) = fit_withdraw_batch(&items);
+            if selected.is_empty() {
+                continue;
+            }
+            let batch_id = Uuid::new_v4();
+            let mut kinds = Vec::with_capacity(selected.len());
+            let mut ids = Vec::with_capacity(selected.len());
+            for idx in selected {
+                kinds.push(items[idx].0.clone());
+                ids.push(items[idx].1.clone());
+            }
+            sqlx::query(
+                "UPDATE app.push_withdraw_queue q
+                 SET batch_id=$3
+                 FROM unnest($4::text[], $5::text[]) AS s(kind, target_id)
+                 WHERE q.wid=$1 AND q.token_hash=$2 AND q.batch_id IS NULL
+                   AND q.kind=s.kind AND q.target_id=s.target_id",
+            )
+            .bind(w)
+            .bind(&token_hash)
+            .bind(batch_id)
+            .bind(&kinds)
+            .bind(&ids)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            let send_due = at.min(now_ms());
+            self.queue_notification(
+                PushRef {
+                    channel: Channel::Apns,
+                    version: binding,
+                    digest: token_hash,
+                    event: format!("withdraw:{batch_id}"),
+                    expires_ms: at.max(now_ms()) + 300_000,
+                },
+                send_due,
+            )
+            .await?;
+        }
+        Ok(())
     }
     pub async fn remove_transferred(&mut self, p: &PushRef) -> Result<()> {
         let w = self.context().wid();
@@ -515,6 +875,12 @@ impl PgWrite {
               THEN (payload_ref::jsonb->>'expires_ms')::numeric<=$2::bigint ELSE false END ELSE false END
             ORDER BY due_at,effect_key LIMIT 32 FOR UPDATE SKIP LOCKED) expired")
           .bind(w).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("DELETE FROM app.push_deliveries WHERE wid=$1 AND expires_at<=$2")
+            .bind(w)
+            .bind(at)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(())
     }
     pub async fn end_preflight(&mut self, a: &crate::postgres::Attempt, retry: bool) -> Result<()> {

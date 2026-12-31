@@ -131,6 +131,14 @@ impl Authoritative {
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
+        if let Some(batch_str) = event.event.strip_prefix("withdraw:") {
+            let Ok(batch_id) = uuid::Uuid::parse_str(batch_str) else {
+                return Ok(None);
+            };
+            let items = tx.push_withdraw_batch_items(&event.digest, batch_id).await?;
+            return Ok(apns::withdraw_payload(&items));
+        }
+
         let Some(dev) = tx
             .push_alert_device(event.version, &event.digest, session, at)
             .await?
@@ -3262,6 +3270,234 @@ mod tests {
             let quiet_json: Value = serde_json::from_str(&quiet_err.body).unwrap();
             assert_eq!(quiet_json["aps"]["interruption-level"], "passive");
             assert!(quiet_json["aps"].get("sound").is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn withdraw_tracks_deliveries_respects_grace_coalesces_rate_limits_and_treats_unknown_as_sent() {
+        use core_domain::domains::sync_push::{ApnsPushType, ProviderResult};
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[21; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[21; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "npm test"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active'),(app.current_wid(),'fixture','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','fixture','active','助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','fixture',0,2);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                       VALUES(app.current_wid(),'c1','b1','fixture','open','对话');
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+                       VALUES(app.current_wid(),'m1','b1','fixture',1,'assistant','message','answer:1','你好',{now},'c1');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','任务1','idle',{now},1,{now}),
+                             (app.current_wid(),'dev1:pi:s2','dev1','pi','s2','','/src','任务2','idle',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_by_bot,seen_at,asked)
+                       VALUES(app.current_wid(),'dev1:pi:s1','personal','local-owner','done',{now},{now},{now},'end',0,0,false),
+                             (app.current_wid(),'dev1:pi:s2','personal','local-owner','done',{old},{old},{old},'end',0,0,false);
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
+                       VALUES(app.current_wid(),'card-w1','dev1:pi:s1','permission','bash','{req_summary}','pending',{now},{exp});",
+                    old = now - 30_000,
+                ),
+            )
+            .await;
+
+            // Register two devices: dev_w supports withdraw; dev_old does not.
+            let tok_w = "11".repeat(32);
+            let tok_old = "22".repeat(32);
+            let ver_w = Uuid::new_v4();
+            let ver_old = Uuid::new_v4();
+            let reg_w = Registration::parse(
+                &json!({
+                    "token": tok_w, "platform": "ios", "environment": "sandbox",
+                    "bundleId": "cn.example.app", "cliEnabled": true, "replyMode": "all",
+                    "features": ["withdraw"]
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let reg_old = Registration::parse(
+                &json!({
+                    "token": tok_old, "platform": "ios", "environment": "sandbox",
+                    "bundleId": "cn.example.app", "cliEnabled": true, "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut c2 = client();
+            c2.device_id = Some("phone-old".into());
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-w", &client(), &reg_w, &cipher, ver_w)
+                .await
+                .unwrap();
+            tx.register_push("sess-old", &c2, &reg_old, &cipher, ver_old)
+                .await
+                .unwrap();
+
+            // Record deliveries (card Accepted, s1 Accepted, s2 Unknown, bot reply Accepted).
+            for (ver, tok, ev, res) in [
+                (ver_w, &tok_w, "card:card-w1", ProviderResult::Accepted),
+                (ver_old, &tok_old, "card:card-w1", ProviderResult::Accepted),
+                (ver_w, &tok_w, &format!("dev1:pi:s1:done:{now}"), ProviderResult::Accepted),
+                (ver_w, &tok_w, &format!("dev1:pi:s2:done:{}", now - 30_000), ProviderResult::Unknown),
+                (ver_w, &tok_w, "reply:m1", ProviderResult::Accepted),
+            ] {
+                tx.push_result(
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version: ver,
+                        digest: hash(tok),
+                        event: ev.into(),
+                        expires_ms: exp,
+                    },
+                    res,
+                )
+                .await
+                .unwrap();
+            }
+
+            // 1. desktop-auto within 20s grace on s1 must NOT enqueue a withdraw.
+            tx.cli_mark("seen", &json!({"key": "dev1:pi:s1", "source": "desktop-auto"}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let s1_queued: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1 AND kind='session' AND target_id='dev1:pi:s1'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(s1_queued, 0, "desktop-auto inside 20s grace must not withdraw");
+
+            // 2. Resolving card-w1 + desktop-auto past 20s grace on s2 + bot mark_read coalesce on tok_w only.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.cli_resolve("card-w1", "dev1", "terminal").await.unwrap();
+            tx.cli_mark("seen", &json!({"key": "dev1:pi:s2", "source": "desktop-auto"}))
+                .await
+                .unwrap();
+            tx.mark_read("b1", None, 1).await.unwrap();
+            tx.commit().await.unwrap();
+
+            // Device without withdraw feature never gets queued.
+            let old_queued: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1 AND token_hash=$2",
+            )
+            .bind(db.wid)
+            .bind(hash(&tok_old))
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(old_queued, 0);
+
+            // Within 5s coalescing window, nothing schedules yet.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.schedule_due_withdraws("cn.example.app", now + 2_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let outbox_early: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(outbox_early, 0, "must coalesce for 5s");
+
+            // At now + 6s, all three items schedule into ONE withdraw batch.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.schedule_due_withdraws("cn.example.app", now + 6_000)
+                .await
+                .unwrap();
+            let attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(attempts.len(), 1, "all items must coalesce into one silent push");
+            let p_ref: PushRef = serde_json::from_str(&attempts[0].payload_ref).unwrap();
+            assert!(p_ref.event.starts_with("withdraw:"));
+            tx.commit().await.unwrap();
+
+            // Authoritative reader produces background prio-5 silent payload with all 3 targets.
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[21; 32], None).unwrap(),
+                vault,
+            );
+            let payload = reader
+                .current(&job, &p_ref, "sess-w", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("withdraw payload");
+            assert_eq!(payload.push_type, ApnsPushType::Background);
+            assert_eq!(payload.priority, 5);
+            assert!(payload.body.len() <= 4096);
+            let body: Value = serde_json::from_str(&payload.body).unwrap();
+            assert_eq!(body["aps"]["content-available"], 1);
+            assert_eq!(body["withdraw"]["requests"], json!(["card-w1"]));
+            assert_eq!(body["withdraw"]["sessions"], json!(["dev1:pi:s2"]));
+            assert_eq!(body["withdraw"]["bots"], json!(["b1"]));
+
+            // 3. ProviderResult::Unknown on withdraw MUST be treated as sent (deletes batch, enforces 60s rate limit).
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.push_result(&p_ref, ProviderResult::Unknown).await.unwrap();
+            tx.commit().await.unwrap();
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(remaining, 0, "Unknown must mark withdraw batch as sent");
+
+            // Explicit seen on s1 now enqueues, but 1/min rate limit prevents scheduling before 60s.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.cli_mark("seen", &json!({"key": "dev1:pi:s1", "source": "explicit"}))
+                .await
+                .unwrap();
+            let check_at = now_ms();
+            tx.schedule_due_withdraws("cn.example.app", check_at + 10_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let in_cooldown: Option<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT batch_id FROM app.push_withdraw_queue WHERE wid=$1 AND target_id='dev1:pi:s1'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(in_cooldown.is_none(), "must rate-limit to at most 1 withdraw per minute");
+
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.schedule_due_withdraws("cn.example.app", check_at + 65_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let after_cooldown: Option<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT batch_id FROM app.push_withdraw_queue WHERE wid=$1 AND target_id='dev1:pi:s1'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(after_cooldown.is_some(), "must schedule once 60s window passes");
         })
         .await;
     }
