@@ -6,7 +6,7 @@ import type { CliSessionKey } from "../../../shared/cli-agents";
 import type { CliBoard, CliBoardWaitingItem } from "../../../shared/cli-board";
 import { answerRequest, cancelDispatch, CliApiError, fetchBoard } from "./api";
 import { BOARD_SNOOZE_MS, BOARD_WAITING_SNOOZE_KEY, snoozeWaitingItem } from "./board";
-import { session } from "./fixtures";
+import { permissionRequest, session } from "./fixtures";
 import type { CliStream, StreamEvent } from "./stream";
 import { TaskBoard, type TaskBoardProps } from "./TaskBoard";
 
@@ -683,6 +683,29 @@ describe("TaskBoard", () => {
     expect(resumeBtn!.textContent?.trim()).toBe("恢复");
     await act(async () => { resumeBtn!.click(); });
     expect(onTogglePause).toHaveBeenCalledWith(false);
+  });
+
+  it("shows the full message before enabling approval for only that waiting item", async () => {
+    const request = permissionRequest({
+      key: LEAD_KEY, tool: "nexbot:message:confirm", summary: "发给乙", always: true, createdAt: NOW,
+      detail: "甲 (wb-a) → 乙 (wb-b)\n\n正文".padEnd(4000, "字"),
+    });
+    vi.mocked(fetchBoard).mockResolvedValue({ at: NOW, dispatches: [], runs: [], waiting: [{
+      id: "request:" + request.id, sessionKey: LEAD_KEY, sessionTitle: "甲", kind: "request",
+      requestId: request.id, requestKind: "permission", tool: request.tool, text: request.summary, since: NOW,
+    }] });
+    const onAnswerRequest = vi.fn().mockResolvedValue({ outcome: "ok" });
+    await renderBoard({ requestFor: () => request, onAnswerRequest });
+    const row = container.querySelector(".tb-waiting-item")!;
+    expect(row.textContent).toContain("发送会话消息");
+    expect(row.textContent).toContain(request.summary);
+    expect(row.textContent).not.toContain("同意发送");
+    await act(async () => row.querySelector<HTMLButtonElement>(".tb-expand-btn")!.click());
+    expect(row.querySelector(".na-message-confirm-text")?.textContent).toBe(request.detail);
+    const choices = [...row.querySelectorAll<HTMLButtonElement>(".tb-waiting-btn:not([data-tone=muted])")];
+    expect(choices.map(b => b.textContent)).toEqual(["同意发送", "拒绝"]);
+    await act(async () => choices[0]!.click());
+    expect(onAnswerRequest).toHaveBeenCalledExactlyOnceWith(LEAD_KEY, request.id, "allow", undefined);
   });
 
   it("opens the original session when approval details cannot be verified", async () => {

@@ -133,17 +133,19 @@ impl FeishuInteraction {
 
 impl TranslationJev {
     pub(super) fn from_env(workspace_core: &str) -> Self {
-        let account = resolve_translation_env_account(workspace_core);
-        Self {
-            account,
-            slots: Arc::new(Semaphore::new(TRANSLATION_MAX_CONCURRENCY)),
-            breaker: Arc::new(Mutex::new(Breaker::default())),
-        }
+        Self::from_account(resolve_translation_env_account(workspace_core))
+    }
+
+    pub(super) fn for_group_work(workspace_core: &str) -> Self {
+        Self::from_account(resolve_group_work_account(workspace_core, env_trimmed))
     }
 
     #[cfg(test)]
     pub(super) fn with_account(key: &str, base_url: &str) -> Self {
-        let account = build_account(key.to_owned(), Some(base_url), None);
+        Self::from_account(build_account(key.to_owned(), Some(base_url), None))
+    }
+
+    fn from_account(account: Option<Arc<Account>>) -> Self {
         Self {
             account,
             slots: Arc::new(Semaphore::new(TRANSLATION_MAX_CONCURRENCY)),
@@ -257,8 +259,7 @@ fn resolve_translation_account_from(
     if allowed_core != Some(workspace_core) {
         return None;
     }
-    // Match `decisions.ts`: private CLI transcripts require primary TYPESAFE_API_KEY,
-    // never OMB_JEV_API_KEY.
+    // Private transcripts require the primary TYPESAFE_API_KEY.
     let key = primary_key?;
     build_account(key, base_url, proxy)
 }
@@ -274,6 +275,21 @@ fn resolve_translation_env_account(workspace_core: &str) -> Option<Arc<Account>>
         key,
         base.as_deref(),
         proxy.as_deref(),
+    )
+}
+
+// A CLI translation grant or Feishu allowlist cannot authorize native group text.
+fn resolve_group_work_account(
+    workspace_core: &str,
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<Arc<Account>> {
+    let allowed = get("NEX_GROUP_WORK_JEV_CORE_ID")?;
+    resolve_translation_account_from(
+        workspace_core,
+        Some(&allowed),
+        get("TYPESAFE_API_KEY"),
+        get("TYPESAFE_JEV_BASE_URL").as_deref(),
+        get("TYPESAFE_JEV_PROXY").as_deref(),
     )
 }
 
@@ -1575,6 +1591,51 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn group_work_requires_its_own_workspace_grant_and_primary_key() {
+        let resolve = |grant: Option<&str>, primary: bool| {
+            resolve_group_work_account("core-a", |name| {
+                match name {
+                    "NEX_TRANSLATION_JEV_CORE_ID" | "NEX_JEV_ALLOWED_CORE_IDS" => Some("core-a"),
+                    "NEX_GROUP_WORK_JEV_CORE_ID" => grant,
+                    "TYPESAFE_API_KEY" => primary.then_some("SYNTHETIC_PRIMARY"),
+                    "OMB_JEV_API_KEY" => Some("SYNTHETIC_FALLBACK"),
+                    "TYPESAFE_JEV_BASE_URL" => Some("http://127.0.0.1:9999"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(resolve(None, true).is_none());
+        assert!(resolve(Some("core-b"), true).is_none());
+        assert!(resolve(Some("core-a,core-b"), true).is_none());
+        assert!(resolve(Some("core-a"), false).is_none());
+        let account = resolve(Some("core-a"), true).unwrap();
+        assert_eq!(
+            account.endpoint.as_str(),
+            "http://127.0.0.1:9999/v1/systemone"
+        );
+    }
+
+    #[test]
+    fn group_work_honors_typesafe_proxy_and_ignores_translation_proxy() {
+        let resolve = |proxy: Option<&str>| {
+            resolve_group_work_account("core-a", |name| {
+                match name {
+                    "NEX_GROUP_WORK_JEV_CORE_ID" => Some("core-a"),
+                    "TYPESAFE_API_KEY" => Some("SYNTHETIC_PRIMARY"),
+                    "TYPESAFE_JEV_PROXY" => proxy,
+                    "NEX_TRANSLATION_JEV_PROXY" => Some("invalid proxy"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(resolve(None).is_some());
+        assert!(resolve(Some("invalid proxy")).is_none());
+        assert!(resolve(Some("http://127.0.0.1:9999")).is_some());
     }
 
     #[test]

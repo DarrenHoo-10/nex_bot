@@ -63,6 +63,11 @@ impl PgWrite {
         .bind(id).bind(key).bind(account).bind(payload).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("UPDATE app.cli_agent_queue_state SET session_key=$2,updated_at=$3 WHERE wid=app.current_wid() AND workbench_id=$1")
         .bind(id).bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        // A confirmed agent message may not migrate to another native
+        // session or become the first input that launches a handoff.
+        sqlx::query("UPDATE app.cli_agent_outbox SET status='withdrawn',version=version+1,updated_at=$2
+            WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending' AND starts_with(id,$3)")
+            .bind(id).bind(now).bind(messages::ID_PREFIX).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("UPDATE app.cli_agent_outbox SET session_key=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending'")
         .bind(id).bind(key).execute(self.connection()).await.map_err(db_error)?;
         Ok(())

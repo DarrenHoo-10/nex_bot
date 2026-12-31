@@ -230,6 +230,9 @@ impl PgRead {
         {
             return Err(CoreError::Forbidden);
         }
+        if !facts.current_link || !self.team_binding_allows(call, &facts.key).await? {
+            return Err(CoreError::Forbidden);
+        }
         let req = call.request().unwrap_or_else(|| call.call_id.clone());
         let cache = self.team_cache(&facts.key, &call.command, &req).await?;
         Ok((!cache.is_null()).then(|| stored(&cache, &req)))
@@ -317,10 +320,13 @@ impl PgWrite {
         target: &mut CallTarget,
     ) -> Result<V> {
         let key = facts.key.clone();
+        if !self.team_binding_allows(call, &key).await? {
+            return Ok(fail("原工人指派已失效，请在当前工人会话中执行"));
+        }
         let device = facts.device.clone();
         let cmd = call.command.as_str();
         let req = call.request().unwrap_or_else(|| call.call_id.clone());
-        let track = mutating(cmd);
+        let track = mutating(cmd) && !(cmd == "pool" && call.args["action"] == "list");
         if track && req.is_empty() {
             return Ok(unknown(&req));
         }
@@ -343,6 +349,11 @@ impl PgWrite {
                 return Ok(stored(&cache, &req));
             }
         }
+        // A lost acknowledgment is a lookup only. The prior receipt might
+        // have expired, or another run may already own the short name.
+        if call.args["_receiptOnly"] == true {
+            return Ok(unknown(&req));
+        }
         let now = self.team_time().await?;
         if track && exec!(
             self,
@@ -354,7 +365,10 @@ impl PgWrite {
             // The winner may also have finished the call while we waited.
             return Err(CoreError::Conflict);
         }
-        self.team_revive_self(call, facts).await?;
+        // A board lookup or replay must never reopen a failed assignment.
+        if !matches!(cmd, "board" | "pool" | "park") {
+            self.team_revive_self(call, facts).await?;
+        }
         let (worker, run) = match self.team_actor(call, facts).await? {
             Ok(v) => v,
             Err(v) => {
@@ -402,6 +416,15 @@ impl PgWrite {
             fail("该指派已结束")
         } else if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
             fail(error)
+        } else if matches!(
+            cmd,
+            "park" | "stop" | "send" | "reply" | "done" | "approve" | "decide"
+        ) && c
+            .args()
+            .get("runId")
+            .is_some_and(|requested| requested != &c.run["id"])
+        {
+            fail("协作已变更，请核对当前指派")
         } else {
             match cmd {
                 "stop" => {
@@ -419,8 +442,14 @@ impl PgWrite {
                     .await?
                 }
                 "done" => self.team_done(&c).await?,
+                "park" if c.worker.is_null() => self.team_park(&c).await?,
+                "pool" if c.worker.is_null() && c.args()["action"] == "list" => {
+                    return self.team_pool_list(&c).await;
+                }
+                "pool" if c.worker.is_null() => self.team_pool(&c).await?,
                 "approve" => self.team_approve(&c).await?,
                 "decide" => self.team_decide(&c).await?,
+                "board" => return self.team_board(&c).await,
                 "task" => self.team_task_details(&c).await?,
                 "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
                 "inbox" | "pull-ack" => self.team_inbox(&c).await?,
@@ -499,6 +528,11 @@ impl<M> PgTx<M> {
  WHERE w.wid=app.current_wid() AND w.session_key=$1 AND ($2::text IS NULL OR EXISTS(SELECT FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id,t.run_id,t.id)=(w.wid,w.id,r.id,$2)))
  ORDER BY (r.status IN ('active','paused')) DESC,w.created_at DESC,w.legacy_seq DESC LIMIT 2",key,task.and_then(V::as_str));
         let worker = matches.first().cloned().unwrap_or_default();
+        // A reservation can settle while a receipt is being claimed. Check
+        // the actual seat selected by this statement as well as the caller.
+        if worker["parked"] == true || worker["binding_id"] != call.args["_teamBinding"] {
+            return Ok(Err(fail("原工人指派已失效，请在当前工人会话中执行")));
+        }
         if matches.get(1).is_some_and(|v| v["live"] == true)
             || task.is_some() && worker["live"] != true
         {
@@ -582,6 +616,9 @@ impl PgRead {
             return Ok(v);
         }
         let cmd = call.command.as_str();
+        if !self.team_binding_allows(call, &facts.key).await? {
+            return Ok(fail("原工人指派已失效，请在当前工人会话中执行"));
+        }
         let (worker, run) = match self.team_actor(call, facts).await? {
             Ok(v) => v,
             Err(v) => return Ok(v),
@@ -608,6 +645,9 @@ impl PgRead {
         }
         let mut result = match cmd {
             "devices" => dispatch::devices(&c)?,
+            "status" if c.args()["pool"] == true && c.worker.is_null() => {
+                self.team_pool_list(&c).await?
+            }
             "pull" => self.team_pull(&c).await?,
             "guide" | "models" | "agents" | "read" | "status" => self.team_query(&c).await?,
             _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
@@ -624,6 +664,7 @@ impl PgRead {
 mod approvals;
 mod authorize;
 mod batch;
+mod board;
 mod bot_approvals;
 mod bot_tools;
 mod bots;
@@ -655,10 +696,12 @@ mod life;
 mod lifecycle;
 mod mail;
 mod panel;
+mod pool;
 mod receipts;
 mod recover;
 mod report;
 mod retirement;
+mod reuse;
 mod review;
 mod revive;
 mod settings;

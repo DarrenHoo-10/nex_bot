@@ -1124,6 +1124,88 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.stop()
     }
 
+    func testCommunicationIDOnlyAddressesManagedMainSessions() async {
+        let r = await rig()
+        defer { r.model.stop() }
+        var row = cliSession()
+        let key = row.key
+        r.model.handle(.message(.list(devices: [], sessions: [row])))
+        XCTAssertEqual(r.model.communicationID(for: key), key)
+        r.model.handle(.message(.workbench([.init(id: "logical", sessionKey: key)])))
+        XCTAssertEqual(r.model.communicationID(for: key), "logical")
+        for kind in [CliWorkbenchKind.worker, .fork, .side] {
+            r.model.handle(.message(.workbench([.init(id: "logical", sessionKey: key, kind: kind)])))
+            XCTAssertNil(r.model.communicationID(for: key))
+        }
+        r.model.handle(.message(.workbench([.init(id: "logical", sessionKey: key, parentId: "unlisted")])))
+        XCTAssertNil(r.model.communicationID(for: key))
+        r.model.handle(.message(.workbench([.init(id: "logical", sessionKey: key, hasPendingHandoff: true)])))
+        XCTAssertNil(r.model.communicationID(for: key))
+        r.model.handle(.message(.workbench([])))
+        row.forkOf = "parent"
+        r.model.handle(.message(.list(devices: [], sessions: [row])))
+        XCTAssertNil(r.model.communicationID(for: key))
+        row.forkOf = nil
+        row.sideOf = "parent"
+        r.model.handle(.message(.list(devices: [], sessions: [row])))
+        XCTAssertNil(r.model.communicationID(for: key))
+        row.sideOf = nil
+        r.model.handle(.message(.list(devices: [], sessions: [row])))
+        let worker = CliTeamWorkerView(id: "w", runId: "r", name: "worker", engine: .claude, sessionKey: key)
+        let run = CliTeamRunView(id: "r", leadKey: "d2:codex:lead", status: .finished, workers: [worker])
+        r.model.handle(.message(.team(runs: [run], run: nil)))
+        XCTAssertNil(r.model.communicationID(for: key))
+
+        let launch = CliSession(key: "d1:claude:launch-temp", deviceId: "d1", nativeId: "launch-temp", cwd: "/", liveIn: .nexbot)
+        var pi = CliSession(key: "d2:pi:s2", deviceId: "d2", engine: .pi, nativeId: "s2", cwd: "/", liveIn: .background, sendVia: "rpc")
+        r.model.handle(.message(.list(devices: [], sessions: [launch, pi])))
+        XCTAssertNil(r.model.communicationID(for: launch.key))
+        XCTAssertEqual(r.model.communicationID(for: pi.key), pi.key)
+        pi.liveIn = .terminal
+        r.model.handle(.message(.list(devices: [], sessions: [pi])))
+        XCTAssertNil(r.model.communicationID(for: pi.key))
+    }
+
+    func testMessageAnswerRequiresTheLiveReviewAndOnlySendsOneDecision() async throws {
+        let r = await rig()
+        defer { r.model.stop() }
+        let key = "d1:claude:s1"
+        let request = CliRequest(id: "m", key: key, tool: "nexbot:message:confirm", summary: "向「乙」发送一条消息",
+                                 detail: "发送方  甲\n通信 ID  a\n接收方  乙\n通信 ID  b\n\n正文\n", always: true,
+                                 expiresAt: CliAgentsModel.currentMs() + 60_000)
+        r.model.handle(.message(.list(devices: [], sessions: [cliSession()])))
+        r.core.handle { _ in .json(["outcome": "queued"]) }
+        var expired = request
+        expired.id = "old"
+        expired.expiresAt = CliAgentsModel.currentMs() - 1
+        r.model.handle(.message(.requests(key: key, requests: [request, expired])))
+        _ = try? await r.model.answer(expired, decision: .allow)
+        var stale = request
+        stale.detail = "旧正文"
+        _ = try? await r.model.answer(stale, decision: .allow)
+        _ = try? await r.model.answer(request, decision: .allow, always: true)
+        _ = try? await r.model.answer(request, decision: .discuss)
+        _ = try? await r.model.answer(request, decision: .skip)
+        try? await r.model.answerBoardRequest(sessionKey: key, requestId: "m", decision: .allow)
+        try? await r.model.answerTeamPermission(key: key, id: "m", decision: .allow)
+        XCTAssertTrue(r.core.recorded("/api/cli-agents/answer").isEmpty)
+        XCTAssertEqual(r.model.permissionDetail(key, "m"), request.detail)
+        try await r.model.answerBoardRequest(sessionKey: key, requestId: "m", decision: .allow, reviewed: request)
+        _ = try? await r.model.answer(request, decision: .allow)
+        let calls = r.core.recorded("/api/cli-agents/answer")
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.json as? [String: String], ["id": "m", "decision": "allow"])
+
+        var missing = request
+        missing.id = "missing"
+        missing.detail = nil
+        r.model.handle(.message(.requests(key: key, requests: [missing])))
+        _ = try? await r.model.answer(missing, decision: .allow)
+        _ = try await r.model.answer(missing, decision: .deny)
+        XCTAssertEqual(r.core.recorded("/api/cli-agents/answer").last?.json as? [String: String],
+                       ["id": "missing", "decision": "deny"])
+    }
+
     func testMobileNotificationsRequireAnExplicitRoot() async {
         let r = await rig()
         defer { r.model.stop() }

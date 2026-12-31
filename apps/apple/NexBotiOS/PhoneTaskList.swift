@@ -13,7 +13,7 @@ struct PhoneTaskList: View {
     let peek: ((CliSessionKey) -> Void)?
     let snooze: (CliBoardWaitingItem) -> Void
     let restore: (CliBoardWaitingItem) -> Void
-    let answer: (CliBoardWaitingItem, CliDecision, [String: String]?, String) -> Void
+    let answer: (CliBoardWaitingItem, CliDecision, [String: String]?, String, CliRequest?) -> Void
     let cancel: (CliBoardDispatch) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -253,25 +253,30 @@ struct PhoneTaskList: View {
     }
 
     private func waitingRow(_ item: CliBoardWaitingItem, dispatch: CliBoardDispatch?, runs: [CliBoardRun]) -> some View {
-        let detail = item.requestId.flatMap { model.permissionDetail(item.sessionKey, $0) }
+        let permission = item.requestId.flatMap { model.permissionRequest(item.sessionKey, $0) }
+        let message = permission?.isMessageConfirmation == true
+        let detail = permission?.permissionDetail
         let tone = item.kind == .error ? Theme.danger : Theme.nexAgentWarn
         let symbol = item.kind == .error ? "exclamationmark.triangle" : item.isPermissionRequest ? "lock.shield" : "bubble.left"
         let title = [dispatch?.title, item.sessionTitle].compactMap { $0 }.first { !$0.isEmpty } ?? "会话"
-        let prompt = item.question ?? dispatch?.question ?? item.text
+        let prompt = message ? (permission?.summary ?? item.text) : (item.question ?? dispatch?.question ?? item.text)
         return PhoneTaskDisclosure {
-            taskLabel(item.kindLabel, symbol, tone, time: item.since)
-            Text(prompt.isEmpty ? item.text : prompt).font(.body.weight(.medium)).foregroundStyle(Theme.ink)
+            taskLabel(message ? CliRequest.messageConfirmationTitle : item.kindLabel, symbol, tone, time: item.since)
+            Text(verbatim: prompt.isEmpty ? item.text : prompt)
+                .font(.body.weight(.medium)).foregroundStyle(Theme.ink)
             Text(title).font(.subheadline).foregroundStyle(Theme.muted)
             if let run = highlightedRun(in: runs) { RunProgress(run: run) }
         } details: {
             // Display the entire current request before presenting any permission controls.
-            if item.isPermissionRequest, let detail {
+            if message, let permission {
+                SessionMessageReview(request: permission, showsSummary: false)
+            } else if item.isPermissionRequest, let detail {
                 Text(detail)
                     .font(.callout.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12).background(Theme.canvas, in: RoundedRectangle(cornerRadius: 12))
             }
-            if item.isPermissionRequest && detail == nil {
+            if item.isPermissionRequest && detail == nil && !message {
                 Text("打开会话查看完整请求后再审批。").font(.subheadline).foregroundStyle(Theme.muted)
             } else if item.isSecretRequest {
                 Text("请在会话里处理密钥请求。").font(.subheadline).foregroundStyle(Theme.muted)
@@ -287,19 +292,21 @@ struct PhoneTaskList: View {
             if let text = errors[item.id] {
                 Text(text).font(.footnote).foregroundStyle(Theme.danger)
             }
-            if item.isPermissionRequest, detail != nil {
+            if item.isPermissionRequest, message || detail != nil {
                 HStack(spacing: 10) {
                     action(busy[item.id] == "deny" ? "拒绝中…" : "拒绝", destructive: true) {
-                        answer(item, .deny, nil, "deny")
+                        answer(item, .deny, nil, "deny", permission)
                     }
-                    action(busy[item.id] == "allow" ? "允许中…" : "允许一次", primary: true) {
-                        answer(item, .allow, nil, "allow")
+                    if !message || permission?.permissionContent.canAllow(inConversation: false) == true {
+                        action(busy[item.id] == "allow" ? "允许中…" : (message ? "同意发送" : "允许一次"), primary: true) {
+                            answer(item, .allow, nil, "allow", permission)
+                        }
                     }
                 }
             } else if item.isSingleChoiceQuestion, let question = item.question {
                 ForEach(Array(item.options.enumerated()), id: \.offset) { _, option in
                     action(busy[item.id] == option ? "提交中…" : option) {
-                        answer(item, .allow, [question: option], option)
+                        answer(item, .allow, [question: option], option, nil)
                     }
                 }
             }

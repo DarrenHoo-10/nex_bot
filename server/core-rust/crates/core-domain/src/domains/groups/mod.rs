@@ -9,6 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::LazyLock};
+pub mod work;
 pub const DRAIN: &str = "groups.drain";
 pub const INACTIVE: &str = "群已归档或成员已离开";
 pub const NO_OPINIONS: &str = "暂无可汇总的发言";
@@ -342,6 +343,7 @@ pub fn check_discussion(action: &str, input: &Value, group: &str) -> Result<()> 
                 | "group.get"
                 | "group.history"
                 | "group.file"
+                | "group.board.read"
                 | "agent.directory"
                 | "device.inventory"
                 | "device.info"

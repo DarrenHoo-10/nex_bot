@@ -27,6 +27,7 @@ macro_rules! retry_busy {
 }
 mod lifecycle;
 mod link;
+mod message;
 mod nex;
 mod overview;
 mod pi_time;
@@ -213,6 +214,8 @@ pub(super) struct DeviceMeta {
     pub(super) accounts: Vec<Value>,
     pub(super) catalogs: HashMap<String, Value>,
     pub(super) account_catalogs: HashMap<String, Value>,
+    // Device-provided launch proofs are private to D23, never list.delta.
+    team_bindings: HashMap<String, String>,
 }
 #[derive(Clone)]
 struct Link {
@@ -1071,7 +1074,13 @@ impl Hub {
                 None
             }
         };
+        let instruction = self.message_instruction(ctx, key, &body);
         if let Some(fields) = body.as_object_mut() {
+            fields.remove("ownerMessage");
+            fields.remove("ownerMessageUsed");
+            if let Some(proof) = instruction {
+                fields.insert("ownerMessage".into(), json!(proof));
+            }
             fields.remove("recoverTerminal");
             if human {
                 fields.insert("actor".into(), json!("user"));

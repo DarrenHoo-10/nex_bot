@@ -344,12 +344,12 @@ async fn discussion_replay_restart_and_transfer() {
         let room = tx.room(&p, id).await.expect("room");
         let material = tx
             .group_material(
+                &key,
                 &room,
                 &fresh,
                 room.member("b").expect("lead"),
                 "summary",
-                0,
-                None,
+                (0, None),
             )
             .await
             .expect("fresh");
@@ -631,5 +631,9 @@ async fn external_ticket_retirement_and_withdrawal() {
     isolated(scenario).await;
 }
 
+#[path = "board_tests.rs"]
+mod board_tests;
 #[path = "review_tests.rs"]
 mod review_tests;
+#[path = "routing_tests.rs"]
+mod routing_tests;

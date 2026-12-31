@@ -3,7 +3,7 @@ import { deviceDisplayName } from "./device-directory";
 import { userErrorText } from "../../lib/http-errors";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, } from "lucide-react";
+import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripVertical, LoaderCircle, MessagesSquare, Pencil, Pin, Trash2, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, } from "lucide-react";
 import { FeltTaskMark } from "../components/FeltTaskMark";
 import { computeSessionSortUpdates, parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, isChildSession, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, indexSessionTree, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
@@ -464,7 +464,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
   const forkPending=useRef(false);
   const saving=useRef(false);
   const [error,setError]=useState("");
-  const [copyResult, setCopyResult] = useState<CopyResult | null>(null);
+  const [copyResult, setCopyResult] = useState<{ result: CopyResult; label: string } | null>(null);
   const [copyPending, setCopyPending] = useState(false);
   const copyTarget = useRef<CliSessionView | null>(null);
   const menuRef=useRef<HTMLDivElement>(null);
@@ -607,21 +607,37 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
     if(selectedKey===forking.parent.key)onSelect(forkKey);
   },[forkReady,forkKey,forking,selectedKey,onSelect]);
 
-  async function copySessionId(row: CliSessionView) {
+  function communicationId(row: CliSessionView | undefined) {
+    if (!row || row.engine === "zcode" || review || archived || row.hidden || row.archived || row.state === "stopped" || isLaunchKey(row.key)
+      || !row.deviceId || !row.nativeId?.trim() || row.key !== `${row.deviceId}:${row.engine}:${row.nativeId}`) return;
+    const own = workbench?.get(row.key);
+    if (own?.archived || own?.deleted || own?.hasPendingHandoff || attention?.byKey.get(row.key)?.dispatch
+      || workerBinding(row.key) || isChildSession(row, own)) return;
+    // Match Core's nex::managed, including sessions hosted by a background adapter.
+    const managed = row.liveIn === "nexbot" || (row.liveIn === "background" && (
+      (row.engine === "pi" && row.sendVia === "rpc") || (row.engine === "agy" && row.sendVia === "acp")
+    ));
+    if (managed) return own?.id?.trim() || row.key;
+  }
+
+  async function copySessionId(row: CliSessionView, kind: "native" | "communication") {
     setMenu(null);
     trigger.current?.focus({ preventScroll: true });
     const { key, nativeId } = row;
-    if (!nativeId?.trim() || isLaunchKey(key) || sessionsByKeyRef.current.get(key)?.nativeId !== nativeId) {
-      setCopyResult("empty");
+    const current = sessionsByKeyRef.current.get(key);
+    const label = kind === "communication" ? "通信 ID" : "会话 ID";
+    const value = kind === "communication" ? communicationId(current) : nativeId;
+    if (!value?.trim() || isLaunchKey(key) || current?.nativeId !== nativeId) {
+      setCopyResult({ result: "empty", label });
       return;
     }
     // Serialize clipboard fallbacks and discard feedback after a context switch.
     copyTarget.current = row;
     setCopyPending(true);
-    const result = await copyText(nativeId).catch(() => "failed" as const);
+    const result = await copyText(value).catch(() => "failed" as const);
     setCopyPending(false);
     if (copyTarget.current === row && activeRef.current && sessionsByKeyRef.current.get(key)?.nativeId === nativeId) {
-      setCopyResult(result);
+      setCopyResult({ result, label });
     }
     copyTarget.current = null;
   }
@@ -929,7 +945,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       />;
   }
   const checkout = useCallback((s:CliSessionView) => review?.checkouts?.[s.cwd] ?? {
-    project:s.cwd, worktree:s.cwd, branch:s.gitBranch?.trim() || "未记录分支"
+    project:s.cwd, worktree:s.cwd, branch:s.gitBranch?.trim()
   }, [review]);
   // A selected historical worker may be shown at depth zero, but is still a child.
   const isUnread = useCallback((s: CliSessionView) =>
@@ -1424,7 +1440,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
     while (histories.length) out.push(histories.pop()!.node);
     return out;
   }
-  const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - (onPeek || onPin ? 320 : 265))) : 0;
+  const canCopyCommunicationId = Boolean(menu && communicationId(listedByKey.get(menu.row.key)));
+  const menuHeight = (onPeek || onPin ? 320 : 265) + (canCopyCommunicationId ? 40 : 0);
+  const menuTop = menu ? Math.max(5, Math.min(menu.y, innerHeight - menuHeight)) : 0;
   const menuActions: Action[] = !menu || (!review && !wbActions) ? []
     : archived ? ["delete"] : isWorker(menu.row) ? ["rename", "archive", "delete"] : ["rename", "fork", "archive", "delete"];
   const updateDeviceStripMask=()=>{
@@ -1597,7 +1615,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
     {active&&menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={focusMenuItem}
       onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) && !trigger.current?.contains(e.relatedTarget))setMenu(null)}}
       style={{left:Math.max(8,Math.min(menu.x,innerWidth-198)),top:menuTop,
-        maxHeight:(attention || onPeek || onPin) ? Math.max(0, innerHeight-menuTop-5) : undefined, overflowY:(attention || onPeek || onPin) ? "auto" : undefined}}>
+        maxHeight:Math.max(0, innerHeight-menuTop-5), overflowY:"auto"}}>
       <small>{AGENT_LABEL[menu.row.engine]}</small>
       {onPeek && !isLaunchKey(menu.row.key) && <button type="button" role="menuitem" onClick={() => {
         const anchor = trigger.current;
@@ -1618,7 +1636,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
         const manageHint=!dev?.online?"电脑离线":"电脑端版本过旧，升级后可用";
         return <button role="menuitem" disabled={manageBlocked} title={manageBlocked?manageHint:undefined} onClick={()=>{const run=review?review.run("restore",menu.row.key):wbActions!.archive(menu.row,ownRow(menu.row.key),false);void run.then(()=>setArchived(false)).catch(e=>setError(e.message));setMenu(null)}}><ArchiveRestore size={14}/>恢复会话</button>;
       })():null}
-      <button type="button" role="menuitem" disabled={copyPending} onClick={()=>void copySessionId(menu.row)}><Copy size={14}/>复制会话 ID</button>
+      <button type="button" role="menuitem" disabled={copyPending} onClick={()=>void copySessionId(menu.row,"native")}><Copy size={14}/>复制会话 ID</button>
+      {canCopyCommunicationId && <button type="button" role="menuitem" disabled={copyPending} onClick={()=>void copySessionId(menu.row,"communication")}><MessagesSquare size={14}/>复制通信 ID</button>}
       {menuActions.map(action=>{
         const p=meta(menu.row.key)?.parent,limit=action==="fork"&&p&&meta(p)?.parent;
         const dev=deviceOf(menu.row.deviceId);
@@ -1701,8 +1720,8 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       <footer><button type="button" autoFocus onClick={dismissDialog}>关闭</button><button className={dialog.action==="delete"?"na-confirm-delete":"primary"}>{actions[dialog.action]}</button></footer>
     </form></div>,document.body)}
     {!dialog&&error?<small role="alert">{error}</small>:null}
-    {active&&copyResult&&createPortal(<div className="image-notice" role={copyResult==="copied"?"status":"alert"}>
-      {copyResult==="copied"?"已复制会话 ID":copyResult==="empty"?"会话 ID 不可用":"复制会话 ID 失败"}
+    {active&&copyResult&&createPortal(<div className="image-notice" role={copyResult.result==="copied"?"status":"alert"}>
+      {copyResult.result==="copied" ? `已复制${copyResult.label}` : copyResult.result==="empty" ? `${copyResult.label} 不可用` : `复制${copyResult.label} 失败`}
     </div>,listRef.current?.closest(".rk-workspace")??document.body)}
   </nav>;
 }

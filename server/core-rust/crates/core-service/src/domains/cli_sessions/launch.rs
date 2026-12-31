@@ -135,6 +135,34 @@ pub(super) fn validate(
     op: &str,
     args: &Value,
 ) -> Result<()> {
+    if args["team"].get("resume").is_some() {
+        return Err(CoreError::Forbidden);
+    }
+    validate_options(ctx, cap, op, args)
+}
+
+/// Called only after verifying the leased intent and authorizing the assignment.
+pub(super) fn validate_team_start(
+    ctx: &WorkspaceContext,
+    cap: &CliAgentsCapability,
+    args: &Value,
+) -> Result<()> {
+    if team_resume(args)?.is_some()
+        && (!matches!(ctx.principal(), Principal::Device(_) | Principal::Job(_))
+            || !cap.has("teamResumeV1")
+            || !cap.engines.iter().any(|e| e == "codex"))
+    {
+        return Err(CoreError::Forbidden);
+    }
+    validate_options(ctx, cap, "start", args)
+}
+
+fn validate_options(
+    ctx: &WorkspaceContext,
+    cap: &CliAgentsCapability,
+    op: &str,
+    args: &Value,
+) -> Result<()> {
     let require = |feature: &str| {
         if cap.has(feature) {
             Ok(())
@@ -149,6 +177,9 @@ pub(super) fn validate(
         "probe" => require("probe")?,
         "compact" => require("compact")?,
         "start" | "continue" => {
+            if args.get("resume").is_some() {
+                return Err(CoreError::Invalid);
+            }
             let engine = if op == "start" {
                 let e = string(args, "engine")?;
                 if !ENGINES.contains(&e) || !http::valid_cwd(string(args, "cwd")?) {

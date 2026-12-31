@@ -91,7 +91,16 @@ impl VaultKey {
         })
     }
     pub fn open(&self, id: &str, ciphertext: &str) -> Result<Values> {
-        let clear = self
+        Self::open_with_cipher(&self.0, id, ciphertext)
+    }
+    /// Use the same envelope validation for callers already holding the
+    /// workspace cipher. No key material is exported or rederived.
+    pub fn open_with_cipher(
+        cipher: &WorkspaceCipher,
+        id: &str,
+        ciphertext: &str,
+    ) -> Result<Values> {
+        let clear = cipher
             .decrypt(ciphertext)
             .map_err(|_| error(500, "密钥密文解密失败"))?;
         let envelope: Envelope<BTreeMap<String, String>> =

@@ -2104,7 +2104,7 @@ public struct CliRequestStore: Sendable, Equatable {
         record.closed = true
         record.by = by
         record.decision = decision
-        record.always = always && decision == .allow
+        record.always = always && decision == .allow && !record.view.isMessageConfirmation
         record.optimistic = optimistic
         if let serverConfirmed { record.serverConfirmed = serverConfirmed }
         record.reopenedAfterFailure = false
@@ -2182,8 +2182,12 @@ public struct CliRequestStore: Sendable, Equatable {
         if changed { put(key, kept + newlyClosed) }
     }
 
+    private static func expiry(of request: CliRequest) -> Int {
+        request.isMessageConfirmation ? request.expiresAt : request.expiresAt + expiryGraceMs + 1
+    }
+
     public static func state(of record: CliRequestRecord, now: Int) -> CliCardState {
-        if !record.closed { return now > record.view.expiresAt + expiryGraceMs ? .expired : .pending }
+        if !record.closed { return now >= expiry(of: record.view) ? .expired : .pending }
         switch record.by {
         case .terminal?: return .terminal
         case .gone?: return .gone
@@ -2247,7 +2251,7 @@ public struct CliRequestStore: Sendable, Equatable {
                     guard let duration = Self.closedDuration(for: r) else { continue }
                     at = (r.closedAt ?? 0) + duration + 1
                 } else {
-                    at = r.view.expiresAt + Self.expiryGraceMs + 1
+                    at = Self.expiry(of: r.view)
                 }
                 if at <= now { continue }
                 if next == nil || at < next! { next = at }
@@ -2351,6 +2355,7 @@ public enum CliNotify {
         let text: String
         if r.kind == .question, let q = r.questions?.first?.question, !q.isEmpty { text = q }
         else if r.kind == .question { text = r.summary }
+        else if r.isMessageConfirmation { text = r.permissionPreview }
         else { text = "\(r.tool) \(r.summary)" }
         let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if line.isEmpty { return "等你处理" }

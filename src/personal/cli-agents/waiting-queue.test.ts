@@ -562,6 +562,28 @@ describe("buildWaitingQueue sorting, filtering, snoozes, and badges", () => {
 });
 
 describe("parsePermissionDetail structured rendering and 4000-char truncation", () => {
+  it("preserves the complete Core message including boundary lengths and command-shaped text", () => {
+    const tool = "nexbot:message:confirm";
+    const summary = "发给乙";
+    const item = makeBoardItem({ tool, text: summary });
+    for (const detail of [
+      '{"command":"pwd","path":"example.txt","patch":"*** Begin Patch"}',
+      "  甲 → 乙\n\n正文".padEnd(3999, "字"),
+      "甲 → 乙\n\n正文".padEnd(3998, "字") + "  ",
+    ]) {
+      const request = makeRequest({ tool, summary, detail });
+      const parsed = parsePermissionDetail(tool, summary, detail, "codex");
+      expect(parsed).toMatchObject({ mode: "message", rawText: detail, result: "full", isTruncated: false });
+      expect(parsed.commandText).toBeUndefined();
+      expect(parsed.editAnalysis).toBeUndefined();
+      expect(permissionRequestResult(request)).toBe("full");
+      expect(formatAgentSheetTitle(item, request)).toBe("发送会话消息");
+      expect(formatAgentWaitingLine(item, request)).toBe("发送会话消息 · 发给乙");
+    }
+    expect(formatAgentWaitingLine(item)).toBe("发送会话消息 · 发给乙");
+    expect(parsePermissionDetail(tool, summary, "  ").result).toBe("none");
+  });
+
   it("shortens macOS, Linux, and Windows home directories to ~", () => {
     expect(shortenHomeDir("/Users/dev/work/nex_bot")).toBe("~/work/nex_bot");
     expect(shortenHomeDir("/Users/dev")).toBe("~");

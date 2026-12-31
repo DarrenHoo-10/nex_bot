@@ -35,6 +35,46 @@ final class WaitingQueueTests: XCTestCase {
         XCTAssertEqual(WaitingItem(request).line, "要用到密钥：登录 服务器")
     }
 
+    func testSessionMessageReviewIsLiteralAndSingleUse() {
+        let summary = "向「乙」发送一条消息"
+        var request = CliRequest(id: "m", key: "d:codex:s", tool: "nexbot:message:confirm",
+                                 summary: summary, always: true, expiresAt: 200)
+        let prefix = "发送方  甲\n通信 ID  w1\n接收方  乙\n通信 ID  w2\n\n"
+        let full = prefix + String(repeating: "字", count: 4000 - prefix.utf16.count - 3) + "🌍\n"
+        XCTAssertEqual(full.utf16.count, 4000)
+        for body in [full, #"{"command":"pwd","changes":{"a":{"type":"delete"}}}"#,
+                     "*** Begin Patch\n*** Delete File: a\n*** End Patch", "  **原文**\n[链接](https://example.org)\n  "] {
+            request.detail = body
+            let content = request.permissionContent
+            XCTAssertEqual(content.raw, body)
+            XCTAssertEqual(request.permissionDetail, body)
+            XCTAssertEqual(request.inlineDetail, body)
+            XCTAssertNil(content.command)
+            XCTAssertTrue(content.diffs.isEmpty && content.fields.isEmpty && content.fileOperations.isEmpty)
+            XCTAssertEqual(content.result, .full)
+            XCTAssertTrue(content.canAllow(inConversation: false))
+            XCTAssertFalse(content.canAllow(inConversation: true, always: true))
+        }
+        XCTAssertEqual(request.permissionHeading, "发送会话消息")
+        XCTAssertEqual(WaitingItem(request).line, "发送会话消息 · \(summary)")
+        XCTAssertEqual(WaitingItem(request).board.kindLabel, "发送会话消息")
+        XCTAssertEqual(CliNotify.requestBody(request), "发送会话消息 · \(summary)")
+        XCTAssertFalse(request.offersAlways)
+        XCTAssertNil(request.inlineChoices)
+        var store = CliRequestStore()
+        store.mergePending([request])
+        XCTAssertEqual(store.nextExpiry(now: 199), 200)
+        XCTAssertTrue(store.pending(request.key, now: 200).isEmpty)
+        let invalidBodies: [String?] = [nil, "  \n", full + "x"]
+        for invalid in invalidBodies {
+            request.detail = invalid
+            XCTAssertFalse(request.permissionContent.canAllow(inConversation: true))
+        }
+        request.detail = full
+        request.summary = ""
+        XCTAssertFalse(request.permissionContent.canAllow(inConversation: true))
+    }
+
     func testMergedQueueAndPinnedItem() {
         var store = CliRequestStore()
         let ask = CliRequest(id: "q", key: "a", kind: .question,

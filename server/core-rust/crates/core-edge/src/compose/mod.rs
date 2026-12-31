@@ -580,6 +580,19 @@ mod tests {
     fn legacy_and_workspace_templates_are_complete() {
         let paths = core_service::compose::workspace_paths();
         let routes = workspace_routes();
+        for pair in [
+            ("POST", "/api/groups/board/list"),
+            ("POST", "/api/groups/board/write"),
+            ("POST", "/api/groups/work"),
+            ("GET", "/api/ext/v1/groups/{id}/board"),
+            ("POST", "/api/ext/v1/groups/{id}/board"),
+            ("POST", "/api/ext/v1/groups/{id}/work"),
+        ] {
+            assert!(
+                routes.contains(&pair),
+                "missing group proxy method {pair:?}"
+            );
+        }
         let mut matcher = matchit::Router::new();
         for path in &paths {
             matcher.insert(*path, *path).unwrap();

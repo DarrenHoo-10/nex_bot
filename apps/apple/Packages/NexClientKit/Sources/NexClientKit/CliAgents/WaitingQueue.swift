@@ -178,6 +178,9 @@ public extension CliRequest {
     }
 
     var permissionPreview: String {
+        if isMessageConfirmation {
+            return summary.isEmpty ? Self.messageConfirmationTitle : "\(Self.messageConfirmationTitle) · \(summary)"
+        }
         if editsFiles, let preview = permissionContent.filePreview { return preview }
         return singleActionPreview
     }
@@ -202,8 +205,17 @@ public extension CliRequest {
 
     var permissionHeading: String { permissionHeading(content: permissionContent) }
 
+    /// The board must show the exact message, including leading and trailing whitespace.
+    var permissionDetail: String? {
+        guard let detail else { return nil }
+        if isMessageConfirmation { return detail }
+        let text = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     func permissionHeading(content: PermissionContent) -> String {
-        shell ? "要运行这条命令" : content.fileHeading ?? singleActionPreview
+        if isMessageConfirmation { return Self.messageConfirmationTitle }
+        return shell ? "要运行这条命令" : content.fileHeading ?? singleActionPreview
     }
 
     var permissionContent: PermissionContent {

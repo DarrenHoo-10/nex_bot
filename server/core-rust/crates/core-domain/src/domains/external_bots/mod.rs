@@ -40,6 +40,10 @@ pub enum Op {
     GroupUpload,
     GroupDownload,
     GroupRead,
+    // Like ReadChat, these operations check live delivery state under the group workflow lock.
+    GroupBoardRead,
+    GroupBoardWrite,
+    GroupWork,
     Mcp,
     Bots,
     Peer,

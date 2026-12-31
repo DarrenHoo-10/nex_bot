@@ -561,6 +561,8 @@ describe("native nex launcher and native session identity", () => {
       const names = ((listed.result as Rec).tools as Array<{ name: string }>).map((tool) => tool.name);
       expect(names).toContain("nex_devices");
       expect(names).toContain("nex_start");
+      expect(names).not.toContain("nex_message");
+      expect(names).not.toContain("nex_message_id");
       expect(names).not.toContain("nex_secret_list");
       expect(names).not.toContain("nex_todo_list");
       expect(names).not.toContain("nex_memory_recall");

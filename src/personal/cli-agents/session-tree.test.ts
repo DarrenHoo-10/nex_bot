@@ -112,6 +112,60 @@ describe("copy session ID", () => {
   const a = session({ nativeId: "alpha", title: "甲", lastActivityAt: recent(1) });
   const b = session({ nativeId: "  native:beta/0123456789-0123456789-0123456789  ", title: "乙", lastActivityAt: recent(2) });
   const copyItem = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(item => item.textContent === "复制会话 ID")!;
+  const communicationItem = () => [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(item => item.textContent === "复制通信 ID");
+
+  it("copies the row's logical communication ID or full session key while keeping native copy separate", async () => {
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue("copied");
+    const other = session({ nativeId: "beta", title: "乙", lastActivityAt: recent(2) });
+    await mount([a, other], { selectedKey: a.key, workbench: new Map([[other.key, { title: other.title, id: "wb-beta" }]]) });
+    await openMenu("乙");
+    await click(communicationItem()!);
+    expect(document.body.querySelector('[role="status"]')?.textContent).toBe("已复制通信 ID");
+    await openMenu("乙");
+    await click(copyItem());
+    await openMenu("甲");
+    await click(communicationItem()!);
+    expect(copy.mock.calls).toEqual([["wb-beta"], [other.nativeId], [a.key]]);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("removes communication copy when a pending workbench snapshot identifies a child", async () => {
+    const child = session({ nativeId: "child", title: "分支", lastActivityAt: recent(2) });
+    await mount([a, child]);
+    await openMenu("分支");
+    expect(communicationItem()).toBeDefined();
+    await mount([a, child], { workbench: new Map<CliSessionKey, WorkbenchMeta>([[child.key, { title: child.title, parentId: "wb-alpha", parent: a.key, kind: "fork" }]]) });
+    expect(communicationItem()).toBeUndefined();
+  });
+
+  it("keeps native copy alone on forks, workers and unmanaged sessions, and hides side chats", async () => {
+    const fork = forked(a.nativeId, { title: "分支", nativeId: "fork", lastActivityAt: recent(2) });
+    const worker = session({ title: "工人", nativeId: "worker", lastActivityAt: recent(3) });
+    const external = session({ title: "外部", nativeId: "external", liveIn: "desktop", lastActivityAt: recent(4) });
+    const side = session({ title: "侧聊", nativeId: "side", sideOf: a.nativeId, lastActivityAt: recent(5) });
+    await mount([a, fork, worker, external, side], { workbench: new Map<CliSessionKey, WorkbenchMeta>([[worker.key, { title: worker.title, parent: a.key, kind: "worker" }]]) });
+    await expandChildren();
+    expect(titles()).not.toContain("侧聊");
+    for (const row of [fork, worker, external]) {
+      await openMenu(row.title);
+      expect(copyItem()).toBeDefined();
+      expect(communicationItem()).toBeUndefined();
+    }
+  });
+
+  it("offers a managed background session until it has a pending handoff or Bot dispatch", async () => {
+    const row = session({ engine: "pi", liveIn: "background", sendVia: "rpc", title: "后台", lastActivityAt: recent(1) });
+    await mount([row]);
+    await openMenu(row.title);
+    expect(communicationItem()).toBeDefined();
+    await mount([row], { workbench: new Map([[row.key, { title: row.title, hasPendingHandoff: true }]]) });
+    expect(communicationItem()).toBeUndefined();
+    const dispatch = { id: "job", botId: "bot", title: "整理", status: "running" as const, reworkCount: 0, doneWhen: [] };
+    const view: CliAttentionView = { key: row.key, phase: "dispatched", rank: 31, counted: false, since: now, dispatch };
+    await mount([row], { attention: { byKey: new Map([[row.key, view]]), needsYou: 0, unread: 0 } });
+    expect(copyItem()).toBeDefined();
+    expect(communicationItem()).toBeUndefined();
+  });
 
   it("copies the context row verbatim without selecting it or opening a dialog, then clears the notice", async () => {
     const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
@@ -175,6 +229,7 @@ describe("copy session ID", () => {
     const copy = vi.spyOn(clipboard, "copyText");
     await mount([session({ nativeId, title: "临时会话" })]);
     await openMenu("临时会话");
+    expect(communicationItem()).toBeUndefined();
     await click(copyItem());
     expect(copy).not.toHaveBeenCalled();
     expect(document.body.querySelector('[role="alert"]')?.textContent).toBe("会话 ID 不可用");
@@ -920,7 +975,7 @@ describe("time view", () => {
       [pausedIdleLead, pausedDoneWorker, pausedWaitingLead, pausedWaitingWorker, pausedWorkingLead, normalIdle],
       { teams },
     );
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 2"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 2"]);
     expect(titles()).toEqual(["已暂停待处理主任务", "已暂停仍运行主任务", "已暂停空闲主任务", "普通空闲会话"]);
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停空闲主任务"] .na-row-sub')?.textContent).toContain("协作已暂停");
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待处理主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
@@ -933,7 +988,7 @@ describe("time view", () => {
 
     // If the lead session itself is running while collaboration is paused, it stays in 进行中.
     await mount([{ ...pausedIdleLead, state: "running" }, pausedDoneWorker, normalIdle], { teams: indexTeams([pausedIdleRun]) });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["已暂停空闲主任务", "普通空闲会话"]);
 
     // Covers activeWorkingWorkers's pending map branch: an idle lead with only a reported, unlisted worker
@@ -972,7 +1027,7 @@ describe("time view", () => {
       teams: pendingTeams,
       pending: new Map([[unlistedPendingWorkerKey, 1]]),
     });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["已暂停待审批主任务", "普通空闲会话"]);
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待审批主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
   });
@@ -1378,6 +1433,15 @@ describe("time view", () => {
 });
 
 describe("content search", () => {
+  it("matches real branch names without indexing a missing branch as 未记录分支", async () => {
+    await mount([
+      session({ nativeId: "a", title: "已检出", gitBranch: "新分支", lastActivityAt: recent(1) }),
+      session({ nativeId: "b", title: "无仓库", lastActivityAt: recent(2) }),
+    ]);
+    await search("分支");
+    expect(titles()).toEqual(["已检出"]);
+  });
+
   it("finds a session by what was said in it and shows the matching line", async () => {
     vi.useFakeTimers();
     try {
@@ -1397,6 +1461,15 @@ describe("content search", () => {
 });
 
 describe("project manager dialog", () => {
+  async function openProjectManager() {
+    const entry = container.querySelector<HTMLButtonElement>("button.na-manage-projects-link");
+    expect(entry?.textContent).toBe("管理项目");
+    await click(entry);
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    expect(dialog).not.toBeNull();
+    return dialog;
+  }
+
   it("merges same-name folders like the sidebar, hides all picked sessions in one batch, and uses pointer drag instead of HTML5 draggable", async () => {
     const onHideProjectSessions = vi.fn<(deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>>(async () => {});
     const rows = [
@@ -1409,9 +1482,7 @@ describe("project manager dialog", () => {
     ];
     await mount(rows, { onHideProjectSessions });
 
-    await click(container.querySelector('[aria-label="管理项目"]'));
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
-    expect(dialog).not.toBeNull();
+    const dialog = await openProjectManager();
 
     const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
     expect(pmRows.map((row) => row.querySelector(".na-pm-name")?.textContent)).toEqual(["TokenDance", "make_video", "nex_drama"]);
@@ -1443,8 +1514,7 @@ describe("project manager dialog", () => {
       session({ nativeId: "c1", title: "丙", cwd: String.raw`D:\work\gamma`, hidden: true, lastActivityAt: recent(3) }),
     ];
     await mount(rows);
-    await click(container.querySelector('[aria-label="管理项目"]'));
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    const dialog = await openProjectManager();
     const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
     pmRows.forEach((row, index) => {
       row.getBoundingClientRect = () => ({ top: index * 44, bottom: index * 44 + 44, height: 44, left: 0, right: 300, width: 300, x: 0, y: index * 44, toJSON: () => ({}) });

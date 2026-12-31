@@ -12,6 +12,7 @@ public struct PermissionContent: Sendable {
     public private(set) var diffs: [DiffFile] = []
     public private(set) var raw: String?
     public private(set) var incomplete = true
+    private var isMessageConfirmation = false
 
     // For a Write cut in the middle of its content string, decode only the
     // received prefix for display. Never use it to establish completeness.
@@ -43,6 +44,7 @@ public struct PermissionContent: Sendable {
     public var result: Result { !hasBody ? .none : incomplete ? .partial : .full }
 
     public func canAllow(inConversation: Bool, always: Bool = false) -> Bool {
+        if isMessageConfirmation { return !always && result == .full }
         if always { return inConversation && result == .full }
         return result == .full || (inConversation && result == .partial)
     }
@@ -125,6 +127,15 @@ public struct PermissionContent: Sendable {
 
     init(detail: String?, summary: String, engine: String, tool: String) {
         let title = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tool == CliRequest.messageConfirmationTool {
+            // Core supplies a complete plain-text review, including at the 4000-unit limit.
+            // Never interpret message text as arguments, a patch or a clipped command.
+            isMessageConfirmation = true
+            raw = detail
+            hasBody = detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            incomplete = !hasBody || title.isEmpty || (detail?.utf16.count ?? 0) > 4000
+            return
+        }
         let key = tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let shell = Self.isShell(key), editsFiles = Self.editsFiles(key)
         let text = detail ?? ""

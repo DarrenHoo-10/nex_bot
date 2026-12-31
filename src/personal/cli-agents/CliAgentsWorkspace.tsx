@@ -50,7 +50,7 @@ import { CliSessionActionsContext, type CliSessionActions } from "./session-acti
 import { TaskBoard } from "./TaskBoard";
 import { SupervisionPanel } from "./SupervisionPanel";
 import { FileTab } from "./FileTab";
-import { activeWorkingWorkers, isRunLive, type CliTeamRunView, type CliTeamWorkerView, type TeamWorkerBinding } from "./team";
+import { activeWorkingWorkers, isRunLive, teamSessionTitle, type CliTeamRunView, type CliTeamWorkerView, type TeamWorkerBinding } from "./team";
 import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
 import { resolveFileRef } from "../../../shared/cli-files";
 import { CliStream } from "./stream";
@@ -533,7 +533,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     if (!active || !canViewTimeline) return "[]";
     return JSON.stringify(sessions.map((s): [CliSessionKey, RowName] => {
       const own = listMeta.get(s.key), binding = teams.index.workerBySession.get(s.key);
-      return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
+      return [s.key, { title: listTitle(s, teamSessionTitle(teams.index, s.key, own?.title)), parent: binding?.run.leadKey || own?.parent || forkParentKey(s) || null }];
     }));
   }, [active, canViewTimeline, sessions, listMeta, teams.index]);
   const timelineNames = useMemo(
@@ -988,8 +988,8 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const sessionDisplayTitle = useCallback((key: CliSessionKey) => {
     const entry = sessionsRef.current.find(s => s.key === key);
     if (!entry) return listMeta.get(key)?.title || "会话";
-    return listTitle(entry, listMeta.get(key)?.title, teams.index.workerBySession.get(key)?.worker.title);
-  }, [listMeta, teams.index.workerBySession]);
+    return listTitle(entry, teamSessionTitle(teams.index, key, listMeta.get(key)?.title));
+  }, [listMeta, teams.index]);
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, title: sessionDisplayTitle, refresh: reload }, [review, listMeta, sessionDisplayTitle, reload]);
   const sideChats = useSideChats(selectedKey, sessions, sideHost, {
     pinnedEnabled: canPin,
@@ -1447,7 +1447,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     <div className="rail-session-list" role="list" aria-label="最近会话">
       {compactRailSessions.map((session) => {
         const meta = listMeta.get(session.key);
-        const label = meta?.title?.trim() || listTitle(session);
+        const label = listTitle(session, teamSessionTitle(teams.index, session.key, meta?.title));
         const asked = pending.get(session.key) ?? 0;
         const baseTone = asked > 0 ? "waiting" : sessionTone(session);
         const isSelected = !showingSettings && !creating && selectedKey === session.key;
@@ -1555,7 +1555,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   selectedTeamRuns={selectedTeamRuns}
                   leadTitle={leadTitle}
                   meta={listMeta.get(paneSession.key)}
-                  title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
+                  title={teamSessionTitle(teams.index, paneSession.key, listMeta.get(paneSession.key)?.title) || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   bots={bots}
                   onOpenBot={onOpenBot}
                   onCancelDispatch={confirmCancelDispatch}
@@ -1681,7 +1681,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 : side ? (() => {
                   const isPinned = Boolean(sideChats.selected?.pinned);
                   const sideDevice = devices.find(d => d.id === side.deviceId);
-                  const sideWorker = teams.index.workerBySession.get(side.key);
                   return (
                     <SessionPane
                       key={logicalPaneKey(side.key)}
@@ -1692,7 +1691,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                       onOpenBot={isPinned ? onOpenBot : undefined}
                       onCancelDispatch={isPinned ? confirmCancelDispatch : undefined}
                       reportDraft={isPinned && !!attention && status === "open"}
-                      title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
+                      title={teamSessionTitle(teams.index, side.key, listMeta.get(side.key)?.title)}
                       stream={stream}
                       paneVisible={transcriptPaneVisible}
                       compact

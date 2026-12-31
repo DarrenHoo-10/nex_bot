@@ -395,7 +395,12 @@ fn format_team_view(
         let run_live = matches!(s(r, "status"), "active" | "paused");
         let mut workers = vec![];
         for w in raw {
-            let session = facts.sessions.get(s(w, "session_key")).unwrap_or(&V::Null);
+            // A reused session's live requests and counters belong to its new seat.
+            let session = if run_live && w["parked"] != true {
+                facts.sessions.get(s(w, "session_key")).unwrap_or(&V::Null)
+            } else {
+                &V::Null
+            };
             let result: V = if let Some(enc) = w["result"].as_str() {
                 cipher.decrypt_json(enc)?
             } else {
@@ -452,7 +457,49 @@ impl<M> PgTx<M> {
             .or(cfg["maxWorkers"].as_i64())
             .unwrap_or(5);
         match c.call.command.as_str() {
-            "agents" | "models" => return Ok(catalog(c, &cfg, max)),
+            "agents" | "models" => {
+                let mut result = catalog(c, &cfg, max);
+                // This is a planning hint for the lead only. Ordinary
+                // prompts, worker calls and the client tree never receive it.
+                if c.call.command == "agents"
+                    && result["ok"] == true
+                    && c.worker.is_null()
+                    && cfg["dispatchMode"] != "off"
+                    && cfg["workerReuse"] != "off"
+                    && c.run.is_null()
+                    && c.args().get("device").is_none()
+                    && c.facts
+                        .devices
+                        .iter()
+                        .any(|d| d["id"] == c.device && d["teamResumeV1"] == true)
+                {
+                    let pool = self.team_pool_list(c).await?;
+                    let suggestions: Vec<_> = pool["data"]["pool"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|p| {
+                            p["state"] == "available"
+                                && p["parked"] != true
+                                && p["engine"] == "codex"
+                        })
+                        .take(3)
+                        .map(|p| {
+                            format!("{} {} {}", s(p, "poolWorkerId"), s(p, "role"), s(p, "area"))
+                                .trim()
+                                .to_owned()
+                        })
+                        .collect();
+                    if !suggestions.is_empty() {
+                        let line = summary::clip(&suggestions.join("、"), 360);
+                        result["text"] = json!(format!(
+                            "{}\n近期候选（派工时复核） {line}",
+                            s(&result, "text")
+                        ));
+                    }
+                }
+                return Ok(result);
+            }
             "guide" => return Ok(help::guide(&cfg, max, c.call.native, !c.worker.is_null())),
             _ => {}
         }
@@ -476,6 +523,27 @@ impl<M> PgTx<M> {
             let w = self.team_worker(s(&r, "id"), &name).await?;
             if w["session_key"].is_null() {
                 return Ok(fail(format!("找不到已启动的工人 {name}")));
+            }
+            if !matches!(s(&r, "status"), "active" | "paused")
+                || w["parked"] == true
+                || self.team_history_detached(&w).await?
+            {
+                let task = self.team_task(s(&w, "id")).await?;
+                let summary = match task["result"].as_str() {
+                    Some(result) => c.cipher.decrypt_json::<V>(result)?["summary"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    None => String::new(),
+                };
+                return Ok(success(
+                    if summary.is_empty() {
+                        "本场没有可用的交付摘要".to_owned()
+                    } else {
+                        summary.clone()
+                    },
+                    json!({"worker":name,"runId":r["id"],"summary":summary,"items":[]}),
+                ));
             }
             let limit = c.args()["limit"]
                 .as_f64()
@@ -643,16 +711,14 @@ mod tests {
         // Finished/closed run keeps completed workers as "reported" instead of misleading "stopped".
         assert_eq!(projected(&reported, &V::Null, false), "reported");
 
-        let accepted_review =
-            json!({"status":"stopped","dispatch":"reported","task_status":"succeeded","phase":"accepted"});
+        let accepted_review = json!({"status":"stopped","dispatch":"reported","task_status":"succeeded","phase":"accepted"});
         assert_eq!(projected(&accepted_review, &V::Null, false), "reported");
 
         // Workers actually cancelled, stopped mid-flight, or failed remain stopped/failed.
         let aborted = json!({"status":"stopped","dispatch":"stopped","task_status":"cancelled"});
         assert_eq!(projected(&aborted, &V::Null, false), "stopped");
 
-        let cancelled_review =
-            json!({"status":"stopped","dispatch":"reported","task_status":"succeeded","phase":"cancelled"});
+        let cancelled_review = json!({"status":"stopped","dispatch":"reported","task_status":"succeeded","phase":"cancelled"});
         assert_eq!(projected(&cancelled_review, &V::Null, false), "stopped");
 
         let failed_report =

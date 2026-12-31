@@ -65,9 +65,11 @@ impl PgWrite {
         trusted(self.context())?;
         let wid = self.context().wid();
         for id in messages {
-            let (root, owner): (String, bool) = sqlx::query_as(
-                "SELECT root_id,sender_id IS NULL FROM app.group_messages
-                WHERE wid=$1 AND group_id=$2 AND id=$3 AND deleted_at IS NOT NULL",
+            // Wait for the withdrawal and serialize work cleanup with this group's writers.
+            let (root, owner, deleted): (String, bool, bool) = sqlx::query_as(
+                "SELECT m.root_id,m.sender_id IS NULL,m.deleted_at IS NOT NULL FROM app.group_messages m
+                 JOIN app.native_groups g ON (g.wid,g.id)=(m.wid,m.group_id)
+                 WHERE m.wid=$1 AND m.group_id=$2 AND m.id=$3 FOR UPDATE OF m,g",
             )
             .bind(wid)
             .bind(group)
@@ -76,6 +78,9 @@ impl PgWrite {
             .await
             .map_err(db_error)?
             .ok_or(CoreError::NotFound)?;
+            if !deleted {
+                return Err(CoreError::NotFound);
+            }
             let deliveries:Vec<String>=sqlx::query_scalar("SELECT id FROM app.group_deliveries WHERE wid=$1 AND group_id=$2 AND message_id=$3 AND status IN ('waiting','queued','running')")
                 .bind(wid).bind(group).bind(id).fetch_all(self.connection()).await.map_err(db_error)?;
             for d in deliveries {
@@ -93,6 +98,8 @@ impl PgWrite {
                 self.end_group_work(port, group, Some(&root)).await?
             }
         }
+        self.board_forget_messages(group, messages).await?;
+        self.forget_work_messages(group, messages).await?;
         self.invalidate_group(port, group, false).await
     }
     async fn transfer_answer(
@@ -203,6 +210,7 @@ impl PgWrite {
         .map_err(db_error)?;
         for id in groups {
             let mut room = self.room(port, &id).await?;
+            self.board_release_bot(&id, bot).await?;
             if room.lead.as_deref() == Some(bot) {
                 room.members.retain(|m| m.id != bot);
                 if let Some(lead) = room.select_lead(None)? {
@@ -304,6 +312,7 @@ impl PgWrite {
         if !live {
             return Err(CoreError::Forbidden);
         }
+        self.ensure_work(group, root, now).await?;
         let raw = get(v, "title")?;
         let redacted = self.vault_redact(svc.key, raw).await?;
         let content = dispatch_card_content(raw, &redacted, !room.outsiders().is_empty(), |s| {

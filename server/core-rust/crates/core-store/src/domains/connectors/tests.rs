@@ -1953,23 +1953,25 @@ async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handle
         let hook = context(db.wid, Principal::Callback(format!("github.hook:{mid}"))).await;
 
         let send_hook = |event: &'static str, delivery: &'static str, raw: &'static [u8]| {
-            let sig = monitor::fixture_signature(secret, raw);
-            let h = Hook {
-                monitor: mid,
-                event,
-                delivery,
-                hook: Some(1),
-                signature: &sig,
-                form: false,
-                raw,
-            };
             let store = store.clone();
             let hook = hook.clone();
             let f = f.clone();
+            let svc = &svc;
             async move {
+                let sig = monitor::fixture_signature(secret, raw);
+                let h = Hook {
+                    monitor: mid,
+                    event,
+                    delivery,
+                    hook: Some(1),
+                    signature: &sig,
+                    form: false,
+                    raw,
+                };
+
                 let mut tx = store.write(&hook, &f).await.expect("hook tx");
                 assert_eq!(
-                    tx.github_hook(&svc, &h).await.expect("hook"),
+                    tx.github_hook(svc, &h).await.expect("hook"),
                     HookAnswer::Reply(Ok(monitor::accepted("")))
                 );
                 tx.commit().await.expect("hook commit");

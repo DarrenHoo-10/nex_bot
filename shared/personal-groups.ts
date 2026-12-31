@@ -7,6 +7,12 @@ export const groupActions = [
   "group.delete",
   "group.send",
   "group.file",
+  "group.board.read",
+  "group.board.write",
+  "group.work.search",
+  "group.work.create",
+  "group.work.attach",
+  "group.work.update",
 ] as const;
 export const groupHandoffLimit = 20;
 export interface GroupRules {
@@ -19,6 +25,52 @@ export interface GroupRules {
 /** `discuss` on `POST /api/groups/send`, owner only. Every member but the lead says one thing on its own, or only the
  * mentioned ones, then the lead sums up. `respond` asks the same members to answer each other and quotes the summary. */
 export type GroupDiscuss = "opinion" | "respond";
+
+export const groupWorkStatuses = ["active", "waiting", "completed", "archived"] as const;
+export type GroupWorkUpdateStatus = typeof groupWorkStatuses[number];
+/** Inactivity is computed by Core and cannot be requested as an update. */
+export type GroupWorkStatus = GroupWorkUpdateStatus | "idle";
+
+/** A group board snapshot lists work across turns. Each turn keeps its own rootId. */
+export interface GroupWork {
+  id: string;
+  title: string;
+  goal: string;
+  status: GroupWorkStatus;
+  updatedAt: number;
+}
+
+export interface GroupWorkUpdate {
+  groupId: string;
+  action: "update";
+  workId: string;
+  status: GroupWorkUpdateStatus;
+  clientId: string;
+}
+
+export interface GroupWorkUpdated {
+  ok: true;
+  workId: string;
+}
+
+export interface GroupSendRequest {
+  groupId: string;
+  clientId: string;
+  content?: string;
+  mentions?: string[];
+  quoteId?: string;
+  fileIds?: string[];
+  assign?: boolean;
+  summaryBotId?: string;
+  discuss?: GroupDiscuss;
+  workId?: string;
+}
+
+export interface GroupSendResult {
+  id: string;
+  rootId: string;
+  workId?: string;
+}
 
 export const defaultGroupRules: GroupRules = { instructions: "", minimum: 0.7, margin: 0.1, history: 8 };
 
@@ -48,6 +100,7 @@ export interface GroupMessage {
   id: string;
   seq: number;
   rootId: string;
+  workId?: string;
   senderId: string | null;
   author: string;
   content: string;

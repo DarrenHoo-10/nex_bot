@@ -627,19 +627,6 @@ struct AgentSessionList: View {
         model.deviceDisplayName(for: session.deviceId)
     }
 
-    // A reused worker may still have its previous automatic workbench title.
-    // Only replace that exact title, preserving custom renames.
-    private func directoryTitle(for session: CliSession, binding: CliTeamWorkerBinding?) -> String {
-        if let binding, binding.isActiveRun,
-           let title = model.workbenchMeta(for: session.key)?.title, title != binding.worker.title,
-           model.teamIndex.historyByLead[binding.run.leadKey]?.contains(where: { run in
-               run.workers.contains { $0.sessionKey == session.key && $0.title == title }
-           }) == true {
-            return binding.worker.title
-        }
-        return model.displayTitle(for: session)
-    }
-
     private func matches(_ session: CliSession, project: CliSession) -> Bool {
         guard !query.isEmpty else { return true }
         if contentHits[session.key] != nil { return true }
@@ -647,7 +634,7 @@ struct AgentSessionList: View {
         let binding = model.teamIndex.workerBySession[session.key]
         let remoteDev = project.deviceId != session.deviceId ? remoteDeviceLabel(for: session) : ""
         let hay = [
-            directoryTitle(for: session, binding: binding),
+            model.displayTitle(for: session),
             CliSessions.projectLabel(project),
             CliSessions.projectRoot(project) ?? "",
             session.cwd,
@@ -677,13 +664,14 @@ struct AgentSessionList: View {
         return query.isEmpty && (foldedBranches[key] ?? defaultClosed)
     }
 
-    private func copySessionID(_ session: CliSession) {
-        let id = session.nativeId
+    private func copySessionID(_ session: CliSession, communication: Bool = false) {
+        let label = communication ? "通信 ID" : "会话 ID"
+        let id = communication ? (model.communicationID(for: session.key) ?? "") : session.nativeId
         guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !CliLaunches.isLaunchKey(session.key),
               let current = model.displaySession(for: session.key),
-              current.nativeId == id, model.isArchived(current) == archivedMode else {
-            copyNotice = (UUID(), "会话 ID 不可用")
+              current.nativeId == session.nativeId, model.isArchived(current) == archivedMode else {
+            copyNotice = (UUID(), "\(label) 不可用")
             return
         }
         #if os(macOS)
@@ -697,7 +685,7 @@ struct AgentSessionList: View {
         pasteboard.string = id
         let copied = pasteboard.changeCount != before
         #endif
-        copyNotice = (UUID(), copied ? "已复制会话 ID" : "复制会话 ID 失败")
+        copyNotice = (UUID(), copied ? "已复制\(label)" : "复制\(label) 失败")
     }
 
     private func canFork(_ session: CliSession) -> (allowed: Bool, reason: String?) {
@@ -791,9 +779,10 @@ struct AgentSessionList: View {
     private func isRecentOrLive(_ s: CliSession, pending: [CliSessionKey: Int], nowMs: Int) -> Bool {
         if let binding = model.teamIndex.workerBySession[s.key], binding.isActiveRun,
            binding.worker.status.isLive || binding.worker.pendingRequest != nil { return true }
+        let tone = model.teamIndex.directoryTone(for: s)
         return s.key == selected
             || (pending[s.key] ?? 0) > 0 || model.attentionCountedKeys.contains(s.key)
-            || (s.online && (s.state == .running || s.state == .waiting))
+            || tone == .running || tone == .waiting
             || (nowMs - s.lastActivityAt) <= Self.recentMs
     }
 
@@ -1174,7 +1163,7 @@ struct AgentSessionList: View {
             let asked = pending[key] ?? 0
             if asked > 0 { return true }
             let shown = CliSessions.asked(s, pending: asked)
-            if CliSessions.tone(shown) == .waiting { return true }
+            if model.teamIndex.directoryTone(for: shown) == .waiting { return true }
             if countedKeys.contains(key) { return true }
             if let binding = model.teamIndex.workerBySession[key],
                effectiveWorkerStatus(binding) == .waiting {
@@ -1191,7 +1180,8 @@ struct AgentSessionList: View {
             let asked = pending[key] ?? 0
             if asked > 0 { return true }
             let shown = CliSessions.asked(s, pending: asked)
-            if shown.online && (shown.state == .running || shown.state == .waiting) { return true }
+            let tone = model.teamIndex.directoryTone(for: shown)
+            if tone == .running || tone == .waiting { return true }
             if countedKeys.contains(key) { return true }
             if let binding = model.teamIndex.workerBySession[key],
                binding.isActiveRun && (binding.worker.pendingRequest != nil || binding.worker.status.isLive) {
@@ -1256,7 +1246,7 @@ struct AgentSessionList: View {
                 guard let run = model.teamIndex.activeRunByLead[session.key], run.status.isLive else { return false }
                 return model.teamIndex.activeWorkingWorkers(for: session.key, sessionsByKey: sessions, pending: pending).waiting > 0
             }()
-            guard asked > 0 || CliSessions.tone(shown) == .waiting || workerWaiting || attentionCounted || leadWaiting else { continue }
+            guard asked > 0 || model.teamIndex.directoryTone(for: shown) == .waiting || workerWaiting || attentionCounted || leadWaiting else { continue }
             var cursor = parentOf[session.key]
             while let p = cursor, waitingAncestors.insert(p).inserted {
                 cursor = parentOf[p]
@@ -1677,7 +1667,8 @@ struct AgentSessionList: View {
             let rawActive: [CliSession] = allListed.filter { s in
                 if CliAttention.needsAttention(s.key, in: attention) { return true }
                 let asked = pending[s.key] ?? 0
-                if asked > 0 || (s.online && (s.state == .running || s.state == .waiting)) { return true }
+                let tone = model.teamIndex.directoryTone(for: s)
+                if asked > 0 || tone == .running || tone == .waiting { return true }
                 if effectiveWorkerStatus(model.teamIndex.workerBySession[s.key])?.isLive == true { return true }
                 if let activeRun = model.teamIndex.activeRunByLead[s.key], activeRun.status.isLive {
                     let counts = model.teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
@@ -2188,7 +2179,7 @@ struct AgentSessionList: View {
         attention?.needsYou = active.filter { countedKeys.contains($0.key) }.count
         let sectionTitle = attention != nil ? "需要关注" : "进行中"
         let indicator = CliAttention.foldedIndicator(active: active, attention: attention) { s in
-            CliSessions.asked(s, pending: pending[s.key] ?? 0).state == .waiting
+            model.teamIndex.directoryTone(for: CliSessions.asked(s, pending: pending[s.key] ?? 0)) == .waiting
                 || effectiveWorkerStatus(model.teamIndex.workerBySession[s.key]) == .waiting
         }
         let headerCount = CliAttentionFiltering.headerCount(
@@ -2869,6 +2860,11 @@ struct AgentSessionList: View {
         Button {
             copySessionID(session)
         } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
+        if model.communicationID(for: session.key) != nil {
+            Button {
+                copySessionID(session, communication: true)
+            } label: { Label("复制通信 ID", systemImage: "bubble.left.and.bubble.right") }
+        }
     }
 
     #if os(iOS)
@@ -3185,7 +3181,7 @@ struct AgentSessionList: View {
     ) -> some View {
         let bots = workspace?.state?.bots ?? []
         let binding = model.teamIndex.workerBySession[session.key]
-        let baseTone = CliSessions.tone(session)
+        let baseTone = model.teamIndex.directoryTone(for: session)
         let workerState = effectiveWorkerStatus(binding)
         let waiting = asked > 0 || baseTone == .waiting || workerState == .waiting
         #if os(macOS)
@@ -3196,7 +3192,7 @@ struct AgentSessionList: View {
             : (baseTone == .running || (binding != nil && workerState == .starting && session.online)) ? .running
             : baseTone
         let waitingLabel = asked > 1 ? "等你处理 \(asked)" : "等你处理"
-        let title = directoryTitle(for: session, binding: binding)
+        let title = model.displayTitle(for: session)
         let branch = BranchDisclosure(
             children: childCount, history: activeSection ? 0 : historyRuns(for: session.key).count,
             folded: !forceOpen && isBranchClosed(session.key, active: activeSection), autoOpen: forceOpen || !query.isEmpty
@@ -3709,7 +3705,7 @@ struct AgentSessionList: View {
             }
             .padding(.top, (!inFolderCard && depth == 0) ? (branch.count > 0 ? 4 : 2) : 0)
             .opacity(isArchived ? 0.65 : historyStyle ? 0.78 : 1)
-            .help([agentName(session.engine), remoteDeviceName, CliSessions.statusLabel(session)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+            .help([agentName(session.engine), remoteDeviceName, statusLabelForA11y].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
         }
     }
     #endif

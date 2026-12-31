@@ -17,6 +17,7 @@ import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
 import { parseTeamCard } from "./cli-agents/team";
 import { permissionRequestResult } from "./cli-agents/waiting-queue";
+import { MESSAGE_CONFIRM_TOOL } from "./cli-agents/requests";
 import { isGateReviewer, reviewState } from "./review-phase";
 
 /** The names people use in a sentence. */
@@ -84,6 +85,7 @@ export function useBotCollaborations(enabled: boolean, scope: { botId?: string; 
 }
 
 export async function answerCollaboration(request: CliRequestView, decision: CliAnswerDecision, answers?: Record<string, string>) {
+  if (request.tool === MESSAGE_CONFIRM_TOOL) throw new Error("请打开来源会话确认发送");
   if (request.kind === "permission" && decision === "allow" && permissionRequestResult(request) !== "full") {
     throw new Error("未收到完整操作内容，请打开会话确认");
   }
@@ -104,6 +106,7 @@ export const stopCollaboration = (id: string) => api<{ stopped: boolean }>("bots
 export interface RequestChoice { label: string; hint?: string; decision: CliAnswerDecision; answers?: Record<string, string>; primary?: boolean }
 /** The choices a request offers in place, or undefined when it needs its own session (free text, several questions, secrets). */
 export function requestChoices(request: CliRequestView): RequestChoice[] | undefined {
+  if (request.tool === MESSAGE_CONFIRM_TOOL) return;
   if (request.kind === "secret-fill" || request.kind === "secret-reveal") return;
   if (request.kind === "question") {
     const [question] = request.questions ?? [];

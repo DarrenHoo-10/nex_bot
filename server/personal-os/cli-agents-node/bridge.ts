@@ -30,6 +30,9 @@ import {
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
   HERDR_CORE_VERSION,
+  isAgentMessageDelivery,
+  isAgentMessagePrompt,
+  isAgentMessageRequestId,
   isExternalCliSession,
   isHiddenQueueCommand,
   MAX_ITEMS_PER_MESSAGE,
@@ -67,7 +70,8 @@ import {
   type CoreCliMessage,
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
-import { DEFAULT_TEAM_DEVICE_CONFIG } from "../../../shared/cli-team.ts";
+import { DEFAULT_TEAM_DEVICE_CONFIG, isTeamBindingId, type CliTeamStartMeta } from "../../../shared/cli-team.ts";
+import { nexMessageArgsError } from "../../../shared/cli-message-args.mjs";
 import { boundedSessionActivity } from "../../../shared/cli-session-activity.ts";
 import {
   CLI_IMAGE_PREFIX,
@@ -89,6 +93,7 @@ import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
 import { activeCodexTurn, codexTurnClosed, codexTurnStartedSince, lastCodexTurnAborted } from "./codex.ts";
 import { canConsumeCodexQueue, tryManagedCodexQueue } from "./codex-native-queue.ts";
 import { codexComposerContainsDraft, inspectCodexComposer, codexReceipt } from "./codex-first-input.ts";
+import { WorkerCheckpoints, rolloutIdentity, rolloutStamp, sealDelivery, threadWriter, verifyDelivery, workerContext, workerRepository, type WorkerLaunch } from "./codex-team-resume.ts";
 import { applyClaudeSetting, legacyClaudeSettings, readyForClaudeInput } from "./claude-settings.ts";
 import { claudeComposer, compactReceipt, compactScreenFailure, emptyClaudePrompt } from "./native-compact.ts";
 import { CODEX_INPUT_HINTS, type CodexInputBlock } from "../codex-delivery.ts";
@@ -138,6 +143,8 @@ import {
   codexMcpArgs,
   ensureTeamBin,
   ensureTeamGuard,
+  MESSAGE_BRIDGE_TIMEOUT_MS,
+  MESSAGE_UNKNOWN,
   prependPath,
   sessionInstruction,
   writeTeamGuardMode,
@@ -188,6 +195,7 @@ import {
   buildTeamUnknownResult,
   isOfflineStageableTeamCommand,
   snapshotTeamArgs,
+  teamReceiptArgs,
   type TeamCallDeliveryState,
   type TeamCallQueueLimits,
 } from "./team-call-queue.ts";
@@ -450,6 +458,8 @@ interface TerminalInfo {
   seen: boolean;
   /** The collaboration run a worker terminal was launched for (kept in its label across client restarts). */
   teamRun?: string;
+  /** Only set by a managed Codex start, never inferred from a scanned HC label. */
+  workerContext?: string;
   /** The model relay port its CLI was launched with, "off" when it talks to its upstream directly;
    * absent on terminals an older executor launched (see `modelPathStale`). */
   relay?: string;
@@ -468,6 +478,17 @@ interface TerminalInfo {
   pid?: number | null;
   processCreateTime?: string | null;
   hcGeneration?: number;
+}
+
+interface WorkerResume {
+  runId: string;
+  server: HookServer;
+  launchId: string;
+  account: ResolvedAccount;
+  executable: string;
+  bind: () => void;
+  recheck: () => Promise<void>;
+  check: () => void;
 }
 
 interface SessionOperation {
@@ -557,6 +578,12 @@ const HC_LABELS = { nexbot: "1" } as const;
 const FIRST_CODEX_INPUT = "nexbot.codex-first-input";
 const TEAM_RUN_LABEL = "nexbot.team-run";
 const READ_ONLY_TEAM_COMMANDS = new Set(["guide", "devices", "agents", "models", "status", "inbox", "read", "task", "pull"]);
+function isReadOnlyTeamCommand(command: string, args?: Record<string, unknown>): boolean {
+  return READ_ONLY_TEAM_COMMANDS.has(command) ||
+    (command === "message" && args?.self === true) ||
+    (command === "board" && args?.action === "read") ||
+    (command === "pool" && args?.action === "list");
+}
 /** Bounded wait after v2 `markSynced` for Core's `notifyDeviceSynced` -> `cli.team.config` frame before failing closed. */
 const DEFAULT_TEAM_CONFIG_GRACE_MS = 3_000;
 /** The model relay port a terminal's CLI was launched with ("off": none). It lives on the terminal, so a
@@ -747,6 +774,14 @@ export class CliAgentBridge {
   private teamBin: TeamBinPaths | null = null;
   private teamGuard: TeamGuardPaths | null = null;
   private readonly workerRefs = new Set<CliSessionRef>();
+  private workerCheckpoints?: WorkerCheckpoints;
+  private workerLaunches = new Map<CliSessionRef, WorkerLaunch>();
+  private resumeExecutable?: string;
+  private readonly resumingWorkers = new Set<string>();
+  private readonly openingStreams = new Map<string, number>();
+  private readonly workerReports = new Map<CliSessionRef, {
+    launchId: string; file: string; offset: number;
+  }>();
   private revokeNativeNex?: () => void;
   private readonly processTableCache: ProcessTableCache;
   private readonly pendingTeamCalls = new Map<string, PendingTeamCall>();
@@ -758,6 +793,9 @@ export class CliAgentBridge {
   private readonly pendingMemoryCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly pendingKbCalls = new Map<string, { resolve: (result: HookTeamResult) => void; timer: NodeJS.Timeout }>();
   private readonly turns: TurnTracker;
+  /** TurnTracker emits synchronously. Only the originating reader can set
+   * this for a single report; never retag a daemon notification by ref. */
+  private emittingWorkerTurn?: WorkerLaunch;
   private readonly states = new Map<string, CliSessionWire["state"]>();
   private observeErrorsSince: number;
   private readonly fallbackTimers = new Map<string, NodeJS.Timeout>();
@@ -765,6 +803,8 @@ export class CliAgentBridge {
     reader: TranscriptReader;
     file: string;
     address: string;
+    launchId?: string | null;
+    binding?: WorkerLaunch;
     scopeEpoch: number;
     checkTail: (page: ReaderPage) => void;
   }>();
@@ -873,7 +913,14 @@ export class CliAgentBridge {
       },
     });
     this.observeErrorsSince = this.now();
-    this.turns = new TurnTracker((message) => this.sendJson(message), options.now);
+    this.turns = new TurnTracker((message) => {
+      const launch = this.emittingWorkerTurn;
+      this.emittingWorkerTurn = undefined;
+      if (launch && message.type === "cli.turn" && launch.ref === message.ref) {
+        return this.isReadyToEmitRequests() && this.sendJson({ ...message, teamBindingId: launch.bindingId });
+      }
+      return this.sendJson(message);
+    }, options.now);
     this.git = new DeviceGit({ platform: this.platform, ...(options.env ? { env: options.env } : {}) });
     // Placeholder until setScope() binds the authenticated scopeKey (prevents cross-binding relay restoration, P1.07).
     this.streamObserver = new StreamObserver({
@@ -896,7 +943,7 @@ export class CliAgentBridge {
       proxy: () => this.resolveAccountProxyEnv(this.platform, piEnv),
       fetch: options.fetch,
       teamConfig: () => this.teamConfig,
-      teamEnv: id => this.teamSessionEnv(cliRef("pi", id)),
+      teamEnv: (id, isWorker) => this.teamSessionEnv(cliRef("pi", id), isWorker),
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
       emit: message => this.emitRequestMessage(message),
@@ -1046,6 +1093,24 @@ export class CliAgentBridge {
     });
     this.codexDesktopQueue = options.codexDesktopQueue ?? (options.codexHomes ? undefined : new CodexDesktopQueue({ platform: this.platform, env: options.env, homedir: options.homedir }));
     this.codexQuestions = new CodexQuestions({
+      workerLaunch: (ref, file) => {
+        // Relink, deferred retries and turn-end reads can bypass discovery.
+        // Never fall back to a full transcript scan for an unverified worker.
+        if (this.resumingWorkers.has(this.scopeRefKey(ref))) return null;
+        const expected = this.workerLaunches.get(ref);
+        if (!expected) return;
+        const address = this.addressFor(ref);
+        if (!address) return null;
+        const launch = this.workerLaunch(this.terminals.get(address));
+        if (launch !== expected) return null;
+        const current = () => {
+          try {
+            return this.workerLaunch(this.terminals.get(address))?.launchId === launch.launchId &&
+              this.discovery.transcriptFor(ref) === file && rolloutIdentity(file) === launch.fileId;
+          } catch { return false; }
+        };
+        return current() ? { ...launch, current } : null;
+      },
       emit: (message) => this.emitRequestMessage(message),
       linked: () => this.isReadyToEmitRequests(),
       ...(options.now ? { now: options.now } : {}),
@@ -1538,6 +1603,20 @@ export class CliAgentBridge {
         }),
       );
       this.engines = found.sort((a, b) => a.engine.localeCompare(b.engine));
+      this.resumeExecutable = undefined;
+      const version = found.find(entry => entry.engine === "codex")?.version?.replace(/^codex-cli\s+/i, "");
+      if (!this.detached && canConsumeCodexQueue(version) && !this.driver("codex")?.continueSession &&
+          !this.driver("codex")?.start && (this.options.hc || this.binaryPath())) {
+        try {
+          const file = await this.findCli("codex");
+          if (file && !(this.platform === "win32" && isCmdScript(file)) &&
+              await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(file, { platform: this.platform, env: this.options.env }) &&
+              !this.detached) {
+            this.workerCheckpoints ??= new WorkerCheckpoints(path.resolve(this.options.dir, "cli-agents.db"));
+            this.resumeExecutable = file;
+          }
+        } catch { /* Ordinary launches remain available without verified worker recovery. */ }
+      }
     })();
     return this.prepared;
   }
@@ -1566,13 +1645,20 @@ export class CliAgentBridge {
 
   capability(): CliAgentsCapability {
     const available = this.binaryPath() !== null || this.options.hc !== undefined;
+    const canResume = available && !!this.resumeExecutable && !this.detached && !this.store.isClosed &&
+      typeof (this.hooks ?? HookServer.prototype).bindTeamWorker === "function" &&
+      this.accounts.allResolved("codex").some(({ row, effectiveDir }) =>
+        (row.team || row.isDefault) && (row.api || existsSync(path.join(effectiveDir, "auth.json"))) &&
+        existsSync(path.join(effectiveDir, "thread-writer-locks")));
     return {
       version: 1,
       turnLedger: 1,
       engines: this.engines.map((entry) => entry.engine),
       forkEngines: this.engines.map((entry) => entry.engine).filter((engine) => harnessFor(engine)?.features.fork === true),
       // Windows has no login shell whose aliases could be read.
-      features: CLI_FEATURES.filter((feature) => feature !== "accountShell" || this.platform !== "win32"),
+      features: CLI_FEATURES.filter(feature => feature === "teamResumeV1"
+        ? canResume
+        : feature !== "accountShell" || this.platform !== "win32"),
       ...(this.agyNeedsUpdate ? { agyNeedsUpdate: true } : {}),
       terminal: {
         name: "herdr-core",
@@ -1771,6 +1857,8 @@ export class CliAgentBridge {
     this.activeLeadRefs.clear();
     this.activeWorkerRefs.clear();
     this.workerRefs.clear();
+    this.workerLaunches.clear();
+    this.workerReports.clear();
     this.workerTeamRunByRef.clear();
     this.activeTeamRuns = null;
     this.revokeNativeNex?.();
@@ -2276,6 +2364,11 @@ export class CliAgentBridge {
       this.discoveryRetryTimer = null;
     }
     this.seq = 0;
+    try {
+      this.workerLaunches = this.workerCheckpoints?.launches(this.getScopeKey()) ?? new Map();
+    } catch {
+      this.workerLaunches.clear();
+    }
     // A worker waiting at its first prompt may have no transcript yet. Let
     // Core bind its start receipt before discovery sends a full list without it.
     this.flushPendingReplies();
@@ -2494,6 +2587,7 @@ export class CliAgentBridge {
     this.codexQuestionReads.clear();
     this.clearCodexTailTracking();
     const hooks = this.hooks;
+    this.workerReports.clear();
     this.hooks = null;
     this.hooksStarting = null;
     this.hooksStartingEpoch = -1;
@@ -2948,6 +3042,17 @@ export class CliAgentBridge {
       return;
     }
 
+    // The CLI also retries retryable replies. Do not let it delay an
+    // unpinned short-name send across a run transition.
+    if (entry.command === "send" && !entry.stageable && !message.ok && message.data?.retryable === true) {
+      message = { ...message, data: { ...message.data, retryable: false } };
+    }
+    if (this.workerCheckpoints && !entry.native && !entry.fromQueue && entry.command === "report" && entry.terminalLaunchId &&
+        entry.verifiedLiveAtEnqueue && entry.requestId && entry.requestId === message.requestId &&
+        message.ok && !message.uncertain && message.status !== "unknown" && message.data?.outcome === "succeeded" &&
+        entry.args.outcome === "succeeded" && entry.args.verdict !== "fail") {
+      this.observeWorkerReport(entry.ref, entry.terminalLaunchId, message.data.runId);
+    }
     this.options.onActivityChange?.();
     entry.resolve({
       ok: message.ok,
@@ -2985,7 +3090,6 @@ export class CliAgentBridge {
         !this.stoppingScopes.has(entry.scopeKey) &&
         entry.scopeKey === currentScopeKey &&
         entry.scopeEpoch === currentScopeEpoch &&
-        entry.stageable &&
         entry.sentWithReceiptSupport &&
         Boolean(entry.requestId) &&
         !entry.signal?.aborted &&
@@ -3106,10 +3210,23 @@ export class CliAgentBridge {
         continue;
       }
 
+      // Revalidate existing backlog too. A queued worker submission must
+      // retain its original hook identity, never acquire a later binding.
+      const bound = this.workerLaunches.get(candidate.ref);
+      const bindingChanged = bound
+        ? bound.launchId !== candidate.terminalLaunchId || bound.bindingId !== candidate.args._teamBinding || !!bound.stoppedStamp
+        : candidate.args._teamBinding !== undefined || this.hooks?.hasTeamBinding(candidate.ref);
+      if (bindingChanged || !isOfflineStageableTeamCommand(candidate.command, candidate.args, candidate)) {
+        const taken = this.teamCallQueue.take(candidate.seq);
+        if (taken) taken.resolve(taken.deliveryState === "ack_lost"
+          ? buildTeamUnknownResult(taken.requestId, "原协作身份已变更，无法核对原请求，请勿重复提交")
+          : buildTeamNotSentResult(taken.requestId, "无法确认原协作指派，暂存请求未送达"));
+        continue;
+      }
       const localLive = this.isTeamSessionLive(candidate.ref);
-      const launchChanged =
-        candidate.terminalLaunchId != null &&
-        this.terminalLaunchIdFor(candidate.ref) !== candidate.terminalLaunchId;
+      // An old queue entry with no launch proof cannot follow a ref
+      // into a newly registered terminal either.
+      const launchChanged = this.terminalLaunchIdFor(candidate.ref) !== (candidate.terminalLaunchId ?? null);
       // Trust locally verified owned runtimes/terminals over a transient discovery `stopped` cache
       // on restart; reject if the terminal truly exited or was replaced by a different launch.
       const sessionStopped =
@@ -3139,7 +3256,7 @@ export class CliAgentBridge {
         continue;
       }
 
-      if (candidate.deliveryState === "ack_lost" && (!candidate.requestId || !this.supportsTeamCallReceipts())) {
+      if (candidate.deliveryState === "ack_lost" && (!isTeamBindingId(candidate.requestId) || !this.supportsTeamCallReceipts())) {
         const taken = this.teamCallQueue.take(candidate.seq);
         if (!taken) continue;
         taken.resolve(
@@ -3218,7 +3335,8 @@ export class CliAgentBridge {
     // `callId` is strictly a per-hop DCP correlation ID; durable deduplication uses the caller's invariant `requestId` (R09).
     const callId = randomUUID();
     const linkGen = this.linkGeneration;
-    const sentWithReceiptSupport = input.stageable && Boolean(input.requestId) && this.supportsTeamCallReceipts();
+    const sentWithReceiptSupport = isTeamBindingId(input.requestId) && this.supportsTeamCallReceipts() &&
+      isOfflineStageableTeamCommand(input.command, input.args, { native: input.native, deliveryState: "ack_lost" });
 
     const timer = setTimeout(() => {
       const active = this.pendingTeamCalls.get(callId);
@@ -3295,7 +3413,9 @@ export class CliAgentBridge {
       ...(input.requestId ? { requestId: input.requestId } : {}),
       ref: input.ref,
       command: input.command,
-      args: input.args,
+      // Preserve the original request key and binding only. Never put
+      // executable arguments back on the wire for an ambiguous write.
+      args: input.deliveryState === "ack_lost" ? teamReceiptArgs(input.args) : input.args,
       ...(input.native ? { native: true } : {}),
     });
 
@@ -3335,7 +3455,7 @@ export class CliAgentBridge {
         }
         return false;
       }
-      if (READ_ONLY_TEAM_COMMANDS.has(input.command)) {
+      if (isReadOnlyTeamCommand(input.command, input.args)) {
         input.resolve(buildTeamNotSentResult(input.requestId, "当前电脑未连接到 Core", { retryable: true }));
       } else {
         input.resolve(buildTeamNotSentResult(input.requestId, "当前电脑未连接到 Core，命令未发出，请重连后显式重试"));
@@ -3357,6 +3477,17 @@ export class CliAgentBridge {
     if (ref.startsWith("agy:") && this.agy.hasManagedSession(ref.slice(4))) return true;
     if (ref.startsWith("zcode:") && this.zcode.hasManagedSession(ref.slice(6))) return true;
     return false;
+  }
+
+  /** Recheck both ends on their own device. Core also verifies workbench lineage and workspace. */
+  private isMessageSession(ref: CliSessionRef): boolean {
+    if (this.resumingWorkers.has(this.scopeRefKey(ref)) || this.workerLaunches.has(ref) || this.hooks?.hasTeamBinding(ref)) return false;
+    const row = this.discovery.get(ref);
+    if (!row || row.archived || row.sideOf || row.state === "stopped" || this.isWorkerSession(ref)) return false;
+    if (row.engine === "pi") return row.sendVia === "rpc" && this.pi.hasManagedSession(row.nativeId);
+    if (row.engine === "agy") return row.sendVia === "acp" && this.agy.hasManagedSession(row.nativeId);
+    return (row.engine === "claude" || row.engine === "codex") &&
+      row.liveIn === "nexbot" && !!row.terminal && this.addressFor(ref) === row.terminal;
   }
 
   private hasActiveTeamOwnershipForDraining(ref: CliSessionRef, command: string): boolean {
@@ -3454,9 +3585,14 @@ export class CliAgentBridge {
     return this.syncedAtForLink !== null && this.now() - this.syncedAtForLink < graceMs;
   }
 
-  private teamSyncNotReadyResult(command: string, requestId: string | undefined, awaitingConfig = false): HookTeamResult {
+  private teamSyncNotReadyResult(
+    command: string,
+    args: Record<string, unknown>,
+    requestId: string | undefined,
+    awaitingConfig = false,
+  ): HookTeamResult {
     const phase = awaitingConfig ? "设备正在同步协作配置" : "设备正在同步状态";
-    if (READ_ONLY_TEAM_COMMANDS.has(command)) {
+    if (isReadOnlyTeamCommand(command, args)) {
       return buildTeamNotSentResult(requestId, `${phase}，请求未发出，请稍后重试`, { retryable: true });
     }
     return buildTeamNotSentResult(requestId, `${phase}，命令未发出，请同步完成后显式重试`);
@@ -3464,6 +3600,7 @@ export class CliAgentBridge {
 
   private gateCrossDeviceReady(
     command: string,
+    args: Record<string, unknown>,
     kind: "native" | "device",
     requestId: string | undefined,
   ): HookTeamResult | null {
@@ -3471,7 +3608,7 @@ export class CliAgentBridge {
       return { ok: false, error: "本机控制已停止", ...(requestId ? { requestId } : {}) };
     }
     if (!this.link_) {
-      return READ_ONLY_TEAM_COMMANDS.has(command)
+      return isReadOnlyTeamCommand(command, args)
         ? buildTeamNotSentResult(requestId, "当前电脑未连接到 Core", { retryable: true })
         : buildTeamNotSentResult(requestId, "当前电脑未连接到 Core，命令未发出，请重连后显式重试");
     }
@@ -3487,11 +3624,11 @@ export class CliAgentBridge {
     // v2 link still completing handshake (`bound` -> `synced`) or within bounded grace awaiting `cli.team.config`:
     // return explicit not-sent sync state (retryable ONLY for read-only / hook queries, never for mutating writes).
     if (!this.syncedForRound) {
-      return this.teamSyncNotReadyResult(command, requestId, false);
+      return this.teamSyncNotReadyResult(command, args, requestId, false);
     }
     if (this.teamConfig.crossDevice !== true) {
       if (this.isAwaitingTeamConfigForLink()) {
-        return this.teamSyncNotReadyResult(command, requestId, true);
+        return this.teamSyncNotReadyResult(command, args, requestId, true);
       }
       return { ok: false, error: unsupportedError, ...(requestId ? { requestId } : {}) };
     }
@@ -3520,7 +3657,7 @@ export class CliAgentBridge {
     if (!isStillValid()) {
       return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
     }
-    const gateBefore = this.gateCrossDeviceReady(command, "native", requestId);
+    const gateBefore = this.gateCrossDeviceReady(command, args, "native", requestId);
     if (gateBefore) return gateBefore;
 
     // Cheap no-active-run short-circuit for UserPromptSubmit pull/pull-ack:
@@ -3581,7 +3718,7 @@ export class CliAgentBridge {
     if (!isStillValid()) {
       return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
     }
-    const gateAfter = this.gateCrossDeviceReady(command, "native", requestId);
+    const gateAfter = this.gateCrossDeviceReady(command, args, "native", requestId);
     if (gateAfter) return gateAfter;
     if (!resolved.ok) {
       return { ok: false, error: resolved.error, ...(requestId ? { requestId } : {}) };
@@ -3599,6 +3736,20 @@ export class CliAgentBridge {
   ): Promise<HookTeamResult> {
     const native = options?.native === true;
     const signal = options?.signal;
+    if (this.resumingWorkers.has(this.scopeRefKey(ref))) {
+      return Promise.resolve(buildTeamNotSentResult(requestId, "工人会话正在切换任务"));
+    }
+    if (command === "message") {
+      // Only a live, session-bound launch can speak for this ref. No team run is required.
+      if (native || !this.isMessageSession(ref)) {
+        return Promise.resolve({ ok: false, error: "仅限 NexBot 托管的独立主会话" });
+      }
+      if (!isAgentMessageRequestId(requestId)) {
+        return Promise.resolve({ ok: false, error: "消息请求缺少有效的 requestId" });
+      }
+      const error = nexMessageArgsError(args);
+      if (error) return Promise.resolve({ ok: false, error, requestId });
+    }
     if (this.detached) {
       return Promise.resolve({
         ok: false,
@@ -3623,14 +3774,14 @@ export class CliAgentBridge {
           ...(requestId ? { requestId } : {}),
         });
       }
-      const nativeGate = this.gateCrossDeviceReady(command, "native", requestId);
+      const nativeGate = this.gateCrossDeviceReady(command, args, "native", requestId);
       if (nativeGate) return Promise.resolve(nativeGate);
     }
     if (command === "wake" || ((command === "start" || command === "agents" || command === "models") && args.device !== undefined)) {
-      const deviceGate = this.gateCrossDeviceReady(command, "device", requestId);
+      const deviceGate = this.gateCrossDeviceReady(command, args, "device", requestId);
       if (deviceGate) return Promise.resolve(deviceGate);
     }
-    const isReadOnlyCommand = READ_ONLY_TEAM_COMMANDS.has(command);
+    const isReadOnlyCommand = isReadOnlyTeamCommand(command, args);
     if (this.options.canAcceptNewWork?.() === false) {
       if (this.options.canContinueActiveTurn?.() === true) {
         // S3.03 (draining): allow read-only queries and mutating writes ONLY from an active lead
@@ -3639,7 +3790,7 @@ export class CliAgentBridge {
           return Promise.resolve({
             ok: false,
             error: "设备正在更新排空，已拒绝非活跃会话的协作写入",
-            data: { retryable: true },
+            data: { retryable: command !== "send" || isOfflineStageableTeamCommand(command, args, { native }) },
             ...(requestId ? { requestId } : {}),
           });
         }
@@ -3662,14 +3813,20 @@ export class CliAgentBridge {
         : command === "start" && (args.device !== undefined || (typeof args.in === "string" && args.in !== "here" && args.in !== "worktree"))
           ? 120_000
           : DEFAULT_TEAM_CALL_TIMEOUT_MS;
-    const timeoutMs = Math.max(50, this.options.teamCallTimeoutMs ?? defaultTimeoutMs);
+    const timeoutMs = command === "message" && !args.self
+      ? MESSAGE_BRIDGE_TIMEOUT_MS
+      : Math.max(50, this.options.teamCallTimeoutMs ?? defaultTimeoutMs);
     const now = this.now();
     const deadlineAt = now + timeoutMs;
     const canTransmitNow = this.link_ !== null && this.syncedForRound;
-    const mustQueueForOrder = stageable && this.teamCallQueue.hasPendingWorkForSession(scopeKey, ref);
+    const mustQueueForOrder = (stageable || (command === "send" && !native && args.mode !== "steer" && args.steer !== true)) &&
+      this.teamCallQueue.hasPendingWorkForSession(scopeKey, ref);
 
     if (!canTransmitNow || mustQueueForOrder) {
       if (!stageable) {
+        if (mustQueueForOrder) {
+          return Promise.resolve(buildTeamNotSentResult(requestId, "前序协作请求尚未确认，消息未发送，请核对当前指派后重试"));
+        }
         if (isReadOnlyCommand) {
           return Promise.resolve(
             buildTeamNotSentResult(
@@ -3766,7 +3923,12 @@ export class CliAgentBridge {
         retryableAttempts: 0,
         fromQueue: false,
         ...(signal ? { signal } : {}),
-        resolve,
+        // Independent messages have no team inbox or status entry to consult after a lost reply.
+        resolve: command !== "message" ? resolve : (result) => {
+          if (!result.uncertain && result.status !== "unknown") return resolve(result);
+          resolve(args.self ? { ok: false, requestId, error: "获取通信 ID 失败，请重试" }
+            : buildTeamUnknownResult(requestId, MESSAGE_UNKNOWN));
+        },
       });
     });
   }
@@ -3886,13 +4048,18 @@ export class CliAgentBridge {
   }
 
   private isWorkerSession(ref: CliSessionRef): boolean {
-    if (this.workerRefs.has(ref) || this.activeWorkerRefs.has(ref)) return true;
+    if (this.workerRefs.has(ref) || this.activeWorkerRefs.has(ref) || this.workerTeamRunByRef.has(ref)) return true;
+    if (ref.startsWith("pi:") && this.pi.isManagedWorker(ref.slice(3))) return true;
+    if (ref.startsWith("agy:") && this.agy.isManagedWorker(ref.slice(4))) return true;
     const addr = this.addressFor(ref);
     return Boolean(addr && this.terminals.get(addr)?.teamRun);
   }
 
-  private async teamSessionEnv(ref: CliSessionRef, isWorker = false): Promise<Record<string, string>> {
+  private async teamSessionEnv(ref: CliSessionRef, isWorker = false, resume?: WorkerResume): Promise<Record<string, string>> {
     const server = await this.ensureHooks();
+    if (!resume && ref.startsWith("codex:") && (this.workerLaunches.has(ref) || server?.hasTeamBinding(ref))) {
+      throw new OpFailure("conflict", "已绑定工人不能以普通会话身份启动");
+    }
     if (!server) return {};
     const { binDir } = this.ensureTeamBinPaths();
     const { guardDir } = this.ensureTeamGuardPaths();
@@ -4033,6 +4200,58 @@ export class CliAgentBridge {
     return missing;
   }
 
+  /** Only the exact proven launch may supply evidence to a native reader.
+   * The current HookServer credential is intentionally not a source here. */
+  private workerLaunch(info?: TerminalInfo): WorkerLaunch | undefined {
+    if (!info?.provenOwned || info.engine !== "codex" || !info.nativeId || !info.launchId ||
+        info.hcGeneration !== this.hcGeneration || info.scopeKey !== this.getScopeKey()) return;
+    const launch = this.workerLaunches.get(cliRef("codex", info.nativeId));
+    if (launch?.launchId === info.launchId && !launch.stoppedStamp && launch.runId === info.teamRun) return launch;
+  }
+
+  private workerSnapshot(row: CliSessionWire): CliSessionWire {
+    if (row.engine !== "codex" || !this.workerLaunches.size || row.writerUnknown || row.archived) return row;
+    const ref = cliRef("codex", row.nativeId);
+    const launch = this.workerLaunches.get(ref);
+    if (!launch) return row;
+    if (row.state === "stopped") {
+      const file = this.discovery.transcriptFor(ref);
+      if (!launch.stoppedStamp || !file || this.observedAddressFor(ref) || row.liveIn || row.sendVia) return row;
+      try {
+        if (rolloutStamp(file) !== launch.stoppedStamp) return row;
+      } catch { return row; }
+    } else if (!row.terminal || row.liveIn !== "nexbot" || this.workerLaunch(this.terminals.get(row.terminal)) !== launch) {
+      return row;
+    }
+    return { ...row, teamBindingId: launch.bindingId };
+  }
+
+  private publishWorkerSnapshot(launch: WorkerLaunch): void {
+    if (!this.link_ || this.detached || this.workerLaunches.get(launch.ref) !== launch) return;
+    const row = this.discovery.get(launch.ref);
+    if (!row) return;
+    const wire = this.workerSnapshot(row);
+    if (wire.teamBindingId === launch.bindingId) {
+      this.sendJson({ type: "cli.sessions", full: false, upserts: [wire], removes: [], seq: ++this.seq });
+    }
+  }
+
+  private workerExited(launchId: string, scope: string): void {
+    if (this.detached || scope !== this.getScopeKey() || this.store.isClosed || !this.workerLaunches.size) return;
+    const launch = [...this.workerLaunches.values()].find(entry => entry.launchId === launchId);
+    if (!launch || launch.stoppedStamp) return;
+    try {
+      const file = this.discovery.transcriptFor(launch.ref);
+      const prov = this.store.provenanceByLaunchId(launchId);
+      if (!prov?.endedAt || prov.scopeKey !== scope || !file || rolloutIdentity(file) !== launch.fileId ||
+          lstatSync(file).size < launch.offset) return;
+      const stopped = { ...launch, stoppedStamp: rolloutStamp(file) };
+      this.workerCheckpoints?.stopped(scope, stopped);
+      this.workerLaunches.set(launch.ref, stopped);
+      this.publishWorkerSnapshot(stopped);
+    } catch { /* An unverified stop never gets a binding on reconnect. */ }
+  }
+
   private pushSessionTelemetry(ref: CliSessionRef, telemetry: NonNullable<CliSessionWire["telemetry"]>): void {
     if (!this.link_ || this.detached) return;
     const row = this.discovery.get(ref);
@@ -4040,7 +4259,7 @@ export class CliAgentBridge {
     this.sendJson({
       type: "cli.sessions",
       full: false,
-      upserts: [{ ...row, telemetry }],
+      upserts: [{ ...this.workerSnapshot(row), telemetry }],
       removes: [],
       seq: ++this.seq,
     });
@@ -4075,7 +4294,8 @@ export class CliAgentBridge {
         if (diff.upserts.length > 0) {
           const upserts = diff.upserts.map((row) => {
             const telemetry = this.streamObserver.snapshot(cliRef(row.engine, row.nativeId));
-            return telemetry ? { ...row, telemetry } : row;
+            const wire = this.workerSnapshot(row);
+            return telemetry ? { ...wire, telemetry } : wire;
           });
           this.sendJson({ type: "cli.sessions", full: false, upserts, removes: [], seq: ++this.seq });
         }
@@ -4093,7 +4313,8 @@ export class CliAgentBridge {
       if (this.link_) {
         const upserts = diff.upserts.map((row) => {
           const telemetry = this.streamObserver.snapshot(cliRef(row.engine, row.nativeId));
-          return telemetry ? { ...row, telemetry } : row;
+          const wire = this.workerSnapshot(row);
+          return telemetry ? { ...wire, telemetry } : wire;
         });
         this.sendJson({
           type: "cli.sessions",
@@ -4158,6 +4379,9 @@ export class CliAgentBridge {
     for (const row of diff.upserts) {
       if (row.engine !== "codex" || now - row.lastActivityAt > CODEX_QUESTION_MAX_AGE_MS) continue;
       const ref = cliRef(row.engine, row.nativeId);
+      // During reconnect discovery can see the rollout before HC has
+      // identified the launch. Do not cache an unbound read in that gap.
+      if (this.workerLaunches.has(ref) && !this.workerLaunch(this.terminals.get(row.terminal ?? ""))) continue;
       if (!diff.full && this.codexQuestionReads.get(ref) === row.lastActivityAt && !this.codexQuestions.hasPendingFor(ref)) continue;
       const file = this.discovery.transcriptFor(ref);
       if (!file) continue;
@@ -4190,6 +4414,7 @@ export class CliAgentBridge {
   }
 
   private dropObserved(ref: string): void {
+    this.workerReports.delete(ref as CliSessionRef);
     this.states.delete(ref);
     this.cancelFallback(ref);
     this.flushPendingCodexDaemonTurns(ref);
@@ -4220,7 +4445,52 @@ export class CliAgentBridge {
     }
   }
 
-  private reportCodexTurn(ref: CliSessionRef, reason: CliTurnReason, endedAt: number, error?: string, turnId?: string): void {
+  /** Pin the *currently reporting* turn before replying to the worker.
+   * Do not treat the next arbitrary end event, or the tail at done time,
+   * as the delivery. It could be a later private interaction. */
+  private observeWorkerReport(ref: CliSessionRef, launchId: string, run: unknown): void {
+    const owner = this.terminals.get(this.addressFor(ref) ?? "");
+    if (!owner?.provenOwned || !owner.workerContext || owner.engine !== "codex" ||
+        owner.launchId !== launchId || !owner.teamRun || owner.teamRun !== run) return;
+    const file = this.discovery.transcriptFor(ref);
+    if (!file) return;
+    try {
+      const offset = lstatSync(file).size;
+      this.workerReports.set(ref, { launchId, file, offset });
+    } catch { /* Never fail a report for missing optional recovery evidence. */ }
+  }
+
+  private async recordWorkerDelivery(ref: CliSessionRef, turnId: string, endedAt: number): Promise<void> {
+    const report = this.workerReports.get(ref);
+    const owner = this.terminals.get(this.addressFor(ref) ?? "");
+    const epoch = this.scopeEpoch;
+    if (!report || !owner?.workerContext || !owner.provenOwned || !owner.nativeId || !owner.teamRun ||
+        owner.launchId !== report.launchId || owner.scopeKey !== this.getScopeKey()) return;
+    try {
+      const [seal, repository] = await Promise.all([
+        sealDelivery(report.file, owner.nativeId, owner.cwd, report.offset, turnId, endedAt),
+        workerRepository(owner.cwd, undefined, this.options.env),
+      ]);
+      if (this.detached || this.scopeEpoch !== epoch || this.workerReports.get(ref) !== report ||
+          this.discovery.transcriptFor(ref) !== report.file || rolloutStamp(report.file) !== seal.stamp) return;
+      this.workerCheckpoints?.save(owner.scopeKey, ref, owner.teamRun, {
+        launchId: report.launchId, context: owner.workerContext, turnId, endedAt, repository, ...seal,
+      });
+    } catch { /* No durable checkpoint on ambiguous or incomplete evidence. */ }
+    finally {
+      if (this.workerReports.get(ref) === report) this.workerReports.delete(ref);
+    }
+  }
+
+  private forgetWorkerDelivery(ref: CliSessionRef): void {
+    if (!ref.startsWith("codex:")) return;
+    this.workerReports.delete(ref);
+    this.workerLaunches.delete(ref);
+    this.workerCheckpoints?.forget(this.getScopeKey(), ref);
+  }
+
+  private reportCodexTurn(ref: CliSessionRef, reason: CliTurnReason, endedAt: number, error?: string, turnId?: string,
+    binding?: WorkerLaunch): void {
     // Completion itself does not settle non-blocking questions. Re-read
     // for an actual answer, cancellation or new turn even on a quiet session.
     const file = this.discovery.transcriptFor(ref);
@@ -4237,7 +4507,14 @@ export class CliAgentBridge {
         error = pending.error;
       }
     }
-    this.turns.report(ref, reason, "codex", { endedAt, error, turnId });
+    if (this.workerReports.has(ref)) {
+      if (reason === "end" && turnId) this.track(this.recordWorkerDelivery(ref, turnId, endedAt));
+      else this.workerReports.delete(ref);
+    }
+    this.emittingWorkerTurn = binding;
+    try {
+      this.turns.report(ref, reason, "codex", { endedAt, error, turnId });
+    } finally { this.emittingWorkerTurn = undefined; }
   }
 
   private handleCodexDaemonTurn(
@@ -4248,7 +4525,10 @@ export class CliAgentBridge {
     turnId?: string,
     hasErrorDetail?: boolean,
   ): void {
-    if (this.detached || this.turns.hasReportedTurn(ref, turnId)) return;
+    // A re-bound worker uses --no-daemon. A late shared-daemon event
+    // cannot be its turn, or consume the real rollout's deduplication id.
+    if (this.detached || this.workerLaunches.has(ref) || this.resumingWorkers.has(this.scopeRefKey(ref)) ||
+        this.turns.hasReportedTurn(ref, turnId)) return;
     const specificFailure = hasErrorDetail && error && error !== CODEX_TURN_FAILURE;
     const graceMs = this.options.codexDaemonDetailGraceMs ?? 250;
     if (graceMs > 0 && (reason === "end" || (reason === "error" && !specificFailure))) {
@@ -4342,22 +4622,36 @@ export class CliAgentBridge {
       if (!parsed || !harnessFor(parsed.engine)?.features.transcriptTurnTails) continue;
       const file = this.discovery.transcriptFor(ref);
       if (!file) continue;
+      const info = this.terminals.get(address);
+      const launchId = info?.launchId;
+      const binding = this.workerLaunch(info);
       const existing = this.codexTails.get(ref);
-      if (existing && existing.file === file && existing.address === address && existing.scopeEpoch === this.scopeEpoch) continue;
+      if (existing && existing.file === file && existing.address === address && existing.launchId === launchId &&
+          existing.binding?.bindingId === binding?.bindingId && existing.scopeEpoch === this.scopeEpoch) continue;
       if (existing) {
         existing.reader.close();
         this.codexTails.delete(ref);
       }
-      const info = this.terminals.get(address);
       // Use the terminal's real launch time so fast failures before rollout discovery are caught,
       // while restored terminals (`registeredAt === 0`) and resumed sessions never replay old history.
-      const observingSince = info && info.registeredAt > 0 ? info.registeredAt : this.observeErrorsSince;
+      const observingSince = binding?.since ?? (info && info.registeredAt > 0 ? info.registeredAt : this.observeErrorsSince);
+      const belongs = (item: CliItem) => {
+        if (this.terminals.get(address)?.launchId !== launchId) return false;
+        if (!binding) return true;
+        // TranscriptReader maps Codex turn markers and errors to
+        // (byte offset * LINE_SEQ_STRIDE + 1..64), including replay pages.
+        if (item.ts < binding.since || !item.seq || item.seq <= binding.offset * 64 ||
+            this.workerLaunch(this.terminals.get(address))?.bindingId !== binding.bindingId) return false;
+        try { return rolloutIdentity(file) === binding.fileId; } catch { return false; }
+      };
       const segment = path.basename(file).replace(/\.jsonl$/i, "");
       const tailScopeEpoch = this.scopeEpoch;
       let tailEntry: {
         reader: TranscriptReader;
         file: string;
         address: string;
+        launchId?: string | null;
+        binding?: WorkerLaunch;
         scopeEpoch: number;
         checkTail: (page: ReaderPage) => void;
       };
@@ -4372,18 +4666,24 @@ export class CliAgentBridge {
             const turnId = codexTurnIdFromItem(item, segment);
             if (endedTurn && (endedTurn.turnId || turnId ? endedTurn.turnId !== turnId : endedTurn.ts !== item.ts)) break;
             const endedAt = endedTurn ? endedTurn.ts : item.ts;
-            if (endedAt >= observingSince) {
-              this.reportCodexTurn(ref as CliSessionRef, "error", endedAt, item.text, turnId ?? endedTurn?.turnId);
+            if (endedAt >= observingSince && belongs(item)) {
+              this.reportCodexTurn(ref as CliSessionRef, "error", endedAt, item.text, turnId ?? endedTurn?.turnId, binding);
+              return;
             }
             break;
           }
           if (item.kind === "turn") {
             if (endedTurn) break;
-            if (item.phase !== "ended" || item.ts < observingSince) break;
+            if (item.phase !== "ended" || item.ts < observingSince || !belongs(item)) break;
             endedTurn = { ts: item.ts, turnId: codexTurnIdFromItem(item, segment) };
             continue;
           }
           if (item.kind === "user" && !item.queued) break;
+        }
+        // On reconnect a successful end may have been observed while
+        // offline. TurnTracker accepts it only if the original send failed.
+        if (binding && endedTurn?.turnId) {
+          this.reportCodexTurn(binding.ref, "end", endedTurn.ts, undefined, endedTurn.turnId, binding);
         }
       };
       const reader = new TranscriptReader({
@@ -4399,22 +4699,23 @@ export class CliAgentBridge {
             // The notice precedes its native end marker. TurnTracker deduplicates
             // by native turnId (or endedAt when absent), even if split across batches.
             if (isCodexFailureNotice(item)) {
-              this.reportCodexTurn(ref as CliSessionRef, "error", item.ts, item.text, codexTurnIdFromItem(item, segment));
+              if (belongs(item)) this.reportCodexTurn(ref as CliSessionRef, "error", item.ts, item.text, codexTurnIdFromItem(item, segment), binding);
               continue;
             }
-            if (item.kind !== "turn" || item.phase === "started") continue;
+            if (item.kind !== "turn" || item.phase === "started" || !belongs(item)) continue;
             this.reportCodexTurn(
               ref as CliSessionRef,
               item.phase === "aborted" ? "interrupted" : "end",
               item.ts,
               undefined,
               codexTurnIdFromItem(item, segment),
+              binding,
             );
           }
         },
         ...(this.options.readerPollMs === undefined ? {} : { pollMs: this.options.readerPollMs }),
       });
-      tailEntry = { reader, file, address, scopeEpoch: tailScopeEpoch, checkTail };
+      tailEntry = { reader, file, address, scopeEpoch: tailScopeEpoch, checkTail, launchId, binding };
       this.codexTails.set(ref, tailEntry);
       this.track(
         reader.start().then(
@@ -4457,6 +4758,7 @@ export class CliAgentBridge {
           address: info.address,
           instance: info.instance,
           launchId: info.launchId,
+          teamBindingId: this.workerLaunch(info)?.bindingId,
           scopeKey,
           hcGeneration,
         });
@@ -5009,10 +5311,13 @@ export class CliAgentBridge {
         ...(labels[FIRST_CODEX_INPUT] === "1" ? { firstCodexInput: reusableKnown?.firstCodexInput ?? { confirmed: false } } : {}),
         ...(reusableKnown?.nativeId === nativeId && reusableKnown?.codexStoppedAt ? { codexStoppedAt: reusableKnown.codexStoppedAt } : {}),
         ...(labels[TEAM_RUN_LABEL] ? { teamRun: labels[TEAM_RUN_LABEL] } : {}),
+        ...(reusableKnown?.workerContext ? { workerContext: reusableKnown.workerContext } : {}),
         ...(reusableKnown?.usedAt ? { usedAt: reusableKnown.usedAt } : {}),
         ...(labels[RELAY_LABEL] ? { relay: labels[RELAY_LABEL] } : {}),
       };
       this.lostTerminals.delete(terminal.address);
+      const launch = this.workerLaunch(info);
+      if (launch) info.workerContext = launch.context;
       this.terminals.set(terminal.address, info);
       if (nativeId && terminal.labels[TEAM_RUN_LABEL]) {
         this.workerRefs.add(cliRef(engine, nativeId));
@@ -5096,6 +5401,7 @@ export class CliAgentBridge {
     const state = await this.confirmVanishedTreeExited(prov.pid, prov.processCreateTime);
     if (state === "exited" && !this.store.isClosed) {
       this.store.endTerminal(address, exitCode ?? null, { launchId, scopeKey });
+      this.workerExited(launchId, scopeKey);
     }
     return state;
   }
@@ -5105,6 +5411,7 @@ export class CliAgentBridge {
     if (!prov || prov.endedAt !== null || prov.scopeKey !== scopeKey) return;
     if (this.options.endProcess && !this.options.readProcessCreateTime && !this.options.verifyProcessTreeExited) {
       this.store.endTerminal(address, exitCode ?? null, { launchId, scopeKey });
+      this.workerExited(launchId, scopeKey);
       return;
     }
     this.track(this.confirmAndFinalizeVanished(address, launchId, scopeKey, exitCode));
@@ -5197,6 +5504,7 @@ export class CliAgentBridge {
     const targetLaunchId = launchId ?? info?.launchId ?? null;
     if (!this.store.isClosed) {
       this.store.endTerminal(address, exitCode ?? null, { launchId: targetLaunchId, scopeKey: effectiveScopeKey });
+      if (targetLaunchId) this.workerExited(targetLaunchId, effectiveScopeKey);
     }
     // Only delete from the live map when the entry still belongs to the exact same launch, HC generation, and scope epoch (P1.02).
     if (sameEpoch && sameGen && info && (!targetLaunchId || info.launchId === targetLaunchId)) {
@@ -5649,6 +5957,7 @@ export class CliAgentBridge {
 
   private async perform(message: Extract<CoreCliMessage, { type: "cli.op" }>, budget: number): Promise<unknown> {
     const args = message.args as CliOpArgs[CliOp];
+    if ("ref" in args && args.ref && this.resumingWorkers.has(this.scopeRefKey(args.ref))) throw new OpFailure("busy");
     // Waiting in the per-session lane consumes the original operation's budget.
     const deadline = Date.now() + budget;
     if (USER_OPS.has(message.op)) this.touch((args as { ref?: unknown }).ref);
@@ -5670,6 +5979,7 @@ export class CliAgentBridge {
           const { ref, regenerateFrom } = message.args;
           if (Date.now() >= deadline) throw new OpFailure("unknown");
           if (!regenerateFrom) return this.opSend(message.args, deadline);
+          if (isAgentMessageDelivery(message.args)) throw new OpFailure("invalid");
           // Raw terminal input bypasses the per-ref operation lock.
           const address = this.addressFor(ref);
           if (address && this.streams.hasWriter(address)) throw new OpFailure("busy");
@@ -6045,6 +6355,7 @@ export class CliAgentBridge {
       }
       if (!this.store.isClosed) {
         this.store.endTerminal(prov.address, undefined, { launchId: prov.launchId, scopeKey: input.scopeKey });
+        this.workerExited(prov.launchId, input.scopeKey);
       }
     }
   }
@@ -6463,6 +6774,7 @@ export class CliAgentBridge {
     if (
       !info ||
       !info.provenOwned ||
+      this.workerLaunches.has(ref) || this.hooks?.hasTeamBinding(ref) ||
       (ctx && (info.launchId !== ctx.launchId || info.hcGeneration !== ctx.hcGeneration)) ||
       !this.modelPathStale(info) ||
       this.discovery.get(ref)?.state !== "idle"
@@ -6567,6 +6879,7 @@ export class CliAgentBridge {
     expectedLaunchId?: string | null,
     explicitScopeKey?: string,
     expectedScopeEpoch?: number,
+    stillIdle?: () => boolean,
   ): Promise<{ outcome: "stopped" | "already_exited" | "skipped" | "failed" | "unverified"; rejectReason?: OwnershipRejectReason; detail?: string }> {
     const scopeKey = explicitScopeKey ?? this.getScopeKey();
     const effectiveScopeEpoch = expectedScopeEpoch ?? this.scopeEpoch;
@@ -6641,6 +6954,7 @@ export class CliAgentBridge {
       this.log("warn", `skipped ending terminal ${address} (${reason}): ${verification.reason} (${verification.detail})`);
       return { outcome: "skipped", rejectReason: verification.reason, detail: verification.detail };
     }
+    if (stillIdle && !stillIdle()) return { outcome: "skipped" };
     if (this.options.endProcess) {
       const ok = await this.options.endProcess(verification.pid);
       if (!ok) return { outcome: "failed", detail: "无法结束旧终端进程" };
@@ -6651,7 +6965,8 @@ export class CliAgentBridge {
       expectedCreateTime: verification.provenance.processCreateTime,
       readProcessCreateTime: this.options.readProcessCreateTime,
       // Re-verify scope epoch right before taskkill, initial SIGTERM, and escalated SIGKILL (P1.03).
-      shouldAbort: () => this.detached || this.scopeEpoch !== effectiveScopeEpoch || this.getScopeKey() !== scopeKey,
+      shouldAbort: () => this.detached || this.scopeEpoch !== effectiveScopeEpoch || this.getScopeKey() !== scopeKey ||
+        stillIdle?.() === false,
     });
     if (treeOutcome === "aborted") {
       return { outcome: "unverified", detail: "scope switched before signalling process tree" };
@@ -7048,6 +7363,7 @@ export class CliAgentBridge {
         if (treeState === "exited") {
           if (!this.store.isClosed && oldProv.address) {
             this.store.endTerminal(oldProv.address, undefined, { launchId: oldProv.launchId, scopeKey: targetScopeKey });
+            this.workerExited(oldProv.launchId, targetScopeKey);
           }
           if (oldProv.address) result.alreadyExited.push(oldProv.address);
         } else {
@@ -7197,6 +7513,7 @@ export class CliAgentBridge {
     const driver = this.driver(row.engine);
     if (!driver?.archive) throw new OpFailure("invalid", "此工具不支持归档会话");
     await this.prepareSessionMutation(ref, row, archived ? "archive" : "restore");
+    if (archived) this.forgetWorkerDelivery(ref);
     await driver.archive(ref, row, archived);
     await this.discovery.refresh({ flush: true });
     return {};
@@ -7217,6 +7534,7 @@ export class CliAgentBridge {
     const row = this.session(ref);
     const driver = this.driver(row.engine);
     if (!driver?.deleteSession) throw new OpFailure("invalid", "此工具不支持删除会话");
+    this.forgetWorkerDelivery(ref);
     await this.prepareSessionMutation(ref, row, "delete");
     await driver.deleteSession(ref, row);
     await this.discovery.refresh({ flush: true });
@@ -7504,6 +7822,7 @@ export class CliAgentBridge {
         pipe: teamEnv.NEX_PIPE,
         httpUrl: teamEnv.NEX_HTTP,
         sessionToken: teamEnv.NEX_SESSION,
+        isWorker,
       });
       const key = createHash("sha256").update(ref).digest("hex").slice(0, 16);
       const file = path.join(this.options.dir, `claude-mcp-${key}.json`);
@@ -7581,6 +7900,7 @@ export class CliAgentBridge {
     plan: { argv: string[]; cwd: string; env: Record<string, string>; name: string; labels: Record<string, string> },
     size: { cols: number; rows: number },
     hcContext: { launchId: string; scopeKey: string; scopeEpoch: number; socket: string | null; hcGeneration: number; registeredGen: number | null; holdsCrossLock?: boolean },
+    beforeSpawn?: () => void,
   ): Promise<{ terminal: HcTerminal; hc: HcLike; hcGeneration: number }> {
     const assertStillBound = (expectedHc: HcLike, expectedGen: number) => {
       if (
@@ -7606,10 +7926,12 @@ export class CliAgentBridge {
       ? { ...plan.env, ...await windowsCodexShellPath(this.options.env ?? process.env, plan.env) }
       : plan.env;
     const params: HcRunParams = { argv: plan.argv, cwd: plan.cwd, env, name: plan.name, labels, size, keep: false };
+    beforeSpawn?.();
     try {
       const terminal = await hc.run(params);
       return { terminal, hc, hcGeneration: hcContext.hcGeneration };
     } catch (error) {
+      if (beforeSpawn) throw error; // The one-shot worker binding cannot be retried on another HC.
       const kind = (error as { kind?: string }).kind;
       const message = error instanceof Error ? error.message : String(error);
       if (kind === "name_taken") {
@@ -8007,7 +8329,222 @@ export class CliAgentBridge {
     return { nativeId: parent.nativeId, row, transcript, ...(args.forkAt ? { at: args.forkAt } : {}) };
   }
 
+  /** A terminal label or a previously discovered row alone is not an ACK.
+   * Require an idle TUI and the original thread's native writer in this
+   * exact process tree. Shared daemons cannot establish that ownership. */
+  private async verifyWorkerTerminal(hc: HcLike, owner: TerminalInfo, home: string, deadline: number): Promise<void> {
+    const { address, launchId, nativeId, pid } = owner;
+    if (!launchId || !nativeId || !pid || !owner.provenOwned) throw new OpFailure("conflict");
+    const provenance = this.store.provenanceByLaunchId(launchId);
+    do {
+      const [term, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
+      if (term.state !== "live" || term.pid !== pid || terminalInstance(term) !== owner.instance ||
+          term.labels["nexbot.native"] !== nativeId || term.labels[TEAM_RUN_LABEL] !== owner.teamRun ||
+          !term.argv.includes("--no-daemon") || !term.argv.some((arg, index) => arg === "resume" && term.argv[index + 1] === nativeId) ||
+          !term.labels["nexbot.codex-home"] || normalizeDir(term.labels["nexbot.codex-home"], this.platform) !== normalizeDir(home, this.platform)) {
+        throw new OpFailure("conflict", "原线程与终端启动记录不一致");
+      }
+      const state = terminalStatus(term);
+      if (CODEX_OPEN_ELSEWHERE_SCREEN.test(screen.text)) throw new OpFailure("open_elsewhere");
+      if (screen.complete && isTerminalIdle(state) && !parsePromptScreen(screen.text) &&
+          inspectCodexComposer(screen.text, term.cols, "idle", { cwd: term.cwd, nativeId }).frame !== null) {
+        const writer = await threadWriter(home, nativeId);
+        if (writer) {
+          if (writer !== pid) {
+            const table = await this.processTableCache.forPid(writer);
+            let cursor = writer;
+            for (let n = 0; n < 16 && cursor > 1 && cursor !== pid; n++) cursor = table?.get(cursor)?.ppid ?? 0;
+            if (cursor !== pid) throw new OpFailure("open_elsewhere");
+          }
+          const verified = await verifyTerminalOwnership({
+            expectedScopeKey: this.getScopeKey(), expectedLaunchId: launchId, address, terminal: term,
+            provenance, readProcessCreateTime: this.options.readProcessCreateTime,
+          });
+          if (!verified.owned || this.terminals.get(address)?.launchId !== launchId ||
+              this.store.provenanceByLaunchId(launchId)?.endedAt !== null) throw new OpFailure("conflict", "无法确认受管进程身份");
+          return;
+        }
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(200);
+    } while (!this.detached && this.hc === hc);
+    throw new OpFailure("busy", "无法核实原线程的空闲状态及写入进程");
+  }
+
+  private async resumeWorker(args: CliOpArgs["start"], team: CliTeamStartMeta, resume: NonNullable<CliTeamStartMeta["resume"]>,
+    budget: number): Promise<CliOpResult["start"]> {
+    if (!resume || args.engine !== "codex" || !resume.ref.startsWith("codex:") || team.runId === resume.sourceRunId ||
+        !Number.isSafeInteger(resume.checkpointAt) || !resume.sourceRunId || !resume.bindingId ||
+        args.branch || args.branchCreate || args.branchDirty || args.createDir || args.worktree || args.forkFrom || args.forkAt ||
+        args.handoffContext || (args.permissions ?? "full") !== "full") throw new OpFailure("invalid", "原会话的启动条件不匹配");
+    const { ref, sourceRunId, bindingId, checkpointAt } = resume;
+    const epoch = this.scopeEpoch, scope = this.getScopeKey(), key = this.scopeRefKey(ref, epoch);
+    const checkpoints = this.workerCheckpoints, executable = this.resumeExecutable;
+    if (!checkpoints || !executable || !this.capability().features?.includes("teamResumeV1")) throw new OpFailure("invalid", "当前设备不支持安全恢复工人");
+    if (this.resumingWorkers.has(key)) throw new OpFailure("unknown", "已有恢复请求正在核对，勿重复派工");
+    if (this.sessionLanes.has(key) || this.compactions.has(key)) throw new OpFailure("busy");
+    const deadline = Date.now() + budget, link = this.link_, generation = this.linkGeneration;
+    let bindingStarted = false;
+    this.resumingWorkers.add(key);
+    try {
+      return await this.exclusive(ref, async () => {
+        const delivery = checkpoints.get(scope, ref, sourceRunId);
+        if (!delivery && checkpoints.consumed(scope, ref, sourceRunId)) throw new OpFailure("unknown", "该交付记录已有启动请求，勿重复派工");
+        if (!delivery) throw new OpFailure("conflict", "缺少原工人的有效交付记录");
+        const source = this.store.provenanceByLaunchId(delivery.launchId);
+        if (!source || source.scopeKey !== scope || source.originSource !== "launched" || source.engine !== "codex" ||
+            cliRef("codex", source.nativeId) !== ref || !source.pid || !source.address || !source.processCreateTime ||
+            !source.cwd || !source.accountId || source.createdAt > delivery.endedAt || checkpointAt < source.createdAt ||
+            normalizeDir(args.cwd, this.platform) !== normalizeDir(source.cwd, this.platform)) {
+          throw new OpFailure("conflict", "原工人的设备、目录或交付时间不匹配");
+        }
+        const { nativeId, cwd, address, launchId, accountId, configDir: home } = source;
+        const [hc, server] = await Promise.all([this.requireHc(), this.ensureHooks()]);
+        if (!server || typeof server.bindTeamWorker !== "function") throw new OpFailure("conflict", "无法安全切换协作身份");
+        const hcGen = this.hcGeneration;
+        const account = this.accounts.resolveById(args.accountId, "codex");
+        if (!account || account.row.id !== accountId || account.effectiveDir !== home) throw new OpFailure("conflict", "工人账号已变更");
+        const version = this.accounts.accountVersion(accountId);
+        const guard = () => {
+          if (this.detached || this.store.isClosed || epoch !== this.scopeEpoch || scope !== this.getScopeKey() ||
+              !link || this.link_ !== link || generation !== this.linkGeneration || !this.syncedForRound ||
+              this.stoppingScopes.has(scope) || this.options.canAcceptNewWork?.() === false || this.hc !== hc || this.hcGeneration !== hcGen ||
+              server !== this.hooks || server.scopeKey !== scope || Date.now() >= deadline || this.resumeExecutable !== executable) {
+            throw new OpFailure("paused", "设备连接或登录状态已变化");
+          }
+          if (!this.teamConfigReceivedForLink || !this.teamConfig.activeTeamRuns || !this.teamConfig.activeWorkerRefs ||
+              !this.teamConfig.activeLeadRefs || this.teamConfig.dispatchMode === "off" || this.activeTeamRuns?.has(sourceRunId) ||
+              this.activeLeadRefs.has(ref) || this.activeWorkerRefs.has(ref) || this.watches.has(ref) || this.openingStreams.has(key) ||
+              this.streams.addresses().includes(address) || this.streams.hasWriter(address) || this.sessionSignal(ref, epoch)?.aborted ||
+              this.sessionLanes.get(key)?.queue.length || this.teamCallQueue.hasPendingWorkForSession(scope, ref) ||
+              [...this.pendingTeamCalls.values()].some(call => call.ref === ref) || server.pendingFor(ref) ||
+              this.codexDialogPending(ref) || this.codexQuestions.hasPendingFor(ref) || this.workerReports.has(ref)) {
+            throw new OpFailure("busy", "原工人仍在使用、有人查看或有操作待处理");
+          }
+          const selected = this.accounts.resolveById(args.accountId, "codex");
+          if (this.store.getSessionAccount(ref) !== accountId || this.accounts.accountVersion(accountId) !== version ||
+              this.accountAuth.hasActiveForAccount(accountId) || !selected || selected.row.id !== accountId || selected.effectiveDir !== home ||
+              workerContext(selected, cwd, team.leadRef) !== delivery.context) throw new OpFailure("conflict", "工人账号或工作目录已变化");
+        };
+        guard();
+        const list = await hc.list({ labels: { ...HC_LABELS } });
+        guard();
+        this.applyTerminals(list.terminals, hcGen, scope);
+        await this.discovery.refresh({ flush: true });
+        const file = this.discovery.transcriptFor(ref);
+        if (!file) throw new OpFailure("not_found", "找不到原生会话文件");
+        const check = (expected?: string) => {
+          guard();
+          const row = this.session(ref);
+          const matches = [...this.terminals.values()].filter(t => t.engine === "codex" && t.nativeId === nativeId);
+          if (!this.discovery.lastRefreshOk || row.archived || row.forkOf || row.waitingFor || row.nativeId !== nativeId ||
+              row.lastActivityAt !== delivery.activityAt || row.writerUnknown || normalizeDir(row.cwd, this.platform) !== normalizeDir(cwd, this.platform) ||
+              !this.accountMatchesConfigDir(account, row.configDir) || this.codexDaemons.threads(row.configDir)?.has(nativeId) ||
+              this.discovery.transcriptFor(ref) !== file || rolloutStamp(file) !== delivery.stamp) {
+            throw new OpFailure("conflict", "原生会话状态或交付位置已变化");
+          }
+          if (expected) {
+            const owner = matches[0];
+            if (matches.length !== 1 || !owner?.provenOwned || owner.launchId !== expected || owner.accountId !== accountId ||
+                owner.hcGeneration !== hcGen || owner.scopeKey !== scope || owner.permissions !== "full" ||
+                owner.teamRun !== (expected === launchId ? sourceRunId : team.runId) || row.state !== "idle" || row.liveIn !== "nexbot" ||
+                row.terminal !== owner.address || this.streams.addresses().includes(owner.address)) throw new OpFailure("busy");
+          } else if (matches.length || row.state !== "stopped" || row.liveIn || row.sendVia ||
+              codexWriter(home, nativeId, { platform: this.platform }) !== "no") throw new OpFailure("open_elsewhere");
+        };
+        const verify = async () => {
+          await verifyDelivery(delivery, file, home, nativeId, cwd, checkpointAt, this.options.env)
+            .catch(() => { throw new OpFailure("conflict", "无法确认原会话、仓库版本或工作树有未提交修改"); });
+          const empty = await (this.options.codexQueueEmpty ?? codexQueueEmpty)({
+            codexPath: async () => executable, platform: this.platform,
+            env: this.accounts.buildIsolatedEnv(account, this.options.env ?? process.env),
+          }, home, cwd, nativeId).catch(() => null);
+          if (empty !== true) throw new OpFailure("busy", "无法确认原生消息队列为空");
+        };
+        const old = this.terminals.get(address);
+        if (old?.launchId === launchId) {
+          check(launchId);
+          await verify();
+          await this.verifyWorkerTerminal(hc, old, home, Date.now());
+          if (await this.codexAwaitsPickup(old, ref)) throw new OpFailure("busy");
+          check(launchId);
+          const ended = await this.endOwnedTerminal(hc, address, "team-resume", launchId, scope, epoch, () => {
+            try { check(launchId); return true; } catch { return false; }
+          });
+          if (ended.outcome !== "stopped" && ended.outcome !== "already_exited") throw new OpFailure("busy", "无法确认原工人已停止");
+          this.terminalEnded(address, undefined, launchId, scope, epoch, hcGen);
+          await this.discovery.refresh({ flush: true });
+        }
+        check();
+        if (await this.confirmVanishedTreeExited(source.pid, source.processCreateTime) !== "exited") throw new OpFailure("busy", "原进程树尚未退出");
+        await this.verifyOpenProvenancesForSession({ scopeKey: scope, engine: "codex", nativeId, ref,
+          preRefreshLaunchId: launchId, preRefreshAddress: null });
+        await verify();
+        check();
+        const newLaunch = randomUUID();
+        try {
+          const result = await this.opContinue({ ref, accountId, ...launchOptionsOf(args, "full"), cols: args.cols, rows: args.rows },
+            deadline - Date.now(), undefined, {
+              runId: team.runId, server, launchId: newLaunch, account, executable,
+              check, recheck: verify,
+              bind: () => {
+                check();
+                if (!checkpoints.consume(scope, ref, sourceRunId, delivery)) throw new OpFailure("unknown", "无法独占原工人的交付记录");
+                bindingStarted = true;
+                server.bindTeamWorker(ref, bindingId);
+              },
+            });
+          const owner = result.terminal ? this.terminals.get(result.terminal) : undefined;
+          if (result.ref !== ref || !owner || owner.launchId !== newLaunch) throw new OpFailure("unknown");
+          await this.verifyWorkerTerminal(hc, owner, home, deadline - 500);
+          await this.discovery.refresh({ flush: true });
+          check(newLaunch);
+          const registered = this.terminals.get(owner.address);
+          if (registered?.launchId !== newLaunch) throw new OpFailure("unknown");
+          const launch: WorkerLaunch = {
+            ref, launchId: newLaunch, runId: team.runId, bindingId, context: delivery.context,
+            since: registered.registeredAt, fileId: rolloutIdentity(file), offset: lstatSync(file).size,
+          };
+          checkpoints.bind(scope, launch);
+          this.workerLaunches.set(ref, launch);
+          // Invalidate any unbound in-flight read of the pre-resume file.
+          this.codexQuestions.drop(ref);
+          this.codexQuestionReads.delete(ref);
+          registered.workerContext = delivery.context;
+          this.syncCodexTails(this.nexbotTerminals());
+          this.publishWorkerSnapshot(launch);
+          return { ref, terminal: owner.address, cwd, teamBindingId: bindingId };
+        } catch (error) {
+          if (!bindingStarted) throw error;
+          // Retire only this unacknowledged instance, never the session's
+          // current address if a later launch has already taken over.
+          const target = [...this.terminals.values()].find(item => item.launchId === newLaunch);
+          if (target?.provenOwned && target.scopeKey === scope && target.hcGeneration === hcGen) {
+            const unused = () => this.hc === hc && this.hcGeneration === hcGen &&
+              this.terminals.get(target.address)?.launchId === newLaunch && !this.streams.addresses().includes(target.address) &&
+              !this.watches.has(ref) && !this.activeWorkerRefs.has(ref) && this.discovery.get(ref)?.state === "idle";
+            if (unused()) {
+              const closed = await this.endOwnedTerminal(hc, target.address, "team-resume-unverified", newLaunch, scope, epoch, unused).catch(() => null);
+              if (closed?.outcome === "stopped") this.terminalEnded(target.address, undefined, newLaunch, scope, epoch, hcGen);
+            }
+          }
+          throw error;
+        }
+      }, false, epoch);
+    } catch (error) {
+      // Even cleanup may fail. After consuming a binding never downgrade a
+      // lost launch receipt to a preflight rejection permitting another writer.
+      if (bindingStarted) throw new OpFailure("unknown", "无法确认原会话恢复结果，请核对本次启动，勿重复派工");
+      if (error instanceof OpFailure) throw error;
+      throw new OpFailure("conflict", "无法核实原工人身份或切换协作绑定");
+    } finally {
+      this.resumingWorkers.delete(key);
+    }
+  }
+
   private async opStart(args: CliOpArgs["start"], budget: number): Promise<CliOpResult["start"]> {
+    // Must precede the worktree receipt cache and every fresh-launch path.
+    if (args.team?.resume !== undefined) return this.resumeWorker(args, args.team, args.team.resume, budget);
     const requestId = args.worktree?.requestId;
     if (!requestId) return this.runStart(args, budget);
     const storedKey = `${this.getScopeKey()}:start-req:${requestId}`;
@@ -8264,6 +8801,7 @@ export class CliAgentBridge {
             pipe: teamEnv.NEX_PIPE,
             httpUrl: teamEnv.NEX_HTTP,
             sessionToken: teamEnv.NEX_SESSION,
+            isWorker,
             allowInAsk: this.teamConfig.allowNexInAsk,
             takenServerNames: this.codexTakenMcpNames(plan.env, codexHome ?? (fork && !resolvedAccount ? fork.row.configDir : undefined)),
           }));
@@ -8304,6 +8842,12 @@ export class CliAgentBridge {
     }
     const launchedAt = this.now();
     const launchConfigDir = targetConfigDir ?? codexHome ?? "";
+    let context: string | undefined;
+    if (newCodex && args.team && resolvedAccount && launchOptions.permissions === "full" &&
+        noDaemon && executable === this.resumeExecutable && plan.env.NEX_SESSION && plan.env.NEX_TEAM_ROLE === "worker") {
+      try { context = workerContext(resolvedAccount, plan.cwd, args.team.leadRef); }
+      catch { /* Unverifiable logins can still start fresh workers. */ }
+    }
     if (this.stoppingScopes.has(scopeKey) || this.scopeEpoch !== startScopeEpoch) throw new OpFailure("paused", "正在停止本机后台任务");
     let spawnedHcGen = this.hcGeneration;
     const terminal = await this.trackLaunch(scopeKey, async () => {
@@ -8375,7 +8919,7 @@ export class CliAgentBridge {
           }
           // Only register into the live terminals map when the bridge is STILL on the exact same scope epoch & HC generation (P1.02).
           if (!this.detached && this.scopeEpoch === startScopeEpoch && this.getScopeKey() === scopeKey && this.hc === runResult.hc && this.hcGeneration === runResult.hcGeneration) {
-            this.register(spawned, args.engine, nativeId ?? null, plan.cwd, resolvedAccount?.row.id ?? null, launchOptions, {
+            const registered = this.register(spawned, args.engine, nativeId ?? null, plan.cwd, resolvedAccount?.row.id ?? null, launchOptions, {
               launchId,
               scopeKey,
               processCreateTime,
@@ -8384,6 +8928,7 @@ export class CliAgentBridge {
               launchedAt,
               ...(launchSettingsFile ? { launchSettingsFile } : {}),
             });
+            if (context && registered.teamRun === args.team?.runId) registered.workerContext = context;
           }
           return spawned;
         } finally {
@@ -8430,16 +8975,26 @@ export class CliAgentBridge {
     this.expiryTimer.unref?.();
   }
 
-  private async opContinue(args: CliOpArgs["continue"], budget: number, beforeRecoveryLaunch?: () => void): Promise<CliOpResult["continue"]> {
+  private async opContinue(args: CliOpArgs["continue"], budget: number, beforeRecoveryLaunch?: () => void,
+    worker?: WorkerResume): Promise<CliOpResult["continue"]> {
     const continueScopeKey = this.getScopeKey();
     const continueScopeEpoch = this.scopeEpoch;
     if (this.stoppingScopes.has(continueScopeKey)) throw new OpFailure("paused", "正在停止本机后台任务");
     const parsed = parseCliRef(args.ref);
     if (!parsed) throw new OpFailure("invalid");
+    if (!worker && parsed.engine === "codex") {
+      // Covers ordinary continue, stale relay healing and crash recovery.
+      // Never mint the last worker's credential for a generic restart.
+      const server = await this.ensureHooks();
+      if (!server || server.hasTeamBinding(args.ref) || this.workerLaunches.has(args.ref) ||
+          server !== this.hooks || continueScopeEpoch !== this.scopeEpoch) {
+        throw new OpFailure("conflict", "无法以普通会话身份继续已绑定工人");
+      }
+    }
     refuseUnsupportedLaunchOptions(parsed.engine, args);
     const existing = this.session(args.ref);
     const customContinueDriver = this.driver(parsed.engine)?.continueSession;
-    if (customContinueDriver) {
+    if (customContinueDriver && !worker) {
       const customResult = await this.trackLaunch(continueScopeKey, async () => {
         if (this.stoppingScopes.has(continueScopeKey) || this.scopeEpoch !== continueScopeEpoch) throw new OpFailure("paused", "正在停止本机后台任务");
         if (parsed.engine === "agy") {
@@ -8457,7 +9012,7 @@ export class CliAgentBridge {
     const hc = await this.requireHc();
     await this.refreshTerminals();
     const mapped = this.addressFor(args.ref);
-    if (mapped && beforeRecoveryLaunch) throw new OpFailure("open_elsewhere");
+    if (mapped && (beforeRecoveryLaunch || worker)) throw new OpFailure("open_elsewhere");
     // read before the terminal is retired: its replacement keeps the mode unless the user chose another
     const previousPermissions = mapped ? this.terminals.get(mapped)?.permissions : undefined;
     // already running in our terminal: verify the requested account AND permissions are known and match before reusing
@@ -8487,6 +9042,8 @@ export class CliAgentBridge {
     }
 
     const resolvedContinueAccount = this.resolveContinueAccount(parsed.engine, args.ref, row.configDir, args.accountId);
+    if (worker && (parsed.engine !== "codex" || writer !== "no" || resolvedContinueAccount?.row.id !== worker.account.row.id ||
+        resolvedContinueAccount?.effectiveDir !== worker.account.effectiveDir)) throw new OpFailure("conflict");
     if (resolvedContinueAccount && !resolvedContinueAccount.row.builtIn) {
       await this.accounts.prepareForUse(resolvedContinueAccount).catch((error) => {
         throw new OpFailure("conflict", error instanceof Error ? error.message : "账号目录不可用");
@@ -8502,19 +9059,31 @@ export class CliAgentBridge {
       this.launchOptions(parsed.engine, args, effectiveConfigDir, row.model, previousPermissions, resolvedContinueAccount),
       this.driver(parsed.engine)?.extraEnv?.() ?? Promise.resolve({}),
     ]);
-    const launchId = randomUUID();
+    const launchId = worker?.launchId ?? randomUUID();
     const scopeKey = this.getScopeKey();
     const plan = await planLaunch(
-      { engine: parsed.engine, mode: "resume", nativeId: parsed.nativeId, key: parsed.nativeId, cwd: row.cwd, executable, ...(hooks ? { hooks } : {}), scopeKey, launchId, ...launchOptions },
+      { engine: parsed.engine, mode: "resume", nativeId: parsed.nativeId, key: worker ? launchId : parsed.nativeId, cwd: row.cwd, executable, ...(hooks ? { hooks } : {}), scopeKey, launchId, ...launchOptions },
       { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.homedir ? { homedir: this.options.homedir } : {}) },
     );
-    const isWorker = this.isWorkerSession(args.ref);
-    const teamEnv = await this.teamSessionEnv(args.ref, isWorker);
+    if (worker) {
+      if (executable !== worker.executable || (args.effort && args.effort !== launchOptions.effort) ||
+          launchOptions.permissions !== "full") throw new OpFailure("conflict", "Codex 启动配置已变化");
+      worker.bind();
+      plan.labels[TEAM_RUN_LABEL] = worker.runId;
+      plan.argv.push("--no-daemon");
+    }
+    const isWorker = !!worker || this.isWorkerSession(args.ref);
+    const teamEnv = await this.teamSessionEnv(args.ref, isWorker, worker);
+    if (worker && (!teamEnv.NEX_SESSION || teamEnv.NEX_TEAM_ROLE !== "worker" || this.hooks !== worker.server ||
+        teamEnv.NEX_SESSION !== worker.server.sessionTokenFor(args.ref))) throw new OpFailure("conflict", "无法绑定新工人身份");
     plan.env = { ...plan.env, ...this.launchEnvironment(parsed.engine, effectiveConfigDir), ...extraEnv, ...teamEnv };
     if (resolvedContinueAccount) {
       this.applyAccountEnv(plan, parsed.engine, resolvedContinueAccount, Boolean(launchOptions.model));
+      // A default account normally omits CODEX_HOME. Pin and label it too,
+      // matching the new-worker launch and the home whose index we checked.
+      if (worker) plan.env.CODEX_HOME = worker.account.effectiveDir;
       // The shared background server would answer with its own endpoint instead of this account's.
-      if (parsed.engine === "codex" && resolvedContinueAccount.row.api &&
+      if (!worker && parsed.engine === "codex" && resolvedContinueAccount.row.api &&
           await (this.options.codexHasNoDaemonFlag ?? codexHasNoDaemonFlag)(executable, { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}) })) {
         plan.argv.push("--no-daemon");
       }
@@ -8551,12 +9120,17 @@ export class CliAgentBridge {
           pipe: teamEnv.NEX_PIPE,
           httpUrl: teamEnv.NEX_HTTP,
           sessionToken: teamEnv.NEX_SESSION,
+          isWorker,
           allowInAsk: this.teamConfig.allowNexInAsk,
           takenServerNames: this.codexTakenMcpNames(plan.env, effectiveConfigDir),
         }));
       }
     }
     const launchConfigDir = effectiveConfigDir ?? "";
+    if (worker) {
+      worker.check();
+      await worker.recheck();
+    }
     if (this.stoppingScopes.has(scopeKey) || this.scopeEpoch !== continueScopeEpoch) throw new OpFailure("paused", "正在停止本机后台任务");
     let spawnedHcGen = this.hcGeneration;
     let spawnedHc = hc;
@@ -8601,7 +9175,11 @@ export class CliAgentBridge {
               const owner = codexWriter(row.configDir, row.nativeId, { platform: this.platform, rolloutMtimeMs: file.mtimeMs });
               if (owner !== "no") throw new OpFailure(owner === "yes" ? "open_elsewhere" : "stopped");
             }
-            beforeRecoveryLaunch?.();
+            if (worker) {
+              worker.check();
+              if (plan.env.NEX_SESSION !== worker.server.sessionTokenFor(args.ref) || plan.env.NEX_TEAM_ROLE !== "worker" ||
+                  plan.env.CODEX_HOME !== worker.account.effectiveDir) throw new OpFailure("conflict", "工人的启动环境已变化");
+            } else beforeRecoveryLaunch?.();
             const hcContext = {
               launchId,
               scopeKey,
@@ -8623,7 +9201,7 @@ export class CliAgentBridge {
               createdAt: launchedAt,
             });
             try {
-              runResult = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows), hcContext);
+              runResult = await this.runTerminal(hc, parsed.engine, plan, clampTermSize(args.cols ?? size.cols, args.rows ?? size.rows), hcContext, worker?.check);
             } catch (error) {
               if (this.isConfirmedNoSpawnError(error) && !this.store.isClosed) {
                 this.store.markLaunchEnded(launchId);
@@ -9450,8 +10028,16 @@ export class CliAgentBridge {
     const alreadyLocalized = !!resumedAddress;
     if (args.text.length === 0) throw new OpFailure("invalid");
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
+    const agentMessage = isAgentMessageDelivery(args);
+    if (agentMessage) {
+      // Never resume a stopped session, reroute to an external writer or interpret inline media.
+      if (!this.isMessageSession(args.ref)) throw new OpFailure("stopped");
+      if (!isAgentMessagePrompt(args.text) || !plainCodexInput(args.text) || args.recoverTerminal || args.claudeSettings) {
+        throw new OpFailure("invalid");
+      }
+    }
     // A replacement belongs to the already validated live session. Never restart it.
-    if (!steer && !checkQuestion && !args.regenerateFrom && !resumedAddress) await this.healStale(args.ref, deadline - Date.now() - 5000);
+    if (!agentMessage && !steer && !checkQuestion && !args.regenerateFrom && !resumedAddress) await this.healStale(args.ref, deadline - Date.now() - 5000);
     if (args.recoverTerminal && !steer && !args.regenerateFrom && !checkQuestion && !this.addressFor(args.ref)) {
       resumedAddress = await this.resumeLostTerminal(args.ref, args.recoverTerminal, deadline);
       args = { ref: args.ref, text: args.text, claudeSettings: args.claudeSettings };
@@ -9459,7 +10045,7 @@ export class CliAgentBridge {
     const managedAddress = this.addressFor(args.ref);
     if (resumedAddress && managedAddress !== resumedAddress) throw new OpFailure("stopped");
     const outsideRow = managedAddress ? null : this.discovery.get(args.ref);
-    if (!checkQuestion && !args.regenerateFrom && !alreadyLocalized && (args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
+    if (!agentMessage && !checkQuestion && !args.regenerateFrom && !alreadyLocalized && (args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
       const localized = await this.localizeCliMedia(args.ref, args.text);
       if (localized !== args.text) args = { ...args, text: localized };
     }
@@ -9473,8 +10059,9 @@ export class CliAgentBridge {
     }
     const address = this.terminalOf(args.ref);
     if (resumedAddress && (address !== resumedAddress || this.link_ !== link)) throw new OpFailure("stopped");
-    // Managed Claude sessions with a live native inbox can receive multiline/team messages directly without PTY paste (Phase 0 verified).
-    if (!steer && !args.claudeSettings && args.ref.startsWith("claude:") && !args.text.trimStart().startsWith("/") && utf8ByteLength(args.text) <= 8192) {
+    // The native Claude inbox prepends "用户本人". Never use that route for an agent message,
+    // even when the body quotes a team envelope.
+    if (!agentMessage && !steer && !args.claudeSettings && args.ref.startsWith("claude:") && !args.text.trimStart().startsWith("/") && utf8ByteLength(args.text) <= 8192) {
       const row = this.discovery.get(args.ref);
       const route = this.discovery.routeFor(args.ref);
       if (row && route?.via === "inbox" && args.text.includes("<!-- nexagent-team:")) {
@@ -9935,6 +10522,10 @@ export class CliAgentBridge {
   // -- internals: streams ---------------------------------------------------------------------
 
   private async openStream(message: Extract<CoreCliMessage, { type: "cli.term.open" }>): Promise<void> {
+    if (this.resumingWorkers.has(this.scopeRefKey(message.ref))) {
+      this.sendJson({ type: "cli.term.error", sid: message.sid, code: "busy" });
+      return;
+    }
     const ownedAddress = this.addressFor(message.ref);
     const observedAddress = ownedAddress ?? this.observedAddressFor(message.ref);
     if (!message.observe && !ownedAddress && observedAddress) {
@@ -9951,7 +10542,15 @@ export class CliAgentBridge {
       return;
     }
     if (!message.observe) this.touch(message.ref);
-    await this.streams.open({ sid: message.sid, ref: message.ref, address, cols: message.cols, rows: message.rows, observe: message.observe });
+    const key = this.scopeRefKey(message.ref);
+    this.openingStreams.set(key, (this.openingStreams.get(key) ?? 0) + 1);
+    try {
+      await this.streams.open({ sid: message.sid, ref: message.ref, address, cols: message.cols, rows: message.rows, observe: message.observe });
+    } finally {
+      const remaining = (this.openingStreams.get(key) ?? 1) - 1;
+      if (remaining) this.openingStreams.set(key, remaining);
+      else this.openingStreams.delete(key);
+    }
   }
 }
 

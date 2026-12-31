@@ -15,7 +15,7 @@ pub(super) fn strict(row: &Value, body: &Value) -> bool {
 }
 pub(super) fn human(actor: &str) -> bool {
     !matches!(actor, "" | "team" | "supervisor" | "system" | "bot-links")
-        && !["team:", "bot:", "secret:"]
+        && !["team:", "bot:", "secret:", "agent:"]
             .iter()
             .any(|prefix| actor.starts_with(prefix))
 }
