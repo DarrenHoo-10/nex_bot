@@ -641,21 +641,33 @@ impl Hub {
     pub(crate) async fn overview_for_state(&self, tx: &mut PgRead) -> Result<Value> {
         let (online, archived) = self.overview_devices_set()?;
         let now = now_ms();
-        let plan = {
+        enum FastOrPlan {
+            Fast(CliOverviewCounts, Option<i64>),
+            Plan(RefreshPlan),
+        }
+        let step = {
             let cache = self.overview_cache()?;
             let plan = cache.plan(&online, false);
             if plan.is_empty() {
-                let counts = cache.data.counts(&online, &archived, now);
-                let next_due = cache.data.next_transition_at(&online, &archived, now);
-                drop(cache);
+                FastOrPlan::Fast(
+                    cache.data.counts(&online, &archived, now),
+                    cache.data.next_transition_at(&online, &archived, now),
+                )
+            } else {
+                FastOrPlan::Plan(plan)
+            }
+        };
+        let plan = match step {
+            FastOrPlan::Fast(mut counts, next_due) => {
+                counts.needs_you = self.attention_needs_you(tx).await?;
                 self.arm_overview_timer(next_due, now);
                 return Ok(counts.to_json());
             }
-            plan
+            FastOrPlan::Plan(plan) => plan,
         };
         let loaded = load_plan(tx, &plan, now).await?;
         let (online_now, archived_now) = self.overview_devices_set()?;
-        let (counts, next_due) = {
+        let (mut counts, next_due) = {
             let mut cache = self.overview_cache()?;
             // The caller opened `tx` before entering this method, so only slices
             // that have never been mutated since boot (`version == 0`) are
@@ -672,6 +684,7 @@ impl Hub {
                 .flatten();
             (counts, next_due)
         };
+        counts.needs_you = self.attention_needs_you(tx).await?;
         if let Some(due) = next_due {
             self.arm_overview_timer(Some(due), now);
         }
@@ -807,6 +820,7 @@ impl Hub {
             cache.dirty.sessions.remove(device);
             cache.versions.bump_device(device);
         }
+        self.mark_attention_dirty();
         self.publish_overview_if_warm(WsEmit::None);
     }
 
@@ -820,6 +834,7 @@ impl Hub {
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
             cache.versions.workbench = cache.versions.workbench.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         self.sync_overview_best_effort(&self.0.job).await;
     }
 
@@ -894,6 +909,7 @@ impl Hub {
                 cache.versions.requests = cache.versions.requests.wrapping_add(1);
             }
         }
+        self.mark_attention_dirty();
         let is_ready = self
             .links()
             .is_ok_and(|l| l.get(device).is_some_and(|link| link.ready));
@@ -908,6 +924,7 @@ impl Hub {
             cache.dirty.paused = false;
             cache.versions.paused = cache.versions.paused.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         if !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(ctx).await;
         }
@@ -936,6 +953,7 @@ impl Hub {
                 need_session_reload = true;
             }
         }
+        self.mark_attention_dirty();
         if need_session_reload || !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(&self.0.job).await;
         }
@@ -951,6 +969,7 @@ impl Hub {
             }
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         if !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(&self.0.job).await;
         }
@@ -971,6 +990,7 @@ impl Hub {
             }
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         if !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(&self.0.job).await;
         }
@@ -981,6 +1001,7 @@ impl Hub {
             cache.dirty.requests = true;
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_vault_dirty(&self) {
@@ -988,6 +1009,7 @@ impl Hub {
             cache.dirty.vault_requests = true;
             cache.versions.vault_requests = cache.versions.vault_requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_workbench_dirty(&self) {
@@ -995,6 +1017,7 @@ impl Hub {
             cache.dirty.workbench = true;
             cache.versions.workbench = cache.versions.workbench.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_on_deleted_keys(&self, keys: &[String]) {
@@ -1015,6 +1038,7 @@ impl Hub {
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
             cache.versions.attention = cache.versions.attention.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_sessions_dirty<I>(&self, devices: I)
@@ -1027,6 +1051,7 @@ impl Hub {
                 cache.dirty.sessions.insert(device);
             }
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_attention_dirty(&self, check_requests_key: Option<&str>) {
@@ -1040,6 +1065,7 @@ impl Hub {
                 cache.versions.requests = cache.versions.requests.wrapping_add(1);
             }
         }
+        self.mark_attention_dirty();
     }
 }
 

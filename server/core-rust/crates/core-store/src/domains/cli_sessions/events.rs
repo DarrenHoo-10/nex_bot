@@ -295,9 +295,14 @@ impl PgWrite {
                 if ids.is_empty() || ids.iter().any(|k| session_key(k).is_none()) {
                     return Err(CoreError::Invalid);
                 }
-                let count=sqlx::query("UPDATE app.cli_agent_sessions SET hidden=$2 WHERE wid=app.current_wid() AND key=ANY($1)").bind(ids).bind(i64::from(b["hidden"].as_bool().ok_or(CoreError::Invalid)?)).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+                let hidden = b["hidden"].as_bool().ok_or(CoreError::Invalid)?;
+                let count=sqlx::query("UPDATE app.cli_agent_sessions SET hidden=$2 WHERE wid=app.current_wid() AND key=ANY($1)").bind(&ids).bind(i64::from(hidden)).execute(self.connection()).await.map_err(db_error)?.rows_affected();
                 if count == 0 {
                     return Err(CoreError::NotFound);
+                }
+                if hidden {
+                    sqlx::query("DELETE FROM app.cli_mobile_pending WHERE wid=app.current_wid() AND session_key=ANY($1)")
+                        .bind(&ids).execute(self.connection()).await.map_err(db_error)?;
                 }
                 self.notify_push_activity();
                 if b.get("keys").is_some() {

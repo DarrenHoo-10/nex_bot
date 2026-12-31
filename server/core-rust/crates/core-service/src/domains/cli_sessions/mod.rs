@@ -1,5 +1,6 @@
 //! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
 mod answer;
+mod attention;
 mod auto_context;
 mod environment;
 mod review;
@@ -174,6 +175,7 @@ struct Inner {
     #[cfg(test)]
     test_auto_context: OnceLock<auto_context::TestAutoContextFn>,
     auto_context: Mutex<auto_context::State>,
+    attention: attention::AttentionState,
     overview: overview::OverviewState,
     sync: OnceLock<Weak<crate::domains::sync_push::Sync>>,
     cards: nex::Cards,
@@ -283,6 +285,7 @@ impl Hub {
             #[cfg(test)]
             test_auto_context: OnceLock::new(),
             auto_context: Mutex::default(),
+            attention: Default::default(),
             overview: Default::default(),
             sync: OnceLock::new(),
             cards: Mutex::default(),
@@ -1282,6 +1285,7 @@ impl Hub {
             .cli_queue(key, &self.0.cipher)
             .await?;
         self.emit(json!({"type":"queue","queue":q}));
+        self.mark_attention_dirty();
         // Do not erase a newer failure registered while this read was in flight.
         if let Some(previous) = previous {
             let mut pending = notices();

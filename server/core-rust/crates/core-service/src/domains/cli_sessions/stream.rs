@@ -17,11 +17,15 @@ struct Viewer {
     id: Uuid,
     hub: Hub,
     _permit: OwnedSemaphorePermit,
+    listing: bool,
     sub: HashMap<String, bool>,
     sync_v2: std::collections::HashSet<String>,
 }
 impl Drop for Viewer {
     fn drop(&mut self) {
+        if self.listing {
+            self.hub.listing_unsubscribed();
+        }
         self.hub.close_terms(self.id);
         for key in self.sub.keys() {
             self.hub.unwatch(key)
@@ -211,6 +215,7 @@ pub(super) async fn connect(
         id: Uuid::new_v4(),
         hub,
         _permit: permit,
+        listing: false,
         sub: HashMap::new(),
         sync_v2: Default::default(),
     };
@@ -447,7 +452,13 @@ impl Viewer {
                 Ok(vec![])
             }
             "sub.list" => {
-                *listing = true;
+                if !*listing {
+                    *listing = true;
+                    if !self.listing {
+                        self.listing = true;
+                        h.listing_subscribed();
+                    }
+                }
                 let sessions = h.sessions(ctx, None).await?;
                 let devices = h.devices(ctx).await?;
                 let mut tx = h.0.store.read(ctx).await?;
@@ -464,7 +475,7 @@ impl Viewer {
                 frames.extend(partition(
                     json!({"type":"list","sessions":sessions,"devices":devices}),
                 )?);
-                frames.extend(partition(tx.cli_attention().await?)?);
+                frames.extend(partition(h.attention_snapshot_tx(&mut tx, true).await?)?);
                 let mut groups = std::collections::BTreeMap::<String, Vec<Value>>::new();
                 for card in tx.cli_requests(None, &h.0.cipher).await? {
                     groups
@@ -538,6 +549,7 @@ pub(super) async fn subscribe_once(hub: &Hub, key: &str, compact: bool) -> Resul
         id: Uuid::new_v4(),
         hub: hub.clone(),
         _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        listing: false,
         sub: Default::default(),
         sync_v2: Default::default(),
     };
@@ -561,6 +573,7 @@ pub(super) async fn stream_input(
         id: Uuid::new_v4(),
         hub: hub.clone(),
         _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        listing: false,
         sub: Default::default(),
         sync_v2: Default::default(),
     };

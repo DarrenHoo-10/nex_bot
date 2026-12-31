@@ -40,6 +40,9 @@ impl TeamSessions for Hub {
         for frame in updates["owner"].as_array().ok_or(CoreError::Invalid)? {
             self.emit(frame.clone());
         }
+        if updates["attention"] == true {
+            self.mark_attention_dirty();
+        }
         for target in updates["devices"].as_array().ok_or(CoreError::Invalid)? {
             let device = string(target, "deviceId")?;
             let frame = &target["frame"];

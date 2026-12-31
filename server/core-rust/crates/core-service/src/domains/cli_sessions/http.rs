@@ -860,7 +860,7 @@ impl Hub {
                 let v = tx.cli_mark(path, &b).await?;
                 tx.commit().await?;
                 if path == "seen" {
-                    self.emit(self.0.store.read(ctx).await?.cli_attention().await?);
+                    self.flush_attention_now(ctx).await?;
                     self.overview_mark_attention_dirty(None);
                     self.sync_overview_best_effort(ctx).await;
                 } else if path == "hide" {

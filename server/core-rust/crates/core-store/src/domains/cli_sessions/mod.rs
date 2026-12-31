@@ -7,6 +7,7 @@ use core_domain::{
 use serde_json::{Value, json};
 mod approval;
 mod attention;
+pub use attention::*;
 mod auto_context;
 pub use auto_context::{
     AutoContextSession, ClaimAutoContext, FirstSendPrefix, QueueAutoContextCandidate,

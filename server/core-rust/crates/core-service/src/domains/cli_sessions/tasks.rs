@@ -304,7 +304,8 @@ impl Hub {
         call: &Call,
     ) -> Result<Value> {
         if t.kind == "attention" {
-            return self.0.store.read(ctx).await?.cli_attention().await;
+            let mut read = self.0.store.read(ctx).await?;
+            return self.attention_snapshot_tx(&mut read, false).await;
         }
         if t.kind == "supervision" {
             return self.supervise(ctx, fence, t, call).await;
@@ -428,7 +429,8 @@ impl Hub {
             self.sync_overview_best_effort(ctx).await;
         }
         if t.kind == "attention" {
-            self.emit(v.clone())
+            let has_mobile = v.get("mobileCompletions").is_some();
+            self.publish_attention_frame(v.clone(), has_mobile);
         }
         if t.kind == "summary" && v.get("summary").is_some() {
             self.emit(json!({"type":"list.delta","upserts":[],"removes":[],"summarySettingsChanged":false}));
@@ -468,11 +470,11 @@ impl Hub {
         {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
             let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
-            let mut attention = tx.cli_attention().await?;
+            let mut attention = self.attention_snapshot_tx(&mut tx, false).await?;
             tx.commit().await?;
             if !mobile.is_empty() {
                 attention["mobileCompletions"] = json!(mobile);
-                self.emit(attention);
+                self.publish_attention_frame(attention, true);
             }
         }
         if kind == "supervision" && matches!(run.phase, jobs::Phase::Recover) {

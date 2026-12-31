@@ -156,6 +156,9 @@ async fn control(
         .team_control(&cipher, &facts, run, name, action, &a.value)
         .await?;
     tx.commit().await?;
+    if let Ok(hub) = state.service::<crate::domains::cli_sessions::Hub>() {
+        hub.mark_attention_dirty();
+    }
     Ok(ok(body))
 }
 async fn bot(
@@ -182,6 +185,9 @@ async fn bot(
         .team_bot_command(&cipher, port.as_ref().map(|p| &*p.0), op, &a.value)
         .await?;
     tx.commit().await?;
+    if let Ok(hub) = state.service::<crate::domains::cli_sessions::Hub>() {
+        hub.mark_attention_dirty();
+    }
     Ok(ok(body))
 }
 #[cfg(test)]
