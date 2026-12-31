@@ -12,6 +12,7 @@ use tokio::{
 
 mod config;
 mod dispatch;
+pub(crate) mod memory_admin;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -545,6 +546,7 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid multi-workspace configuration"))?;
     let listener = TcpListener::bind(settings.listen).await?;
     let admin = TcpListener::bind(settings.admin_listen).await?;
+    let operator = memory_admin::bind(&host).await?;
     let initial = activate_startup(
         &host,
         settings.workspaces,
@@ -570,6 +572,8 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
         host.shutdown.cancelled().await;
         host.stop().await;
     };
-    let (business, control, (), ()) = tokio::join!(business, control, cleanup, initial);
-    business.and(control)
+    let dashboard = memory_admin::serve(operator, host.clone());
+    let (business, control, (), (), dashboard) =
+        tokio::join!(business, control, cleanup, initial, dashboard);
+    business.and(control).and(dashboard)
 }

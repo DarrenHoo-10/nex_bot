@@ -160,13 +160,16 @@ pub(super) struct Dispatch {
     selected: Arc<RwLock<Option<String>>>,
 }
 impl Dispatch {
-    async fn refresh(&self, store: &PgStore, ctx: &WorkspaceContext) -> Result<()> {
+    async fn refresh(&self, store: &PgStore, ctx: &WorkspaceContext) -> Result<bool> {
         let mut tx = store.read(ctx).await?;
         let current = tx.selected_memory_organizer().await?;
-        let window = dispatch::window(&mut tx).await?;
+        let settings = tx.memory_settings(OWNER).await?;
+        let platform = memory_admin::window();
+        let paused = settings["memoryModelSource"] == "platform" && platform.is_none();
+        let window = dispatch::window(&mut tx, &settings, platform).await?;
         self.window.store(window, Ordering::Release);
         *self.selected.write().map_err(|_| CoreError::Internal)? = current;
-        Ok(())
+        Ok(!paused)
     }
 }
 
@@ -249,6 +252,7 @@ pub(super) async fn install(
         organizers,
     )?;
     let workers = sources.workers(state.service()?);
+    let state = state.with_service(memory_admin::Reader(job.clone()));
     let model = Arc::new(Model::new(
         store,
         job,
@@ -337,7 +341,11 @@ pub(super) async fn recover(state: &http::AppState) -> Result<()> {
         .await?;
     memory::recover(store, ctx, &fence, &cfg).await?;
     store.renew_current().await?;
-    state.service::<Dispatch>()?.refresh(store, ctx).await
+    state
+        .service::<Dispatch>()?
+        .refresh(store, ctx)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
