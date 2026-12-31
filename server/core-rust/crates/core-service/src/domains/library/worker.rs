@@ -13,7 +13,7 @@ pub const JOBS: &[Job] = &[
     Job {
         name: "library.index",
         owner: Owner::Workspace,
-        schedule: Schedule::Due,
+        schedule: Schedule::LongDue,
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &["library.index"],
         run: |r| Box::pin(index(r)),
@@ -21,17 +21,17 @@ pub const JOBS: &[Job] = &[
     Job {
         name: "library.reminders",
         owner: Owner::Workspace,
-        schedule: Schedule::Every(Duration::from_secs(60)),
+        schedule: Schedule::ExactDue,
         stop: Stop::Cancel,
-        wake_topics: &[],
+        wake_topics: &["library.reminders"],
         run: |r| Box::pin(remind(r)),
     },
     Job {
         name: "library.drafts",
         owner: Owner::Workspace,
-        schedule: Schedule::Every(Duration::from_secs(60)),
+        schedule: Schedule::ExactDue,
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
-        wake_topics: &[],
+        wake_topics: &["library.drafts", "library.index"],
         run: |r| Box::pin(compose(r)),
     },
     Job {
@@ -77,12 +77,13 @@ async fn process(
     fence: &WriteFence,
     t: &Ticket,
     stop: &tokio_util::sync::CancellationToken,
+    background: Option<&Run>,
 ) -> Result<()> {
     let Some(_slot) = IndexSlot::take(ctx.wid(), t.token) else {
         return Ok(());
     };
     let mut ticket = t.clone();
-    let result = process_ticket(state, svc, ctx, fence, &mut ticket, stop).await;
+    let result = process_ticket(state, svc, ctx, fence, &mut ticket, stop, background).await;
     match result {
         Ok(()) | Err(CoreError::StaleFence | CoreError::Forbidden | CoreError::Unauthorized) => {
             result
@@ -108,8 +109,10 @@ async fn process_ticket(
     fence: &WriteFence,
     t: &mut Ticket,
     stop: &tokio_util::sync::CancellationToken,
+    background: Option<&Run>,
 ) -> Result<()> {
     let store = state.store()?;
+    let mut permit = index_db(background).await?;
     let mut tx = store.read(ctx).await?;
     if stop.is_cancelled() || !tx.library_current(t, now(state)?).await? {
         return Ok(());
@@ -161,6 +164,13 @@ async fn process_ticket(
     let batches = before.chunks(64);
     let count = batches.len();
     for (index, batch) in batches.enumerate() {
+        drop(permit);
+        let effect = match background {
+            Some(run) => run.effect_permit().await?,
+            None => None,
+        };
+        // Recheck the ticket after any wait for the independent provider budget.
+        let check = index_db(background).await?;
         let texts = batch.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
         if stop.is_cancelled()
             || !store
@@ -175,7 +185,11 @@ async fn process_ticket(
         if stop.is_cancelled() {
             return Ok(());
         }
-        let Some(vectors) = svc.retrieval.embed_index(&texts).await? else {
+        drop(check);
+        let vectors = svc.retrieval.embed_index(&texts).await?;
+        drop(effect);
+        permit = index_db(background).await?;
+        let Some(vectors) = vectors else {
             let mut tx = store.write(ctx, fence).await?;
             tx.library_retry(t, now(state)?).await?;
             tx.commit().await?;
@@ -208,11 +222,19 @@ pub(super) async fn sync_page(
 ) -> Result<()> {
     let ticket = state.store()?.read(ctx).await?.library_ticket(id).await?;
     if let Some(ticket) = ticket {
-        process(state, svc, ctx, fence, &ticket, &state.shutdown).await?
+        process(state, svc, ctx, fence, &ticket, &state.shutdown, None).await?
     }
     Ok(())
 }
+async fn index_db(run: Option<&Run>) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    match run {
+        Some(r) => r.db_permit("library.index").await,
+        None => Ok(None),
+    }
+}
+
 async fn index(r: Run) -> Result<Option<Instant>> {
+    let permit = r.db_permit("library.index").await?;
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
     let tickets = store
@@ -220,19 +242,21 @@ async fn index(r: Run) -> Result<Option<Instant>> {
         .await?
         .library_due(now(&r.state)?)
         .await?;
+    drop(permit);
     for t in &tickets {
         if r.stop.is_cancelled() {
             break;
         }
         // Each ticket commits independently. Model latency holds no SQL locks.
         if let Err(e @ (CoreError::StaleFence | CoreError::Forbidden)) =
-            process(&r.state, &svc, &r.context, &r.fence, t, &r.stop).await
+            process(&r.state, &svc, &r.context, &r.fence, t, &r.stop, Some(&r)).await
         {
             return Err(e);
         }
     }
     // A failed comparison must not prevent unrelated foreground work.
     // Advance one group even when there is a continuous stream of edits.
+    let _permit = r.db_permit("library.index").await?;
     let scanning =
         !r.stop.is_cancelled() && store.read(&r.context).await?.library_needs_scan().await?;
     if scanning {
@@ -252,14 +276,16 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
         .library_reminders(&svc.cipher)
         .await?;
     if !prefs.due(at)? && prefs.review_day(at)?.is_none() {
-        return Ok(None);
+        return Ok(Some(
+            Instant::now() + Duration::from_millis(prefs.next_check_ms(at)? as u64),
+        ));
     }
     let mut tx = store.write(&r.context, &r.fence).await?;
     let inv = svc.write(&mut tx).await?;
     let mut state = tx.library_reminders(&svc.cipher).await?;
     let bot = string(&state.state["options"]["botId"]).to_owned();
     if !inv.source.bots.iter().any(|v| v["id"] == bot) {
-        return Ok(None);
+        return Ok(Some(Instant::now() + Duration::from_secs(60)));
     }
     let mut input = svc.publisher.inputs(&mut tx, &state.state, at).await?;
     let s = inv.render(&*svc.memory);
@@ -305,7 +331,13 @@ async fn remind(r: Run) -> Result<Option<Instant>> {
             .await?;
     }
     tx.commit().await?;
-    Ok(None)
+    // A suppressed delivery may become eligible later in this same hour.
+    let delay = if state.due(at)? || state.review_day(at)?.is_some() {
+        60_000
+    } else {
+        state.next_check_ms(at)?
+    };
+    Ok(Some(Instant::now() + Duration::from_millis(delay as u64)))
 }
 fn delivery(reply: Result<Answer>) -> Result<Answer> {
     match reply {
@@ -440,13 +472,18 @@ pub(super) async fn draft_step(
     }
 }
 async fn compose(r: Run) -> Result<Option<Instant>> {
+    let next = compose_pass(r).await?;
+    Ok(next.or_else(|| Some(Instant::now() + Duration::from_secs(60))))
+}
+
+async fn compose_pass(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
     let mut read = store.read(&r.context).await?;
-    let revision = read.library_job_revision().await?;
     if !read.library_compose_enabled().await? {
-        return Ok(None);
+        return Ok(Some(Instant::now() + Duration::from_secs(900)));
     }
+    let revision = read.library_job_revision().await?;
     // Topic evidence is not part of the header-only catalog. Acquire it
     // before the short write and keep no unrelated document in the plan.
     let mut source = svc.reader.snapshot(&mut read).await?;

@@ -506,11 +506,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
         return Err(CoreError::StaleFence);
     }
     let recover = matches!(run.phase, jobs::Phase::Recover);
-    let jitter = jobs::startup_jitter(
-        run.context.wid(),
-        "wecom.channels",
-        Duration::from_secs(5),
-    );
+    let jitter = jobs::startup_jitter(run.context.wid(), "wecom.channels", Duration::from_secs(5));
     if !jitter.is_zero() {
         tokio::select! {
             biased;
@@ -529,6 +525,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             stop_obsolete(workers, &mut active, &HashMap::new()).await?;
             return Err(CoreError::StaleFence);
         }
+        let mut delay = Duration::from_secs(15);
         let pass = async {
             let desired = {
                 let _permit =
@@ -667,6 +664,11 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
                 )
                 .await?;
             }
+            if active.is_empty() && batch.len() < 32 {
+                let ms = db.read(&run.context).await?.wecom_idle_delay(now()).await?;
+                delay =
+                    Duration::from_millis(ms).min(audit.saturating_duration_since(Instant::now()));
+            }
             Ok::<_, CoreError>(batch.len() == 32)
         };
         // Include the registry audit, the whole release page and its receipt
@@ -699,7 +701,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             }
             _=run.stop.cancelled()=>break,
             _=api.changed.notified()=>(),
-            _=sleep(Duration::from_secs(15))=>()
+            _=sleep(delay)=>()
         }
     }
     let deadline = Instant::now() + CHANNEL_STOP;

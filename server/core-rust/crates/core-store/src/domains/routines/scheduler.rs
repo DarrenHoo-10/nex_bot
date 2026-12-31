@@ -749,7 +749,18 @@ impl PgWrite {
                 WHERE r.wid=$1 AND enabled=1 AND r.deleted_at IS NULL AND b.status='active' AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=r.wid AND e.bot_id=r.bot_id)
             UNION ALL SELECT retry_at FROM app.routine_occurrences WHERE wid=$1 AND status='retrying' AND retry_at>$2) q")
             .bind(wid).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
-        Ok(next.map_or(5000, |t| t.saturating_sub(now).clamp(1, 5000) as u64))
+        // Only unfinished instances need the short recovery probe (late
+        // completion, expiry or a blocked head). Plan edits wake DUE on commit.
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.routine_occurrences
+            WHERE wid=$1 AND status IN ('pending','running','retrying'))",
+        )
+        .bind(wid)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        let fallback = if active { 5_000 } else { 300_000 };
+        Ok(next.map_or(fallback, |t| t.saturating_sub(now).clamp(1, fallback)) as u64)
     }
 }
 #[cfg(all(test, feature = "test-support"))]

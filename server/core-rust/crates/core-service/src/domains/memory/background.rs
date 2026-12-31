@@ -230,7 +230,7 @@ pub async fn forget(
 // received a result. The store owns its retry budget inside the drain scope.
 async fn embed_pool(
     lookup: &Search<'_>,
-    fence: &WriteFence,
+    run: &jobs::Run,
     pool: Pool,
     deadline: Instant,
 ) -> Result<()> {
@@ -244,11 +244,15 @@ async fn embed_pool(
     )
     .await
     .map_err(|_| CoreError::Timeout)??;
-    lookup.register_embeddings(fence, &prepared).await?;
+    if prepared.has_rows() {
+        let _receipt = run.db_permit("memory.due").await?;
+        lookup.register_embeddings(&run.fence, &prepared).await?;
+    }
     Ok(())
 }
 
 async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
+    let permit = run.db_permit("memory.due").await?;
     let config = run.state.service::<Config>()?;
     let store = run.state.store()?;
     let ctx = &run.context;
@@ -393,6 +397,8 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                 },
         ));
     }
+    drop(permit);
+    let _effects = run.effect_permit().await?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let embeddings = async {
         let providers = tokio::time::timeout_at(deadline, async {
@@ -409,7 +415,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                 providers: &providers,
             };
             for pool in [Pool::Note, Pool::Document] {
-                if embed_pool(&lookup, fence, pool, deadline).await.is_err() {
+                if embed_pool(&lookup, &run, pool, deadline).await.is_err() {
                     eprintln!("memory.due: embedding pool unavailable");
                 }
             }
@@ -426,7 +432,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                     providers: &providers,
                 };
                 for pool in [Pool::Memory, Pool::Episode] {
-                    if embed_pool(&lookup, fence, pool, deadline).await.is_err() {
+                    if embed_pool(&lookup, &run, pool, deadline).await.is_err() {
                         eprintln!("memory.due: embedding pool unavailable");
                     }
                 }
@@ -452,7 +458,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "memory.due",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &["memory.due", core_store::postgres::topics::MEMORY],
         run: |run| Box::pin(pump(run)),

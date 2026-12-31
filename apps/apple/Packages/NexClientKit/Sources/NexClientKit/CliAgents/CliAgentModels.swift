@@ -992,14 +992,6 @@ public struct CliSuggestion: Sendable, Equatable {
     }
 }
 
-public struct CliNextStepSettings: Codable, Sendable, Equatable {
-    public let enabled: Bool
-
-    public init(enabled: Bool) {
-        self.enabled = enabled
-    }
-}
-
 public enum CliServerMessage: Sendable {
     case queue(CliSessionQueue)
     case workbench([CliWorkbenchSession])

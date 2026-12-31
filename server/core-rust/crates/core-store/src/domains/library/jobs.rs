@@ -47,6 +47,7 @@ impl PgWrite {
          ON CONFLICT(wid,key) DO UPDATE SET value_json=$2,updated_at=$3,version=user_preferences.version+1 WHERE user_preferences.version=$4 RETURNING version")
             .bind(self.context().wid()).bind(state.encode(cipher)?).bind(at).bind(state.version).fetch_optional(self.connection()).await.map_err(db_error)?;
         state.version = new.ok_or_else(stale)?;
+        self.notify_on_commit("library.reminders");
         Ok(())
     }
 }

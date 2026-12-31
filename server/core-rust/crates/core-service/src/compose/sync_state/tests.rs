@@ -327,3 +327,35 @@ async fn projections_are_request_scoped_and_only_workspace_reuses_recent_usage()
     })
     .await;
 }
+
+#[tokio::test]
+async fn inbox_counts_follow_reads_erasure_and_owner_on_the_same_snapshot() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let owner = context(db.wid,Principal::User("local-owner".into())).await;
+        let other = context(db.wid,Principal::User("other".into())).await;
+        let fence = owner.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&owner,&fence,&SEED.replace("'fixture'","'local-owner'")).await;
+        db.seed(&store,&owner,&fence,"INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id,next_seq)
+            VALUES(app.current_wid(),'b','local-owner','personal',2),(app.current_wid(),'foreign','other','personal',1);
+            INSERT INTO app.message(wid,id,bot_id,workspace_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+            VALUES(app.current_wid(),'m','b','personal','local-owner',1,'assistant','result','answer:t',repeat('x',300),1,'c')").await;
+        let mut old = store.read(&owner).await.unwrap();
+        let compact = old.state_inboxes(true).await.unwrap();
+        assert_eq!(compact["b"].0["last_message"],"x".repeat(180));
+        assert_eq!(compact["b"].0["unread_count"],1);
+        assert!(compact["b"].1.is_some());
+        let foreign = store.read(&other).await.unwrap().state_inboxes(true).await.unwrap();
+        assert!(!foreign.contains_key("b") && foreign.contains_key("foreign"));
+        db.seed(&store,&owner,&fence,"UPDATE app.inbox SET read_seq=1 WHERE bot_id='b'").await;
+        let seen = store.read(&owner).await.unwrap().state_inboxes(false).await.unwrap();
+        assert_eq!(seen["b"].0["unread_count"],0);
+        assert!(seen["b"].1.is_none());
+        assert_eq!(seen["b"].0["last_message"],"x".repeat(300));
+        assert_eq!(old.state_inboxes(true).await.unwrap(),compact);
+        drop(old);
+        db.seed(&store,&owner,&fence,"UPDATE app.message SET deleted_ms=2 WHERE id='m'").await;
+        let gone = store.read(&owner).await.unwrap().state_inboxes(true).await.unwrap();
+        assert!(gone["b"].0["last_message"].is_null());
+    }).await;
+}

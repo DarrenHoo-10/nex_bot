@@ -435,6 +435,7 @@ impl Request<'_> {
         // No durable gap in which a never-sent claim can strand a request.
         tx.sending_for(&attempt, Duration::from_secs(seconds))
             .await?;
+        tx.notify_on_commit("models.recover");
         tx.commit().await?;
         if let Err(error) = self.store.validate(self.ctx, self.fence().await?).await {
             if error != CoreError::StaleFence {
@@ -504,27 +505,40 @@ impl Request<'_> {
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: "models.recover",
     owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Every(Duration::from_secs(60)),
+    schedule: jobs::Schedule::ExactDue,
     stop: jobs::Stop::Cancel,
     wake_topics: &[],
     run: |run| {
         Box::pin(async move {
             let store = run.state.store()?;
             let full = RECOVERY_PAGE as u64;
-            // An interrupted in-process request also needs an exit if this
-            // boot lives longer than the usage reservation's daily window.
-            let mut usage = true;
-            while !run.stop.is_cancelled() {
-                let mut tx = store.write(&run.context, &run.fence).await?;
-                usage = usage && tx.recover_model_usage().await? == full;
-                let more = tx.recover_model_effects().await? == full;
-                tx.commit().await?;
-                if !usage && !more {
-                    break;
+            let mut delay = store
+                .read(&run.context)
+                .await?
+                .model_recovery_delay(&run.fence)
+                .await?;
+            if delay.is_some_and(|ms| ms <= 0) {
+                // An interrupted in-process request also needs an exit if this
+                // boot lives longer than the usage reservation's daily window.
+                let mut usage = true;
+                while !run.stop.is_cancelled() {
+                    let mut tx = store.write(&run.context, &run.fence).await?;
+                    usage = usage && tx.recover_model_usage().await? == full;
+                    let more = tx.recover_model_effects().await? == full;
+                    tx.commit().await?;
+                    if !usage && !more {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
+                delay = store
+                    .read(&run.context)
+                    .await?
+                    .model_recovery_delay(&run.fence)
+                    .await?;
             }
-            Ok(None)
+            let wait = Duration::from_millis(delay.unwrap_or(300_000).clamp(250, 300_000) as u64);
+            Ok(Some(tokio::time::Instant::now() + wait))
         })
     },
 }];

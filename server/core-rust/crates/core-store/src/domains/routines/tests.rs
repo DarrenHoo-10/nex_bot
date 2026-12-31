@@ -1215,3 +1215,16 @@ async fn ready_rechecks_concurrent_cancel_reschedule_and_rolls_back_on_dispatch_
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn empty_workspace_uses_the_idle_deadline() {
+    isolated(|db| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(tx.tick_routines(&Adapter).await.unwrap(), 300_000);
+    })
+    .await;
+}

@@ -951,7 +951,7 @@ impl Hub {
                 };
             }
             if v["type"] == "cli.suggestion" {
-                self.frame_result(self.native_suggestion(key, socket, &v).await)?;
+                // Older devices may still send predictions. Discard them without reading history.
                 continue;
             }
             let result = if v["type"] == "cli.items" {

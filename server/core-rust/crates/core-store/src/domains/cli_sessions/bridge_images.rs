@@ -70,6 +70,7 @@ impl PgWrite {
                 .bind(effect).bind(attempt).bind(until).bind(now+3_900_000)
                 .execute(self.connection()).await.map_err(db_error)?;
         }
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         Ok(())
     }
 
@@ -111,6 +112,7 @@ impl PgWrite {
     }
 
     pub(crate) async fn cli_discard_bridge(&mut self, op: &str, socket: Uuid) -> Result<()> {
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         // Called only after the matching producer and both receipts have
         // established non-delivery. The G debt is atomic with W denial.
         sqlx::query("WITH rejected AS (UPDATE app.cli_bridge_images SET phase='revoke',next_check=0

@@ -485,13 +485,23 @@ fn concurrency_for_host_caps_by_cpu_and_pool_budget() {
 #[test]
 fn startup_stagger_tiers_separate_interactive_and_deferred_jobs() {
     for wid in [WID, Uuid::from_u128(10), Uuid::from_u128(11)] {
+        assert!(is_interactive_startup_job(
+            core_domain::domains::runtime::TOOLS
+        ));
+        assert!(is_deferred_startup_job(
+            core_domain::domains::runtime::MAINTAIN
+        ));
         let dispatch = startup_stagger(wid, "runtime.dispatch", &Schedule::LongDue);
         assert!(dispatch < MAX_INTERACTIVE_STARTUP_STAGGER);
 
         let exact = startup_stagger(wid, "routines.due", &Schedule::ExactDue);
         assert!(exact < MAX_INTERACTIVE_STARTUP_STAGGER);
 
-        let health = startup_stagger(wid, "memory.health", &Schedule::Every(Duration::from_secs(300)));
+        let health = startup_stagger(
+            wid,
+            "memory.health",
+            &Schedule::Every(Duration::from_secs(300)),
+        );
         assert!(health >= MIN_DEFERRED_STARTUP_STAGGER && health < MAX_DEFERRED_STARTUP_STAGGER);
 
         let matters = startup_stagger(wid, "library.matters", &Schedule::Due);
@@ -552,6 +562,53 @@ async fn wake_topics_filter_ignores_state_and_wakes_on_explicit_topics() {
     let (_, woke_outbox) = rx.recv().await.expect("wake on outbox");
     assert_eq!(woke_outbox - woke_push, Duration::from_secs(1));
 
+    state.shutdown.cancel();
+    assert!(matches!(set.join_next().await, Some(Ok(Ok(())))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_exact_due_honors_recovery_deadline_and_commit_wake() {
+    const JOBS: &[Job] = &[Job {
+        name: "cli.attention",
+        owner: crate::OWNER,
+        schedule: Schedule::LongExactDue,
+        stop: Stop::Cancel,
+        wake_topics: &[],
+        run: |run| {
+            Box::pin(async move {
+                let now = Instant::now();
+                run.state
+                    .service::<Probe>()?
+                    .events
+                    .send((matches!(run.phase, Phase::Recover), now))
+                    .unwrap();
+                Ok(Some(now + Duration::from_millis(300)))
+            })
+        },
+    }];
+    let (state, _probe, mut rx) = fixture();
+    let (tx, _) = broadcast::channel(8);
+    let revoked = CancellationToken::new();
+    let mut set = launch(&state, JOBS, &revoked, Some(&tx));
+    let (recover, start) = rx.recv().await.unwrap();
+    assert!(recover);
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        (false, start + Duration::from_millis(300))
+    );
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        (false, start + Duration::from_millis(600))
+    );
+    let wake = Instant::now();
+    tx.send(Notice {
+        wid: WID,
+        topic: "cli.attention",
+        cursor: None,
+    })
+    .map_err(|_| ())
+    .unwrap();
+    assert_eq!(rx.recv().await.unwrap(), (false, wake));
     state.shutdown.cancel();
     assert!(matches!(set.join_next().await, Some(Ok(Ok(())))));
 }
@@ -928,7 +985,7 @@ fn startup_stagger_spreads_jobs_within_bounds_and_skips_long_lived() {
 
     let names = [
         "cli.attention",
-        "cli.next_step",
+        "cli.supervision",
         "cli.queue",
         "cli.team",
         "routines.due",

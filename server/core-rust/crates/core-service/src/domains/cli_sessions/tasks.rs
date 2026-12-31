@@ -1,7 +1,5 @@
 use super::*;
 mod fork;
-mod models;
-mod suggestions;
 mod supervise;
 mod translation;
 mod triage;
@@ -46,20 +44,6 @@ fn auto_translation() -> bool {
     std::env::var("NEX_CLI_AUTO_TRANSLATION")
         .is_ok_and(|x| matches!(x.trim().to_lowercase().as_str(), "1" | "true"))
 }
-fn summary(v: &Value) -> bool {
-    let text = |s: &Value, n, empty| {
-        s.as_str()
-            .is_some_and(|s| (empty || !s.trim().is_empty()) && s.chars().count() <= n)
-    };
-    v.as_object().is_some_and(|m| m.len() == 4)
-        && text(&v["goal"], 40, false)
-        && text(&v["now"], 40, false)
-        && text(&v["next"], 40, true)
-        && v["done"]
-            .as_array()
-            .is_some_and(|a| (1..=4).contains(&a.len()) && a.iter().all(|s| text(s, 30, false)))
-}
-
 impl Hub {
     pub fn bind_assistance(&self, port: Arc<dyn Assistance>) -> Result<()> {
         self.0.assistance.set(port).map_err(|_| CoreError::Conflict)
@@ -77,6 +61,10 @@ impl Hub {
         path: &str,
         call: &Call,
     ) -> Result<Value> {
+        // Legacy clients may still probe or toggle this retired feature.
+        if path == "next-step/settings" {
+            return Ok(json!({"enabled": false}));
+        }
         if path == "summary-settings" {
             // Session auto-summaries are retired: report disabled state to legacy probes.
             return Ok(json!({"selection": null, "available": false, "version": 0}));
@@ -103,6 +91,10 @@ impl Hub {
         b: &Value,
         call: &Call,
     ) -> Result<Value> {
+        // Legacy clients may still probe or toggle this retired feature.
+        if path == "next-step/settings" {
+            return Ok(json!({"enabled": false}));
+        }
         if path == "summary-settings" {
             return Err(CoreError::Legacy {
                 status: 410,
@@ -126,11 +118,6 @@ impl Hub {
             && let Some(paused) = b["paused"].as_bool()
         {
             self.overview_set_paused(ctx, paused).await;
-        }
-        if (path == "next-step/settings" && b["enabled"] == false)
-            || (path == "pause" && b["paused"] == true)
-        {
-            let _ = self.clear_watched_suggestions();
         }
         self.settings(ctx, path, call).await
     }
@@ -322,8 +309,8 @@ impl Hub {
         if t.kind == "supervision" {
             return self.supervise(ctx, fence, t, call).await;
         }
-        if matches!(t.kind.as_str(), "summary" | "next_step") {
-            return self.model_effect(ctx, t, call).await;
+        if t.kind == "summary" {
+            return Ok(json!({"skipped": true}));
         }
         if t.kind == "translation" {
             let mut call = call.clone();
@@ -361,12 +348,26 @@ impl Hub {
         t: &Task,
         call: &Call,
     ) -> Result<Value> {
+        self.execute_task(ctx, fence, t, call, None).await
+    }
+
+    async fn execute_task(
+        &self,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        t: &Task,
+        call: &Call,
+        background: Option<(&jobs::Run, &'static str)>,
+    ) -> Result<Value> {
         let mut res = tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::UnknownEffect),_=tokio::time::sleep_until(call.deadline)=>Err(CoreError::UnknownEffect),v=self.run_effect(ctx,fence,t,call)=>v};
+        let _receipt = match background {
+            Some((run, name)) => run.db_permit(name).await?,
+            None => None,
+        };
         // An attention batch only consumes local eligibility before broadcast.
         // There is no device acknowledgement to register on that path.
         let external = match (t.kind.as_str(), &res) {
             ("attention", _) => false,
-            ("summary" | "next_step", Ok(v)) => v.get("usage").is_some(),
             ("supervision", Ok(v)) => {
                 v["sent"] == true
                     || v.get("questions").is_some()
@@ -404,14 +405,6 @@ impl Hub {
                 v["mobileCompletions"] = json!(mobile)
             }
         }
-        let emit_step = if t.kind == "next_step"
-            && let Ok(v) = &res
-        {
-            self.next_allowed(&mut self.0.store.read(ctx).await?, t, v)
-                .await?
-        } else {
-            false
-        };
         if let Some(mut tx) = local {
             tx.cli_finish(t, &res, &self.0.cipher).await?;
             tx.commit().await?;
@@ -440,27 +433,20 @@ impl Hub {
         if t.kind == "summary" && v.get("summary").is_some() {
             self.emit(json!({"type":"list.delta","upserts":[],"removes":[],"summarySettingsChanged":false}));
         }
-        if emit_step
-            && let Some(text) = v["suggestion"]
-                .as_str()
-                .filter(|s| s.encode_utf16().count() <= 240)
-        {
-            self.emit(json!({"type":"suggestion","key":t.key,"source":"core","text":text,"sourceTurnId":v["sourceTurnId"]}));
-        }
         Ok(v)
     }
-    pub(super) async fn tick(&self, kind: &str, run: &jobs::Run) -> Result<()> {
-        if kind == "summary" {
-            return Ok(());
-        }
+    pub(super) async fn tick(
+        &self,
+        kind: &str,
+        name: &'static str,
+        run: &jobs::Run,
+    ) -> Result<Instant> {
         let ctx = &run.context;
+        let permit = run.db_permit(name).await?;
         if kind == "translation" && matches!(run.phase, jobs::Phase::Recover) {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
             tx.cli_recover_translation_usage(self.0.boot_ms).await?;
-            tx.commit().await?;
-        }
-        if kind == "next_step" && matches!(run.phase, jobs::Phase::Recover) {
-            let mut tx = self.0.store.write(ctx, &run.fence).await?;
+            // Settle reservations left by the previous release without restarting the worker.
             tx.cli_recover_next_step_usage(self.0.boot_ms).await?;
             tx.commit().await?;
         }
@@ -502,10 +488,46 @@ impl Hub {
                 }
             }
         }
+        drop(permit);
+        // Subscribe-before-read is provided by the scheduler. Keep an independent
+        // jittered probe for a lost post-commit hint or a process handoff.
+        let fallback = Duration::from_secs(30)
+            + jobs::startup_jitter(ctx.wid(), name, Duration::from_secs(30));
         for _ in 0..32 {
             if run.stop.is_cancelled() {
                 break;
             }
+            let permit = run.db_permit(name).await?;
+            let mut read = self.0.store.read(ctx).await?;
+            let task_at = read.cli_task_deadline(kind).await?;
+            let mobile_at = if kind == "attention" {
+                read.cli_mobile_deadline().await?
+            } else {
+                None
+            };
+            drop(read);
+            drop(permit);
+            let now = now_ms();
+            if task_at.is_none_or(|at| at > now) {
+                let delay = task_at
+                    .into_iter()
+                    .chain(mobile_at)
+                    .min()
+                    .map_or(fallback, |at| {
+                        // A supervision action may briefly defer a due mobile reminder.
+                        if at <= now {
+                            Duration::from_secs(1)
+                        } else {
+                            Duration::from_millis(at.saturating_sub(now) as u64).min(fallback)
+                        }
+                    });
+                return Ok(Instant::now() + delay);
+            }
+            let _effect = if kind == "attention" {
+                None
+            } else {
+                run.effect_permit().await?
+            };
             // Acquire before claiming any action and retain ownership until
             // its result commits. A refused handoff must not consume the job.
             let _exclusive = if kind == "supervision" {
@@ -517,29 +539,27 @@ impl Hub {
             } else {
                 None
             };
+            let permit = run.db_permit(name).await?;
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
             let task = tx.cli_take_task(kind, None, &self.0.cipher).await?;
             tx.commit().await?;
-            let Some(task) = task else { break };
+            drop(permit);
+            let Some(task) = task else {
+                // Another claimant or a skipped locked row. Never spin on an overdue hint.
+                return Ok(Instant::now() + Duration::from_millis(250));
+            };
             let call = Call {
                 cancel: run.stop.child_token(),
                 deadline: Instant::now() + Duration::from_secs(60),
             };
-            if self.execute(ctx, &run.fence, &task, &call).await.is_err() {
+            if self
+                .execute_task(ctx, &run.fence, &task, &call, Some((run, name)))
+                .await
+                .is_err()
+            {
                 eprintln!("CLI {kind} task deferred or failed")
             }
         }
-        Ok(())
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn validate_model_reply() {
-        let mut v = json!({"goal":"修复","done":["阅读"],"now":"编码","next":""});
-        assert!(summary(&v));
-        v["extra"] = json!(true);
-        assert!(!summary(&v));
+        Ok(Instant::now())
     }
 }

@@ -85,7 +85,9 @@ impl ToolGuard {
 }
 
 pub(super) async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
+    let _tools = job.tool_permit().await?;
     let driver = Driver::new(job).await?;
+    let permit = driver.db_permit(TOOLS).await?;
     let guard = ToolGuard::new(&driver);
     guard.check()?;
     let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
@@ -95,6 +97,7 @@ pub(super) async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
     let batches = tx.claim_tool_batches(4).await?;
     guard.guard_commit(&mut tx)?;
     tx.commit().await?;
+    drop(permit);
     let mut work = JoinSet::new();
     for batch in batches {
         work.spawn(run_batch(driver.clone(), guard.clone(), batch));
@@ -144,6 +147,7 @@ pub(super) async fn prepare_attempt(
         None,
         lane.vault.clone(),
     );
+    let _db = lane.db_permit(TOOLS).await?;
     let mut tx = lane.store.write(&lane.ctx, &lane.fence).await?;
     guard.check()?;
     let ready = tx
@@ -181,6 +185,7 @@ pub(super) async fn prepare_attempt(
     let lane = lane.clone();
     let revoked = guard.revoked.clone();
     sends.spawn(async move {
+        let db = lane.db_permit(TOOLS).await?;
         if !lane
             .store
             .read(&lane.ctx)
@@ -190,7 +195,9 @@ pub(super) async fn prepare_attempt(
         {
             return Err(CoreError::StaleFence);
         }
+        drop(db);
         let result = dispatch_committed(&lane, &op, outbound, &revoked, &cancelled).await?;
+        let _receipt_db = lane.db_permit(TOOLS).await?;
         let receipt = ToolReceipt {
             attempt: &attempt,
             operation: &op,

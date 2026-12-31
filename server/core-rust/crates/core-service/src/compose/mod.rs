@@ -86,7 +86,7 @@ pub struct Application {
     pub state: Arc<http::AppState>,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 29] {
+const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 28] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -117,7 +117,6 @@ const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 29] {
         domains::groups::JOBS,
         domains::cli_environment::JOBS,
         domains::cli_sessions::TRANSLATION_JOBS,
-        domains::cli_sessions::NEXT_STEP_JOBS,
         domains::cli_sessions::SUPERVISION_JOBS,
         domains::cli_sessions::FORK_JOBS,
         domains::cli_sessions::QUEUE_JOBS,

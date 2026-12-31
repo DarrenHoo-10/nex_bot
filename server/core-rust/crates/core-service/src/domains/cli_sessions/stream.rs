@@ -383,7 +383,7 @@ impl Viewer {
             } else {
             match v["type"].as_str(){
             Some("list.delta"|"requests"|"request.resolved"|"workbench"|"attention"|"summary"|"cli.team"|"cli.accounts"|"cli.auth") if listing=>{},
-            Some("items"|"suggestion"|"telemetry"|"requests"|"request.resolved") if v["key"].as_str().is_some_and(|k|self.sub.get(k).is_some_and(|compact|v["type"]!="items"||*compact==(v["view"]=="conversation")))=>{},
+            Some("items"|"telemetry"|"requests"|"request.resolved") if v["key"].as_str().is_some_and(|k|self.sub.get(k).is_some_and(|compact|v["type"]!="items"||*compact==(v["view"]=="conversation")))=>{},
             Some("queue") if v["queue"]["sessionKey"].as_str().is_some_and(|k|self.sub.contains_key(k))=>{},
             _=>continue
             }
