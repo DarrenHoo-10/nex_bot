@@ -676,14 +676,29 @@ public struct CliWorkbenchMeta: Sendable, Hashable {
     public var version: Int
     public var title: String
     public var parent: CliSessionKey?
+    /// The parent may not have a session key yet, or be absent from this snapshot.
+    public var parentId: String?
     public var kind: CliWorkbenchKind
     public var archived: Bool
     public var deleted: Bool
     public var activeAccountId: String?
     public var hasPendingHandoff: Bool
 
-    public init(id: String, version: Int, title: String, parent: CliSessionKey? = nil, kind: CliWorkbenchKind = .main, archived: Bool = false, deleted: Bool = false, activeAccountId: String? = nil, hasPendingHandoff: Bool = false) {
-        self.id = id; self.version = version; self.title = title; self.parent = parent; self.kind = kind; self.archived = archived; self.deleted = deleted; self.activeAccountId = activeAccountId; self.hasPendingHandoff = hasPendingHandoff
+    public init(
+        id: String, version: Int, title: String, parent: CliSessionKey? = nil, parentId: String? = nil,
+        kind: CliWorkbenchKind = .main, archived: Bool = false, deleted: Bool = false,
+        activeAccountId: String? = nil, hasPendingHandoff: Bool = false
+    ) {
+        self.id = id
+        self.version = version
+        self.title = title
+        self.parent = parent
+        self.parentId = parentId
+        self.kind = kind
+        self.archived = archived
+        self.deleted = deleted
+        self.activeAccountId = activeAccountId
+        self.hasPendingHandoff = hasPendingHandoff
     }
 }
 

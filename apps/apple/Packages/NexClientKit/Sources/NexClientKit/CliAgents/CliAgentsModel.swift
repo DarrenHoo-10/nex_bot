@@ -912,7 +912,11 @@ public final class CliAgentsModel {
                 discardTranscript(key, permanentlyDeleted: true)
             }
             let parentKey = row.parentId.flatMap { byId[$0]?.sessionKey }
-            map[key] = CliWorkbenchMeta(id: row.id, version: row.version, title: row.title, parent: parentKey, kind: row.kind, archived: row.archived, deleted: row.deleted, activeAccountId: row.activeAccountId, hasPendingHandoff: row.hasPendingHandoff == true)
+            map[key] = CliWorkbenchMeta(
+                id: row.id, version: row.version, title: row.title, parent: parentKey, parentId: row.parentId,
+                kind: row.kind, archived: row.archived, deleted: row.deleted,
+                activeAccountId: row.activeAccountId, hasPendingHandoff: row.hasPendingHandoff == true
+            )
         }
         // Migrate send/draft state by stable workbench ID before updating selection or processing removed keys.
         for (oldKey, prev) in prevMeta where map[oldKey] == nil {
