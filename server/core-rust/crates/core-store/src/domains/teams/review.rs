@@ -558,7 +558,7 @@ impl PgWrite {
                 spec.to_string(),
                 now
             );
-            self.team_launch(cipher, reviewer, &task, json!({}), now)
+            self.team_launch(cipher, facts, reviewer, &task, json!({}), now)
                 .await?;
         } else {
             let t = if reviewing { &prior } else { &current };

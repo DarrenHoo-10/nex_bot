@@ -29,7 +29,7 @@ import { agentWorkspaceScope, localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistOlderPage, persistTranscript, readOlderPage, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
 import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, hasNewAgentItem, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
-import { parseTeamCard, teamDispatchCard, visibleTeamWorkers, type CliTeamRunView, type CliTeamWorkerView } from "./team";
+import { createTeamCardResolver, isRunLive, parseTeamCard, teamDispatchCard, visibleTeamWorkers, type CliTeamRunView, type CliTeamWorkerView, type ResolveTeamCardSession } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline, type TimelineTurn } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
@@ -372,6 +372,7 @@ interface BlockViewProps {
   selected?: boolean;
   selectMessage?(selection: MessageSelection | null): void;
   onSelectSession?: (key: CliSessionKey) => void;
+  resolveTeamCardSession: ResolveTeamCardSession;
   guideStatus?: string;
   byline?: boolean;
   actions?: boolean;
@@ -411,6 +412,7 @@ const BlockView = memo(function BlockView({
   selected,
   selectMessage,
   onSelectSession,
+  resolveTeamCardSession,
   guideStatus,
   byline = true,
   actions = true,
@@ -468,7 +470,7 @@ const BlockView = memo(function BlockView({
     case "user": {
       if (isInterruptRecord(block.item.text)) return wrapAnnotated(<div className="cli-notice">你已中断本次请求</div>);
       const teamCard = block.item.pasteRanges ? null : parseTeamCard(block.item.text);
-      if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
+      if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} resolveSession={resolveTeamCardSession} /></div>);
       const parsedMemory = parseLeadingMemoryContext(unwrapPastedContent(block.item.text));
       const fullUserText = [block.item.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !block.item.text.includes(path))].filter(Boolean).join("\n");
       const cleanUserText = [parsedMemory.text, ...(block.item.images ?? []).filter(path => path.startsWith("/api/cli-agents/images/") && !parsedMemory.text.includes(path))].filter(Boolean).join("\n");
@@ -526,7 +528,7 @@ const BlockView = memo(function BlockView({
     case "activity": return null;
     case "notice": {
       const teamCard = parseTeamCard(block.text);
-      if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} /></div>);
+      if (teamCard) return wrapAnnotated(<div {...findAttrs}><TeamMessageCard card={teamCard} onSelectSession={onSelectSession} resolveSession={resolveTeamCardSession} /></div>);
       return wrapAnnotated(<div className="cli-notice" {...findAttrs} data-level={block.level} role={block.level === "error" ? "alert" : undefined}>{block.level === "error" ? <FailureNotice text={block.text}/> : block.text}</div>);
     }
   }
@@ -1218,13 +1220,15 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     }
   }, [echo, echoShown, onEchoSettled, sessionKey]);
 
+  const resolveTeamCardSession = useMemo(() => createTeamCardResolver(teamRuns ?? []), [teamRuns]);
+  const activeRunId = teamRuns?.find(run => isRunLive(run.status))?.id;
   const dispatchWorkers = useMemo(() => {
     if (!teamRuns?.length) return [] as CliTeamWorkerView[];
     const out: CliTeamWorkerView[] = [];
-    const seen = new Set<string>();
     for (const run of teamRuns) {
+      const seen = new Set<string>();
       for (const worker of visibleTeamWorkers(run.workers)) {
-        if (seen.has(worker.id) || worker.createdAt <= 0) continue;
+        if (worker.runId !== run.id || seen.has(worker.id) || worker.createdAt <= 0) continue;
         seen.add(worker.id);
         out.push(worker);
       }
@@ -1946,6 +1950,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
         selectMessage={block.kind === "user" && !selected?.edit ? selectMessage : undefined}
         editableEpoch={!localOnly && target?.id === block.id && turn.info.state === "running" ? transcript.epoch : undefined}
         onSelectSession={onSelectSession}
+        resolveTeamCardSession={resolveTeamCardSession}
         actions={conclusion}
         onBranch={conclusion ? onBranch : undefined}
         branching={branching}
@@ -2004,9 +2009,10 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     while (dispatchIdx < eligibleDispatches.length) {
       const worker = eligibleDispatches[dispatchIdx]!;
       if (untilTs !== undefined && worker.createdAt >= untilTs) break;
+      const current = worker.runId === activeRunId;
       renderedRows.push(
-        <div key={`team-dispatch:${worker.id}`} className="na-dispatch-row" data-testid="cli-team-dispatch">
-          <TeamMessageCard card={teamDispatchCard(worker, engine)} liveStatus={worker.status} onSelectSession={onSelectSession} />
+        <div key={JSON.stringify([worker.runId, worker.id])} className="na-dispatch-row" data-testid="cli-team-dispatch">
+          <TeamMessageCard card={teamDispatchCard(worker, engine)} liveStatus={current ? worker.status : undefined} onSelectSession={onSelectSession} resolveSession={resolveTeamCardSession} />
         </div>,
       );
       dispatchIdx++;

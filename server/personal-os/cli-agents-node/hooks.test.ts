@@ -1,7 +1,7 @@
 // The hook server and hook.mjs, against each other. No Claude Code runs: the
 // hook input is what Claude Code writes to stdin, made up here.
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { CliRequestWire, DeviceCliMessage } from "../../../shared/cli-agents.ts";
-import { HookError, HookServer, REQUEST_TTL_MS, TurnTracker, locateHookPlugin, platformPlugin, windowsHooksJson } from "./hooks.ts";
+import { HookError, HookServer, type HookServerOptions, REQUEST_TTL_MS, TurnTracker, locateHookPlugin, platformPlugin, windowsHooksJson } from "./hooks.ts";
 import { CliAgentBridge } from "./bridge.ts";
 import { ensureTeamBin } from "./team-cli.ts";
 
@@ -18,6 +18,7 @@ const PLUGIN = path.join(here, "plugin");
 const HOOK = path.join(PLUGIN, "hooks", "hook.mjs");
 const REF = "claude:00000000-0000-4000-8000-000000000001";
 const OTHER = "claude:00000000-0000-4000-8000-000000000002";
+const WORKER = "codex:00000000-0000-4000-8000-000000000003";
 
 let dir: string;
 let servers: HookServer[] = [];
@@ -51,6 +52,7 @@ interface Rig {
 function rig(options: {
   ttlMs?: number;
   dir?: string;
+  scopeKey?: string;
   allowNexInAsk?: () => boolean;
   teamGuard?: () => boolean;
   isWorker?: (ref: string) => boolean;
@@ -62,6 +64,7 @@ function rig(options: {
   const turns = new TurnTracker(emit);
   const server = new HookServer({
     dir: options.dir ?? dir,
+    scopeKey: options.scopeKey,
     emit,
     turns,
     active: () => state.active,
@@ -146,6 +149,69 @@ describe("tokens and addresses", () => {
     rig();
     expect(readFileSync(path.join(dir, "hook-secret"), "utf8")).toMatch(/^[0-9a-f]{64}$/);
   });
+
+  it("rotates credentials for one ref across generations, aliases and bridge restarts", () => {
+    const { server } = rig();
+    const alias = "codex:pending-1234";
+    const provisional = server.sessionTokenFor(alias);
+    const unrelated = server.sessionTokenFor(OTHER);
+    const revoked = [server.sessionTokenFor(WORKER)];
+    expect(server.hasTeamBinding(WORKER)).toBe(false);
+    server.aliasSession(alias, WORKER);
+    expect(server.refForSession(provisional)).toBe(WORKER);
+    for (const id of ["binding-A", "binding-B", "binding-A"]) {
+      server.bindTeamWorker(WORKER, id);
+      expect(server.hasTeamBinding(WORKER)).toBe(true);
+      expect(server.hasTeamBinding(OTHER)).toBe(false);
+      const current = server.sessionTokenFor(WORKER);
+      expect(server.refForSession(current)).toBe(WORKER);
+      expect(server.refForSession(provisional)).toBeNull();
+      for (const token of revoked) expect(server.refForSession(token)).toBeNull();
+      revoked.push(current);
+    }
+    const latest = revoked.pop()!;
+    expect(() => server.bindTeamWorker(WORKER, " ")).toThrow(HookError);
+    expect(server.sessionTokenFor(WORKER)).toBe(latest);
+    const restarted = rig().server;
+    expect(restarted.hasTeamBinding(WORKER)).toBe(true);
+    expect(restarted.sessionTokenFor(WORKER)).toBe(latest);
+    expect(restarted.refForSession(latest)).toBe(WORKER);
+    expect(restarted.refForSession(unrelated)).toBe(OTHER);
+    for (const token of revoked) expect(restarted.refForSession(token)).toBeNull();
+    const otherScope = rig({ scopeKey: "unrelated" }).server;
+    expect(otherScope.hasTeamBinding(WORKER)).toBe(false);
+    expect(otherScope.refForSession(latest)).toBeNull();
+    restarted.bindTeamWorker(WORKER, "binding-C");
+    expect(restarted.refForSession(latest)).toBeNull();
+    expect(rig().server.refForSession(latest)).toBeNull();
+  });
+
+  it("retires legacy Claude tokens and outstanding approval cards before handing out a new credential", async () => {
+    const { server, requests } = await started();
+    const original = server.tokenFor(REF);
+    const conn = talk(server.pipe, { ...permission(original, BASH), teamBindingId: "forged" });
+    const prompt = await until(() => requests()[0], "old worker permission");
+    expect(prompt).not.toHaveProperty("teamBindingId");
+    server.bindTeamWorker(REF, "new-launch");
+    expect(await conn.reply).toMatchObject({ decision: "pass" });
+    expect(server.refOf(prompt.id)).toBeUndefined();
+    expect(server.refForSession(original)).toBeNull();
+    expect(server.refForSession(server.tokenFor(REF))).toBe(REF);
+    expect(await talk(server.pipe, permission(original, BASH)).reply).toMatchObject({ decision: "pass" });
+    expect(requests()).toHaveLength(1);
+  });
+
+  it("keeps session tokens and refs off disk and fails closed when the binding record is corrupted", () => {
+    const { server } = rig();
+    server.bindTeamWorker(WORKER, "active");
+    const file = path.join(dir, readdirSync(dir).find(name => name.startsWith("hook-workers-"))!);
+    const raw = readFileSync(file, "utf8");
+    expect(raw).not.toContain(WORKER);
+    expect(raw).not.toContain(server.sessionTokenFor(WORKER));
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o077).toBe(0);
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(raw), bindings: {} }));
+    expect(() => rig()).toThrow(HookError);
+  });
 });
 
 describe("authentication", () => {
@@ -174,6 +240,56 @@ describe("authentication", () => {
 });
 
 describe("permission requests", () => {
+  it("keeps the verified launch on delayed and repeated permission cards and rejects late answers and hooks", async () => {
+    const { server, state, requests } = await started();
+    server.bindTeamWorker(REF, "first");
+    const old = server.tokenFor(REF);
+    state.link = false;
+    const first = talk(server.pipe, permission(old, { ...BASH, teamBindingId: "forged" }));
+    await until(() => server.pendingCount === 1, "offline permission");
+    state.link = true;
+    server.relink();
+    const card = requests()[0]!;
+    expect(card).toMatchObject({ kind: "permission", teamBindingId: "first" });
+    const duplicate = talk(server.pipe, permission(old, { ...BASH, permission_suggestions: [{ type: "addRules" }] }));
+    await until(() => requests().length === 2, "updated permission");
+    expect(requests()[1]).toMatchObject({ id: card.id, always: true, teamBindingId: "first" });
+
+    server.bindTeamWorker(REF, "second");
+    expect(await first.reply).toMatchObject({ decision: "pass" });
+    expect(await duplicate.reply).toMatchObject({ decision: "pass" });
+    const current = talk(server.pipe, permission(server.tokenFor(REF), BASH));
+    const next = await until(() => requests()[2], "second launch permission");
+    expect(next).toMatchObject({ teamBindingId: "second" });
+    expect(next.id).not.toBe(card.id);
+    expect(() => server.answer({ id: card.id, decision: "allow" })).toThrow(HookError);
+    expect(await talk(server.pipe, { v: 1, token: old, event: "post", input: BASH }).reply).toMatchObject({ decision: "pass" });
+    expect(server.refOf(next.id)).toBe(REF);
+    server.answer({ id: next.id, decision: "deny" });
+    expect(await current.reply).toMatchObject({ decision: "deny" });
+  });
+
+  it("drops unannounced old permissions and stamps questions only with the authenticated launch", async () => {
+    const { server, state, requests } = await started();
+    server.bindTeamWorker(REF, "prior");
+    state.link = false;
+    const waiting = talk(server.pipe, permission(server.tokenFor(REF), BASH));
+    await until(() => server.pendingCount === 1, "unannounced old permission");
+    server.bindTeamWorker(REF, "current");
+    expect(await waiting.reply).toMatchObject({ decision: "pass" });
+    state.link = true;
+    server.relink();
+    expect(requests()).toHaveLength(0);
+
+    const question = talk(server.pipe, {
+      v: 1, token: server.tokenFor(REF), event: "question", teamBindingId: "prior", input: QUESTION,
+    });
+    const card = await until(() => requests()[0], "question from current launch");
+    expect(card).toMatchObject({ kind: "question", teamBindingId: "current" });
+    server.answer({ id: card.id, decision: "deny" });
+    expect(await question.reply).toMatchObject({ decision: "deny" });
+  });
+
   it("emits a card and hands the allow decision to the waiting hook", async () => {
     const r = await started();
     const conn = talk(r.server.pipe, permission(r.server.tokenFor(REF), BASH));
@@ -1478,6 +1594,23 @@ describe("Stage 3 endpoint reclamation & collaborative write idempotency (R09)",
 });
 
 describe("Stage B1 native token isolation and pipe/HTTP parity", () => {
+  async function startTeamServer(options: Partial<HookServerOptions>): Promise<HookServer> {
+    const emit = () => true;
+    const server = new HookServer({
+      dir,
+      socketDir: dir,
+      enableHttpFallback: true,
+      emit,
+      turns: new TurnTracker(emit),
+      active: () => true,
+      isLive: ref => ref === REF || ref === WORKER,
+      ...options,
+    });
+    servers.push(server);
+    await server.start();
+    return server;
+  }
+
   function postJson(url: string, token: string, payload: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
     return new Promise((resolve, reject) => {
       const parsed = new URL(url);
@@ -1510,6 +1643,151 @@ describe("Stage B1 native token isolation and pipe/HTTP parity", () => {
       req.end(raw);
     });
   }
+
+  it("snapshots the authenticated binding before queueing and preserves it for duplicate submissions", async () => {
+    const forwarded: Array<{ requestId?: string; args: Record<string, unknown> }> = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const server = await startTeamServer({
+      teamCall: async (_ref, _command, args, requestId) => {
+        forwarded.push({ requestId, args });
+        if (requestId === "original" && forwarded.length <= 2) await gate;
+        return { ok: true };
+      },
+    });
+    const unbound = server.sessionTokenFor(WORKER);
+    const report = { v: 1, kind: "team", command: "report", requestId: "original", args: { outcome: "succeeded" } };
+    server.bindTeamWorker(WORKER, "first");
+    const token = server.sessionTokenFor(WORKER);
+    const first = talk(server.pipe, { ...report, token }).reply;
+    const duplicate = postJson(`${server.httpUrl}/team`, token, report);
+    try {
+      await until(() => forwarded.length === 2, "original requests staged");
+      server.bindTeamWorker(WORKER, "second");
+      expect(await talk(server.pipe, { ...report, token }).reply).toMatchObject({ ok: false });
+      expect((await postJson(`${server.httpUrl}/team`, unbound, report)).status).toBe(401);
+      expect(await postJson(`${server.httpUrl}/team`, server.sessionTokenFor(WORKER), {
+        command: "task", requestId: "next", args: {},
+      })).toMatchObject({ body: { ok: true } });
+      expect(await talk(server.pipe, { ...report, requestId: "plain", token: server.tokenFor(REF) }).reply).toMatchObject({ ok: true });
+    } finally {
+      release();
+    }
+    await Promise.all([first, duplicate]);
+    const original = { requestId: "original", args: { outcome: "succeeded", _teamBinding: "first" } };
+    expect(forwarded).toEqual([
+      original,
+      original,
+      { requestId: "next", args: { _teamBinding: "second" } },
+      { requestId: "plain", args: { outcome: "succeeded" } },
+    ]);
+  });
+
+  it("rejects an HTTP body arriving after its authenticated generation was replaced", async () => {
+    let authenticated = false;
+    let calls = 0;
+    const server = await startTeamServer({
+      isLive: () => { authenticated = true; return true; },
+      teamCall: async () => { calls += 1; return { ok: true }; },
+    });
+    server.bindTeamWorker(WORKER, "before");
+    const req = http.request(`${server.httpUrl}/team`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${server.sessionTokenFor(WORKER)}` },
+    });
+    const response = new Promise<number | undefined>((resolve, reject) => {
+      req.on("error", reject);
+      req.on("response", res => { res.resume(); resolve(res.statusCode); });
+    });
+    try {
+      req.flushHeaders();
+      await until(() => authenticated, "HTTP headers authenticated");
+      server.bindTeamWorker(WORKER, "after");
+      req.end(JSON.stringify({ command: "task", args: {} }));
+      expect(await response).toBe(401);
+      expect(calls).toBe(0);
+    } finally {
+      req.destroy();
+    }
+  });
+
+  it("rejects self-reported bindings from managed, native and non-team entry points", async () => {
+    let calls = 0;
+    const track = async () => { calls += 1; return { ok: true }; };
+    const server = await startTeamServer({ teamCall: track, nativeCall: track, todoCall: track });
+    server.bindTeamWorker(WORKER, "actual");
+    const lead = server.sessionTokenFor(REF);
+    const caller = { source: "cli", pid: 2222, ppid: 1111 };
+    for (const token of [lead, server.sessionTokenFor(WORKER), server.issueNativeToken()]) {
+      const input = { command: "inbox", args: { _teamBinding: "actual" }, caller };
+      expect(await talk(server.pipe, { v: 1, kind: "team", token, ...input }).reply).toMatchObject({ ok: false });
+      expect(await postJson(`${server.httpUrl}/team`, token, input)).toMatchObject({ body: { ok: false } });
+    }
+    const todo = { command: "list", args: { _teamBinding: null } };
+    expect(await talk(server.pipe, { v: 1, kind: "todo", token: lead, ...todo }).reply).toMatchObject({ ok: false });
+    expect(await postJson(`${server.httpUrl}/todo`, lead, todo)).toMatchObject({ body: { ok: false } });
+    expect(calls).toBe(0);
+  });
+
+  it("checks pool, park and status arguments and restricts them to authenticated leads", async () => {
+    const allowed = [
+      { command: "pool", args: { action: "list", area: "groups/api", role: "实现" } },
+      { command: "pool", args: { action: "remove", worker: "W03" } },
+      { command: "park", args: { worker: "codex-2" } },
+      { command: "status", args: { pool: true } },
+    ];
+    const bad = [
+      { command: "pool", args: { action: "list", worker: "W03" } },
+      { command: "pool", args: { action: "remove", worker: "codex-2" } },
+      { command: "pool", args: { action: "unknown" } },
+      { command: "park", args: { worker: "W03" } },
+      { command: "status", args: { pool: "true" } },
+      { command: "start", args: { reuse: true } },
+    ];
+    const calls: unknown[] = [];
+    const server = await startTeamServer({
+      isWorker: ref => ref === WORKER,
+      teamCall: async (_ref, command, args) => { calls.push({ command, args }); return { ok: true }; },
+      nativeCall: async (command, args) => { calls.push({ command, args }); return { ok: true }; },
+    });
+    const lead = server.sessionTokenFor(REF);
+    const native = server.issueNativeToken();
+    const caller = { source: "codex-mcp", pid: 2222, ppid: 1111 };
+    const pipe = (token: string, input: object) => talk(server.pipe, { v: 1, kind: "team", token, ...input }).reply;
+    for (const input of allowed) {
+      expect(await pipe(lead, input)).toMatchObject({ ok: true });
+      expect(await postJson(`${server.httpUrl}/team`, native, { ...input, caller })).toMatchObject({ body: { ok: true } });
+      expect(await pipe(server.sessionTokenFor(WORKER), input)).toMatchObject({ ok: false });
+      expect(await pipe(native, { ...input, caller: { ...caller, source: "codex-hook" } })).toMatchObject({ ok: false });
+    }
+    for (const input of bad) {
+      expect(await pipe(lead, input)).toMatchObject({ ok: false });
+      expect(await pipe(native, { ...input, caller })).toMatchObject({ ok: false });
+    }
+    server.bindTeamWorker(REF, "resumed");
+    for (const input of allowed) {
+      expect(await postJson(`${server.httpUrl}/team`, server.sessionTokenFor(REF), input)).toMatchObject({ body: { ok: false } });
+    }
+    expect(calls).toEqual(allowed.flatMap(input => [input, input]));
+  });
+
+  it("only auto-approves valid pool commands from leads", async () => {
+    let worker = false;
+    const { server } = await started({ isWorker: () => worker });
+    const pre = (tool_name: string, tool_input: object) => talk(server.pipe, {
+      v: 1, token: server.tokenFor(REF), event: "nex_pre", input: { tool_name, tool_input },
+    }).reply;
+    const pool = "mcp__nexbot_cli__nex_pool";
+    expect(await pre(pool, { action: "list" })).toMatchObject({ decision: "allow" });
+    expect(await pre(pool, { action: "remove" })).toMatchObject({ decision: "pass" });
+    expect(await pre("mcp__nexbot_cli__nex_task", { _teamBinding: "forged" })).toMatchObject({ decision: "pass" });
+    expect(await pre("Bash", { command: "nex status --pool" })).toMatchObject({ decision: "allow" });
+    worker = true;
+    expect(await pre(pool, { action: "remove", worker: "W03" })).toMatchObject({ decision: "pass" });
+    expect(await pre("mcp__nexbot_cli__nex_park", { worker: "codex-2" })).toMatchObject({ decision: "pass" });
+    expect(await pre("Bash", { command: "nex status --pool" })).toMatchObject({ decision: "pass" });
+    expect(await pre("Bash", { command: "nex pool list" })).toMatchObject({ decision: "pass" });
+  });
 
   it("isolates native tokens from managed tokens, enforces command/source allowlists identically on pipe and HTTP, and revokes on linkLost/rotation", async () => {
     const messages: DeviceCliMessage[] = [];

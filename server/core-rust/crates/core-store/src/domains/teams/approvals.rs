@@ -73,6 +73,34 @@ fn approval_text(req: &V, name: &str, held: bool) -> (String, String) {
     )
 }
 impl<M> PgTx<M> {
+    // The approval lane can lag behind a worker reassignment. Validate on
+    // the workflow transaction, before inserting a device request or
+    // issuing a notification. A reservation has no execution rights yet.
+    pub(in crate::domains) async fn team_approval_matches(
+        &mut self,
+        key: &str,
+        request: &V,
+    ) -> Result<bool> {
+        let owner=one!(self,"SELECT jsonb_build_object('state',p.state,'binding',w.binding_id,
+            'run',r.status,'worker',w.status)
+            FROM app.cli_team_worker_pool p
+            LEFT JOIN app.cli_team_workers w ON (w.wid,w.id,w.session_key)=(p.wid,p.reserved_worker_id,p.session_key)
+            LEFT JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+            WHERE p.wid=app.current_wid() AND p.session_key=$1",key);
+        let binding = request.get("teamBindingId");
+        Ok(match s(&owner, "state") {
+            "reserved" => false,
+            "bound" => {
+                matches!(s(&owner, "run"), "active" | "paused")
+                    && owner["worker"] == "active"
+                    && owner["binding"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && binding.and_then(V::as_str) == Some(id))
+            }
+            _ => binding.is_none(),
+        })
+    }
+
     pub async fn team_approval_held(&mut self, key: &str, req: &str) -> Result<bool> {
         Ok(one!(
             self,
@@ -99,7 +127,10 @@ impl PgWrite {
         }
         let w=one!(self,"SELECT to_jsonb(w)||jsonb_build_object('lead',r.lead_key) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
  WHERE w.wid=app.current_wid() AND w.session_key=$1 AND w.status='active' AND r.status='active' LIMIT 1",key);
-        if w.is_null() {
+        if w.is_null()
+            || w["binding_id"].as_str() != req["teamBindingId"].as_str()
+            || w["parked"] == true
+        {
             return Ok(false);
         }
         let now = self.team_time().await?;

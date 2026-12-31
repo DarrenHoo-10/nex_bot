@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import type { CliSessionKey } from "../../../shared/cli-agents";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { TEAM_WORKER_STATUS_LABEL, type CliTeamCard, type CliTeamCardKind, type CliTeamWorkerStatus } from "./team";
+import { TEAM_WORKER_STATUS_LABEL, type CliTeamCard, type CliTeamCardKind, type CliTeamWorkerStatus, type ResolveTeamCardSession } from "./team";
 import { usePhoneWidth } from "./use-phone-width";
 import "./team-card.css";
 
@@ -100,14 +100,16 @@ export function TeamMessageCard({
   card,
   liveStatus,
   onSelectSession,
+  resolveSession,
 }: {
   card: CliTeamCard;
   liveStatus?: CliTeamWorkerStatus;
   onSelectSession?(key: CliSessionKey): void;
+  resolveSession: ResolveTeamCardSession;
 }) {
   const [expanded, setExpanded] = useState(false);
   const Icon = cardIcon(card);
-  const jumpKey = card.sourceSessionKey ?? card.targetSessionKey;
+  const jumpKey = resolveSession(card);
   const badge = card.outcome === "failed" ? "失败" : CARD_KIND_BADGE[card.kind];
   const isDispatch = card.kind === "task" || card.kind === "followup";
   const isReportLike = card.kind === "report" || card.kind === "review" || card.kind === "escalation";

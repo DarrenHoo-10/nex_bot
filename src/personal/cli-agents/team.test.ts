@@ -10,12 +10,16 @@ import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
 import {
   DEFAULT_TEAM_SETTINGS,
+  activeWorkingWorkers,
+  createTeamCardResolver,
   indexTeams,
   parseTeamCard,
   parseTeamRun,
   remoteWorkerDeviceLabel,
   resolveWorkerRetryOptions,
   resolveWorkerRetryTarget,
+  teamDispatchCard,
+  teamSessionTitle,
   workerDeviceId,
   type CliTeamRunView,
   type CliTeamSettings,
@@ -129,6 +133,133 @@ function sampleRun(status: CliTeamRunView["status"] = "active"): CliTeamRunView 
   };
 }
 
+describe("collaboration ownership across runs", () => {
+  const previous: CliTeamRunView = {
+    ...sampleRun("finished"), id: "old", title: "首场协作", finishedAt: 900,
+    workers: [{ ...sampleRun().workers[2]!, runId: "old", id: "first", title: "第一项", summary: "首场简报" }],
+  };
+  const current: CliTeamRunView = {
+    ...sampleRun(), title: "第二场协作",
+    workers: [{ ...sampleRun().workers[2]!, status: "running", title: "第二项" }],
+  };
+
+  it.each(["active", "paused"] as const)("uses the %s binding in either order and deduplicates native keys", status => {
+    const live = { ...current, status };
+    for (const runs of [[previous, live], [live, previous]]) {
+      const teams = indexTeams(runs);
+      expect(teams.workerBySession.get(OK_KEY)).toMatchObject({ run: live, isActiveRun: true, worker: { title: "第二项" } });
+      expect(teams.workerKeysByLead.get(LEAD_KEY)).toEqual([OK_KEY]);
+      expect(teams.historyByLead.get(LEAD_KEY)).toEqual([previous]);
+      expect(teamSessionTitle(teams, OK_KEY, "第一项")).toBe("第二项");
+      expect(teamSessionTitle(teams, OK_KEY, "我的命名")).toBe("我的命名");
+      expect(activeWorkingWorkers(teams.activeRunByLead.get(LEAD_KEY), new Map())).toEqual({ working: 1, waiting: 0 });
+    }
+  });
+
+  it("keeps only the latest snapshot for each run and each member and rejects cross-run rows", () => {
+    const worker = current.workers[0]!;
+    const update = { ...current, updatedAt: current.updatedAt + 1, workers: [
+      ...previous.workers, worker, { ...worker, status: "waiting" as const, updatedAt: worker.updatedAt + 1 },
+    ] };
+    const teams = indexTeams([update, previous, previous, current]);
+    expect(teams.activeRunByLead.get(LEAD_KEY)?.workers).toHaveLength(1);
+    expect(teams.historyByLead.get(LEAD_KEY)).toHaveLength(1);
+    expect(activeWorkingWorkers(teams.activeRunByLead.get(LEAD_KEY), new Map())).toEqual({ working: 0, waiting: 1 });
+  });
+
+  it("does not let a late update reclaim a session before the old close event arrives", () => {
+    const late = { ...previous, status: "active" as const, createdAt: 100, updatedAt: 9000, finishedAt: undefined };
+    const teams = indexTeams([late, current]);
+    expect(teams.workerBySession.get(OK_KEY)?.run.id).toBe(current.id);
+    expect(teams.activeRunByLead.get(LEAD_KEY)?.id).toBe(current.id);
+    expect(teams.workerKeysByLead.get(LEAD_KEY)).toEqual([OK_KEY]);
+  });
+
+  it("folds every finished run and never counts later native activity as work on a delivery", () => {
+    const sessions = new Map([[OK_KEY, session({ key: OK_KEY, state: "running" })]]);
+    const done = { ...current, status: "finished" as const, finishedAt: 2100 };
+    const teams = indexTeams([done, previous]);
+    expect(teams.workerBySession.get(OK_KEY)).toMatchObject({ run: done, isActiveRun: false, inPrimaryGroup: false });
+    expect(teams.historyByLead.get(LEAD_KEY)).toEqual([done, previous]);
+    expect(teams.workerKeysByLead.get(LEAD_KEY)).toEqual([OK_KEY]);
+    expect(activeWorkingWorkers(teams.activeRunByLead.get(LEAD_KEY), sessions)).toEqual({ working: 0, waiting: 0 });
+    expect(activeWorkingWorkers(sampleRun(), sessions)).toEqual({ working: 0, waiting: 0 });
+  });
+
+  it("keeps nine prior deliveries separate from six participants, including a sessionless start", () => {
+    const old: CliTeamRunView = {
+      ...previous,
+      workers: Array.from({ length: 9 }, (_, i) => ({
+        ...previous.workers[0]!, id: `old-${i}`, sessionKey: `d1:agy:work-${i}` as CliSessionKey,
+        name: `agy-${i}`, summary: `交付 ${i}`,
+      })),
+    };
+    const next: CliTeamRunView = {
+      ...current,
+      workers: old.workers.slice(0, 6).map((worker, i) => ({
+        ...worker, id: `new-${i}`, runId: current.id, sessionKey: i === 0 ? null : worker.sessionKey,
+        status: i === 0 ? "starting" : i === 1 ? "waiting" : "reported",
+      })),
+    };
+    const teams = indexTeams([old, next]);
+    const active = teams.activeRunByLead.get(LEAD_KEY);
+    expect(active?.workers).toHaveLength(6);
+    expect(activeWorkingWorkers(active, new Map())).toEqual({ working: 1, waiting: 1 });
+    expect(teams.historyByLead.get(LEAD_KEY)?.[0]?.workers).toHaveLength(9);
+    expect(teams.workerKeysByLead.get(LEAD_KEY)).toHaveLength(9);
+  });
+
+  it("keeps a historical report readable without linking ambiguous mail to the later session", async () => {
+    const resolveSession = createTeamCardResolver([sampleRun(), previous]);
+    const card = { kind: "report" as const, heading: "agy-3", sourceSessionKey: OK_KEY, brief: "首场简报" };
+    expect(resolveSession(card)).toBeUndefined();
+    expect(resolveSession({ ...card, sourceSessionKey: REV_KEY })).toBe(REV_KEY);
+    await act(async () => root.render(createElement(TeamMessageCard, { card, resolveSession, onSelectSession: vi.fn() })));
+    expect(container.textContent).toContain("首场简报");
+    expect(container.querySelector(".na-team-card-jump")).toBeNull();
+  });
+
+  it.each(["active", "paused"] as const)("links only exact %s membership when two runs share a native key", async status => {
+    const live = { ...current, status };
+    const resolveSession = createTeamCardResolver([previous, live]);
+    const onSelectSession = vi.fn();
+    const report = (runId: string, workerId: string) => parseTeamCard(`<!-- nexagent-team:${JSON.stringify({
+      kind: "report", heading: "agy-3", runId, workerId, sourceSessionKey: OK_KEY, brief: "工人简报",
+    })} -->`)!;
+    const currentCard = report(live.id, live.workers[0]!.id);
+    expect(currentCard).toMatchObject({ runId: "team_1", workerId: "w-ok" });
+    expect(resolveSession(teamDispatchCard(live.workers[0]!))).toBe(OK_KEY);
+    expect(resolveSession(teamDispatchCard(previous.workers[0]!))).toBeUndefined();
+    expect(resolveSession(report(previous.id, live.workers[0]!.id))).toBeUndefined();
+    expect(resolveSession(report(live.id, previous.workers[0]!.id))).toBeUndefined();
+    expect(resolveSession({ ...currentCard, sourceSessionKey: REV_KEY })).toBeUndefined();
+    expect(createTeamCardResolver([previous])(currentCard)).toBeUndefined();
+    await act(async () => root.render(createElement(TeamMessageCard, { card: currentCard, resolveSession, onSelectSession })));
+    await act(async () => container.querySelector<HTMLButtonElement>(".na-team-card-jump")!.click());
+    expect(onSelectSession).toHaveBeenCalledWith(OK_KEY);
+    const oldCard = report(previous.id, previous.workers[0]!.id);
+    await act(async () => root.render(createElement(TeamMessageCard, { card: oldCard, resolveSession, onSelectSession })));
+    expect(container.textContent).toContain("工人简报");
+    expect(container.querySelector(".na-team-card-jump")).toBeNull();
+  });
+
+  it("does not downgrade missing or malformed membership fields to a unique legacy key", () => {
+    const resolveSession = createTeamCardResolver([current]);
+    const task = (fields: Record<string, unknown>) => parseTeamCard(`<!-- nexagent-team:${JSON.stringify({
+      kind: "task", heading: "任务", targetSessionKey: OK_KEY, ...fields,
+    })} -->`)!;
+    expect(resolveSession(task({}))).toBe(OK_KEY);
+    expect(resolveSession(task({ runId: current.id, workerId: "w-ok" }))).toBe(OK_KEY);
+    expect(resolveSession(task({ runId: previous.id, workerId: "w-ok" }))).toBeUndefined();
+    expect(resolveSession(task({ runId: current.id }))).toBeUndefined();
+    expect(resolveSession(task({ workerId: "w-ok" }))).toBeUndefined();
+    expect(resolveSession(task({ runId: null, workerId: 12 }))).toBeUndefined();
+    expect(resolveSession(task({ runId: current.id, workerId: " w-ok" }))).toBeUndefined();
+    expect(resolveSession(task({ runId: current.id, workerId: "x".repeat(129) }))).toBeUndefined();
+    expect(resolveSession(task({ runId: current.id, workerId: "w-ok", targetSessionKey: "malformed" }))).toBeUndefined();
+  });
+});
+
 describe("collaboration failed-worker hiding and concise briefings", () => {
   it("keeps failed collaborators hidden and publishes each visible order only once", async () => {
     const lead = session({ deviceId: "d1", key: LEAD_KEY, nativeId: "lead-1", title: "主控", lastActivityAt: Date.now() });
@@ -151,12 +282,13 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     const waiting: CliAttentionView = { key: lead.key, phase: "needs_you", counted: true, rank: 10, since: 200 };
     await draw(false, [waiting]);
     expect(container.querySelector(".cli-device .cli-waiting-tag")?.textContent).toBe("等你处理 2");
+    await act(async () => container.querySelector<HTMLButtonElement>(".na-child-count")!.click());
     expect(onVisibleOrder).toHaveBeenCalledWith([lead.key, worker.key]);
     await draw(true, []);
-    expect(onVisibleOrder).toHaveBeenCalledTimes(1);
+    expect(onVisibleOrder).toHaveBeenCalledTimes(2);
     await draw(true, [{ ...waiting, key: FAIL_KEY, phase: "error", rank: 0 }]);
     expect(container.textContent).not.toContain("失败协作者");
-    expect(onVisibleOrder).toHaveBeenCalledTimes(1);
+    expect(onVisibleOrder).toHaveBeenCalledTimes(2);
   });
 
   it("shows failed collaborators in TeamPanel (active and history) with red status and reason while hiding unused ones", async () => {
@@ -204,7 +336,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
       limit: 5,
       createdAt: 500,
       updatedAt: 600,
-      workers: [activeRun.workers[0]!],
+      workers: [{ ...activeRun.workers[0]!, runId: "team_old_fail" }],
     };
 
     await act(async () => {
@@ -281,7 +413,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(onRetryWorker).toHaveBeenCalledWith(run.id, "agy-1", undefined);
   });
 
-  it("renders peek and pin buttons on TeamPanel workers only when worker has a session", async () => {
+  it("allows open, peek and pin only for current TeamPanel workers with a session", async () => {
     const onOpenSession = vi.fn();
     const onPeek = vi.fn();
     const onPin = vi.fn();
@@ -321,8 +453,10 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     await act(async () => { okPin.click(); });
     expect(onPin).toHaveBeenLastCalledWith(OK_KEY);
 
-    // History run workers also expose peek/pin when sessionKey exists
-    const historyRun: CliTeamRunView = { ...sampleRun("finished"), id: "team_hist" };
+    const historyRun = sampleRun("finished");
+    historyRun.workers[3]!.summary = "当时报告";
+    historyRun.workers[3]!.pendingRequest = { id: "later", kind: "permission", tool: "Bash", summary: "后来审批" };
+    historyRun.workers[3]!.stats = { elapsedMs: 720_000 };
     await act(async () => {
       root.render(createElement(TeamPanel, {
         runs: [historyRun],
@@ -338,10 +472,12 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     });
     const histItems = container.querySelectorAll(".na-team-history-run .na-team-worker-item");
     expect(histItems).toHaveLength(4);
-    expect(histItems[0]!.querySelector('[aria-label="速览"]')).toBeNull();
-    const revPeek = histItems[3]!.querySelector<HTMLButtonElement>('[aria-label="速览"]')!;
-    await act(async () => { revPeek.click(); });
-    expect(onPeek).toHaveBeenLastCalledWith(REV_KEY, revPeek);
+    expect(histItems[3]!.textContent).toContain("当时报告");
+    expect(container.textContent).not.toContain("后来审批");
+    expect(container.textContent).not.toContain("用时");
+    expect(container.querySelector(".na-team-history-run button")).toBeNull();
+    expect(onPeek).toHaveBeenCalledTimes(1);
+    expect(onOpenSession).not.toHaveBeenCalled();
   });
 
   it("renders historical collaborations collapsed by default in TeamPanel", async () => {
@@ -389,6 +525,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
       }));
     });
 
+    await act(async () => container.querySelector<HTMLButtonElement>(".na-child-count")!.click());
     const text = container.textContent ?? "";
     expect(text).toContain("主控会话");
     expect(text).toContain("实现贪吃蛇");
@@ -432,8 +569,9 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(card!.brief).not.toContain("如需跟进");
 
     const onSelect = vi.fn();
+    const resolveSession = createTeamCardResolver([sampleRun()]);
     await act(async () => {
-      root.render(createElement(TeamMessageCard, { card: card!, onSelectSession: onSelect }));
+      root.render(createElement(TeamMessageCard, { card: card!, onSelectSession: onSelect, resolveSession }));
     });
 
     const rendered = container.textContent ?? "";
@@ -472,7 +610,7 @@ describe("collaboration failed-worker hiding and concise briefings", () => {
     expect(implCard!.brief).toContain("修复触摸方向重复入队");
 
     await act(async () => {
-      root.render(createElement(TeamMessageCard, { card: implCard!, onSelectSession: onSelect }));
+      root.render(createElement(TeamMessageCard, { card: implCard!, onSelectSession: onSelect, resolveSession }));
     });
 
     const implRendered = container.textContent ?? "";

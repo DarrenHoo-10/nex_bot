@@ -63,84 +63,6 @@ pub struct Hello {
     pub platform: &'static str,
     pub machine: Option<String>,
 }
-// Transitional shared/cli-agents.ts capability() projection. Replace with
-// D25's shared parser when the domain is available.
-fn cli_capability(v: &Value) -> Option<Value> {
-    const ENGINES: &[&str] = &["claude", "codex", "zcode", "agy", "pi"];
-    const FEATURES: &[&str] = &[
-        "search",
-        "launchOptions",
-        "attach",
-        "models",
-        "dirs",
-        "permissions",
-        "inboxSteer",
-        "permissionModes",
-        "skills",
-        "gitBranch",
-        "sessionManage",
-        "team",
-        "files",
-        "probe",
-        "conversation",
-        "compact",
-        "regenerate",
-        "dispatchChecks",
-        "forkAt",
-        "accounts",
-        "harnesses",
-        "terminalRecovery",
-        "harnessUpgrade5m",
-        "ossAttach",
-        "claudeSettings",
-        "harnessInstall",
-        "accountApi",
-        "accountShell",
-    ];
-    fn list(data: &Value, known: &[&str], max: usize, strict: bool) -> Option<Value> {
-        let rows = data.as_array().filter(|a| a.len() <= max)?;
-        let mut selected = vec![];
-        for entry in rows {
-            let name = entry.as_str().filter(|s| s.encode_utf16().count() <= 64)?;
-            if !known.contains(&name) {
-                if strict {
-                    return None;
-                }
-            } else if !selected.contains(&name) {
-                selected.push(name)
-            }
-        }
-        Some(json!(selected))
-    }
-    let t = &v["terminal"];
-    if v["version"].as_f64() != Some(1.) || t["name"] != "herdr-core" {
-        return None;
-    }
-    let version = t["version"]
-        .as_str()
-        .filter(|s| (1..=64).contains(&s.encode_utf16().count()))?;
-    let mut terminal = json!({"name":"herdr-core","version":version,"ready":t["ready"].as_bool()?});
-    if let Some(e) = t.get("error") {
-        terminal["error"] = json!(e.as_str().filter(|s| s.encode_utf16().count() <= 1000)?)
-    }
-    let mut out =
-        json!({"version":1,"engines":list(&v["engines"],ENGINES,10,true)?,"terminal":terminal});
-    if v["turnLedger"].as_f64() == Some(1.) {
-        out["turnLedger"] = json!(1)
-    }
-    if let Some(e) = v.get("forkEngines") {
-        out["forkEngines"] = list(e, ENGINES, 10, true)?
-    }
-    if let Some(f) = v.get("features") {
-        out["features"] = list(f, FEATURES, 32, false)?
-    }
-    if let Some(b) = v.get("agyNeedsUpdate")
-        && b.as_bool()?
-    {
-        out["agyNeedsUpdate"] = json!(true)
-    }
-    Some(out)
-}
 impl Hello {
     pub fn parse(v: &Value, phone: bool, cli_available: bool) -> Result<Self> {
         let policy = v["policyVersion"]
@@ -185,7 +107,9 @@ impl Hello {
         };
         identity["supported"] = json!(supported);
         let cli = if !phone && cli_available {
-            cli_capability(&v["cliAgents"])
+            // D04 must preserve the exact capability set understood by D25.
+            core_wire::domains::cli_sessions::parse_cli_agents_capability(&v["cliAgents"])
+                .map(|cap| json!(cap))
         } else {
             None
         };

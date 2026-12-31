@@ -19,6 +19,7 @@ import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "../../../shared/cli-memory-args.mjs";
 import { parseNexKbArgs } from "../../../shared/cli-kb-args.mjs";
 import { parseNexBoardArgs } from "../../../shared/cli-board-args.mjs";
+import { nexPoolArgsError, parseNexPoolArgs } from "../../../shared/cli-pool-args.mjs";
 
 /** Returns true when `target` is equal to or lexically inside `root`. */
 export function isInsideDir(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -98,6 +99,8 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_models",
   "nex_start",
   "nex_status",
+  "nex_pool",
+  "nex_park",
   "nex_inbox",
   "nex_send",
   "nex_reply",
@@ -155,7 +158,9 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
   const guard =
     "首次派活时用 `--run-title`（MCP 的 `runTitle`）给整场协作起一个简短、具体的名字。每个工人的任务另用 `--title` 指定。" +
-    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线/休眠电脑（休眠云电脑可用 `nex wake <设备>` 唤醒或直接 `nex start --device` 按需唤醒），再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），自动审查用 `--review <agent>`，手动多轮评审优先用 `nex send <工人名>` 复用已有工人。";
+    "同场跟进、修复和复审优先用 `nex send <工人名>`。本场全部验收后用 `nex done` 收尾。下次派工前可用 `nex status --pool` 查历史候选。" +
+    "需要派新任务时用 `nex start`（或 `nex_start`），严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作。自动审查用 `--review <agent>`。" +
+    "跨目录或已有工作树可传 `--cwd <绝对路径>`。跨设备先用 `nex devices` 查看在线或休眠电脑（休眠云电脑可用 `nex wake <设备>` 唤醒或直接 `nex start --device` 按需唤醒），再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`。跨设备工人看不到主会话本机文件，任务说明要写全。";
   if (mode === "auto") {
     return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
   }
@@ -581,9 +586,9 @@ import net from "node:net";
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
+const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "park", "decide", "done", "ask", "report", "escalate", "note"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
-const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done", "board"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "pool", "park", "inbox", "reply", "approve", "read", "stop", "decide", "done", "board"]);
 const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const HOOK_STDIN_LIMIT = 256 * 1024;
@@ -753,11 +758,14 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices | nex wake <设备名或ID>",
-    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | board | guide",
+    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status [--pool] | pool | park <工人> | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | board | guide",
     "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note | board",
     "团队板命令: board read [--after <n>] [--include-closed] | post --kind <decision|finding|task|blocker> --text <内容> | update | claim | renew | resolve | delete",
-    "首次派活:   nex start <agent> --run-title <协作名> --title <工人任务> --file <任务>",
+    "首次派活:   nex start <agent> --run-title <协作名> --title <工人任务> --file <任务> [--role <角色>] [--area <模块>] [--reuse auto|never|W03]",
+    "本场跟进:   nex send codex-2 --file <任务>，确认全部验收后用 nex done 收尾。",
+    "历史候选:   nex status --pool | nex pool list [--area <模块>] [--role <角色>] | nex pool remove W03",
+    "释放名额:   nex park codex-2 保留候选资格，nex stop codex-2 终止并取消资格。",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
     "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
     "更换审查者: nex decide <实现者> extend --assignment <编号> --review <agent> [--review-model <模型>] [--review-effort <强度>]，每个关卡最多 extend 两次",
@@ -850,6 +858,9 @@ function readUtf8File(filePath, label, maxBytes = MAX_FILE_BYTES) {
   }
 }
 
+const parseNexPoolArgs = ${parseNexPoolArgs.toString()};
+const nexPoolArgsError = ${nexPoolArgsError.toString()};
+
 function parseCliArgs(argv) {
   let json = false;
   const positional = [];
@@ -874,8 +885,9 @@ function parseCliArgs(argv) {
         flags[name] = true;
         continue;
       }
-      if (name === "steer" || name === "queue") {
-        if (positional[0] !== "send") throw new Error(\`选项 --\${name} 仅用于 nex send\`);
+      if (name === "steer" || name === "queue" || name === "pool") {
+        const owner = name === "pool" ? "status" : "send";
+        if (positional[0] !== owner) throw new Error(\`选项 --\${name} 仅用于 nex \${owner}\`);
         if (eq >= 0) throw new Error(\`选项 --\${name} 不接受参数值\`);
         if (flags[name] !== undefined) throw new Error(\`选项 --\${name} 不能重复\`);
         flags[name] = true;
@@ -883,7 +895,7 @@ function parseCliArgs(argv) {
       }
       const target =
         (["start", "decide"].includes(positional[0]) && ["review", "review-model", "review-effort"].includes(name)) ||
-        (positional[0] === "start" && (name === "review-rounds" || name === "run-title")) ||
+        (positional[0] === "start" && ["review-rounds", "run-title", "area", "reuse"].includes(name)) ||
         (positional[0] === "report" && name === "verdict") ||
         (["decide", "report"].includes(positional[0]) && name === "assignment") ||
         (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in" || name === "account")) ||
@@ -898,6 +910,15 @@ function parseCliArgs(argv) {
       }
       throw new Error(\`未知选项: --\${name}\`);
     }
+    if (!positional.length && (arg === "pool" || arg === "park")) {
+      const rest = argv.slice(i + 1);
+      if (flags.help || rest.includes("--help") || rest.includes("-h")) return { json, positional: [arg], flags: { help: true } };
+      const poolArgs = parseNexPoolArgs(arg, rest);
+      if (!poolArgs || Object.keys(flags).length) throw new Error("nex " + arg + " 参数无效，请运行 nex " + arg + " --help");
+      const error = nexPoolArgsError(arg, poolArgs);
+      if (error) throw new Error(error);
+      return { json: json || rest.includes("--json"), positional: [arg], flags, poolArgs };
+    }
     positional.push(arg);
   }
   return { json, positional, flags };
@@ -907,6 +928,12 @@ const parseNexFindingsArg = ${parseNexFindingsArg.toString()};
 
 function buildPayload(command, positional, flags) {
   const args = {};
+  if (command === "status") {
+    const error = nexPoolArgsError(command, flags);
+    if (error || positional.length) throw new Error(error || "用法: nex status [--pool]");
+    if (flags.pool) args.pool = true;
+    return args;
+  }
   if (command === "devices") {
     if (positional.length || Object.keys(flags).length) throw new Error("用法: nex devices [--json]");
     return args;
@@ -937,8 +964,14 @@ function buildPayload(command, positional, flags) {
     if (positional[0]) args.agent = positional[0];
     if (flags.device !== undefined) args.device = flags.device;
     if (flags.account !== undefined) args.account = flags.account;
-    if (command === "start" && flags.cwd !== undefined) args.cwd = flags.cwd;
-    if (command === "start" && flags["run-title"] !== undefined) args.runTitle = flags["run-title"];
+    if (command === "start") {
+      const error = nexPoolArgsError(command, flags);
+      if (error) throw new Error(error);
+      if (flags.cwd !== undefined) args.cwd = flags.cwd;
+      if (flags["run-title"] !== undefined) args.runTitle = flags["run-title"];
+      if (flags.area !== undefined) args.area = flags.area;
+      if (flags.reuse !== undefined) args.reuse = flags.reuse;
+    }
     if (flags["review-rounds"] !== undefined) {
       if (!/^[1-5]$/.test(flags["review-rounds"])) throw new Error("--review-rounds 须为 1–5 的整数");
       args.reviewRounds = Number(flags["review-rounds"]);
@@ -2190,7 +2223,7 @@ async function main() {
     else process.stderr.write(msg + "\\n");
     process.exit(1);
   }
-  const { json, positional, flags } = parseCliArgs(rawArgv);
+  const { json, positional, flags, poolArgs } = parseCliArgs(rawArgv);
   const command = positional[0];
   if (!command || flags.help) {
     process.stdout.write(usage() + "\\n");
@@ -2202,14 +2235,15 @@ async function main() {
     else process.stderr.write(msg + "\\n");
     process.exit(1);
   }
-  const args = buildPayload(command, positional.slice(1), flags);
+  const args = poolArgs ?? buildPayload(command, positional.slice(1), flags);
+  const mutating = MUTATING.has(command) || (command === "pool" && args.action === "remove");
   const requestId = randomUUID();
   let reply;
   try {
     reply = await sendRequest(command, args, "team", TIMEOUT_MS, requestId);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (MUTATING.has(command) && msg.startsWith("UNCERTAIN_")) {
+    if (mutating && msg.startsWith("UNCERTAIN_")) {
       const uncertain = formatUnknownReply(requestId);
       if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
       else process.stderr.write(uncertain.error + "\\n");
@@ -2220,7 +2254,7 @@ async function main() {
     process.exit(1);
   }
 
-  if (reply && (reply.uncertain || reply.status === "unknown") && MUTATING.has(command)) {
+  if (reply && (reply.uncertain || reply.status === "unknown") && mutating) {
     const uncertain = formatUnknownReply(reply.requestId || requestId, reply.error);
     if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
     else process.stderr.write(uncertain.error + "\\n");
@@ -2271,6 +2305,8 @@ const NATIVE_LEAD_TOOL_NAMES = new Set([
   "nex_models",
   "nex_start",
   "nex_status",
+  "nex_pool",
+  "nex_park",
   "nex_inbox",
   "nex_send",
   "nex_reply",
@@ -2342,7 +2378,9 @@ const TOOLS = [
         runTitle: { type: "string", description: "首次派活时填写。用简短的名称概括整场协作目标，如“登录超时排查”。后续派活沿用原名。" },
         title: { type: "string", description: "本次派给这个工人的任务标题" },
         body: { type: "string", description: "任务说明正文（直接传 UTF-8 字符串）" },
-        role: { type: "string" },
+        role: { type: "string", description: "填稳定的职责名，如实现、审查。跨协作恢复要求前后两次填写相同的角色。" },
+        area: { type: "string", minLength: 1, maxLength: 96, description: "任务所属模块，如 groups/api" },
+        reuse: { type: "string", pattern: "^(auto|never|W[0-9A-F]{2,16})$", description: "auto 自动匹配，never 全新上下文，W03 等编号要求恢复指定候选，无法恢复时不换人。" },
         device: { type: "string", description: "可选：目标电脑的设备 ID 或唯一名称（先通过 nex_devices 查看；跨设备时 cwd 必填）" },
         in: { type: "string", description: "here | worktree | <工人名>" },
         cwd: { type: "string", description: "目标设备上的绝对目录（本机跨仓库/已有工作树可选；跨设备时必填，也支持 ~/...；不能与 in=<工人名> 同时使用）" },
@@ -2373,10 +2411,36 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
-  { name: "nex_status", command: "status", description: "查看当前协作及所有工人状态。", inputSchema: { type: "object", properties: {} } },
+  {
+    name: "nex_status", command: "status", description: "查看本场工人状态。传 pool=true 可在没有活动协作时查询本主会话的候选。",
+    inputSchema: { type: "object", properties: { pool: { type: "boolean" } }, additionalProperties: false },
+  },
+  {
+    name: "nex_pool", command: "pool", description: "主会话用 list 按模块或角色查询历史候选，用 remove 和候选编号移出候选。移出保留历史和进行中的任务。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "remove"] },
+        area: { type: "string", minLength: 1, maxLength: 96, description: "仅 list 可用，如 groups/api" },
+        role: { type: "string", minLength: 1, maxLength: 64, description: "仅 list 可用，如实现" },
+        worker: { type: "string", pattern: "^W[0-9A-F]{2,16}$", description: "remove 必填，使用 list 返回的编号，如 W03" },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "nex_park", command: "park", description: "主会话释放本场已交付且无待办的工人名额，保留其候选资格。释放后不能再用 nex_send 跟进。",
+    inputSchema: {
+      type: "object",
+      properties: { worker: { type: "string", pattern: "^[a-z0-9][a-z0-9._-]{0,63}$", description: "本场工人短名，如 codex-2" } },
+      required: ["worker"],
+      additionalProperties: false,
+    },
+  },
   { name: "nex_inbox", command: "inbox", description: "读取未读协作消息并标记已读。", inputSchema: { type: "object", properties: {} } },
   {
-    name: "nex_send", command: "send", description: "向已有工人发送跟进或补充说明（仅主会话可用）。由主控选择 mode：queue（默认，进入有界排队等工人本轮空闲后投递）或 steer（直接引导运行中的工人；不支持或无法实时引导时直接报错，不自动改排队）。",
+    name: "nex_send", command: "send", description: "仅主会话可用。用本场工人短名跟进、修复或复审。历史候选用 nex_start 的 reuse 指定。mode 可选 queue（默认，排队到工人本轮结束）或 steer（直接引导运行中的工人，无法实时引导时直接报错）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2417,7 +2481,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_stop", command: "stop", description: "主会话停止指定工人。停止已完成的工人可释放名额并保留结果和历史，自动审查请等验收后再释放。",
+    name: "nex_stop", command: "stop", description: "主会话停止指定工人并取消候选资格。已验收且只需释放名额时用 nex_park。",
     inputSchema: {
       type: "object",
       properties: { worker: { type: "string" }, reason: { type: "string" } },
@@ -2439,7 +2503,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_done", command: "done", description: "所有工人结算后结束协作并保存交付摘要（仅主会话可用）。",
+    name: "nex_done", command: "done", description: "主会话在本场全部验收后结束协作并保存摘要。仍需跟进时先用 nex_send，结束后用 nex_pool 查询合格候选。",
     inputSchema: {
       type: "object",
       properties: { body: { type: "string", description: "交付摘要正文" } },
@@ -2966,6 +3030,8 @@ function callHttp(httpUrl, token, payload, route = "/team", timeoutMs = TIMEOUT_
   });
 }
 
+const nexPoolArgsError = ${nexPoolArgsError.toString()};
+
 async function invokeTool(tool, rawArgs, meta = null) {
   const args = { ...(rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {}) };
   const stripMemoryPrefix = (value) => (typeof value === "string" ? value.trim().replace(/^memory:/, "") : value);
@@ -3008,6 +3074,10 @@ async function invokeTool(tool, rawArgs, meta = null) {
   }
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
+  }
+  if (["nex_status", "nex_pool", "nex_park", "nex_start"].includes(tool.name)) {
+    const error = nexPoolArgsError(wireCommand, args);
+    if (error) return { ok: false, error };
   }
   if (tool.name === "nex_board") {
     for (const key of Object.keys(args)) {
@@ -3231,6 +3301,9 @@ async function invokeTool(tool, rawArgs, meta = null) {
       if (msg.startsWith("UNCERTAIN_")) {
         if (kind === "todo" && (wireCommand === "list" || wireCommand === "show")) return { ok: false, requestId, error: "读取待办超时或连接中断，请重试。" };
         if (kind === "todo") return { ok: false, status: "unknown", uncertain: true, requestId, error: \`待办操作结果未知（requestId: \${requestId}），可能已送达服务端，请调用 nex_todo_list 核对，不要盲目重试。\` };
+        if (kind === "team" && ((wireCommand === "pool" && args.action === "list") || (wireCommand === "status" && args.pool === true))) {
+          return { ok: false, requestId, error: "查询候选超时或连接中断，请重试。" };
+        }
         if (kind === "team" && wireCommand === "board" && args.action === "read") return { ok: false, requestId, error: "读取团队板超时或连接中断，请重试。" };
         if (kind === "team" && wireCommand === "board") return { ok: false, status: "unknown", uncertain: true, requestId, error: \`团队板写入结果未知（requestId: \${requestId}），可能已送达服务端，请调用 nex_board(action="read") 核对，不要盲目重试。\` };
         return {

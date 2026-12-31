@@ -204,6 +204,8 @@ pub(super) struct DeviceMeta {
     pub(super) accounts: Vec<Value>,
     pub(super) catalogs: HashMap<String, Value>,
     pub(super) account_catalogs: HashMap<String, Value>,
+    // Device-provided launch proofs are private to D23, never list.delta.
+    team_bindings: HashMap<String, String>,
 }
 #[derive(Clone)]
 struct Link {

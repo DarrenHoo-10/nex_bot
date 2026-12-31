@@ -9,6 +9,7 @@ import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
 import { parseNexKbArgs } from "./cli-kb-args.mjs";
 import { parseNexBoardArgs } from "./cli-board-args.mjs";
+import { nexPoolArgsError, parseNexPoolArgs } from "./cli-pool-args.mjs";
 
 export type CliTeamRunStatus = "active" | "paused" | "finished" | "cancelled";
 export type CliTeamWorkerStatus = "starting" | "running" | "waiting" | "reported" | "stopped" | "failed";
@@ -25,6 +26,8 @@ export const CLI_TEAM_COMMANDS = [
   "models",
   "start",
   "status",
+  "pool",
+  "park",
   "inbox",
   "send",
   "reply",
@@ -312,6 +315,13 @@ export interface CliTeamStartMeta extends CliTeamTaskLink {
   role?: string;
   title?: string;
   leadRef?: CliSessionRef;
+  /** Only sent to executors advertising teamResumeV1. A failed resume must fail the start. */
+  resume?: {
+    ref: CliSessionRef;
+    sourceRunId: string;
+    bindingId: string;
+    checkpointAt: number;
+  };
 }
 
 export const DEFAULT_TEAM_SETTINGS: CliTeamSettings = {
@@ -401,6 +411,9 @@ export const CLI_TEAM_CARD_KINDS: readonly CliTeamCardKind[] = [
 export interface CliTeamCard {
   kind: CliTeamCardKind;
   heading: string;
+  /** Core-derived membership. Legacy mail has neither identifier. */
+  runId?: string;
+  workerId?: string;
   subtitle?: string;
   actorEngine?: CliEngine;
   actorLabel?: string;
@@ -1066,6 +1079,11 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
   if (!PURE_NEX_BIN_RE.test(bin)) return null;
   if (tokens.length === 1) return { bin, subcommand: null, tokens, fileArgs: [] };
   const sub = tokens[1]!;
+  if (sub === "pool" || sub === "park" || sub === "status") {
+    const args = parseNexPoolArgs(sub, tokens.slice(2));
+    if (!args || nexPoolArgsError(sub, args)) return null;
+    return { bin, subcommand: sub, tokens, fileArgs: [] };
+  }
   if (sub === "secret") {
     const parsedSecret = parseNexSecretArgs(tokens.slice(2));
     if (!parsedSecret.ok) return null;
@@ -1184,6 +1202,11 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
         if (!value || value !== value.trim() || (eq < 0 && value.startsWith("--"))) return null;
         inArg = value;
+      } else if (name === "area" || name === "reuse") {
+        if (sub !== "start" || scopedFlags.has(name)) return null;
+        scopedFlags.add(name);
+        const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];
+        if (!value || value.startsWith("--") || nexPoolArgsError(sub, { [name]: value })) return null;
       } else if (["run-title", "review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
         if (scopedFlags.has(name)) return null;
         scopedFlags.add(name);
@@ -1879,6 +1902,10 @@ export function parseTeamSettings(value: unknown): CliTeamSettings {
   };
 }
 
+export function isTeamBindingId(value: unknown): value is string {
+  return validLinkId(value) && !/[\s\p{Cc}]/u.test(value);
+}
+
 export function parseTeamStartMeta(value: unknown): CliTeamStartMeta | null {
   const row = asRecord(value);
   if (!row || typeof row.runId !== "string" || !RUN_ID_RE.test(row.runId)) return null;
@@ -1889,6 +1916,18 @@ export function parseTeamStartMeta(value: unknown): CliTeamStartMeta | null {
   if (leadRef === null) return null;
   if (row.dispatchId !== undefined && !validLinkId(row.dispatchId)) return null;
   if (row.taskId !== undefined && !validLinkId(row.taskId)) return null;
+  let resume: CliTeamStartMeta["resume"];
+  if (row.resume !== undefined) {
+    const source = asRecord(row.resume);
+    if (!source) return null;
+    const { ref, sourceRunId, bindingId, checkpointAt } = source;
+    // A pending launch alias cannot identify an existing native Codex thread.
+    if (!isRef(ref) || !ref.startsWith("codex:") || ref.startsWith("codex:pending-")) return null;
+    if (typeof sourceRunId !== "string" || !RUN_ID_RE.test(sourceRunId) || sourceRunId === row.runId) return null;
+    if (!isTeamBindingId(bindingId)) return null;
+    if (typeof checkpointAt !== "number" || !Number.isSafeInteger(checkpointAt) || checkpointAt < 0) return null;
+    resume = { ref, sourceRunId, bindingId, checkpointAt };
+  }
   return {
     runId: row.runId,
     ...(row.dispatchId ? { dispatchId: row.dispatchId } : {}),
@@ -1897,6 +1936,7 @@ export function parseTeamStartMeta(value: unknown): CliTeamStartMeta | null {
     ...(role ? { role } : {}),
     ...(title ? { title } : {}),
     ...(leadRef ? { leadRef } : {}),
+    ...(resume ? { resume } : {}),
   };
 }
 

@@ -1870,6 +1870,9 @@ export class CliAgentTeamScheduler {
         ? rawRequestId.trim().slice(0, 128)
         : undefined;
     const trackReceipt = Boolean(requestId && MUTATING_TEAM_COMMANDS.has(command));
+    if (args._receiptOnly === true && !trackReceipt) {
+      return { ok: false, uncertain: true, status: "unknown", error: "缺少原协作请求编号，无法核对回执" };
+    }
     const unknownReceiptResult = (reqId: string, detail?: string): TeamCallResult => ({
       ok: false,
       status: "unknown",
@@ -1987,6 +1990,7 @@ export class CliAgentTeamScheduler {
       if (existing) {
         return parseStoredReceipt(existing, requestId);
       }
+      if (args._receiptOnly === true) return unknownReceiptResult(requestId);
       const ts = this.clock();
       try {
         const insertRes = this.store.run(
@@ -2143,9 +2147,16 @@ export class CliAgentTeamScheduler {
           return this.withNativePullHint(isNative, callerKey, command, await this.cmdModels(deviceId, args));
         case "start":
           if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能派活，复杂的部分可以用你自己的子代理" });
+          if (args.reuse != null && args.reuse !== "never" && args.reuse !== "auto") {
+            return finalizeReceipt({ ok: false, error: "当前服务不支持恢复指定工人，未派发任务" });
+          }
           return this.withNativePullHint(isNative, callerKey, command, finalizeReceipt(await this.cmdStart(deviceId, ref, callerKey, args, undefined, isNative, requestId)));
+        case "park":
+        case "pool":
+          return finalizeReceipt({ ok: false, error: "当前服务不支持跨协作工人池" });
         case "status":
           if (workerIdentity) return { ok: false, error: "工人请使用 `nex task` 查看当前任务，不能查看其他工人状态" };
+          if (args.pool === true) return { ok: false, error: "当前服务不支持跨协作工人池" };
           return this.withNativePullHint(isNative, callerKey, command, this.cmdStatus(callerKey));
         case "inbox":
           return this.cmdInbox(callerKey, workerIdentity);

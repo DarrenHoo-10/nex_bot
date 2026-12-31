@@ -48,6 +48,9 @@ fn patch(mut cfg: V, input: &V) -> V {
     if matches!(s(a, "dispatchMode"), "auto" | "off" | "prompt") {
         cfg["dispatchMode"] = a["dispatchMode"].clone()
     }
+    if matches!(s(a, "workerReuse"), "auto" | "explicit" | "off") {
+        cfg["workerReuse"] = a["workerReuse"].clone();
+    }
     if let Some(n) = a["maxWorkers"].as_f64() {
         cfg["maxWorkers"] = (n.round().clamp(1., 20.) as i64).into()
     }

@@ -728,14 +728,16 @@ describe("time view", () => {
     ];
     await mount([lead, worker, startingLead, oldLead, oldWorker], { teams: indexTeams(runs) });
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
-    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务", "历史工人"]);
-    // A historical run's stale waiting status does not leak live waiting UI onto an idle worker row.
-    const oldWorkerRow = container.querySelector<HTMLElement>('.na-flat .cli-row-main[title="历史工人"]')?.closest<HTMLElement>(".cli-row");
-    expect(oldWorkerRow?.getAttribute("data-waiting")).toBeNull();
-    expect(oldWorkerRow?.querySelector(".na-worker-line")?.textContent).not.toContain("等你处理");
-    expect(oldWorkerRow?.querySelector(".na-worker-line")?.textContent).toContain("空闲");
-    // Collapsing the active lead keeps it in 进行中.
+    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "历史主任务"]);
+    await click(container.querySelector(".na-team-history-toggle"));
+    const report = container.querySelector(".na-team-history-run");
+    expect(report?.textContent).toContain("历史工人");
+    expect(report?.textContent).not.toContain("等你处理");
+    expect(report?.querySelector("[data-session-key]")).toBeNull();
     const activeLeadRow = container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
+    await click(activeLeadRow!.querySelector("button.na-child-count"));
+    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务"]);
+    // Collapsing the active lead keeps it in 进行中.
     await click(activeLeadRow!.querySelector("button.na-child-count"));
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
   });
@@ -1091,7 +1093,63 @@ describe("time view", () => {
     await mount([lead, currentW, histW1, histW2], { teams: indexTeams(runs) });
     const pill = container.querySelector<HTMLButtonElement>('.na-project .cli-row[data-parent="1"] button.na-child-count');
     expect(pill?.textContent).toBe("1");
+    await click(pill);
+    expect(container.querySelector(".na-team-history-toggle")?.textContent).toBe("历史协作 1");
+    await click(container.querySelector(".na-team-history-toggle"));
+    expect(container.querySelector(".na-team-history-run-count")?.textContent).toBe("2 人");
+    expect(titles()).toEqual(["混合主任务", "当前工人"]);
+  });
+
+  it.each(["0", "1"])("keeps the current task and historical deliveries separate in list mode %s", async mode => {
+    localStorage.setItem("nexagent.timeSort", mode);
+    const lead = session({ nativeId: "lead", title: "主任务", lastActivityAt: recent(2) });
+    const worker = session({ nativeId: "work", engine: "codex", title: "原生标题", lastActivityAt: recent(1) });
+    const oldRun: CliTeamRunView = {
+      id: "old", leadKey: lead.key, status: "finished", limit: 5, title: "旧协作", summary: "旧交付",
+      createdAt: recent(12), updatedAt: recent(10), finishedAt: recent(10),
+      workers: [{
+        id: "member", runId: "old", name: "codex-1", engine: "codex", role: "审查", title: "旧审查任务",
+        sessionKey: worker.key, cwd: worker.cwd, status: "reported", permissions: "readonly", summary: "旧审查报告",
+        createdAt: recent(12), updatedAt: recent(10),
+      }],
+    };
+    const activeRun: CliTeamRunView = {
+      id: "new", leadKey: lead.key, status: "active", limit: 5, title: "本场协作",
+      createdAt: recent(4), updatedAt: recent(1),
+      workers: [{ ...oldRun.workers[0]!, runId: "new", role: "实现", title: "本场任务", summary: "本场进度", status: "running" }],
+    };
+    const onVisibleOrder = vi.fn();
+    const workbench = new Map<CliSessionKey, WorkbenchMeta>([[worker.key, { title: "旧审查任务", kind: "worker" }]]);
+    await mount([lead, worker], { teams: indexTeams([activeRun, oldRun]), workbench, onVisibleOrder });
+    const pill = container.querySelector(".na-child-count");
+    expect(pill?.textContent).toBe("1");
+    await click(pill);
+    expect(titles()).toEqual(["主任务", "本场任务"]);
+    expect(container.querySelector(".na-worker-line")?.textContent).toContain("实现");
+    expect(container.querySelector(".na-team-history-toggle")?.getAttribute("aria-expanded")).toBe("false");
+    await click(container.querySelector(".na-team-history-toggle"));
+    const details = container.querySelector<HTMLDetailsElement>(".na-team-history-run")!;
+    expect(details.open).toBe(false);
+    await click(details.querySelector("summary"));
+    expect(details.textContent).toContain("旧交付");
+    expect(details.textContent).toContain("旧审查报告");
+    expect(details.textContent).not.toContain("本场进度");
+    expect(details.querySelector("button, [data-session-key]")).toBeNull();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onVisibleOrder).toHaveBeenLastCalledWith([lead.key, worker.key]);
+    expect(container.querySelectorAll(`[data-session-key="${worker.key}"]`)).toHaveLength(1);
+
+    await search("旧审查任务");
+    expect(titles()).toEqual(["主任务"]);
+    expect(container.querySelector(".na-team-history-run")?.textContent).toContain("旧审查报告");
+    await search("");
+
+    const finished = { ...activeRun, status: "finished" as const, finishedAt: now };
+    await mount([lead], { teams: indexTeams([oldRun, finished]), onVisibleOrder });
+    expect(container.querySelector(".na-child-count")).toBeNull();
     expect(container.querySelector(".na-team-history-toggle")?.textContent).toBe("历史协作 2");
+    expect([...container.querySelectorAll(".na-team-history-run-head strong")].map(el => el.textContent)).toEqual(["本场协作", "旧协作"]);
+    expect(onVisibleOrder).toHaveBeenLastCalledWith([lead.key]);
   });
 
   it("keeps child session order stable inside a parent in desktop recent view when an older child becomes active", async () => {

@@ -29,6 +29,7 @@ import { readBoard } from "./board.ts";
 import { createPersonalApp, type AppOptions } from "../index.ts";
 import { codexEmptyComposer } from "../cli-agents-node/codex-first-input.ts";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
+import { isAllowedNativeCommand, isNativeMutatingCommand } from "../cli-agents-node/native-identity.ts";
 import { parsePromptScreen } from "../cli-agents-node/screen-prompts.ts";
 import {
   CODEX_NEX_MCP_SERVER,
@@ -662,10 +663,99 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(byName.get("nex_start")?.inputSchema.properties.cwd?.description).toContain("目标设备");
   });
 
+  it("keeps candidate queries read-only and scopes pool changes to native leads", () => {
+    for (const command of ["park", "pool"]) {
+      expect(isAllowedNativeCommand("cli", command)).toBe(true);
+      expect(isAllowedNativeCommand("codex-mcp", command)).toBe(true);
+      expect(isAllowedNativeCommand("codex-hook", command)).toBe(false);
+    }
+    expect(isNativeMutatingCommand("status", { pool: true })).toBe(false);
+    expect(isNativeMutatingCommand("pool", { action: "list" })).toBe(false);
+    expect(isNativeMutatingCommand("pool", { action: "remove", worker: "W03" })).toBe(true);
+    expect(isNativeMutatingCommand("park", { worker: "codex-2" })).toBe(true);
+  });
+
+  it("sends the same worker selection arguments from CLI and MCP without defaulting reuse", async () => {
+    const dir = tempDir();
+    const seen: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const server = new HookServer({
+      dir, emit: () => true, turns: new TurnTracker(() => true), active: () => true, isLive: () => true, socketDir: dir,
+      teamCall: async (_ref, command, args) => {
+        seen.push({ command, args });
+        if (args.worker === "WFF") return { ok: false, uncertain: true, status: "unknown" };
+        return { ok: true, data: { command, args } };
+      },
+    });
+    cleanups.push(() => server.close());
+    await server.start();
+    const { binDir, mcpScript } = ensureTeamBin(dir, process.execPath);
+    const env = { ...process.env, NEX_SESSION: server.sessionTokenFor("claude:lead-cli"), NEX_PIPE: server.pipe, NEX_HTTP: undefined };
+    const cli = (argv: string[]) => runNode(path.join(binDir, "nex.mjs"), [...argv, "--json"], env);
+    const spec = path.join(dir, "spec.md");
+    writeFileSync(spec, "检查路由");
+    const cases: Array<{ argv: string[]; command: string; args: Record<string, unknown> }> = [
+      { argv: ["status"], command: "status", args: {} },
+      { argv: ["status", "--pool"], command: "status", args: { pool: true } },
+      { argv: ["pool", "list"], command: "pool", args: { action: "list" } },
+      { argv: ["pool", "list", "--area", "groups/api", "--role=实现"], command: "pool", args: { action: "list", area: "groups/api", role: "实现" } },
+      { argv: ["pool", "remove", "W03"], command: "pool", args: { action: "remove", worker: "W03" } },
+      { argv: ["park", "codex-2"], command: "park", args: { worker: "codex-2" } },
+    ];
+    for (const reuse of [undefined, "auto", "never", "W03"]) {
+      cases.push({
+        argv: ["start", "codex", "--title", "路由", "--file", spec, ...(reuse ? ["--area=groups/api", "--reuse", reuse] : [])],
+        command: "start",
+        args: { agent: "codex", title: "路由", body: "检查路由", ...(reuse && { area: "groups/api", reuse }) },
+      });
+    }
+    for (const { argv, command, args } of cases) {
+      expect((await cli(argv)).code).toBe(0);
+      expect(seen.at(-1)).toEqual({ command, args });
+    }
+    const uncertain = await cli(["pool", "remove", "WFF"]);
+    expect(uncertain.code).toBe(2);
+    expect(JSON.parse(uncertain.stdout)).toMatchObject({ status: "unknown", uncertain: true });
+    seen.length = 0;
+    for (const argv of [["start", "codex", "--reuse=codex-2"], ["pool", "remove"], ["park", "W03"], ["status", "--pool=false"]]) {
+      expect((await cli(argv)).code).toBe(1);
+    }
+    expect(seen).toHaveLength(0);
+
+    const invalid = [
+      { command: "status", args: { pool: "true" } },
+      { command: "pool", args: { action: "list", runId: "foreign" } },
+      { command: "pool", args: { action: "remove" } },
+      { command: "park", args: { worker: "W03" } },
+      { command: "start", args: { agent: "codex", title: "路由", body: "说明", reuse: "codex-2" } },
+    ];
+    const calls = [...cases, ...invalid].map(({ command, args }, id) => JSON.stringify({
+      jsonrpc: "2.0", id, method: "tools/call", params: { name: "nex_" + command, arguments: args },
+    }));
+    const mcp = await runNode(mcpScript, [], env, calls.join("\n") + "\n");
+    const frames = mcp.stdout.trim().split("\n").map(line => JSON.parse(line));
+    expect(frames).toHaveLength(calls.length);
+    expect(seen).toHaveLength(cases.length);
+    for (const { id, result } of frames) {
+      const expected = cases[id];
+      if (!expected) expect(result.isError).toBe(true);
+      else expect(JSON.parse(result.content[0].text)).toEqual({ command: expected.command, args: expected.args });
+    }
+    const list = await runNode(mcpScript, ["--native-codex"], env, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n");
+    const tools = JSON.parse(list.stdout).result.tools as Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }>;
+    const schemas = new Map(tools.map(tool => [tool.name, tool.inputSchema.properties]));
+    expect(schemas.get("nex_start")).toMatchObject({ area: { type: "string" }, reuse: { type: "string" } });
+    expect(schemas.get("nex_status")).toMatchObject({ pool: { type: "boolean" } });
+    expect(schemas.get("nex_pool")).toMatchObject({ action: { enum: ["list", "remove"] }, worker: { type: "string" } });
+    expect(schemas.get("nex_park")).toMatchObject({ worker: { type: "string" } });
+  });
+
   it("builds single-launch Codex MCP flags and lead instructions", () => {
     expect(leadInstruction("off")).toBe("");
     expect(leadInstruction("prompt")).toContain("nex guide");
     expect(leadInstruction("prompt")).toContain("--run-title");
+    expect(leadInstruction("prompt")).toContain("nex send");
+    expect(leadInstruction("prompt")).toContain("nex done");
+    expect(leadInstruction("prompt")).toContain("nex status --pool");
     expect(leadInstruction("prompt")).toContain("仅在用户要求");
     expect(leadInstruction("auto")).toContain("并行/独立审查");
 

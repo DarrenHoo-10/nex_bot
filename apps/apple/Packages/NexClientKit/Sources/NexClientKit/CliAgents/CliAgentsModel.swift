@@ -930,11 +930,20 @@ public final class CliAgentsModel {
     }
 
     public func displayTitle(for session: CliSession) -> String {
+        let binding = workerBinding(for: session.key)
         if let custom = workbenchMeta(for: session.key)?.title {
             let trimmed = CliTranscript.summarizeUserMessage(custom).trimmingCharacters(in: .whitespacesAndNewlines)
+            // An automatically assigned workbench title can outlive its task.
+            // Preserve a user rename that doesn't match a previous task title.
+            if let binding, binding.isActiveRun,
+               teamPaneRuns(forLead: binding.run.leadKey).contains(where: { run in
+                   !run.status.isLive && run.workers.contains { $0.sessionKey == session.key && $0.title == custom }
+               }) {
+                return binding.worker.title
+            }
             if !trimmed.isEmpty { return trimmed }
         }
-        if let workerTitle = workerBinding(for: session.key)?.worker.title, !workerTitle.isEmpty {
+        if let workerTitle = binding?.worker.title, !workerTitle.isEmpty {
             return workerTitle
         }
         return CliSessions.title(session)
@@ -1012,6 +1021,7 @@ public final class CliAgentsModel {
         workbenchMeta(for: session.key)?.kind == .worker || workerBinding(for: session.key) != nil
     }
     public func parentKey(of session: CliSession) -> CliSessionKey? {
+        if let current = workerBinding(for: session.key), current.isActiveRun { return current.run.leadKey }
         if let wbParent = workbenchMeta(for: session.key)?.parent, !wbParent.isEmpty { return wbParent }
         if let leadKey = workerBinding(for: session.key)?.run.leadKey, !leadKey.isEmpty { return leadKey }
         return session.nativeForkParentKey
@@ -1354,6 +1364,9 @@ public final class CliAgentsModel {
     private func mergeTeamRun(_ updated: CliTeamRunView) {
         var next = teams
         if let idx = next.firstIndex(where: { $0.id == updated.id }) {
+            let prior = next[idx]
+            guard prior.status.isLive || !updated.status.isLive,
+                  updated.updatedAt == 0 || updated.updatedAt >= prior.updatedAt else { return }
             next[idx] = updated
         } else {
             next.insert(updated, at: 0)

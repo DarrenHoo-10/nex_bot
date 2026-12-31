@@ -235,6 +235,19 @@ impl PgWrite {
             return Ok(fail("协作派活已在设置中关闭"));
         }
         let a = c.args();
+        let (reuse_mode, area) = match reuse::selection_args(a) {
+            Ok(options) => options,
+            Err(message) => return Ok(fail(message)),
+        };
+        let reuse_mode = match reuse::policy(&cfg, reuse_mode) {
+            Some(mode) => mode,
+            None => return Ok(fail("当前工作区未开启工人恢复，未派发任务")),
+        };
+        if reuse::explicit(reuse_mode) && s(a, "role").trim().is_empty() {
+            return Ok(fail(
+                "指定工人时须用 --role 填写与原工人相同的职责，可用 nex pool list 查看",
+            ));
+        }
         let engine = field(a, &["agent", "engine"], 32).to_lowercase();
         if !ENGINES.contains(&engine.as_str()) {
             return Ok(fail(format!(
@@ -248,6 +261,13 @@ impl PgWrite {
         };
         let title = field(a, &["title"], 200);
         let text = body(a);
+        let inferred;
+        let area = if area.is_none() {
+            inferred = core_domain::domains::teams::reuse::infer_area(&title, &text);
+            inferred.as_deref()
+        } else {
+            area
+        };
         if title.is_empty() {
             return Ok(fail("缺少 `--title <任务标题>`"));
         }
@@ -379,7 +399,7 @@ impl PgWrite {
                 c.now
             );
             return Ok(fail(format!(
-                "{err}。可用 `nex stop <工人>` 释放已完成工人的名额，或用 `nex send <工人>` 复用已有工人。"
+                "{err}。相关任务优先用 `nex send <工人>` 继续，或用 `nex park <工人>` 释放已交付且空闲的工人名额。"
             )));
         }
         if failed >= (limits["circuitBreakerFailures"].as_i64().unwrap_or(3) * 3).max(6) {
@@ -415,6 +435,32 @@ impl PgWrite {
             WHERE w.wid=app.current_wid() AND w.session_key=$1 AND r.status IN ('active','paused') LIMIT 1",&c.key)==true {
             return Err(CoreError::Conflict);
         }
+        // New assignments always get their own worker and dispatch IDs. We
+        // resolve a saved worker only after dependency and placement checks.
+        // An omitted account is resolved to a real default by the device.
+        // Capture that choice when advertised so a later switch of the
+        // default cannot silently move the source to another account.
+        let account = account.or_else(|| reuse::default_account(d, &engine));
+        let spec = compact(
+            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":model,"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"],
+                "reuse":reuse_mode,"area":area,"teamResumeV1":d["teamResumeV1"]==true}),
+        );
+        if reuse::explicit(reuse_mode) && pending.is_empty() {
+            self.team_pool_prepare(&c.key, c.cipher, c.now).await?;
+            let Some(candidate) = self.team_candidate(&c.key, &title, &spec, c.now).await? else {
+                return Ok(fail(
+                    "指定工人不可用或派工条件不匹配，未派发任务。请用 nex pool list 核对编号和角色，并确认工作目录与原任务一致",
+                ));
+            };
+            if candidate.busy(c.facts) {
+                return Ok(fail("指定工人的原会话忙碌或暂不可用，未派发任务"));
+            }
+            if !candidate.ready(c.facts, &spec) {
+                return Ok(fail(
+                    "当前设备或启动方式不支持恢复，未派发任务。请使用在线设备上的受管 Codex 和原工作目录",
+                ));
+            }
+        }
         let run = if c.run.is_null() {
             let r = format!("team_{}", id());
             exec!(
@@ -432,9 +478,6 @@ impl PgWrite {
         } else {
             c.run_id().to_owned()
         };
-        let spec = compact(
-            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":model,"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"]}),
-        );
         let (worker, name) = self.team_reserve_worker(&run, &spec, &title, c.now).await?;
         let task = c.retry.clone().unwrap_or_else(id);
         exec!(
@@ -508,7 +551,7 @@ impl PgWrite {
                 data,
             ));
         }
-        self.team_launch(c.cipher,&worker,&task,json!({"first":c.run.is_null(),"review":review,"data":data,"receipt":c.receipt(),"name":d["name"],"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
+        self.team_launch(c.cipher,c.facts,&worker,&task,json!({"first":c.run.is_null(),"review":review,"data":data,"receipt":c.receipt(),"name":d["name"],"wake":d["status"]=="sleeping","native":c.call.native}),c.now).await?;
         let mut res = unknown(&c.request);
         res["error"]=format!("启动 {name} 的结果待确认。设备重连后会自动核对；请运行 `nex status` 或 `nex inbox` 核对，不要重复派发。").into();
         data["status"] = "unknown".into();
@@ -518,6 +561,7 @@ impl PgWrite {
     pub(super) async fn team_launch(
         &mut self,
         cipher: &WorkspaceCipher,
+        facts: &Snapshot,
         worker: &str,
         task: &str,
         mut op: V,
@@ -611,6 +655,32 @@ impl PgWrite {
         op["title"] = record["title"].clone();
         if op["wake"] == true {
             op["op"] = "wake-start".into()
+        }
+        // A final idle delta can arrive between starts or while a dependency
+        // is pending. Materialize it under the workflow lock before selecting.
+        // Immediate explicit launches already did this during preflight.
+        let selector = s(&spec, "reuse");
+        if (selector == "auto" && !s(&spec, "role").trim().is_empty())
+            || (reuse::explicit(selector) && op["receipt"].is_null())
+        {
+            self.team_pool_prepare(s(&run, "lead_key"), cipher, now)
+                .await?;
+        }
+        if !self
+            .team_prepare_reuse(facts, &run, &record, &spec, &mut op, now)
+            .await?
+        {
+            // A deferred explicit selection can become unavailable while
+            // waiting for a dependency. Fail this assignment, not the batch.
+            self.team_settle_start(
+                cipher,
+                &op,
+                &json!({"ok":false,"notExecuted":true,"error":reuse::UNAVAILABLE}),
+                false,
+                now,
+            )
+            .await?;
+            return Ok(());
         }
         self.team_stage(cipher, op, now).await
     }

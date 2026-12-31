@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
 pub mod action;
+pub mod reuse;
 pub mod shots;
 pub mod summary;
 pub const TOPIC: &str = "cli.team";
@@ -95,6 +96,8 @@ pub fn mutating(command: &str) -> bool {
             | "reply"
             | "approve"
             | "stop"
+            | "park"
+            | "pool"
             | "decide"
             | "done"
             | "ask"
@@ -118,7 +121,7 @@ pub fn deny(command: &str, worker: bool, native: bool) -> Option<String> {
             }
             (true, "decide") => "仅主会话可以裁决审查",
             (true, "done") => "工人不能结束协作；完成任务后请运行 `nex report`",
-            (true, "reply" | "approve" | "read" | "stop" | "wake") => {
+            (true, "reply" | "approve" | "read" | "stop" | "park" | "pool" | "wake") => {
                 return Some(format!("仅主会话可以使用 `nex {command}`"));
             }
             (false, "task") => "当前会话不是协作工人，主会话请使用 `nex status` 或 `nex inbox`",
@@ -161,6 +164,14 @@ mod tests {
     }
     #[test]
     fn caller_roles() {
+        for cmd in ["pool", "park"] {
+            assert!(mutating(cmd));
+            assert!(!read_only(cmd));
+            for native in [false, true] {
+                assert!(deny(cmd, true, native).is_some());
+                assert!(deny(cmd, false, native).is_none());
+            }
+        }
         assert!(!read_only("board"));
         assert!(!mutating("board"));
         assert!(deny("board", true, false).is_none());

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ReadTx;
+use core_domain::access::Principal;
 use core_domain::domains::cli_environment::sessions::ReceiptStatus;
 use core_domain::legacy_digest::{canonical, hash};
 use core_wire::public::CliErrorCode;
@@ -60,6 +61,23 @@ fn valid(op: &str, r: &Value) -> bool {
         "read" => r["items"].is_array() && r["more"].is_boolean(),
         _ => true,
     }
+}
+
+fn valid_launch_result(device: &str, key: Option<&str>, meta: &Value, result: &Value) -> bool {
+    let Some(expected) = meta.get("teamBindingHash") else {
+        return result.get("teamBindingId").is_none();
+    };
+    let Some((target, reference)) = key.and_then(session_key) else {
+        return false;
+    };
+    device == target
+        && result["ref"] == reference
+        && ["key", "sessionKey"]
+            .iter()
+            .all(|k| result.get(*k).is_none_or(|v| v.as_str() == key))
+        && result["teamBindingId"]
+            .as_str()
+            .is_some_and(|id| team_binding_id(id) && expected == &hash(id))
 }
 
 impl<M> PgTx<M> {
@@ -152,6 +170,26 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
     ) -> Result<Reservation> {
         self.lock_workflow().await?;
+        let resume = team_resume(req.args)?;
+        if resume.is_some() {
+            let source = req
+                .source
+                .strip_prefix("team:start:")
+                .ok_or(CoreError::Forbidden)?;
+            if req.op != "start"
+                || !device_id(req.device)
+                || !matches!(
+                    self.context().principal(),
+                    Principal::Device(_) | Principal::Job(_)
+                )
+            {
+                return Err(CoreError::Forbidden);
+            }
+            // A caller-chosen source string alone is not authority. Verify
+            // the encrypted D23 lease before reservation or receipt replay.
+            let intent = json!({"id":source,"op":"start","deviceId":req.device,"args":req.args});
+            self.cli_team_intent(&intent, cipher).await?;
+        }
         if req.source.starts_with("triage_answer:") {
             // Keep the original waiter's receipt by op_id. Only definitive
             // rejections allow a new decision on the same card.
@@ -215,10 +253,21 @@ impl PgWrite {
             key = Some(session);
         }
         let mut meta = json!({});
-        if matches!(
-            self.context().principal(),
-            core_domain::access::Principal::User(_)
-        ) && self.context().session().is_some_and(|s| s.id == req.actor)
+        if let Some(resume) = &resume {
+            let target = format!("{}:{}", req.device, resume.reference);
+            if self.cli_pending_card(&target).await? {
+                return Err(device_busy());
+            }
+            if let Some(board) = self.cli_resume_board(&target).await? {
+                meta["teamWorkbenchId"] = json!(board);
+            }
+            // Reserve the original key while in flight, including an unknown
+            // receipt. Only a digest of the binding belongs in plaintext metadata.
+            key = Some(target);
+            meta["teamBindingHash"] = json!(hash(resume.binding_id));
+        }
+        if matches!(self.context().principal(), Principal::User(_))
+            && self.context().session().is_some_and(|s| s.id == req.actor)
         {
             meta["human"] = json!(true);
         }
@@ -267,8 +316,21 @@ impl PgWrite {
         if let Some(key) = &key
             && !matches!(req.op, "interrupt" | "stop_session" | "archive" | "delete")
         {
-            sqlx::query("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
-            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1 AND status='sent' AND op NOT IN ('interrupt','stop_session'))").bind(key).fetch_one(self.connection()).await.map_err(db_error)?;
+            if let Some(resume) = &resume {
+                sqlx::query("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1
+                    AND hidden=0 AND state IN ('idle','stopped') AND engine='codex'
+                    AND device_id=$2 AND account_id IS NOT DISTINCT FROM $3 AND last_activity_at=$4
+                    AND NOT EXISTS(SELECT FROM app.cli_turn_wait WHERE wid=app.current_wid() AND session_key=$1)
+                    FOR UPDATE")
+                    .bind(key).bind(req.device).bind(req.args["accountId"].as_str()).bind(resume.checkpoint_at)
+                    .fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(device_busy)?;
+            } else {
+                sqlx::query("SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
+            }
+            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1
+                AND (status='sent' AND (op NOT IN ('interrupt','stop_session') OR $2)
+                    OR status='unknown' AND ($2 OR op='start' AND args_json::jsonb ? 'teamBindingHash')))")
+                .bind(key).bind(resume.is_some()).fetch_one(self.connection()).await.map_err(db_error)?;
             if busy {
                 return Err(device_busy());
             }
@@ -347,6 +409,8 @@ impl PgWrite {
         let result = &v["result"];
         let valid = if ok {
             valid(&op, result)
+                && (!matches!(op.as_str(), "start" | "continue")
+                    || valid_launch_result(device, key.as_deref(), &args, result))
                 && !(op == "answer"
                     && key
                         .as_deref()
@@ -397,6 +461,10 @@ impl PgWrite {
             let key = format!("{device}:{}", field(result, "ref")?);
             if let Some(parent) = args["parentId"].as_str() {
                 self.cli_bind_child(parent, &key).await?;
+            }
+            if args["teamBindingHash"].is_string() {
+                // Board identity comes from the locked source, never the device.
+                reply["result"]["workbenchId"] = args["teamWorkbenchId"].clone();
             }
             reply["result"]["key"] = json!(key);
             target = Some(key);

@@ -638,6 +638,51 @@ describe("parseCliOpArgs", () => {
     expect(parseCliOpArgs("__proto__" as "read", { ref })).toBeNull();
   });
 
+  it("preserves a Codex team resume and its binding through start parsing", () => {
+    const resume = { ref: cliRef("codex", UUID), sourceRunId: "run-1", bindingId: "bind-2", checkpointAt: 0 };
+    const team = { runId: "run-2", workerName: "codex-2", taskId: "task-2", dispatchId: "dispatch-2", resume };
+    const args = { engine: "codex", cwd: "/repo", team };
+    const op = { type: "cli.op", op: "start", opId: "op-2", args, deadlineMs: 30_000 };
+    expect(parseCoreCliMessage(op)).toEqual(op);
+    expect(parseCliOpArgs("start", args)?.team?.resume).not.toBe(resume);
+    const result = { ref: resume.ref, terminal: "t-2", cwd: "/repo", teamBindingId: resume.bindingId };
+    expect(parseCliOpResult("start", result)).toEqual(result);
+    for (const teamBindingId of ["", " ", "a b", "x".repeat(129), 1, null]) {
+      expect(parseCliOpResult("start", { ...result, teamBindingId })).toBeNull();
+    }
+    const fresh = {
+      engine: "codex", cwd: "/repo", team: { runId: "run-2", workerName: "codex-2" },
+      worktree: { requestId: "new-tree", branch: "feature" },
+    };
+    expect(parseCliOpArgs("start", fresh)).toEqual(fresh);
+    for (const conflict of [
+      { worktree: fresh.worktree }, { forkFrom: resume.ref }, { engine: "claude" }, { branch: "feature" },
+      { createDir: true }, { ref: resume.ref }, { parentId: "prior" }, { handoffContext: "summary" }, { prompt: "old" },
+    ]) {
+      expect(parseCliOpArgs("start", { ...args, ...conflict })).toBeNull();
+    }
+  });
+
+  it("rejects the entire start instead of silently stripping an invalid resume", () => {
+    const valid = { ref: cliRef("codex", UUID), sourceRunId: "old", bindingId: "current", checkpointAt: Number.MAX_SAFE_INTEGER };
+    const start = (resume: unknown) => parseCliOpArgs("start", {
+      engine: "codex", cwd: "/repo", team: { runId: "new", workerName: "codex-1", resume },
+    });
+    expect(start(valid)?.team?.resume).toEqual(valid);
+    expect(start({ ...valid, sourceRunId: "new" })).toBeNull();
+    for (const invalid of [null, false, [], {}, "codex:thread"]) expect(start(invalid)).toBeNull();
+    for (const ref of [undefined, "codex:", "codex:pending-123", "codex:../old", "dev:codex:thread", "claude:thread"]) {
+      expect(start({ ...valid, ref })).toBeNull();
+    }
+    for (const checkpointAt of [undefined, null, "12", -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(start({ ...valid, checkpointAt })).toBeNull();
+    }
+    for (const id of [undefined, null, "", " ", "x y", 3, "a".repeat(129)]) {
+      expect(start({ ...valid, sourceRunId: id })).toBeNull();
+      expect(start({ ...valid, bindingId: id })).toBeNull();
+    }
+  });
+
   it("accepts forkFrom for the engine being started and nothing else", () => {
     const parent = `claude:${UUID}`;
     expect(parseCliOpArgs("start", { engine: "claude", cwd: "/x", forkFrom: parent })).toEqual({ engine: "claude", cwd: "/x", forkFrom: parent });
@@ -736,6 +781,30 @@ describe("parseDeviceCliMessage", () => {
       { type: "cli.term.error", sid: 2, code: "read_only" },
     ];
     for (const message of messages) expect(parseDeviceCliMessage(message), message.type).toEqual(message);
+  });
+
+  it("keeps the launch binding on cli.turn and each stopped session, outside browser views", () => {
+    const teamBindingId = "bind-2";
+    const turn = { type: "cli.turn", ref: cliRef("codex", UUID), turn: 3, endedAt: 123, reason: "end", teamBindingId };
+    const stopped = wire({ engine: "codex", state: "stopped", teamBindingId });
+    const snapshot = { type: "cli.sessions", full: true, upserts: [wire(), stopped], removes: [], seq: 4 };
+    expect(parseDeviceCliMessage(turn)).toEqual(turn);
+    expect(parseCliSessionWire(stopped)).toEqual(stopped);
+    expect(parseDeviceCliMessage(snapshot)).toEqual(snapshot);
+    expect(parseDeviceCliMessage({ ...snapshot, full: false })).toEqual({ ...snapshot, full: false });
+    expect(parseDeviceCliMessage({ ...turn, teamBindingId: undefined })).not.toHaveProperty("teamBindingId");
+    expect(parseCliSessionWire(wire({ teamBindingId: undefined }))).toEqual(wire());
+    expect(parseCliSessionView(view({ teamBindingId }))).toEqual(view());
+  });
+
+  it("rejects malformed launch bindings instead of accepting unbound turns or snapshots", () => {
+    for (const teamBindingId of [null, true, 1, {}, ["bind"], "", " ", "a b", "x\n", "x".repeat(129)]) {
+      const turn = { type: "cli.turn", ref: cliRef("codex", UUID), turn: 1, endedAt: 123, reason: "end", teamBindingId };
+      const stopped = wire({ engine: "codex", state: "stopped", teamBindingId });
+      expect(parseDeviceCliMessage(turn)).toBeNull();
+      expect(parseCliSessionWire(stopped)).toBeNull();
+      expect(parseDeviceCliMessage({ type: "cli.sessions", full: true, upserts: [wire(), stopped], removes: [], seq: 4 })).toBeNull();
+    }
   });
 
   it("preserves valid requestId and filters invalid requestId on all 5 device call types", () => {
@@ -1109,6 +1178,13 @@ function requestView(extra: Record<string, unknown> = {}): Record<string, unknow
 }
 
 describe("parseCliRequestView", () => {
+  it("keeps the worker binding out of browser requests", () => {
+    const row = requestView({ teamBindingId: "bind-2" });
+    expect(parseCliRequestView(row)).toEqual(requestView());
+    expect(parseServerMessage({ type: "requests", key: row.key, requests: [row] }))
+      .toEqual({ type: "requests", key: row.key, requests: [requestView()] });
+  });
+
   it("rebuilds a view and drops unknown keys", () => {
     const parsed = parseCliRequestView({ ...requestView(), extra: 1 });
     expect(parsed).toEqual(requestView());
@@ -1269,6 +1345,16 @@ describe("cli.turn and cli.request", () => {
     expiresAt: 1_763_000_060_000,
   };
 
+  it("preserves only valid top-level worker bindings on device requests", () => {
+    const approval = { ...request, ref: cliRef("codex", UUID) };
+    const bound = { ...approval, teamBindingId: "bind-2" };
+    expect(parseDeviceCliMessage(bound)).toEqual(bound);
+    expect(parseDeviceCliMessage({ ...approval, teamBindingId: undefined })).toStrictEqual(approval);
+    for (const teamBindingId of [null, true, 1, {}, ["bind"], "", " ", "a b", "x\n", "x".repeat(129)]) {
+      expect(parseDeviceCliMessage({ ...approval, teamBindingId })).toBeNull();
+    }
+  });
+
   it("accepts the new device messages", () => {
     const messages = [
       { type: "cli.turn", ref, turn: 3, endedAt: 1_763_000_000_000, reason: "end" },
@@ -1382,7 +1468,7 @@ describe("features", () => {
     expect(parseCliAgentsCapability(capability)).not.toHaveProperty("features");
     expect(parseCliAgentsCapability({ ...capability, features: ["search", "attach", "search", "teleport"] })?.features).toEqual(["search", "attach"]);
     expect(parseCliAgentsCapability({ ...capability, features: "search" })).toBeNull();
-    const combined = ["accounts", "forkAt", "dispatchChecks"];
+    const combined = ["accounts", "forkAt", "dispatchChecks", "team", "teamResumeV1"];
     expect(parseCliAgentsCapability({ ...capability, features: combined })?.features).toEqual(combined);
     expect(parseCliAgentsCapability({ ...capability, features: [1] })).toBeNull();
     const parsed = parseCliAgentsCapability({ ...capability, features: ["launchOptions"] });

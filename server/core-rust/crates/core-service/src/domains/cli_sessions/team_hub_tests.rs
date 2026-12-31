@@ -513,6 +513,213 @@ async fn replacement_during_collection_cannot_deliver_a_new_turn_or_transfer_to_
 }
 
 #[tokio::test]
+async fn denied_leased_start_is_terminal_before_dispatch_and_on_lookup() {
+    isolated(|db| async move {
+        let (h, _) = setup(&db, RUN).await;
+        let job = &h.0.job;
+        let fence = job.claim(&h.0.store, &call()).await.unwrap();
+        let op = json!({"op":"start","id":"start","deviceId":"d","runId":"r",
+            "workerId":"w","taskId":"t","assignmentId":"a","args":{"engine":"codex",
+            "cwd":"/src","team":{"runId":"r","taskId":"t","resume":{"sourceRunId":"prior",
+            "ref":"codex:original","bindingId":"original-binding","checkpointAt":77}}}});
+        let a = stage(&db, &h, &op).await;
+        let (frames, mut rx) = mpsc::channel(1);
+        h.0.test_frames.set(frames).unwrap();
+        let mut forged = a.clone();
+        forged["args"]["team"]["resume"]["bindingId"] = json!("forged");
+        assert_eq!(
+            h.perform_team(job, &fence, &forged).await,
+            Err(CoreError::Forbidden)
+        );
+        let missing = h.reconcile_team(job, &a).await.unwrap();
+        assert_eq!(missing["uncertain"], true);
+        assert!(missing.get("notExecuted").is_none());
+
+        // The dispatch no longer qualifies as starting. The original lease
+        // still proves the denied attempt before any D25 reservation.
+        let denied = h.perform_team(job, &fence, &a).await.unwrap();
+        assert_eq!(denied["sourceKey"], "start");
+        assert_eq!(denied["deviceId"], "d");
+        assert_eq!(denied["online"], true);
+        assert_eq!(denied["status"], "failed");
+        assert_eq!(denied["rejectedBeforeDispatch"], true);
+        assert_eq!(denied["notExecuted"], true);
+        assert_eq!(h.perform_team(job, &fence, &a).await.unwrap(), denied);
+        assert_eq!(h.reconcile_team(job, &a).await.unwrap(), denied);
+        assert_eq!(
+            h.reconcile_team(job, &forged).await.unwrap()["uncertain"],
+            true
+        );
+        let issued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_ops WHERE wid=$1 AND op='start'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(issued, 0);
+        assert!(rx.try_recv().is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_requires_a_team_lease_and_matching_late_receipt_on_lookup() {
+    isolated(|db| async move {
+        let (h, socket) = setup(&db, RUN).await;
+        let job = &h.0.job;
+        let c = &h.0.cipher;
+        let key = "d:codex:original";
+        let op = json!({"op":"start","id":"resume-op","deviceId":"d",
+            "args":{"engine":"codex","cwd":"/src","team":{"runId":"new","resume":{
+                "sourceRunId":"old","ref":"codex:original","bindingId":"binding","checkpointAt":77}}}});
+        let a = stage(&db, &h, &op).await;
+        let args = &a["args"];
+        let mut cap = CliAgentsCapability::parse(&json!({"version":1,"engines":["codex"],
+            "features":["team"],"terminal":{"name":"herdr-core","version":"1","ready":true}})).unwrap();
+        assert!(launch::validate_team_start(job, &cap, args).is_err());
+        cap.features = Some(vec!["team".into(), "teamResumeV1".into()]);
+        assert!(launch::validate(job, &cap, "start", args).is_err());
+        let (user, _) = core_store::test_support::workspace(db.wid, 1);
+        assert!(launch::validate_team_start(&user, &cap, args).is_err());
+        launch::validate_team_start(job, &cap, args).unwrap();
+        for k in ["worktree", "forkFrom", "parentId", "ref"] {
+            let mut conflicting = args.clone();
+            conflicting[k] = json!("codex:other");
+            assert!(launch::validate_team_start(job, &cap, &conflicting).is_err());
+        }
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
+        tx.cli_directory("d", &json!({"full":false,"seq":2,"removes":[],"upserts":[{
+            "engine":"codex","nativeId":"original","state":"stopped","cwd":"/src",
+            "configDir":"","title":"worker","lastActivityAt":77}]})).await.unwrap();
+        let board = tx.cli_board_id(key).await.unwrap();
+        let mut req = Operation {
+            source: "team:start:forged",
+            device: "d",
+            actor: "team",
+            op: "start",
+            args,
+            socket,
+            timeout: 5000,
+            via: None,
+        };
+        assert!(matches!(tx.cli_reserve(&req, c).await, Err(CoreError::Forbidden)));
+        req.source = "team:start:resume-op";
+        let Reservation::New(id) = tx.cli_reserve(&req, c).await.unwrap() else {
+            panic!()
+        };
+        tx.cli_bind_team_effect(&a, Some(&id), None, false).await.unwrap();
+        tx.commit().await.unwrap();
+
+        // The same authorization failure cannot supersede an already issued start.
+        let fence = job.claim(&h.0.store, &call()).await.unwrap();
+        let pending = h.perform_team(job, &fence, &a).await.unwrap();
+        assert_eq!(pending["uncertain"], true);
+        assert!(pending.get("notExecuted").is_none());
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
+        for wrong in [
+            json!({"ref":"codex:original"}),
+            json!({"ref":"codex:original","teamBindingId":"old-binding"}),
+            json!({"ref":"codex:other","teamBindingId":"binding"}),
+        ] {
+            let reply = json!({"opId":id,"ok":true,"result":wrong});
+            assert!(!tx.cli_reply("d", &reply, c).await.unwrap());
+            assert_eq!(tx.cli_team_evidence(&a, c).await.unwrap()["uncertain"], true);
+        }
+        let reply = json!({"opId":id,"ok":true,"result":{
+            "ref":"codex:original","teamBindingId":"binding","workbenchId":"forged"}});
+        assert!(tx.cli_reply("d", &reply, c).await.unwrap());
+        let proof = tx.cli_team_evidence(&a, c).await.unwrap();
+        assert_eq!(proof["sessionKey"], key);
+        assert_eq!(proof["ref"], "codex:original");
+        assert_eq!(proof["teamBindingId"], "binding");
+        assert_eq!(proof["workbenchId"], board);
+        assert_eq!(tx.cli_board_id(key).await.unwrap(), board);
+        tx.commit().await.unwrap();
+        assert_eq!(h.reconcile_team(job, &a).await.unwrap(), proof);
+        let mut stale = a.clone();
+        stale["args"]["team"]["resume"]["bindingId"] = json!("old-binding");
+        assert_eq!(h.reconcile_team(job, &stale).await.unwrap()["uncertain"], true);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_rejection_proof_matches_the_original_attempt_and_account() {
+    isolated(|db| async move {
+        let (h, socket) = setup(&db, RUN).await;
+        let job = &h.0.job;
+        let c = &h.0.cipher;
+        for code in ["conflict", "not_found", "invalid", "busy", "open_elsewhere", "unknown"] {
+            let op = json!({"op":"start","id":code,"deviceId":"d","args":{
+                "engine":"codex","accountId":"account","cwd":"/src","team":{"runId":"new",
+                "resume":{"ref":"codex:original","sourceRunId":"old","bindingId":code,"checkpointAt":77}}}});
+            let a = stage(&db, &h, &op).await;
+            let mut tx = h.write_workflow(job, &call()).await.unwrap();
+            let mut directory = json!({"full":false,"seq":2,"removes":[],"upserts":[{
+                "engine":"codex","nativeId":"original","accountId":"account","state":"stopped",
+                "cwd":"/src","configDir":"","title":"worker","lastActivityAt":77}]});
+            tx.cli_directory("d", &directory).await.unwrap();
+            let req = Operation {
+                source: &format!("team:start:{code}"),
+                device: "d",
+                actor: "team",
+                op: "start",
+                args: &a["args"],
+                socket,
+                timeout: 5000,
+                via: None,
+            };
+            let Reservation::New(id) = tx.cli_reserve(&req, c).await.unwrap() else { panic!() };
+            tx.cli_bind_team_effect(&a, Some(&id), None, false).await.unwrap();
+            let pending = tx.cli_team_evidence(&a, c).await.unwrap();
+            assert_eq!(pending["uncertain"], true);
+            assert!(pending.get("notExecuted").is_none());
+            let reply = json!({"type":"cli.reply","opId":id,"ok":false,"error":{"code":code}});
+            assert!(tx.cli_reply("d", &reply, c).await.unwrap());
+            let proof = tx.cli_team_evidence(&a, c).await.unwrap();
+            let rejected = matches!(code, "conflict" | "not_found" | "invalid");
+            assert_eq!(proof["notExecuted"] == true, rejected);
+            if rejected {
+                assert_eq!(proof["online"], true);
+                assert_eq!(proof["sourceKey"], code);
+                assert_eq!(proof["code"], code);
+                let mut stale = a.clone();
+                stale["args"]["team"]["resume"]["bindingId"] = json!("other");
+                assert_eq!(tx.cli_team_evidence(&stale, c).await.unwrap()["uncertain"], true);
+            }
+            tx.commit().await.unwrap();
+            assert_eq!(h.reconcile_team(job, &a).await.unwrap(), proof);
+            if rejected {
+                {
+                    let mut pending = h.write_workflow(job, &call()).await.unwrap();
+                    let writing = Operation {
+                        source: "pending-write",
+                        op: "continue",
+                        args: &json!({"ref":"codex:original"}),
+                        ..req
+                    };
+                    pending.cli_reserve(&writing, c).await.unwrap();
+                    let blocked = pending.cli_team_evidence(&a, c).await.unwrap();
+                    assert!(blocked.get("notExecuted").is_none());
+                    // Drop the uncommitted competing write before the next check.
+                }
+                directory["upserts"][0]["state"] = json!("running");
+                let mut tx = h.write_workflow(job, &call()).await.unwrap();
+                tx.cli_directory("d", &directory).await.unwrap();
+                assert_ne!(tx.cli_team_evidence(&a, c).await.unwrap()["notExecuted"], true);
+                directory["upserts"][0]["state"] = json!("stopped");
+                directory["upserts"][0]["accountId"] = json!("other");
+                tx.cli_directory("d", &directory).await.unwrap();
+                assert_ne!(tx.cli_team_evidence(&a, c).await.unwrap()["notExecuted"], true);
+                tx.commit().await.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn team_snapshot_includes_device_status_name_platform_catalogs_and_accounts() {
     isolated(|db| async move {
         let (h, socket) = setup(&db, RUN).await;
@@ -522,13 +729,15 @@ async fn team_snapshot_includes_device_status_name_platform_catalogs_and_account
             let link = links.get_mut("d").unwrap();
             link.meta.name = "Win PC".into();
             link.meta.platform = "windows".into();
-            link.cap.features = Some(vec![
-                "team".into(),
-                "permissions".into(),
-                "models".into(),
-                "accounts".into(),
-                "accountApi".into(),
-            ]);
+            let hello = core_domain::domains::devices::Hello::parse(
+                &json!({"policyVersion":1,"platform":"windows","cliAgents":{
+                    "version":1,"engines":["pi","codex"],
+                    "terminal":{"name":"herdr-core","version":"1","ready":true},
+                    "features":["team","permissions","models","accounts","accountApi","teamResumeV1"]}}),
+                false,
+                true,
+            ).unwrap();
+            link.cap = CliAgentsCapability::parse(&hello.cli.unwrap()).unwrap();
         }
         h.update_link_accounts(
             "d",
@@ -592,11 +801,31 @@ async fn team_snapshot_includes_device_status_name_platform_catalogs_and_account
         assert_eq!(binding_snap.devices[0]["status"], "online");
         assert_eq!(binding_snap.devices[0]["platform"], "windows");
         assert_eq!(binding_snap.devices[0]["name"], "Win PC");
+        assert_eq!(binding_snap.devices[0]["teamResumeV1"], true);
+
+        let mut incoming = IncomingFrames::new(Round::default());
+        incoming.round.seq = Some(1);
+        let mut previous = None;
+        for (seq, binding) in [(2, "first"), (3, "next")] {
+            let mut frame = json!({"type":"cli.sessions","full":false,"seq":seq,
+                "removes":[],"upserts":[{"engine":"codex","nativeId":"worker","cwd":"/src",
+                "configDir":"","state":"idle","liveIn":"nexbot","title":"worker",
+                "lastActivityAt":77,"teamBindingId":binding}]});
+            h.receive_frame("d", socket, &mut incoming, &mut frame).await.unwrap();
+            let current = TeamSessions::snapshot(&h, job).unwrap();
+            let key = "d:codex:worker";
+            assert_eq!(current.sessions[key]["teamBindingId"], binding);
+            assert!(h.links().unwrap()["d"].sessions[key].get("teamBindingId").is_none());
+            let generation = current.sessions[key]["sessionGeneration"].clone();
+            assert!(generation.is_string());
+            assert_ne!(previous.replace(generation.clone()), Some(generation));
+        }
 
         // Missing permissions feature marks the online device as needing upgrade.
         h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["team".into()]);
         let upgraded = h.team_snapshot(job).unwrap();
         assert_eq!(upgraded["devices"][0]["needsUpgrade"], true);
+        assert_eq!(upgraded["devices"][0]["teamResumeV1"], false);
     })
     .await;
 }

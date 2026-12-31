@@ -51,14 +51,22 @@ impl<M: Send> PgTx<M> {
         {
             return Ok(false);
         }
-        Ok(one!(
+        let failed = one!(
             self,
             "SELECT to_jsonb(true) FROM app.cli_team_workers w
             JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
             WHERE w.wid=app.current_wid() AND w.session_key=$1 AND w.status='failed'
-             AND w.review_replaced_by IS NULL AND r.status IN ('active','paused') LIMIT 1",
+             AND NOT w.parked AND w.pool_worker_id IS NULL AND w.binding_id IS NULL AND w.reuse_mode IS DISTINCT FROM 'resume'
+             AND w.review_replaced_by IS NULL AND r.status IN ('active','paused')
+             AND NOT EXISTS(SELECT FROM app.cli_team_workers other
+                WHERE (other.wid,other.run_id,other.session_key)=(w.wid,w.run_id,w.session_key) AND other.id<>w.id)
+             AND NOT EXISTS(SELECT FROM app.cli_team_worker_pool p
+                WHERE (p.wid,p.session_key)=(w.wid,w.session_key)) LIMIT 1",
             &facts.key
-        ) == true)
+        ) == true;
+        // Read-only commands reach this path before team_read. Verify the
+        // caller here and again under the workflow lock in team_revive_self.
+        Ok(failed && self.team_binding_allows(call, &facts.key).await?)
     }
 }
 
@@ -75,13 +83,35 @@ impl PgWrite {
             "SELECT to_jsonb(w) FROM app.cli_team_workers w
               JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
               WHERE w.wid=app.current_wid() AND w.session_key=$1 AND w.device_id=$2
-                AND r.status IN ('active','paused') LIMIT 2",
+                AND NOT w.parked AND r.status IN ('active','paused') LIMIT 2",
             &facts.key,
             &facts.device
         );
         let [seat] = seats.as_slice() else {
             return Ok(());
         };
+        if call
+            .args
+            .get("runId")
+            .is_some_and(|run| *run != seat["run_id"])
+            || call
+                .args
+                .get("workerId")
+                .is_some_and(|id| *id != seat["id"])
+        {
+            return Ok(());
+        }
+        if call.args.get("taskId").is_some() || call.args.get("assignmentId").is_some() {
+            let task = self.team_task(s(seat, "id")).await?;
+            if call.args.get("taskId").is_some_and(|id| *id != task["id"])
+                || call
+                    .args
+                    .get("assignmentId")
+                    .is_some_and(|id| *id != task["assignment_id"])
+            {
+                return Ok(());
+            }
+        }
         let now = self.team_time().await?;
         if self.team_revive(seat, now, false).await? {
             self.team_changed(now).await?;
@@ -90,19 +120,22 @@ impl PgWrite {
     }
 
     pub(super) async fn team_revivable(&mut self, w: &V) -> Result<bool> {
-        if w["status"] != "failed" || !w["review_replaced_by"].is_null() {
+        // A running process on a reused key is not proof that a previously
+        // failed dispatch is alive. Apply the same fence to self, sweep and steer.
+        if w["status"] != "failed"
+            || w["parked"] == true
+            || w["reuse_mode"] == "resume"
+            || !w["binding_id"].is_null()
+            || !w["review_replaced_by"].is_null()
+        {
             return Ok(false);
         }
         let worker = s(w, "id");
         if !mine(&self.team_gate(worker).await?, worker) {
             return Ok(false);
         }
-        Ok(one!(
-            self,
-            "SELECT to_jsonb(true) FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1
-             AND status IN ('active','paused')",
-            s(w, "run_id")
-        ) == true)
+        self.team_seat_owns_key(s(w, "run_id"), worker, s(w, "session_key"))
+            .await
     }
 
     /// Follow-up dispatches preserve the old failure as history. An existing
@@ -115,7 +148,8 @@ impl PgWrite {
         self.team_can_assign(s(w, "run_id")).await?;
         self.team_can_use_key(s(w, "session_key")).await?;
         if exec!(self,"UPDATE app.cli_team_workers SET status='active',updated_at=$2 WHERE wid=app.current_wid()
-            AND id=$1 AND status='failed' AND review_replaced_by IS NULL AND updated_at=$3 AND session_key=$4",
+            AND id=$1 AND status='failed' AND NOT parked AND binding_id IS NULL
+            AND review_replaced_by IS NULL AND updated_at=$3 AND session_key=$4",
             worker,now,w["updated_at"].as_i64(),s(w,"session_key"))!=1{return Ok(false)}
         exec!(
             self,
@@ -143,6 +177,7 @@ impl PgWrite {
         let cursor = r["revive_cursor"].as_i64().unwrap_or(0);
         let page=rows!(self,"SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid()
             AND run_id=$1 AND status='failed' AND review_replaced_by IS NULL AND session_key IS NOT NULL
+            AND NOT parked AND pool_worker_id IS NULL AND binding_id IS NULL AND reuse_mode IS DISTINCT FROM 'resume'
             AND legacy_seq>$2 ORDER BY legacy_seq LIMIT $3",run,cursor,PAGE);
         let mut next = 0;
         let mut changed = false;

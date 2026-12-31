@@ -2,6 +2,7 @@
 //! binding to its D25 receipt, never a copy of the caller's text or secrets.
 use super::*;
 use core_domain::access::EffectKey;
+use core_domain::legacy_digest::{canonical, hash};
 
 fn source(action: &Value) -> Result<(&str, &str)> {
     let id = field(action, "id")?;
@@ -29,7 +30,11 @@ fn matches_target(saved: &Value, a: &Value) -> bool {
         return false;
     }
     match op {
-        "start" => saved["deviceId"] == a["deviceId"] && saved["args"] == a["args"],
+        "start" => {
+            a.as_object().is_some_and(|fields| fields.len() == 4)
+                && saved["deviceId"] == a["deviceId"]
+                && saved["args"] == a["args"]
+        }
         "wake" | "wake-start" => saved["deviceId"] == a["deviceId"],
         "send" | "bot-send" => {
             let actor = if op == "send" {
@@ -87,6 +92,40 @@ fn matches_target(saved: &Value, a: &Value) -> bool {
 }
 
 impl PgWrite {
+    /// Unlike an ordinary launch, a resume must not bind a new child or
+    /// resolve an old segment to a different active conversation. Do not
+    /// use cli_resolve_board's most-recent tie breaker for this decision.
+    pub(super) async fn cli_resume_board(&mut self, key: &str) -> Result<Option<String>> {
+        let boards: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT w.id, coalesce(w.session_key=$1 AND w.deleted_at IS NULL AND w.archived=0
+                AND w.kind IN ('main','worker') AND w.pending_handoff_json IS NULL
+                AND w.device_id=s.device_id AND w.engine=s.engine
+                AND (w.active_account_id IS NULL OR w.active_account_id=s.account_id)
+                AND NOT EXISTS(SELECT FROM app.cli_board_changes c
+                    WHERE (c.wid,c.workbench_id)=(w.wid,w.id))
+                AND NOT EXISTS(SELECT FROM app.cli_agent_queue_state q
+                    WHERE (q.wid,q.workbench_id)=(w.wid,w.id) AND q.paused<>0)
+                AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o
+                    WHERE (o.wid,o.workbench_id)=(w.wid,w.id) AND o.status IN ('pending','claimed','uncertain')),false)
+             FROM app.cli_agent_workbench w LEFT JOIN app.cli_agent_sessions s
+               ON s.wid=w.wid AND s.key=$1
+             WHERE w.wid=app.current_wid() AND (w.session_key=$1 OR w.id=$1 OR w.id=(
+                 SELECT workbench_id FROM app.cli_agent_workbench_segments
+                 WHERE wid=w.wid AND session_key=$1))
+             LIMIT 2 FOR UPDATE OF w",
+        )
+        .bind(key)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        match boards.as_slice() {
+            // First delivery, if necessary, will create the single board in cli_board_id.
+            [] => Ok(None),
+            [(id, true)] => Ok(Some(id.clone())),
+            _ => Err(device_busy()),
+        }
+    }
+
     pub async fn cli_team_intent(&mut self, action: &Value, c: &WorkspaceCipher) -> Result<Value> {
         let (op, id) = source(action)?;
         let key = EffectKey::new("cli.team", id, op, 0)?;
@@ -100,6 +139,69 @@ impl PgWrite {
             return Err(CoreError::Forbidden);
         }
         Ok(saved)
+    }
+
+    /// Record the producer's explicit authorization refusal while the original
+    /// lease is locked, before reserving a device operation. This tombstone
+    /// competes for the same unique identity as a successful dispatch.
+    pub async fn cli_reject_team_start(
+        &mut self,
+        action: &Value,
+        live: &Value,
+        c: &WorkspaceCipher,
+    ) -> Result<Value> {
+        self.lock_workflow().await?;
+        let (op, id) = source(action)?;
+        if op != "start" {
+            return Err(CoreError::Forbidden);
+        }
+        self.cli_team_intent(action, c).await?;
+        if self.cli_team_bound(action).await? {
+            return self.cli_team_evidence(action, c).await;
+        }
+        let device = field(action, "deviceId")?;
+        let socket = live["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| d["id"] == device && d["online"] == true && d["syncing"] == false)
+            .and_then(|d| d["generation"].as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let online = match socket {
+            Some(socket) => match self.cli_connected(device, socket).await {
+                Ok(()) => true,
+                Err(CoreError::Busy) => false,
+                Err(e) => return Err(e),
+            },
+            None => false,
+        };
+        let mut safe = online;
+        if let Some(proof) = team_resume(&action["args"])? {
+            let key = format!("{device}:{}", proof.reference);
+            let session = &live["sessions"][&key];
+            safe &= session["teamBindingId"] != proof.binding_id
+                && session["busy"] != true
+                && session["writerUnknown"] != true
+                && !matches!(session["state"].as_str(), Some("running" | "waiting"))
+                && !self.cli_team_write_pending(&key).await?;
+        }
+        let identity = json!({"sourceKey":id,"deviceId":device,"online":online,
+            "deniedStart":hash(&canonical(action)),"notExecuted":safe});
+        // Never replace an earlier delivery, even an unresolved one. An
+        // orphaned operation receipt is also evidence against this refusal.
+        sqlx::query(
+            "INSERT INTO app.cli_team_deliveries(wid,operation,source,identity_json,done)
+             SELECT app.current_wid(),'start',$1,$2,true WHERE NOT EXISTS (
+                SELECT FROM app.cli_op_receipts WHERE wid=app.current_wid() AND source_key=$3)
+             ON CONFLICT(wid,operation,source) DO NOTHING",
+        )
+        .bind(id)
+        .bind(identity)
+        .bind(format!("team:start:{id}"))
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.cli_team_evidence(action, c).await
     }
 
     pub async fn cli_bind_team_effect(
@@ -231,12 +333,82 @@ impl<M> PgTx<M> {
         }
         Ok(Some(req.clone()))
     }
+    async fn cli_team_write_pending(&mut self, key: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.cli_agent_sessions WHERE wid=app.current_wid()
+                           AND key=$1 AND state IN ('running','waiting'))
+                OR EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1
+                          AND (status IN ('sent','unknown') OR error_code='unknown'))
+                OR EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1
+                          AND status IN ('pending','claimed','uncertain'))
+                OR EXISTS(SELECT FROM app.cli_turn_wait WHERE wid=app.current_wid() AND session_key=$1)
+                OR EXISTS(SELECT FROM app.cli_agent_requests WHERE wid=app.current_wid()
+                          AND session_key=$1 AND status='pending')",
+        )
+        .bind(key).fetch_one(self.connection()).await.map_err(db_error)
+    }
+
+    /// A failed status alone cannot authorize a second writer. Match the
+    /// actual negative device receipt to the exact resume (including the
+    /// account and binding), then check for work that arrived in the meantime.
+    async fn cli_resume_rejected(
+        &mut self,
+        a: &Value,
+        row: &Value,
+        c: &WorkspaceCipher,
+    ) -> Result<bool> {
+        let Ok(Some(resume)) = team_resume(&a["args"]) else {
+            return Ok(false);
+        };
+        let device = field(a, "deviceId")?;
+        let key = format!("{device}:{}", resume.reference);
+        if row["online"] != true
+            || row["resultKey"] != key
+            || self.cli_team_write_pending(&key).await?
+        {
+            return Ok(false);
+        }
+        let fingerprint = hash(&canonical(&json!([device, "start", a["args"]])));
+        let sealed: Option<String> = sqlx::query_scalar(
+            "SELECT r.reply FROM app.cli_op_receipts r
+             JOIN app.cli_agent_ops o ON (o.wid,o.id)=(r.wid,r.op_id)
+             JOIN app.cli_agent_sessions s ON (s.wid,s.key,s.device_id)=(o.wid,o.session_key,o.device_id)
+             WHERE r.wid=app.current_wid() AND r.op_id=$1 AND r.source_key=$2
+               AND r.fingerprint=$3 AND r.reply IS NOT NULL
+               AND o.op='start' AND o.device_id=$4 AND o.session_key=$5 AND o.status='failed'
+               AND o.args_json::jsonb->>'teamBindingHash'=$6
+               AND s.account_id IS NOT DISTINCT FROM $7 AND s.hidden=0 AND s.state IN ('idle','stopped')",
+        )
+        .bind(field(row, "opId")?)
+        .bind(format!("team:start:{}", field(a, "id")?))
+        .bind(fingerprint)
+        .bind(device)
+        .bind(key)
+        .bind(hash(resume.binding_id))
+        .bind(a["args"]["accountId"].as_str())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some(sealed) = sealed else {
+            return Ok(false);
+        };
+        let reply: Value = c.decrypt_json(&sealed)?;
+        Ok(reply["opId"] == row["opId"]
+            && reply["ok"] == false
+            && reply["error"]["code"] == row["error"]
+            && reply["result"].is_null()
+            && reply.get("status").is_none_or(|status| status == "failed")
+            && reply["uncertain"] != true
+            && reply["notExecuted"] != false)
+    }
+
     pub async fn cli_team_evidence(&mut self, a: &Value, c: &WorkspaceCipher) -> Result<Value> {
         let (op, id) = source(a)?;
         let row:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('identity',d.identity_json,'done',d.done,
+            'unbound',d.op_id IS NULL AND d.outbox_id IS NULL,
             'online',EXISTS(SELECT FROM app.devices x JOIN app.cli_links l ON l.wid=x.wid AND l.device_id=x.id AND l.socket=x.connection
                 WHERE x.wid=d.wid AND x.id=o.device_id AND x.status='bound'),
-            'op',o.status,'resultKey',o.session_key,'error',o.error_code,'entry',q.status,'outboxId',q.id,'requestId',q.request_id,
+            'op',o.status,'opId',o.id,'resultKey',o.session_key,'error',o.error_code,'entry',q.status,'outboxId',q.id,'requestId',q.request_id,
             'body',q.body,'sessionKey',q.session_key,'deleted',w.deleted_at IS NOT NULL)
           FROM app.cli_team_deliveries d LEFT JOIN app.cli_agent_ops o ON o.wid=d.wid AND o.id=d.op_id
           LEFT JOIN app.cli_agent_outbox q ON q.wid=d.wid AND q.id=d.outbox_id
@@ -263,6 +435,20 @@ impl<M> PgTx<M> {
             || a["outboxId"].is_string() && row["outboxId"] != a["outboxId"]
         {
             return Err(CoreError::Conflict);
+        }
+        if let Some(digest) = v.get("deniedStart") {
+            if op != "start"
+                || row["done"] != true
+                || row["unbound"] != true
+                || digest != &hash(&canonical(a))
+            {
+                return Ok(unknown());
+            }
+            return Ok(
+                json!({"sourceKey":id,"deviceId":v["deviceId"],"online":v["online"],
+                "ok":false,"status":"failed","code":"forbidden","rejectedBeforeDispatch":true,
+                "notExecuted":v["notExecuted"] == true,"error":"派工授权已失效，操作尚未发出"}),
+            );
         }
         let status = if matches!(op, "send" | "bot-send") {
             if row["deleted"] == true
@@ -294,19 +480,64 @@ impl<M> PgTx<M> {
             }
         } else if row["op"] == "succeeded" {
             if op == "start" {
-                if !row["resultKey"].is_string() {
+                // Both inline completion and lookup use the original, sealed
+                // device reply. Never synthesize a binding from the intent.
+                let Some(result) = self.cli_receipt_by_op(field(&row, "opId")?, c).await? else {
                     return Ok(unknown());
+                };
+                let Some((device, reference)) = row["resultKey"].as_str().and_then(session_key)
+                else {
+                    return Ok(unknown());
+                };
+                if v["deviceId"] != device
+                    || result["ref"] != reference
+                    || result["key"] != row["resultKey"]
+                {
+                    return Ok(unknown());
+                }
+                match team_resume(&a["args"]) {
+                    Ok(Some(resume)) if resume.matches_result(device, &result) => {
+                        v["teamBindingId"] = result["teamBindingId"].clone();
+                        if result["workbenchId"].is_string() {
+                            v["workbenchId"] = result["workbenchId"].clone();
+                        }
+                    }
+                    Ok(None) if result.get("teamBindingId").is_none() => {}
+                    _ => return Ok(unknown()),
+                }
+                v["ref"] = result["ref"].clone();
+                if result["cwd"].as_str().is_some_and(|cwd| {
+                    (1..=4096).contains(&cwd.encode_utf16().count()) && !cwd.contains('\0')
+                }) {
+                    v["cwd"] = result["cwd"].clone();
                 }
                 v["sessionKey"] = row["resultKey"].clone();
                 v["key"] = row["resultKey"].clone();
             }
             "succeeded"
+        } else if op == "start"
+            && row["op"] == "failed"
+            && a["args"]["team"].get("resume").is_some()
+            && matches!(
+                row["error"].as_str(),
+                Some("conflict" | "not_found" | "invalid")
+            )
+        {
+            if !self.cli_resume_rejected(a, &row, c).await? {
+                return Ok(unknown());
+            }
+            v["online"] = json!(true);
+            v["notExecuted"] = json!(true);
+            v["code"] = row["error"].clone();
+            "failed"
         } else if row["op"] == "failed" && row["error"] == "not_sent" {
             // This local outcome is only written after confirmed rejection
             // before D04 admission. A missing row cannot establish it.
             if row["online"] == true {
                 v["online"] = json!(true);
-                v["notExecuted"] = json!(true);
+                if op != "start" || a["args"]["team"].get("resume").is_none() {
+                    v["notExecuted"] = json!(true);
+                }
                 "failed"
             } else {
                 "unknown"

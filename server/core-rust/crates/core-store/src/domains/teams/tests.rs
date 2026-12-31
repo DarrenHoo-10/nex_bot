@@ -15,6 +15,8 @@ use core_wire::{
 mod board_tests;
 #[path = "bot_tests.rs"]
 mod bot_tests;
+#[path = "reuse_tests.rs"]
+mod reuse_tests;
 #[path = "revive_tests.rs"]
 mod revive_tests;
 #[path = "session_tests.rs"]

@@ -152,6 +152,7 @@ async fn handle(
         return Err(error);
     }
     if result["uncertain"] == true
+        && call.args["_receiptOnly"] != true
         && matches!(call.command.as_str(), "start" | "wake" | "approve" | "send")
     {
         for _ in 0..3 {

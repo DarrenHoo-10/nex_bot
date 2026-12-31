@@ -31,6 +31,29 @@ it("recognizes standalone nex wake commands with positional or --device target",
   expect(parsePureNexCommand("nex wake dev-grok && whoami")).toBeNull();
 });
 
+it("distinguishes pool IDs, current worker names and scoped start options in pure commands", () => {
+  expect(isCliTeamCommand("park")).toBe(true);
+  expect(isCliTeamCommand("pool")).toBe(true);
+  for (const command of [
+    "status --pool --json", "pool list", "pool list --area groups/api --role=实现", "pool remove W03", "park codex-2",
+  ]) {
+    expect(parsePureNexCommand("nex " + command)).toMatchObject({ subcommand: command.split(" ")[0], fileArgs: [] });
+  }
+  for (const selector of ["auto", "never", "W03", "W0A"]) {
+    expect(parsePureNexCommand(`nex start codex --area=groups/api --reuse ${selector} --in here --file spec.md`))
+      .toMatchObject({ subcommand: "start", inArg: "here", fileArgs: ["spec.md"] });
+  }
+  for (const command of [
+    "status --pool=true", "status --pool --pool", "pool", "pool list W03", "pool remove", "pool remove codex-2",
+    "pool remove W03 --role 实现", "pool list --role", "pool list --area a --area=b", "pool list --area ../repo",
+    "pool list --run-id other", "pool list --file plan.md", "park", "park W03", "park codex-2 codex-3", "park codex-2 && whoami",
+    "start codex --reuse", "start codex --reuse codex-2", "start codex --reuse auto --reuse=never", "start codex --pool",
+    "start codex --area --device other", "start codex --area=a --area b", "send codex-2 --reuse never", "models --area api",
+  ]) {
+    expect(parsePureNexCommand("nex " + command), command).toBeNull();
+  }
+});
+
 it("parses standalone nex board CLI commands and rejects invalid flags, foreign scope options, or shell chaining", () => {
   expect(isCliTeamCommand("board")).toBe(true);
   expect(isTeamBoardWriteAction("read")).toBe(false);

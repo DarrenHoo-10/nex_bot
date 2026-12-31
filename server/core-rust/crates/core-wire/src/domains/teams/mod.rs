@@ -25,6 +25,10 @@ impl TeamCall {
             && fits(&self.command, 64)
             && self.args.is_object()
             && self
+                .args
+                .get("_teamBinding")
+                .is_none_or(|v| v.as_str().is_some_and(super::cli_sessions::team_binding_id))
+            && self
                 .r#ref
                 .as_deref()
                 .map_or(self.command == "open" && !self.native, |reference| {
@@ -68,6 +72,17 @@ impl TeamCall {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn team_call_keeps_only_well_formed_binding_proofs() {
+        let mut call: TeamCall = serde_json::from_value(json!({"type":"cli.team.call",
+            "callId":"call","ref":"codex:worker","command":"task","args":{"_teamBinding":"instance-2"}})).unwrap();
+        assert!(call.valid());
+        assert_eq!(call.args["_teamBinding"], "instance-2");
+        for bad in [json!(null), json!(true), json!(""), json!("a b")] {
+            call.args["_teamBinding"] = bad;
+            assert!(!call.valid());
+        }
+    }
     #[test]
     fn replay_uses_current_transport_id() {
         let call:TeamCall=serde_json::from_value(json!({"type":"cli.team.call","callId":"b","requestId":" x ","ref":"pi:1","command":"report","args":{}})).unwrap();

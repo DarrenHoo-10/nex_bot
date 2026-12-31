@@ -16,6 +16,14 @@ impl PgWrite {
                 if field(v, "tool")?.starts_with("nexbot:") {
                     return Ok(None);
                 }
+                if !self.team_approval_matches(key, v).await? {
+                    return Ok(None);
+                }
+                if let Some(binding) = v["teamBindingId"].as_str()
+                    && !self.cli_current_team_launch(key, binding, None).await?
+                {
+                    return Ok(None);
+                }
                 if id.is_empty()
                     || id.len() > 128
                     || !matches!(field(v, "kind")?, "permission" | "question")

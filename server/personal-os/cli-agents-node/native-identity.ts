@@ -30,6 +30,8 @@ export const NATIVE_PUBLIC_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "start",
   "send",
   "status",
+  "pool",
+  "park",
   "inbox",
   "reply",
   "approve",
@@ -53,13 +55,16 @@ export const NATIVE_MUTATING_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "reply",
   "approve",
   "stop",
+  "park",
   "decide",
   "done",
   "pull-ack",
 ]);
 
 export function isNativeMutatingCommand(command: string, args?: Record<string, unknown>): boolean {
-  return NATIVE_MUTATING_TEAM_COMMANDS.has(command) || (command === "board" && args?.action !== "read");
+  return NATIVE_MUTATING_TEAM_COMMANDS.has(command) ||
+    (command === "board" && args?.action !== "read") ||
+    (command === "pool" && args?.action !== "list");
 }
 
 export function isAllowedNativeCommand(source: NativeCallerSource, command: string): boolean {

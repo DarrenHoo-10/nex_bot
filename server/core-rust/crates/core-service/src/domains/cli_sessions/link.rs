@@ -474,6 +474,22 @@ impl Hub {
                         };
                         let fields = s.as_object_mut().ok_or(CoreError::Invalid)?;
                         fields.retain(|_, v| !v.is_null());
+                        // The native key may survive an ownership change. Keep
+                        // its proof out of the public directory and invalidate
+                        // callbacks still waiting on the previous generation.
+                        let binding = fields.shift_remove("teamBindingId");
+                        let binding = binding.as_ref().and_then(Value::as_str).filter(|id| {
+                            l.cap.has("team") && l.cap.has("teamResumeV1") && team_binding_id(id)
+                        });
+                        if l.meta.team_bindings.get(&k).map(String::as_str) != binding {
+                            l.generations.remove(&k);
+                            l.review_generations.remove(&k);
+                            if let Some(id) = binding {
+                                l.meta.team_bindings.insert(k.clone(), id.to_owned());
+                            } else {
+                                l.meta.team_bindings.remove(&k);
+                            }
+                        }
                         if let Some(raw) = fields.shift_remove("telemetry")
                             && let Some(sample) = stream::telemetry(&raw)
                         {
@@ -512,6 +528,9 @@ impl Hub {
                     l.review_generations
                         .retain(|k, _| l.sessions.contains_key(k));
                     l.turns.retain(|k, _| l.sessions.contains_key(k));
+                    l.meta
+                        .team_bindings
+                        .retain(|k, _| l.sessions.contains_key(k));
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 }
                 if self.current(d, socket) {
@@ -1019,6 +1038,7 @@ impl Hub {
                         "trust",
                         "always",
                         "sensitive",
+                        "teamBindingId",
                     ],
                 );
                 req["key"] = json!(key);
@@ -1124,10 +1144,24 @@ impl Hub {
         v: &Value,
         (workspace, owner): (&str, &str),
     ) -> Result<()> {
-        if v["type"] == "cli.turn"
-            && (!self.current(d, socket) || !tx.cli_accept_end(key, v).await?)
-        {
-            return Ok(());
+        if v["type"] == "cli.turn" {
+            // Check again when draining deferred turns. The link can survive
+            // a new launch on the same native key.
+            let current = self.links()?.get(d).is_some_and(|l| {
+                l.socket == socket
+                    && l.sessions.contains_key(key)
+                    && l.meta.team_bindings.get(key).map(String::as_str)
+                        == v["teamBindingId"].as_str()
+            });
+            if !current {
+                return Ok(());
+            }
+            if !tx.cli_accept_end(key, v).await? {
+                if tx.cli_confirm_pool_end(key, v).await? && self.current(d, socket) {
+                    tx.commit().await?;
+                }
+                return Ok(());
+            }
         }
         tx.cli_event(key, v, &self.0.cipher, workspace, owner)
             .await?;
@@ -1143,7 +1177,20 @@ impl Hub {
             if eligible {
                 self.0.ext.turn(&mut tx, key, v).await?;
             }
-            tx.cli_plan_turn(key, v, &self.0.cipher).await?;
+            // Only the team hook consumes a binding proof. Keep it out of
+            // attention, suggestion, supervision and notification payloads.
+            let mut unbound;
+            let event = if v.get("teamBindingId").is_some() {
+                unbound = v.clone();
+                unbound
+                    .as_object_mut()
+                    .ok_or(CoreError::Invalid)?
+                    .remove("teamBindingId");
+                &unbound
+            } else {
+                v
+            };
+            tx.cli_plan_turn(key, event, &self.0.cipher).await?;
         }
         if !self.current(d, socket) {
             return Ok(());

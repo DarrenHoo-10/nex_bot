@@ -115,6 +115,157 @@ final class CliTeamVisibilityTests: XCTestCase {
         XCTAssertNil(run.remoteDeviceName(for: sameDevice, deviceName: { names[$0] }))
     }
 
+    func testCurrentBindingWinsAcrossRunsInEitherOrderAndHistoryKeepsBothReports() throws {
+        let lead = "d1:claude:lead", key = "d1:codex:thread"
+        let first = CliTeamWorkerView(id: "w", runId: "first", name: "codex-1", engine: .codex, sessionKey: key,
+                                      title: "任务一", status: .reported, summary: "旧场报告")
+        let next = CliTeamWorkerView(id: "w", runId: "next", name: "codex-1", engine: .codex, sessionKey: key,
+                                     title: "任务二", status: .running, summary: "本场报告")
+        let old = CliTeamRunView(id: "first", leadKey: lead, status: .finished, workers: [first], finishedAt: 900)
+        let live = CliTeamRunView(id: "next", leadKey: lead, status: .paused, workers: [next], updatedAt: 100)
+        for runs in [[old, live], [live, old]] {
+            let index = CliTeamIndex.build(runs)
+            XCTAssertEqual(index.workerKeysByLead[lead], [key])
+            XCTAssertEqual(index.workerBySession[key]?.worker.title, "任务二")
+            XCTAssertEqual(index.activeRunByLead[lead]?.visibleWorkers.count, 1)
+            XCTAssertEqual(index.historyByLead[lead]?.map(\.id), ["first"])
+            XCTAssertEqual(index.workerByID[first.participation]?.worker.summary, "旧场报告")
+            XCTAssertEqual(index.workerByID[next.participation]?.worker.summary, "本场报告")
+            XCTAssertEqual(index.workerByID[first.participation]?.inPrimaryGroup, false)
+            XCTAssertNotEqual(first.participation.dispatchRowID, next.participation.dispatchRowID)
+            XCTAssertTrue(try XCTUnwrap(index.historyByLead[lead]?.first).matchesHistory("任务一 旧场报告"))
+        }
+
+        var closed = live
+        closed.status = .finished
+        closed.finishedAt = 1000
+        closed.workers[0].status = .reported
+        let index = CliTeamIndex.build([closed, old, live])
+        XCTAssertNil(index.activeRunByLead[lead])
+        XCTAssertEqual(index.workerBySession[key]?.run.id, "next")
+        XCTAssertEqual(index.workerBySession[key]?.inPrimaryGroup, false)
+        XCTAssertEqual(index.historyByLead[lead]?.map(\.id), ["next", "first"])
+        let counts = index.activeWorkingWorkers(for: lead, sessionsByKey: [key: cliSession(key, state: .running)], pending: [key: 1])
+        XCTAssertEqual(counts.working, 0)
+        XCTAssertEqual(counts.waiting, 0)
+    }
+
+    func testRekeyedLeadDoesNotClaimCurrentSessionForArchive() {
+        let key = "d1:codex:thread"
+        let old = CliTeamRunView(id: "old", leadKey: "d1:claude:old", status: .cancelled, workers: [
+            CliTeamWorkerView(id: "w1", runId: "old", name: "codex-1", engine: .codex, sessionKey: key)
+        ])
+        let current = CliTeamRunView(id: "new", leadKey: "d1:claude:new", workers: [
+            CliTeamWorkerView(id: "w2", runId: "new", name: "codex-2", engine: .codex, sessionKey: key, status: .running)
+        ])
+        let index = CliTeamIndex.build([old, current])
+        XCTAssertEqual(index.workerBySession[key]?.run.leadKey, current.leadKey)
+        XCTAssertEqual(index.workerKeysByLead[current.leadKey], [key])
+        XCTAssertTrue(index.workerKeysByLead[old.leadKey, default: []].isEmpty)
+        XCTAssertEqual(index.historyByLead[old.leadKey]?.first?.workers.first?.id, "w1")
+
+        var delayed = old
+        delayed.status = .active
+        delayed.workers[0].status = .running
+        var fresh = current
+        fresh.updatedAt = 200
+        let overlap = CliTeamIndex.build([delayed, fresh])
+        XCTAssertEqual(overlap.activeWorkingWorkers(for: old.leadKey, sessionsByKey: [:]).working, 0)
+        XCTAssertEqual(overlap.activeWorkingWorkers(for: fresh.leadKey, sessionsByKey: [:]).working, 1)
+    }
+
+    func testRosterCountsOnlyCurrentParticipantsAndIgnoresLaterSessionActivity() {
+        let lead = "d1:claude:lead"
+        func member(_ n: Int, _ runId: String, _ status: CliTeamWorkerStatus) -> CliTeamWorkerView {
+            CliTeamWorkerView(id: "w\(n)", runId: runId, name: "codex-\(n)", engine: .codex,
+                              sessionKey: "d1:codex:\(n)", status: status)
+        }
+        let old = CliTeamRunView(id: "r1", leadKey: lead, status: .finished, workers: (1...9).map { member($0, "r1", .reported) })
+        var workers = (1...6).map { member($0, "r2", $0 == 1 ? .running : .reported) }
+        workers.append(member(1, "r2", .running))
+        var stale = member(7, "r2", .stopped)
+        stale.sessionKey = workers.first?.sessionKey
+        workers.append(stale)
+        workers.append(member(8, "r1", .waiting))
+        let live = CliTeamRunView(id: "r2", leadKey: lead, workers: workers)
+        let index = CliTeamIndex.build([live, old, old])
+        XCTAssertEqual(index.historyByLead[lead]?.count, 1)
+        XCTAssertEqual(index.activeRunByLead[lead]?.visibleWorkers.count, 6)
+        XCTAssertEqual(index.workerKeysByLead[lead]?.count, 9)
+        let sessions = ["d1:codex:2": cliSession("d1:codex:2", state: .running)]
+        let counts = index.activeWorkingWorkers(for: lead, sessionsByKey: sessions, pending: ["d1:codex:9": 1])
+        XCTAssertEqual(counts.working, 1)
+        XCTAssertEqual(counts.waiting, 0)
+        let waiting = index.activeWorkingWorkers(for: lead, sessionsByKey: sessions, pending: ["d1:codex:1": 1])
+        XCTAssertEqual(waiting.working, 0)
+        XCTAssertEqual(waiting.waiting, 1)
+    }
+
+    func testLegacyCardsAndOldRunCannotOpenANewerConversation() throws {
+        let lead = "d1:claude:lead", key = "d1:codex:thread"
+        let current = CliTeamWorkerView(id: "w", runId: "r2", name: "codex-1", engine: .codex, sessionKey: key, status: .running)
+        let run = CliTeamRunView(id: "r2", leadKey: lead, workers: [current])
+        let binding = try XCTUnwrap(CliTeamIndex.build([run]).workerBySession[key])
+        let raw = #"<!-- nexagent-team:{"kind":"report","heading":"汇报","sourceSessionKey":"d1:codex:thread","brief":"已交付""#
+        for suffix in ["", #","runId":"r2""#, #","workerId":"w""#, #","runId":"r1","workerId":"w""#, #","runId":"r2","workerId":"other""#] {
+            let card = try XCTUnwrap(CliTeamCard.parse(raw + suffix + "} -->"))
+            XCTAssertNil(card.currentSessionKey(in: lead, binding: binding))
+            XCTAssertEqual(card.brief, "已交付")
+        }
+        let report = try XCTUnwrap(CliTeamCard.parse(raw + #","runId":"r2","workerId":"w"} -->"#))
+        XCTAssertEqual(report.currentSessionKey(in: lead, binding: binding), key)
+        XCTAssertNil(report.currentSessionKey(in: "d1:claude:other", binding: binding))
+        XCTAssertEqual(CliTeamCard.dispatch(for: current).currentSessionKey(in: lead, binding: binding), key)
+        var closed = run
+        closed.status = .finished
+        XCTAssertNil(report.currentSessionKey(in: lead, binding: CliTeamIndex.build([closed]).workerBySession[key]))
+    }
+
+    func testHistoryKeepsUnboundReportsButDropsLiveTelemetryAndFoldsAfterChildren() throws {
+        let lead = "d1:claude:lead", child = "d1:codex:child"
+        var stale = try worker(#","stats":{"tokens":42},"pendingRequest":{"id":"q","kind":"question","tool":"Prompt","summary":"新场提问"},"summary":"原始报告""#)
+        stale.status = .waiting
+        let old = CliTeamRunView(id: "r1", leadKey: lead, status: .finished, workers: [stale])
+        let delivered = CliTeamRunView(id: "r2", leadKey: child, status: .finished, summary: "交付")
+        let index = CliTeamIndex.build([old, delivered])
+        let snapshot = try XCTUnwrap(index.workerByID[stale.participation]?.worker)
+        XCTAssertEqual(snapshot.summary, "原始报告")
+        XCTAssertNil(snapshot.pendingRequest)
+        XCTAssertNil(snapshot.stats)
+        XCTAssertFalse(snapshot.status.isLive)
+        let outline = CliSessionOutline.rows(ranked: [lead, child], eligible: [lead, child],
+                                             parent: { $0 == child ? lead : nil }, closed: { _ in false })
+        let footers = index.historyFooters(in: outline)
+        XCTAssertNil(footers[lead])
+        XCTAssertEqual(footers[child]?.map(\.id), [child, lead])
+    }
+
+    @MainActor
+    func testRebindingUpdatesAutomaticTitlePreservesRenameAndIgnoresLateOpenRun() {
+        let core = StubCore()
+        let model = CliAgentsModel(client: { core.client(token: "tok") })
+        let lead = "d1:claude:lead", key = "d1:codex:thread"
+        let session = cliSession(key, engine: .codex)
+        let old = CliTeamRunView(id: "a", leadKey: lead, status: .finished, workers: [
+            CliTeamWorkerView(id: "w1", runId: "a", name: "codex-1", engine: .codex, sessionKey: key, title: "上场任务")
+        ], updatedAt: 500)
+        let next = CliTeamRunView(id: "b", leadKey: lead, workers: [
+            CliTeamWorkerView(id: "w2", runId: "b", name: "codex-1", engine: .codex, sessionKey: key, title: "本场任务", status: .running)
+        ], updatedAt: 200)
+        var meta = CliWorkbenchSession(id: "wb", sessionKey: key, kind: .worker, title: "上场任务")
+        model.handle(.message(.workbench([meta])))
+        model.handle(.message(.team(runs: [next, old], run: nil)))
+        var late = old
+        late.status = .active
+        model.handle(.message(.team(runs: nil, run: late)))
+        XCTAssertEqual(model.workerBinding(for: key)?.worker.id, "w2")
+        XCTAssertEqual(model.displayTitle(for: session), "本场任务")
+        meta.title = "自定名称"
+        meta.version += 1
+        model.handle(.message(.workbench([meta])))
+        XCTAssertEqual(model.displayTitle(for: session), "自定名称")
+    }
+
     func testCrossDeviceDirectoryPartitionHostsWorkersUnderVisibleLeadAndProtectsFolderMetadata() {
         let lead = cliSession("d1:codex:native-lead", device: "d1", cwd: "/work/alpha", liveIn: .terminal, at: 2000, engine: .codex, title: "原生主会话")
         let localWorker = cliSession("d1:agy:w-local", device: "d1", cwd: "/work/alpha-wt", at: 2100, engine: .agy, title: "本机工人")
