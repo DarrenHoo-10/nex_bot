@@ -597,6 +597,7 @@ impl PgWrite {
             Channel::Apns => {
                 if matches!(result, ProviderResult::Accepted | ProviderResult::Unknown) {
                     self.record_push_delivery(p, now).await?;
+                    self.withdraw_if_card_already_resolved(p, now).await?;
                 }
                 if let Some(status) = status {
                     let err = (status != 200).then(|| format!("HTTP {status}"));
@@ -678,6 +679,47 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn withdraw_if_card_already_resolved(&mut self, p: &PushRef, now: i64) -> Result<()> {
+        let w = self.context().wid();
+        if let Some(id) = p.event.strip_prefix("approval:").filter(|s| !s.is_empty()) {
+            let still_pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                   SELECT 1 FROM app.approvals
+                   WHERE wid=$1 AND id=$2 AND status='pending' AND expires_at>$3
+                 )",
+            )
+            .bind(w)
+            .bind(id)
+            .bind(now)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if !still_pending {
+                self.queue_withdraw("request", id, now).await?;
+            }
+        } else if let Some(id) = p.event.strip_prefix("card:").filter(|s| !s.is_empty()) {
+            let still_pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                   SELECT 1 FROM app.cli_agent_requests
+                   WHERE wid=$1 AND id=$2 AND status='pending' AND expires_at>$3
+                 ) OR EXISTS(
+                   SELECT 1 FROM app.vault_requests
+                   WHERE wid=$1 AND cli_request_id=$2 AND status='pending' AND expires_at>$3
+                 )",
+            )
+            .bind(w)
+            .bind(id)
+            .bind(now)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if !still_pending {
+                self.queue_withdraw("request", id, now).await?;
+            }
+        }
         Ok(())
     }
 

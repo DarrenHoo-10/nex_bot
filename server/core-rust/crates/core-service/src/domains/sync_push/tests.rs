@@ -2489,3 +2489,103 @@ async fn quiet_hours_suppresses_remote_start_until_quiet_ends_while_existing_car
     })
     .await;
 }
+
+#[tokio::test]
+async fn card_resolved_in_flight_immediately_queues_withdraw_on_result() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[36; 32]).unwrap();
+        let now = now_ms();
+        let exp = now + 600_000;
+        let h64 = "a".repeat(64);
+        let req_sum = cipher.encrypt_json(&json!({"summary": "npm test"})).unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                   VALUES(app.current_wid(),'b1','personal','local-owner','active','助手',1);
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                   VALUES(app.current_wid(),'c1','b1','local-owner','open','对话');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+                   VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',{now},{exp});
+                 INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                   VALUES(app.current_wid(),'rs1','personal','local-owner','c1','b1','k','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                   VALUES(app.current_wid(),'run1','t1','personal','local-owner','c1','b1','rs1',1,'w','m',1,'m','active',1);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at) VALUES
+                   (app.current_wid(),'tc1','t1','run1','personal','local-owner','c1','b1','rs1','e1','p1','device.exec','1','device','dev1','{{}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc2','t1','run1','personal','local-owner','c1','b1','rs1','e2','p2','device.exec','1','device','dev1','{{}}','{{}}','{h64}','executing',{now});
+                 INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,decided_by_session_id,decided_at,created_at,expires_at,version) VALUES
+                   (app.current_wid(),'apr-pending','tc1','personal','local-owner','{h64}',1,'pending',NULL,NULL,{now},{exp},1),
+                   (app.current_wid(),'apr-done','tc2','personal','local-owner','{h64}',1,'approved','sess-web',{now},{now},{exp},1);
+                 INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                   VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                   VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','会话','waiting',{now},1,{now});
+                 INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at) VALUES
+                   (app.current_wid(),'cli-pending','dev1:pi:s1','permission','bash','{req_sum}','pending',{now},{exp}),
+                   (app.current_wid(),'cli-done','dev1:pi:s1','permission','bash','{req_sum}','resolved',{now},{exp});
+                 INSERT INTO app.vault_requests(wid,id,kind,requester,cli_request_id,status,created_at,expires_at) VALUES
+                   (app.current_wid(),'vr-1','fill','cli:dev1:pi:s1','v-pending','pending',{now},{exp}),
+                   (app.current_wid(),'vr-2','fill','cli:dev1:pi:s1','v-done','provided',{now},{exp});"
+            ),
+        )
+        .await;
+
+        let tok = "e1".repeat(32);
+        let ver = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "platform": "ios", "environment": "sandbox",
+                "bundleId": "example", "cliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-inflight", &client(), &reg, &cipher, ver)
+            .await
+            .unwrap();
+
+        let make_ref = |ev: &str| PushRef {
+            channel: Channel::Apns,
+            version: ver,
+            digest: hash(&tok),
+            event: ev.into(),
+            expires_ms: exp,
+        };
+        for (ev, res) in [
+            ("approval:apr-done", ProviderResult::Accepted),
+            ("approval:apr-pending", ProviderResult::Accepted),
+            ("card:cli-done", ProviderResult::Unknown),
+            ("card:cli-pending", ProviderResult::Accepted),
+            ("card:v-done", ProviderResult::Accepted),
+            ("card:v-pending", ProviderResult::Accepted),
+        ] {
+            tx.push_result(&make_ref(ev), res).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let mut queued: Vec<String> = sqlx::query_scalar(
+            "SELECT target_id FROM app.push_withdraw_queue WHERE wid=$1 AND kind='request' ORDER BY target_id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        queued.sort();
+        assert_eq!(
+            queued,
+            vec!["apr-done", "cli-done", "v-done"],
+            "cards resolved in flight (approvals/cli_agent_requests/vault_requests) must queue immediate withdraw"
+        );
+    })
+    .await;
+}
