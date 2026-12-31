@@ -1,5 +1,6 @@
 //! Core permission cards never cross the device answer protocol.
 use super::*;
+use crate::ReadTx;
 use core_domain::access::RequestHash;
 
 pub(super) const SESSION_QUERY:&str="SELECT s.cwd,coalesce(s.repo_root,(SELECT x.repo_root FROM app.cli_agent_sessions x
@@ -19,6 +20,8 @@ pub struct NexSession {
     pub repo_root: Option<String>,
     pub live_in: String,
 }
+
+pub const SESSION_MESSAGE_TOOL: &str = "nexbot:message:confirm";
 
 pub struct NexApproval {
     pub id: String,
@@ -69,6 +72,7 @@ impl PgWrite {
                 | "nexbot:memory:confirm"
                 | "nexbot:kb:confirm"
                 | "nexbot:todo:confirm"
+                | SESSION_MESSAGE_TOOL
         ) {
             return Err(CoreError::Invalid);
         }
@@ -128,17 +132,99 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Only the latest confirmed input in the still-open originating turn
+    /// can authorize a message. Consume the grant under the same transaction
+    /// as enqueue, so failures never spend it and a replay cannot send twice.
+    pub async fn cli_take_message_instruction(
+        &mut self,
+        sender: &Value,
+        authorized: &[String],
+        request: &str,
+        cipher: &WorkspaceCipher,
+    ) -> Result<bool> {
+        if !matches!(
+            self.context().principal(),
+            core_domain::access::Principal::Job(_)
+        ) {
+            return Err(CoreError::Forbidden);
+        }
+        let row: Option<(String, String)> = sqlx::query_as(
+            "WITH latest AS (
+               SELECT wid,id,op,status,created_by,created_at,args_json::jsonb AS args
+               FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1
+                 AND op IN ('start','continue','send','steer','interrupt','stop_session')
+               ORDER BY created_at DESC,legacy_seq DESC LIMIT 1
+             )
+             SELECT q.id,q.body FROM latest o JOIN app.cli_agent_outbox q
+               ON (q.wid,q.op_id)=(o.wid,o.id)
+             WHERE o.op IN ('send','steer') AND o.status='succeeded' AND o.created_by='user'
+               AND q.workbench_id=$2 AND q.session_key=$1 AND q.status='confirmed'
+               AND NOT EXISTS (SELECT FROM app.cli_session_attention a
+                   WHERE a.wid=q.wid AND a.session_key=$1 AND a.turn_ended_at>=o.created_at)
+               AND CASE WHEN jsonb_typeof(o.args->'turn')='number' AND o.args->>'turn'<>'0' THEN
+                   NOT EXISTS (SELECT FROM app.cli_turn_end e
+                       WHERE e.wid=q.wid AND e.session_key=$1 AND e.turn >= (o.args->>'turn')::bigint)
+                   -- Steer can omit the turn, and terminal sends can report zero.
+                   -- Require a live turn with no subsequent end recorded by Core.
+                   ELSE (o.op='steer' OR o.args->'turn'='0'::jsonb)
+                     AND EXISTS (SELECT FROM app.cli_agent_sessions s
+                       WHERE s.wid=q.wid AND s.key=$1 AND s.state IN ('running','waiting'))
+               END
+             FOR UPDATE OF q",
+        )
+        .bind(field(sender, "key")?)
+        .bind(field(sender, "workbenchId")?)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((id, encrypted)) = row else {
+            return Ok(false);
+        };
+        let mut body: Value = cipher.decrypt_json(&encrypted)?;
+        if body["actor"] != "user"
+            || !authorized
+                .iter()
+                .any(|proof| body["ownerMessage"] == *proof)
+        {
+            return Ok(false);
+        }
+        if let Some(consumed) = body["ownerMessageUsed"].as_str() {
+            return Ok(consumed == request);
+        }
+        body["ownerMessageUsed"] = json!(request);
+        sqlx::query(
+            "UPDATE app.cli_agent_outbox SET body=$2 WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(id)
+        .bind(cipher.encrypt_json(&body)?)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(true)
+    }
+
+    pub async fn cli_message_denied(&mut self, receipt: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.cli_command_denials
+            WHERE wid=app.current_wid() AND event_key=$1)",
+        )
+        .bind(receipt)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn cli_close_nex_card(&mut self, id: &str, reason: &str) -> Result<bool> {
         let n=sqlx::query("UPDATE app.cli_agent_requests SET status=CASE WHEN $2='timeout' THEN 'expired' ELSE 'resolved' END,decided_by=$2
             WHERE wid=app.current_wid() AND id=$1 AND status='pending'
-            AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm')")
+            AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm','nexbot:message:confirm')")
             .bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
         Ok(n.rows_affected() == 1)
     }
     /// The old process's oneshot waiters cannot survive a restart.
     pub async fn cli_reap_nex_cards(&mut self, boot: i64) -> Result<bool> {
         let n=sqlx::query("WITH orphan AS (SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending'
-              AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm') AND created_at<$1
+              AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm','nexbot:message:confirm') AND created_at<$1
               ORDER BY created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED)
             UPDATE app.cli_agent_requests SET status='resolved',decided_by='gone'
               WHERE wid=app.current_wid() AND id IN (SELECT id FROM orphan)")

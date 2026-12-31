@@ -132,6 +132,10 @@ pub struct Event {
     pub fingerprint: String,
     pub body: String,
     pub shared: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i64>,
 }
 impl Event {
     pub fn new(kind: &'static str, repo: &str, id: &str, body: String) -> Self {
@@ -140,7 +144,15 @@ impl Event {
             fingerprint: sha(&format!("{kind}|{repo}|{id}")),
             body,
             shared: None,
+            repo: (!repo.is_empty()).then(|| repo.to_owned()),
+            pr_number: None,
         }
+    }
+    pub fn with_pr(mut self, number: i64) -> Self {
+        if number > 0 {
+            self.pr_number = Some(number);
+        }
+        self
     }
     pub fn alias(mut self, repo: &str, id: &str) -> Self {
         if !id.is_empty() {
@@ -228,12 +240,15 @@ pub fn webhook(
     let id = format!("{n}|{delivery}");
     let alias = |event: Event| event.alias(repo, &n.to_string());
     Ok(match (h.event, action) {
-        ("pull_request", "opened") if n > 0 => alias(Event::new(
-            "pr_opened",
-            repo,
-            &n.to_string(),
-            format!("{repo}：新 PR #{n} {title}"),
-        )),
+        ("pull_request", "opened") if n > 0 => alias(
+            Event::new(
+                "pr_opened",
+                repo,
+                &n.to_string(),
+                format!("{repo}：新 PR #{n} {title}"),
+            )
+            .with_pr(n),
+        ),
         ("pull_request", "review_requested")
             if n > 0
                 && !login.is_empty()
@@ -247,19 +262,22 @@ pub fn webhook(
                 &id,
                 format!("{repo}：PR #{n} {title} 请求评审"),
             )
+            .with_pr(n)
         }
         ("pull_request", "closed") if pull.is_object() => Event::new(
             "pr_closed",
             repo,
             &id,
             format!("{repo}：PR #{n} {title} 已关闭"),
-        ),
+        )
+        .with_pr(n),
         ("pull_request_review", "submitted") if pull.is_object() => Event::new(
             "review",
             repo,
             &id,
             format!("{repo}：PR #{n} {title} 有新的评审"),
-        ),
+        )
+        .with_pr(n),
         ("check_suite", "completed") => {
             let mut failures: Vec<_> = suite["conclusions"]
                 .as_array()

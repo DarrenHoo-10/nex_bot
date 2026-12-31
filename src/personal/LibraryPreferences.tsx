@@ -8,7 +8,7 @@ import { ModelMenu } from "./components/ModelMenu";
 import { KnowledgeReminders } from "./KnowledgeReminders";
 import { postLibrary, shortDate, statusOf, useLibrarySettings } from "./library-ui";
 import { RetrievalSettings } from "./RetrievalSettings";
-import { ConfirmDialog, Select, Switch } from "./ui";
+import { ConfirmDialog, Select, type SelectOption, Switch } from "./ui";
 import { Fold } from "./ui/fold";
 import { SegmentedControl } from "./ui/motion";
 import { useMemorySettings } from "./useMemorySettings";
@@ -92,19 +92,42 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
   const [confirm, setConfirm] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const enabled = !!summary?.enabled;
+  const platform = summary?.memoryModelSource === "platform";
+  const offered = summary?.platformMemory?.available === true;
+  const source = platform ? "platform" : "custom";
+  const organizer = summary?.organizerBotId;
+  const processor = organizer ? `bot:${organizer}` : source;
+  const modelTitle = organizer ? "兜底模型" : "记忆模型";
+  const sources: SelectOption[] = [{ value: "custom", label: "自定义模型" }];
+  if (offered || platform) sources.unshift({ value: "platform", label: "平台模型", disabled: !offered });
+  const processors: SelectOption[] = [...sources, ...(summary?.organizers ?? []).map(bot => ({
+    value: `bot:${bot.id}`, label: `外部助手 · ${bot.name}`,
+  }))];
+  if (organizer && !processors.some(item => item.value === processor)) {
+    processors.push({ value: processor, label: "外部助手不可用", disabled: true });
+  }
   const connections = state.connections ?? [];
   const defaultProvider = connections.find(item => item.isDefault);
   const defaultModel = defaultProvider?.defaultModel || str(state.config?.default_model);
   const usable = connections.some(item => item.enabled && item.configured);
 
+  function chooseProcessor(value: string) {
+    if (value === "platform" || value === "custom") {
+      // Clear the assistant in the same versioned write, even if the model source stays the same.
+      void save({ memoryModelSource: value, ...(organizer ? { organizerBotId: null } : {}) });
+    } else if (value.startsWith("bot:")) {
+      void save({ organizerBotId: value.slice(4) });
+    }
+  }
+
   function field(backup: boolean) {
-    const title = backup ? "备用模型" : "记忆模型";
+    const title = backup ? "备用模型" : modelTitle;
     const model = (backup ? summary?.fallbackModel : summary?.model) ?? "";
     const id = (backup ? summary?.fallbackConnectionId : summary?.modelConnectionId) ?? defaultProvider?.id ?? "";
     const provider = connections.find(item => item.id === id);
     const unavailable = !!model && (!provider?.enabled || !provider.configured || provider.models?.includes(model) === false);
     const empty = backup ? "不使用" : "默认 · " + (modelName(defaultProvider, defaultModel) || "未配置");
-    const resetLabel = backup ? "不使用备用模型" : "恢复默认记忆模型";
+    const resetLabel = backup ? "不使用备用模型" : "恢复默认" + title;
     const change = (nextModel: string, connectionId: string | null) => void save(backup
       ? { fallbackModel: nextModel, fallbackConnectionId: connectionId } : { model: nextModel, modelConnectionId: connectionId });
     const display = model ? [modelName(provider, model), provider?.name ?? "供应商已删除"].join(" · ") : empty;
@@ -153,7 +176,22 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
         <Fold open={enabled}>
           {enabled && <>
             <RecentMemories key={state.sync.privacyEpoch} open={openMemories}/>
-            {field(false)}
+            {processors.length > 1 && <div className="ms-row">
+              <span className="ms-row-title">记忆处理</span>
+              <Select aria-label="记忆处理" value={processor} disabled={busy} options={processors} onChange={chooseProcessor}/>
+            </div>}
+            {organizer && sources.length > 1 && <div className="ms-row">
+              <span className="ms-row-title">兜底来源</span>
+              <Select aria-label="兜底来源" value={source} disabled={busy} options={sources}
+                onChange={value => { if (value === "custom" || value === "platform") void save({ memoryModelSource: value }); }}/>
+            </div>}
+            {platform ? <div className="ms-row">
+              <span className="ms-row-title">{modelTitle}</span>
+              <span className={offered ? "ms-row-val" : "ms-row-val is-error"}>
+                {offered ? summary.platformMemory?.label || summary.platformMemory?.model || "平台模型" : "平台模型暂不可用"}
+              </span>
+            </div> : field(false)}
+            {organizer && <div className="ms-row-sub memory-fallback-note">用于对话归档、删除复核和助手未接手的任务</div>}
             <div className="ms-row">
               <span className="ms-row-title">已用 Token</span>
               <span className="ms-row-val" data-memory-total>{summary.incomplete ? "≥ " : ""}{summary.totalTokens.toLocaleString()}</span>
@@ -174,13 +212,7 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
         </button>
         <Fold open={advanced}>
           {enabled && <>
-            {summary.organizers?.length ? <div className="ms-row">
-              <span className="ms-row-title">整理助手</span>
-              <Select aria-label="选择整理助手" value={summary.organizerBotId ?? ""} disabled={busy}
-                options={[{ value: "", label: "不使用" }, ...summary.organizers.map(bot => ({ value: bot.id, label: bot.name }))]}
-                onChange={value => void save({ organizerBotId: value || null })}/>
-            </div> : null}
-            {field(true)}
+            {!platform && field(true)}
             <ChapterComposition active={advanced}/>
           </>}
           <RetrievalSettings active={advanced} compact/>

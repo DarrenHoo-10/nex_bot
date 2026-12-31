@@ -402,7 +402,7 @@ pub(super) fn install(
     let mut supervisor = Supervisor {
         executable,
         arguments: vec![script.into_os_string()],
-        chat_slots: Arc::new(Semaphore::new(2)),
+        chat_slots: Arc::new(Semaphore::new(3)),
         maintenance_slots: Arc::new(Semaphore::new(1)),
         timeouts: Default::default(),
         grace: Duration::from_secs(2),

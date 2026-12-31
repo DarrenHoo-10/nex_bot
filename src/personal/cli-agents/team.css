@@ -73,26 +73,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.na-team-history-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px 2px 22px;
-  color: var(--na-muted);
-  font-size: 12px;
-}
-.na-team-history-head span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.na-team-history-head small {
-  flex: none;
-  font-size: 12px;
-  color: var(--na-muted);
-  opacity: 1;
+.cli-list .na-team-history-runs {
+  margin: 2px 10px 6px 22px;
+  color: var(--na-ink);
 }
 
 /* --- Reusable quiet status dot + text --- */
@@ -657,17 +640,27 @@
   gap: 4px;
   padding-top: 6px;
 }
+.cli-list .na-team-history-summary {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.na-team-worker-item.na-team-report {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+}
+.na-team-report .na-team-worker-top strong {
+  white-space: normal;
+}
 .na-team-history-summary {
   margin: 0;
   min-width: 0;
   font-size: 12px;
   line-height: 1.55;
   color: var(--na-muted);
-  white-space: pre-line;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
@@ -1038,7 +1031,212 @@
   font-size: 12px;
   color: var(--muted-foreground);
 }
+.rk-workspace .preferences-page .team-history-row {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border, var(--input));
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* --- Historical worker session organizer dialog --- */
+.modal.na-project-manager.na-wh-dialog {
+  width: min(500px, calc(100vw - 32px));
+}
+.na-wh-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.na-wh-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.na-project-manager .na-wh-filters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--pm-line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pm-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.na-project-manager .na-wh-filters button:hover:not(:disabled) {
+  background: var(--pm-hover);
+  color: var(--pm-ink);
+}
+.na-project-manager .na-wh-filters button[aria-selected="true"] {
+  background: var(--pm-soft);
+  border-color: color-mix(in srgb, var(--pm-accent) 34%, transparent);
+  color: var(--pm-accent);
+  font-weight: 600;
+}
+.na-project-manager .na-wh-filters button small {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: .8;
+}
+.na-wh-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  background: var(--pm-inset);
+  color: var(--pm-ink);
+}
+.na-wh-banner[data-tone="success"] {
+  background: color-mix(in srgb, #2c8f68 12%, transparent);
+  color: #1c6b49;
+}
+.na-wh-banner[data-tone="partial"] {
+  background: color-mix(in srgb, #d68a12 13%, transparent);
+  color: #8f580a;
+}
+.na-wh-banner[data-tone="error"] {
+  background: color-mix(in srgb, #c93b34 11%, transparent);
+  color: #a8322b;
+}
+.modal-backdrop.na-wh-backdrop[data-dark="1"] .na-wh-banner[data-tone="success"] {
+  background: color-mix(in srgb, #2c8f68 20%, transparent);
+  color: #74d9ad;
+}
+.modal-backdrop.na-wh-backdrop[data-dark="1"] .na-wh-banner[data-tone="partial"] {
+  background: color-mix(in srgb, #d68a12 20%, transparent);
+  color: #f2be63;
+}
+.modal-backdrop.na-wh-backdrop[data-dark="1"] .na-wh-banner[data-tone="error"] {
+  background: color-mix(in srgb, #c93b34 20%, transparent);
+  color: #f38a84;
+}
+.na-wh-banner-icon {
+  flex: none;
+  display: inline-flex;
+  margin-top: 2px;
+}
+.na-wh-banner-copy {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+.na-wh-banner-copy small {
+  font-size: 11.5px;
+  opacity: .88;
+}
+.na-project-manager .na-wh-banner-btn {
+  flex: none;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.na-project-manager .na-wh-banner-dismiss {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: .75;
+  cursor: pointer;
+}
+.na-project-manager .na-wh-banner-dismiss:hover {
+  opacity: 1;
+}
+.na-wh-list {
+  min-height: 120px;
+}
+.na-wh-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 120px;
+  color: var(--pm-muted);
+  font-size: 13px;
+}
+.na-wh-empty {
+  margin: auto 0;
+  padding: 36px 12px;
+  text-align: center;
+  color: var(--pm-muted);
+  font-size: 13px;
+}
+.na-wh-row {
+  padding: 7px 10px;
+  min-height: 50px;
+  gap: 10px;
+}
+.na-wh-row[data-archived="1"] .na-pm-name {
+  color: var(--pm-muted);
+}
+.na-wh-row[data-failed="1"] {
+  border-color: color-mix(in srgb, #c93b34 32%, transparent);
+}
+.na-wh-engine {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.na-wh-row-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.na-wh-row-sub {
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--pm-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.na-wh-flag-failed {
+  background: color-mix(in srgb, #c93b34 12%, transparent);
+  color: #a8322b;
+}
+.modal-backdrop.na-wh-backdrop[data-dark="1"] .na-wh-flag-failed {
+  background: color-mix(in srgb, #c93b34 22%, transparent);
+  color: #f38a84;
+}
+.na-wh-spin {
+  animation: na-wh-spin 900ms linear infinite;
+}
+@keyframes na-wh-spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .na-wh-spin { animation: none; }
+}
 @media (max-width: 480px) {
   .na-team-card-head { flex-wrap: wrap; padding: 9px 12px; }
   .na-team-card-content { padding: 11px 12px 12px; }
+  .na-wh-footer { flex-wrap: wrap; }
 }

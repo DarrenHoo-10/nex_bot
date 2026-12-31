@@ -133,6 +133,12 @@ impl PgWrite {
             return Ok(success("没有新消息。", json!({"messages":[]})));
         }
         if !c.worker.is_null() {
+            if !self
+                .team_seat_owns_key(run, s(&c.worker, "id"), &c.key)
+                .await?
+            {
+                return Ok(fail("当前工人指派已结束"));
+            }
             let g = self.team_gate(s(&c.worker, "id")).await?;
             if !g.is_null()
                 && (!g["action"].is_null()
@@ -174,6 +180,18 @@ impl PgWrite {
         }
         Ok(success(text, json!({"messages":items})))
     }
+    pub(super) async fn team_task_withdrawn(&mut self, c: &Command<'_>) -> Result<bool> {
+        let reason = one!(
+            self,
+            "SELECT to_jsonb(coalesce(hold_reason,'')) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='task' ORDER BY seq DESC LIMIT 1",
+            c.run_id(),
+            recipient(c)
+        );
+        Ok(matches!(
+            reason.as_str(),
+            Some("cancelled" | "denied" | "withdrawn")
+        ))
+    }
     pub(super) async fn team_task_details(&mut self, c: &Command<'_>) -> Result<V> {
         let w = &c.worker;
         let worker = s(w, "id");
@@ -183,7 +201,7 @@ impl PgWrite {
             "paused" => return Ok(fail("当前协作已暂停，请等待用户恢复后再读取任务")),
             _ => return Ok(fail("当前协作已结束，请勿继续执行")),
         }
-        if w["status"] == "stopped" {
+        if w["status"] != "active" || !self.team_seat_owns_key(run, worker, &c.key).await? {
             return Ok(fail("当前工人已停止，请勿继续执行"));
         }
         let task = self.team_task(worker).await?;
@@ -203,19 +221,13 @@ impl PgWrite {
             return Ok(fail("目前没有可执行的审查流程指派，请结束本轮等待。"));
         }
         self.team_restore_mail(run, Some(&recipient(c))).await?;
-        let initial = one!(
-            self,
-            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='task' ORDER BY seq DESC LIMIT 1",
-            run,
-            recipient(c)
-        );
-        if matches!(
-            s(&initial, "hold_reason"),
-            "cancelled" | "denied" | "withdrawn"
-        ) {
+        if self.team_task_withdrawn(c).await? {
             return Ok(fail("当前任务已取消，请勿执行。"));
         }
         let mut spec = c.cipher.decrypt(s(&task, "spec"))?.to_string();
+        if w["reuse_mode"] == "resume" || w["reuse_mode"] == "handoff" {
+            spec = self.team_reuse_context(c, &spec).await?;
+        }
         if !gate.is_null()
             && let Some(enc) = task["followup_spec"].as_str()
         {
@@ -260,6 +272,7 @@ impl PgWrite {
         if !followups.is_empty() {
             text.push_str(&format!("\n## 主控补充消息\n{}\n", followups.join("\n")))
         }
+        self.team_board_context(c, &task, &gate, &mut text).await?;
         if !gate.is_null() {
             let assign = s(&task, "assignment_id");
             data["assignmentId"] = assign.into();
@@ -282,6 +295,14 @@ impl PgWrite {
         let run = c.run_id();
         if !matches!(s(&c.run, "status"), "active" | "paused") {
             return Ok(fail("当前协作已结束"));
+        }
+        // A final note only updates this worker's own row. A question or
+        // escalation also schedules lead delivery and requires a live seat.
+        if c.call.command != "note"
+            && (c.worker["status"] != "active"
+                || !self.team_seat_owns_key(run, worker, &c.key).await?)
+        {
+            return Ok(fail("当前工人指派已结束"));
         }
         let (ty, subject, answer) = match c.call.command.as_str() {
             "note" => {
@@ -358,6 +379,9 @@ impl PgWrite {
                 "当前协作已暂停，等待用户恢复后再发消息"
             }));
         }
+        if c.run["status"] != "active" || a.get("runId").is_some_and(|id| id != run) {
+            return Ok(fail("协作已变更，请确认当前任务"));
+        }
         let text = body(a);
         let mail = field(a, &["mailId", "id"], 128);
         let mut question = V::Null;
@@ -418,7 +442,7 @@ impl PgWrite {
         if !w["review_replaced_by"].is_null() {
             return Ok(fail("审查工人已被替换"));
         }
-        if w["status"] == "stopped" {
+        if w["status"] == "stopped" || w["parked"] == true {
             return Ok(fail(format!(
                 "工人 {name} 已停止，请用 `nex start` 重新派活"
             )));
@@ -438,6 +462,17 @@ impl PgWrite {
             return Ok(fail(format!("工人 {name} 尚未启动完成，无法发送消息")));
         }
         let task = self.team_task(worker).await?;
+        if a.get("workerId").is_some_and(|id| id != worker)
+            || a.get("taskId").is_some_and(|id| *id != task["id"])
+            || a.get("assignmentId")
+                .is_some_and(|id| *id != task["assignment_id"])
+            || (!failed
+                && !self
+                    .team_seat_owns_key(run, worker, s(&w, "session_key"))
+                    .await?)
+        {
+            return Ok(fail("工人指派已变更，请确认当前任务"));
+        }
         let follow = task["assignment_status"] == "reported"
             || !reply
                 && failed
@@ -527,9 +562,19 @@ impl PgWrite {
         w: &str,
         text: &str,
         now: i64,
-    ) -> Result<String> {
-        self.team_can_assign(s(task, "run_id")).await?;
+    ) -> Result<()> {
         let member = self.team_member(w).await?;
+        // A steer can settle after done, even though the historical worker
+        // still says active. Acknowledge it without creating another dispatch.
+        if member["status"] != "active"
+            || task["worker_id"] != w
+            || !self
+                .team_seat_owns_key(s(task, "run_id"), w, s(&member, "session_key"))
+                .await?
+        {
+            return Ok(());
+        }
+        self.team_can_assign(s(task, "run_id")).await?;
         self.team_can_use_key(s(&member, "session_key")).await?;
         let assignment = id();
         exec!(
@@ -547,6 +592,6 @@ impl PgWrite {
             s(task, "id"),
             now
         );
-        Ok(assignment)
+        Ok(())
     }
 }

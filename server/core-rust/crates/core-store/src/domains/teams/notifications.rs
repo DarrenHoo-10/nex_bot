@@ -100,7 +100,7 @@ pub(super) const MOBILE_ROOTS: &str = "
     ) AND NOT EXISTS (
         SELECT FROM app.bot_cli_dispatches d
         WHERE d.wid=app.current_wid() AND d.session_key=c.session_key
-          AND (d.status IN ('running','reviewing','needs_user')
+          AND (d.status IN ('running','needs_user')
                OR (d.created_at<=c.ended_at AND d.updated_at>=c.ended_at))
     )
     FROM unnest($1::text[],$2::bigint[]) WITH ORDINALITY c(session_key,ended_at,pos)

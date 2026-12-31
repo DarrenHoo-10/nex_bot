@@ -34,6 +34,7 @@ import {
   type WaitingSnoozeMap,
 } from "./board";
 import { listTitle, projectOf } from "./session-model";
+import { MESSAGE_CONFIRM_TITLE, MESSAGE_CONFIRM_TOOL } from "./requests";
 
 /** Matches server/personal-os/cli-agents/hub.ts CORE_REQUEST_PREFIX. */
 export const CORE_REQUEST_PREFIX = "nexbot:";
@@ -218,8 +219,9 @@ export interface ParsedPermissionDetail {
   hasActionBody: boolean;
   /** "command": code block + optional cwd/meta + amber extra permissions + collapsible unknown fields.
    *  "fields": "字段：值" rows for non-command tools.
-   *  "raw": plain text fallback. */
-  mode: "command" | "fields" | "raw";
+   *  "raw": plain text fallback.
+   *  "message": Core's target summary and verbatim message confirmation. */
+  mode: "command" | "fields" | "raw" | "message";
   commandText?: string;
   /** Structured working directory so mobile sheet can tap to expand full raw path. */
   cwd?: { short: string; full: string };
@@ -1222,6 +1224,22 @@ export function parsePermissionDetail(
   engine?: string,
 ): ParsedPermissionDetail {
   const rawDetail = detail ?? "";
+  if (tool === MESSAGE_CONFIRM_TOOL) {
+    // Core validates the complete text before creating the card. At the wire limit
+    // it is still complete, even if the message looks like a command or patch.
+    const complete = Boolean(rawDetail.trim() && summary?.trim()) && rawDetail.length <= CLI_LIMITS.requestDetail;
+    return {
+      mode: "message",
+      result: complete ? "full" : "none",
+      hasActionBody: complete,
+      isIncomplete: false,
+      isTruncated: false,
+      rawText: rawDetail,
+      metaLines: summary ? [summary] : [],
+      extraPermissions: [],
+      fieldRows: [],
+    };
+  }
   const isCoreBot = isBotApprovalTool(tool, engine);
   const detailClipped = isCoreBot ? false : isDetailTruncated(rawDetail);
   const cleanSummary = (summary ?? "").trim();
@@ -1663,6 +1681,7 @@ export function splitQuestionHeading(raw: string): {
 /** One-line waiting copy for a live CliRequestView (shared by tray, sheet, and SessionList). */
 export function formatRequestWaitingLine(request: CliRequestView): string {
   const tool = request.tool.trim();
+  if (tool === MESSAGE_CONFIRM_TOOL) return `${MESSAGE_CONFIRM_TITLE} · ${collapseSpaces(request.summary)}`;
   if (request.kind === "question") {
     const question = splitQuestionHeading(request.questions?.[0]?.question || request.summary).title;
     return question || "等你回复";
@@ -1716,6 +1735,7 @@ export function formatAgentWaitingLine(
   }
   if (item.requestKind === "permission") {
     const tool = item.tool?.trim() ?? "";
+    if (tool === MESSAGE_CONFIRM_TOOL) return `${MESSAGE_CONFIRM_TITLE} · ${collapseSpaces(item.text)}`;
     if (isCommandTool(tool)) {
       const cmd = extractPermissionCommand(tool, undefined, undefined, item.text);
       return cmd ? `要运行 ${cmd}` : "要运行命令";
@@ -1745,6 +1765,7 @@ export function formatAgentSheetTitle(
     return "要用到密钥";
   }
   if (kind === "permission") {
+    if (tool === MESSAGE_CONFIRM_TOOL) return MESSAGE_CONFIRM_TITLE;
     if (isCommandTool(tool)) return "要运行这条命令";
     if (isFileEditTool(tool)) {
       const editInfo = analyzePermissionEdits(tool, request?.detail);

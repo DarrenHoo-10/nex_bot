@@ -101,6 +101,11 @@ public final class CliAgentsModel {
     public private(set) var devices: [CliDevice] = [] {
         didSet { syncDevicesDerived() }
     }
+    public private(set) var managedDeviceNames: [String: String] = [:]
+    @ObservationIgnored private var rawCliDevices: [CliDevice] = []
+    @ObservationIgnored private var managedDevices: [ManagedDevice]?
+    @ObservationIgnored private var clientsRequest = 0
+    @ObservationIgnored private var lastClientsRefreshAt = 0
     public var pendingTerminalKey: CliSessionKey?
     public private(set) var activeAuthFlows: [String: CliAuthFlowView] = [:]
     public private(set) var summarySettingsRevision = 0
@@ -907,7 +912,11 @@ public final class CliAgentsModel {
                 discardTranscript(key, permanentlyDeleted: true)
             }
             let parentKey = row.parentId.flatMap { byId[$0]?.sessionKey }
-            map[key] = CliWorkbenchMeta(id: row.id, version: row.version, title: row.title, parent: parentKey, kind: row.kind, archived: row.archived, deleted: row.deleted, activeAccountId: row.activeAccountId, hasPendingHandoff: row.hasPendingHandoff == true)
+            map[key] = CliWorkbenchMeta(
+                id: row.id, version: row.version, title: row.title, parent: parentKey, parentId: row.parentId,
+                kind: row.kind, archived: row.archived, deleted: row.deleted,
+                activeAccountId: row.activeAccountId, hasPendingHandoff: row.hasPendingHandoff == true
+            )
         }
         // Migrate send/draft state by stable workbench ID before updating selection or processing removed keys.
         for (oldKey, prev) in prevMeta where map[oldKey] == nil {
@@ -933,11 +942,20 @@ public final class CliAgentsModel {
     }
 
     public func displayTitle(for session: CliSession) -> String {
+        let binding = workerBinding(for: session.key)
         if let custom = workbenchMeta(for: session.key)?.title {
             let trimmed = CliTranscript.summarizeUserMessage(custom).trimmingCharacters(in: .whitespacesAndNewlines)
+            // An automatically assigned workbench title can outlive its task.
+            // Preserve a user rename that doesn't match a previous task title.
+            if let binding, binding.isActiveRun,
+               teamPaneRuns(forLead: binding.run.leadKey).contains(where: { run in
+                   !run.status.isLive && run.workers.contains { $0.sessionKey == session.key && $0.title == custom }
+               }) {
+                return binding.worker.title
+            }
             if !trimmed.isEmpty { return trimmed }
         }
-        if let workerTitle = workerBinding(for: session.key)?.worker.title, !workerTitle.isEmpty {
+        if let workerTitle = binding?.worker.title, !workerTitle.isEmpty {
             return workerTitle
         }
         return CliSessions.title(session)
@@ -1015,9 +1033,27 @@ public final class CliAgentsModel {
         workbenchMeta(for: session.key)?.kind == .worker || workerBinding(for: session.key) != nil
     }
     public func parentKey(of session: CliSession) -> CliSessionKey? {
+        if let current = workerBinding(for: session.key), current.isActiveRun { return current.run.leadKey }
         if let wbParent = workbenchMeta(for: session.key)?.parent, !wbParent.isEmpty { return wbParent }
         if let leadKey = workerBinding(for: session.key)?.run.leadKey, !leadKey.isEmpty { return leadKey }
         return session.nativeForkParentKey
+    }
+    /// Match Core's managed sessions. A parent can be absent from the current directory snapshot.
+    public func communicationID(for key: CliSessionKey) -> String? {
+        guard !CliLaunches.isLaunchKey(key), displaySession(for: key) != nil, let row = session(for: key),
+              !isArchived(row), row.state != .stopped, row.engine != .zcode,
+              !isTeamWorker(row), !isSideSession(row), parentKey(of: row) == nil,
+              attention(for: key)?.dispatch == nil,
+              !row.deviceId.isEmpty, !row.nativeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              key == "\(row.deviceId):\(row.engine.rawValue):\(row.nativeId)" else { return nil }
+        let managedBackground = row.liveIn == .background &&
+            ((row.engine == .pi && row.sendVia == "rpc") || (row.engine == .agy && row.sendVia == "acp"))
+        guard row.liveIn == .nexbot || managedBackground else { return nil }
+        guard let meta = workbenchMeta(for: key) else { return key }
+        guard meta.kind == .main, meta.parentId?.isEmpty != false,
+              !meta.archived, !meta.deleted, !meta.hasPendingHandoff else { return nil }
+        let id = meta.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? key : id
     }
     public func sideSessions(of parentKey: CliSessionKey) -> [CliSession] {
         displaySessions.filter { s in
@@ -1028,8 +1064,8 @@ public final class CliAgentsModel {
             return s.nativeSideParentKey == parentKey
         }.sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
-    public var allGroups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: true) }
-    public var groups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: showHidden) }
+    public var allGroups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: true, deviceNames: managedDeviceNames) }
+    public var groups: [CliDeviceGroup] { CliSessions.group(devices: devices, sessions: displaySessions, showHidden: showHidden, deviceNames: managedDeviceNames) }
     public var hiddenCount: Int { CliSessions.hiddenCount(sessions) }
     public var waitingCount: Int {
         let visible = sessions.filter { !isDeleted($0) && !isArchived($0) && !isSideSession($0) }
@@ -1041,6 +1077,62 @@ public final class CliAgentsModel {
     }
     public var selected: CliSession? { selectedKey.flatMap { key in displaySessions.first { $0.key == key && !isDeleted($0) } } }
     public func device(_ id: String) -> CliDevice? { devices.first { $0.id == id } }
+    public func deviceDisplayName(for deviceId: String) -> String {
+        if let dev = device(deviceId) { return CliDeviceCatalog.deviceDisplayName(dev) }
+        if let name = managedDeviceNames[deviceId], !name.isEmpty { return name }
+        return CliDeviceCatalog.unknownDeviceName
+    }
+    /// Syncs `/api/clients` computer names from `WorkspaceStore` without replacing CLI online/capability state.
+    public func syncManagedDevices(_ incoming: [ManagedDevice]) {
+        guard authorized, incoming.contains(where: { $0.deviceId?.isEmpty == false }) else { return }
+        clientsRequest += 1
+        managedDevices = incoming
+        lastClientsRefreshAt = Self.currentMs()
+        recomputeMergedDevices()
+    }
+    private func setRawCliDevices(_ incoming: [CliDevice]) {
+        let previousNames = Dictionary(rawCliDevices.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        rawCliDevices = incoming.map { device in
+            let trimmed = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (trimmed.isEmpty || trimmed == device.id),
+               let prev = previousNames[device.id]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !prev.isEmpty, prev != device.id {
+                var copy = device
+                copy.name = prev
+                return copy
+            }
+            return device
+        }
+        recomputeMergedDevices()
+    }
+    private func recomputeMergedDevices() {
+        let merged = CliDeviceCatalog.mergeDevices(cli: rawCliDevices, managed: managedDevices, purpose: .sessions)
+        if devices != merged { devices = merged }
+        let names = CliDeviceCatalog.managedComputerNames(from: managedDevices)
+        if managedDeviceNames != names { managedDeviceNames = names }
+    }
+    private func refreshManagedDevices(force: Bool = false) async {
+        guard authorized else { return }
+        let nowMs = Self.currentMs()
+        if !force, lastClientsRefreshAt > 0, nowMs - lastClientsRefreshAt < 30_000 { return }
+        let capturedWorkspace = workspaceGeneration
+        clientsRequest += 1
+        let req = clientsRequest
+        lastClientsRefreshAt = nowMs
+        guard let list = try? await clientProvider().clientSessions(),
+              let fresh = list.devices,
+              authorized,
+              workspaceGeneration == capturedWorkspace,
+              clientsRequest == req else { return }
+        managedDevices = fresh
+        recomputeMergedDevices()
+    }
+    private func maybeRefreshManagedDevices(for incomingDevices: [CliDevice]) {
+        guard authorized else { return }
+        if managedDevices == nil || incomingDevices.contains(where: { managedDeviceNames[$0.id] == nil }) {
+            Task { [weak self] in await self?.refreshManagedDevices(force: false) }
+        }
+    }
     /// The cards of a session: open ones and the ones closed lately, oldest first.
     public func cards(_ key: CliSessionKey) -> [CliRequestRecord] {
         keyedBox(in: &cardsBoxes, key: key, initial: rawCardsByKey[key] ?? []).value
@@ -1226,6 +1318,7 @@ public final class CliAgentsModel {
         directorySaveScope = nil
         hasServerList = false
         translationVersion = 0
+        rawCliDevices = []; managedDevices = nil; managedDeviceNames = [:]; clientsRequest += 1; lastClientsRefreshAt = 0
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll(); suggestions.removeAll()
         previousRequestIds = nil; previousStates = nil
@@ -1286,6 +1379,7 @@ public final class CliAgentsModel {
         snapshotRequest += 1
         let waitingEpoch = tracksWaitingSnapshot && connected && !waitingConnection.ready ? waitingConnection.beginSnapshot() : nil
         let request = snapshotRequest, mine = generation, wbMine = workbenchGeneration, teamMine = teamGeneration, pauseMine = pauseGeneration, reqMine = requestsGeneration
+        Task { [weak self] in await self?.refreshManagedDevices(force: true) }
         do {
             let snapshot = try await clientProvider().cliSnapshot()
             guard authorized, request == snapshotRequest else { return }
@@ -1320,7 +1414,7 @@ public final class CliAgentsModel {
             }
             guard mine == generation, !tracksWaitingSnapshot || listBatch == nil else { return }
             touch()
-            if devices != snapshot.devices { devices = snapshot.devices }
+            setRawCliDevices(snapshot.devices)
             if sessions != snapshot.sessions { sessions = snapshot.sessions }
             if waitingEpoch != nil { waitingConnection.finishDirectory() }
             else if reqMine == requestsGeneration { requests.reconcilePending(snapshot.requests) }
@@ -1358,6 +1452,9 @@ public final class CliAgentsModel {
     private func mergeTeamRun(_ updated: CliTeamRunView) {
         var next = teams
         if let idx = next.firstIndex(where: { $0.id == updated.id }) {
+            let prior = next[idx]
+            guard prior.status.isLive || !updated.status.isLive,
+                  updated.updatedAt == 0 || updated.updatedAt >= prior.updatedAt else { return }
             next[idx] = updated
         } else {
             next.insert(updated, at: 0)
@@ -1504,11 +1601,6 @@ public final class CliAgentsModel {
 
     // MARK: Dispatches
 
-    public func acceptDispatch(id: String) async throws {
-        try await clientProvider().acceptBotDispatch(id: id)
-        if boardVisible { await refreshBoard() }
-    }
-
     /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
     public func cancelDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
         try await clientProvider().cancelBotDispatch(id: id, key: key)
@@ -1520,9 +1612,10 @@ public final class CliAgentsModel {
         sessionKey: CliSessionKey,
         requestId: String,
         decision: CliDecision,
-        answers: [String: String]? = nil
+        answers: [String: String]? = nil,
+        reviewed: CliRequest? = nil
     ) async throws {
-        try await submitAnswer(key: sessionKey, id: requestId, decision: decision, answers: answers, always: false)
+        try await submitAnswer(key: sessionKey, id: requestId, decision: decision, answers: answers, always: false, reviewed: reviewed)
         if var current = board {
             current.waiting.removeAll { $0.requestId == requestId }
             board = current
@@ -2676,7 +2769,10 @@ public final class CliAgentsModel {
     public func probe(deviceId: String) async throws {
         let device = try await clientProvider().cliProbe(deviceId: deviceId)
         invalidateCatalogs(forDevice: deviceId)
-        if let device, let index = devices.firstIndex(where: { $0.id == device.id }) { devices[index] = device }
+        if let device, let index = rawCliDevices.firstIndex(where: { $0.id == device.id }) {
+            rawCliDevices[index] = device
+            recomputeMergedDevices()
+        }
     }
 
     /// Observable invalidation counter for `(deviceId, engine)` model catalogs so views automatically
@@ -3123,8 +3219,7 @@ public final class CliAgentsModel {
     /// Answers a pending request. `selection` holds the chosen labels of a question; `other` holds custom "其他" text; `always` allows such calls for the rest of the session.
     @discardableResult public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws -> String? {
         let answers = decision == .allow && request.kind == .question ? CliRequestStore.answers(request.questions ?? [], selection, other: other) : nil
-        let forSession = always && decision == .allow && request.offersAlways
-        return try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+        return try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: always, reviewed: request)
     }
 
     public func freshWaitingRequest(key: CliSessionKey, id: String, now: Int) -> CliRequest? {
@@ -3138,9 +3233,7 @@ public final class CliAgentsModel {
     }
 
     public func permissionDetail(_ key: CliSessionKey, _ id: String) -> String? {
-        let card = requests.pending(key, now: now).first { $0.view.id == id && $0.view.kind == .permission }
-        guard let detail = card?.view.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else { return nil }
-        return detail
+        permissionRequest(key, id)?.permissionDetail
     }
 
     public func answerTeamPermission(key: CliSessionKey, id: String, decision: CliDecision) async throws {
@@ -3187,8 +3280,22 @@ public final class CliAgentsModel {
         }
     }
 
-    @discardableResult private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws -> String? {
-        let issued = requests.records[key]?.first { $0.id == id }?.view.createdAt
+    @discardableResult private func submitAnswer(
+        key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?,
+        always requestedAlways: Bool, reviewed: CliRequest? = nil
+    ) async throws -> String? {
+        let record = requests.records[key]?.first { $0.id == id }
+        if reviewed?.isMessageConfirmation == true || record?.view.isMessageConfirmation == true {
+            // Only the exact live card can authorize a send. A board summary or a worker shortcut cannot.
+            guard let reviewed, let record, !record.closed, !record.dismissed,
+                  record.view == reviewed, reviewed.expiresAt > Self.currentMs(),
+                  !requestedAlways, answers == nil,
+                  decision == .deny || (decision == .allow && reviewed.permissionContent.canAllow(inConversation: false)) else {
+                throw CoreError(kind: .unsupported, message: "请重新核对这条会话消息")
+            }
+        }
+        let always = requestedAlways && decision == .allow && reviewed?.offersAlways == true
+        let issued = record?.view.createdAt
         clearAnswerError(key)
         touch()
         // Optimistically settle immediately so approval cards never block on the Core -> Device round trip.
@@ -3611,14 +3718,14 @@ public final class CliAgentsModel {
             else if let run { mergeTeamRun(run) }
             scheduleBoardRefresh()
         case .accounts(let deviceId, let accounts):
-            let previousAccounts: [CliAccountView]?
-            if let idx = devices.firstIndex(where: { $0.id == deviceId }) {
-                previousAccounts = devices[idx].accounts
+            let previousAccounts = devices.first { $0.id == deviceId }?.accounts
+            if let idx = rawCliDevices.firstIndex(where: { $0.id == deviceId }) {
+                rawCliDevices[idx].accounts = accounts
+                recomputeMergedDevices()
+            } else if let idx = devices.firstIndex(where: { $0.id == deviceId }) {
                 var copy = devices
                 copy[idx].accounts = accounts
                 devices = copy
-            } else {
-                previousAccounts = nil
             }
             let affectedEngines = Self.changedAccountEngines(previous: previousAccounts, next: accounts)
             if !affectedEngines.isEmpty {
@@ -3648,7 +3755,8 @@ public final class CliAgentsModel {
             timelineRevision &+= 1
             generation += 1
             requestsGeneration += 1
-            if devices != newDevices { devices = newDevices }
+            setRawCliDevices(newDevices)
+            maybeRefreshManagedDevices(for: newDevices)
             if sessions != newSessions { sessions = newSessions }
             if !suggestions.isEmpty {
                 let validKeys = Set(newSessions.filter { $0.online && $0.state != .running && !$0.archived && !$0.hidden }.map(\.key))
@@ -3697,7 +3805,10 @@ public final class CliAgentsModel {
                 next.removeAll { gone.contains($0.key) }
             }
             if sessions != next { sessions = next }
-            if let newDevices, devices != newDevices { devices = newDevices }
+            if let newDevices {
+                setRawCliDevices(newDevices)
+                maybeRefreshManagedDevices(for: newDevices)
+            }
             directoryDidUpdate(fromServer: true)
             settleLaunches()
             evaluateNotifications()
@@ -4011,7 +4122,7 @@ public final class CliAgentsModel {
             teams = cachedTeams
             teamIndex = CliTeamIndex.build(cachedTeams)
         }
-        devices = cached.devices
+        setRawCliDevices(cached.devices)
         sessions = cached.sessions
         directoryDidUpdate(fromServer: false)
     }
@@ -4268,11 +4379,11 @@ public final class CliAgentsModel {
                     return "\(view.key)|\(view.phase.rawValue)|\(d.id)|\(d.status.rawValue)|\(d.reworkCount)|\(d.title)|\(d.question ?? "")|\(view.error ?? "")"
                 }
                 switch view.phase {
-                case .dispatched, .reviewing, .decide, .needsYou:
+                case .dispatched, .decide, .needsYou:
                     return "\(view.key)|\(view.phase.rawValue)"
                 case .error:
                     return "\(view.key)|\(view.phase.rawValue)|\(view.since)|\(view.error ?? "")"
-                case .asked, .done, .working, .idle:
+                case .asked, .done, .working, .reviewing, .completed, .failed, .cancelled, .idle:
                     return nil
                 }
             }

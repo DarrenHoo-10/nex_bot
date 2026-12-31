@@ -6,7 +6,6 @@ public enum CliAttentionFilter: String, Sendable, Hashable, CaseIterable, Identi
     case needsYou = "needs_you"
     case decide
     case done
-    /// Combines `dispatched` and `reviewing` phases.
     case dispatched
 
     public var id: String { rawValue }
@@ -27,7 +26,7 @@ public enum CliAttentionFilter: String, Sendable, Hashable, CaseIterable, Identi
         case .needsYou: phase == .needsYou
         case .decide: phase == .decide
         case .done: phase.isUnreadResult
-        case .dispatched: phase == .dispatched || phase == .reviewing
+        case .dispatched: phase == .dispatched
         }
     }
 }

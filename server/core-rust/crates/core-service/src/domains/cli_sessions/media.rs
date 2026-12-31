@@ -457,6 +457,14 @@ impl Hub {
         d: &str,
         args: &mut Value,
     ) -> Result<()> {
+        // Agent messages are plain text. Never issue attachment tickets for
+        // image references copied from another session.
+        if args["clientMessageId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("agent-message:"))
+        {
+            return Ok(());
+        }
         self.sign_cli_media(tx, d, args, &[]).await
     }
     pub(super) async fn deliver_media_with_prefix(
@@ -481,7 +489,7 @@ impl Hub {
         }
         let prefix = prefix.to_owned();
         let tail = tail.to_owned();
-        let mut tail_args = json!({"text": tail});
+        let mut tail_args = json!({"text": tail,"clientMessageId":args["clientMessageId"]});
         self.deliver_media(tx, d, &mut tail_args).await?;
         let signed_tail = tail_args["text"].as_str().unwrap_or(&tail);
         if let Some(combined) =

@@ -243,8 +243,18 @@ impl Links<PgWrite> for Partners {
     ) -> Pending<'a, Access> {
         Box::pin(async move { Ok(self.access(tx.context())) })
     }
-    fn update<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: Update<'a>) -> Pending<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn update<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        update: Update<'a>,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if matches!(update, Update::Bootstrap) {
+                tx.lock_inbox(bot).await?;
+            }
+            Ok(())
+        })
     }
     fn approval_version<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, i64> {
         Box::pin(async { Ok(1) })
@@ -375,6 +385,54 @@ async fn create(app: &axum::Router, name: &str) -> String {
     v["id"].as_str().unwrap().into()
 }
 #[tokio::test]
+async fn bootstrap_handles_empty_workspaces_and_anchors_only_missing_active_inboxes() {
+    for empty in [true, false] {
+        isolated(move |db| async move {
+            let (app, ctx, fence) = fixture(&db).await;
+            let store = app.store().unwrap();
+            if !empty {
+                db.seed(
+                    store,
+                    &ctx,
+                    &fence,
+                    "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
+                    VALUES (app.current_wid(),'a','personal','local-owner','active'),
+                           (app.current_wid(),'b','personal','local-owner','archived')",
+                )
+                .await;
+            }
+            for _ in 0..2 {
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                tx.bootstrap_bots(&Partners::default()).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM app.agent_bootstrap WHERE wid=$1")
+                    .bind(db.wid)
+                    .fetch_one(&db.admin)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1);
+            let ids: Vec<String> =
+                sqlx::query_scalar("SELECT bot_id FROM app.inbox WHERE wid=$1 ORDER BY bot_id")
+                    .bind(db.wid)
+                    .fetch_all(&db.admin)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                ids,
+                if empty {
+                    Vec::<String>::new()
+                } else {
+                    vec!["a".to_owned()]
+                }
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn profiles_avatars_skills_versions_and_archive() {
     isolated(|db| async move {
         let (state, ctx, fence, _) = state(&db).await;
@@ -383,9 +441,13 @@ async fn profiles_avatars_skills_versions_and_archive() {
         assert_eq!(ROUTES.len(), 14);
         let send = |path, data| post_json(&app, "owner", path, data);
         assert_eq!(post_json(&app, "", "/api/bots", json!({})).await.0, 401);
+        // The isolated fixture has no background sync-outbox publisher.
+        store.publish_sync(&ctx, &fence).await.unwrap();
         let before = store.read(&ctx).await.unwrap().cursor().await.unwrap().0;
         let id = create(&app, "bot").await;
+        store.publish_sync(&ctx, &fence).await.unwrap();
         let other = create(&app, "other").await;
+        store.publish_sync(&ctx, &fence).await.unwrap();
         let after = store.read(&ctx).await.unwrap().cursor().await.unwrap().0;
         assert_eq!(after, before + 2);
         let ordered: Vec<String> =

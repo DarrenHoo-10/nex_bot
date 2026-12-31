@@ -244,7 +244,7 @@ impl Hub {
         Ok(Some(json!({"outcome":outcome})))
     }
 
-    fn typing(&self, key: &str) -> Result<bool> {
+    pub(in crate::domains::cli_sessions) fn typing(&self, key: &str) -> Result<bool> {
         Ok(self
             .0
             .drafts

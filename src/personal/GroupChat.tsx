@@ -1,7 +1,7 @@
 // One group's conversation. It uses the private chat's transcript and composer styles; only the member strip,
 // the names above replies and the inline @ menu are its own.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from "react";
-import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, Copy, CornerUpLeft, FileText, MoreHorizontal, Plus, Square, X } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, Check, ChevronDown, ChevronLeft, ClipboardList, Copy, CornerUpLeft, FileText, MoreHorizontal, Plus, Square, X } from "lucide-react";
 import type { BotCollaboration } from "../../shared/bot-collaboration";
 import type { GroupDelivery, GroupDiscuss, GroupFile, GroupHistory, GroupMessage } from "../../shared/personal-groups";
 import { useTranscriptScroll } from "../lib/bottom-follow";
@@ -29,6 +29,8 @@ import {
   type WhoTarget,
 } from "./group-discuss";
 import { groupApi, GroupAvatar, refreshGroups, useGroupData, type Input } from "./GroupContacts";
+import { formatWorkTitle, type GroupBoardWork } from "./group-board";
+import { boardText } from "./group-board-i18n";
 import { applyMention, mentionedMembers, mentionQuery } from "./group-mentions";
 import { approvalButton } from "./ui/overlay";
 import { PRIVACY_CHANGE } from "./workspace-sync";
@@ -150,19 +152,22 @@ function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>, close: () => vo
   else if (event.key === "Tab") { close(); }
 }
 
-export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, initial, menu, edit, work, reply }: {
+export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply, boardOpen = false, onToggleBoard, jumpMessage, continueWork, onGroupState }: {
   id: string;
   /** The Agents this group put to work. */
   work: readonly BotCollaboration[];
   /** Set here so a card can bring the Bot's question to the composer. */
   reply: RefObject<(item: BotCollaboration) => void>;
-  jumpCollab?: { id: string; groupId: string; member: string; nonce: number } | null;
-  onConsumedJumpCollab?(): void;
   focus?: number;
   bots: RecordRow[];
   initial: string;
   menu(): void;
   edit(group: GroupHistory["group"]): void;
+  boardOpen?: boolean;
+  onToggleBoard?(opener?: HTMLElement | null): void;
+  jumpMessage?: RefObject<(messageId: string) => void>;
+  continueWork?: RefObject<(item: GroupBoardWork) => void>;
+  onGroupState?(info: { id: string; name: string; archived: boolean; revision: string; active: boolean }): void;
 }) {
   const [before, setBefore] = useState<number | undefined>(focus ? focus + 1 : undefined);
   const [olderPages, setOlderPages] = useState<GroupMessage[]>([]);
@@ -172,6 +177,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   const [selection, setSelection] = useState<Set<string> | null>(null);
   const [deleted, setDeleted] = useState<string[]>([]);
   const [quote, setQuote] = useState<GroupMessage>();
+  const [workChoice, setWorkChoice] = useState<{ work: GroupBoardWork; clientId?: string }>();
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -210,6 +216,7 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
     let closed = false;
     // The latest page reloads by itself. Earlier pages are read again behind the current ones.
     const withdrawn = (event: Event) => {
+      setWorkChoice(undefined);
       const ids = (event as CustomEvent<string[]>).detail;
       if (ids.length) {
         setDeleted((previous) => [...previous, ...ids]);
@@ -249,10 +256,27 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   }, [id, last, before]);
   useEffect(() => {
     setLive(!!data?.deliveries.some((d) => WORKING.includes(d.status)));
+    if (data?.group.archived) setWorkChoice(undefined);
     if (!data) return;
     const held = new Set(data.messages.map((m) => m.id));
     setOutgoing((current) => current.some((o) => o.sentId && held.has(o.sentId)) ? current.filter((o) => !o.sentId || !held.has(o.sentId)) : current);
   }, [data]);
+
+  const boardStateRevision = useMemo(() => {
+    if (!data) return "";
+    const deliveries = data.deliveries.map((d) => `${d.id}:${d.status}`).join(",");
+    return `${data.group.version}:${data.group.archived ? 1 : 0}:${data.messages.length}:${last ?? 0}:${deliveries}`;
+  }, [data, last]);
+  useEffect(() => {
+    if (!data || !onGroupState) return;
+    onGroupState({
+      id: data.group.id,
+      name: data.group.name,
+      archived: data.group.archived,
+      revision: boardStateRevision,
+      active: live,
+    });
+  }, [data, boardStateRevision, live, onGroupState]);
 
   const messages = useMemo(() => {
     if (!data) return [];
@@ -271,21 +295,6 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   useEffect(() => { if (!open.length) setThinkingExpanded(false); }, [open.length]);
   useLayoutEffect(() => { scroll.applyLayout(); }, [messages.length, last, open.length, thinkingExpanded, scroll.applyLayout]);
   useLayoutEffect(() => { if (sendPin) scroll.pinToBottom("auto"); }, [sendPin, scroll.pinToBottom]);
-  useEffect(() => {
-    if (!jumpCollab || !data || data.group.id !== jumpCollab.groupId) return;
-    const frame = window.requestAnimationFrame(() => {
-      const card = document.getElementById(collaborationAnchor(jumpCollab.id));
-      if (card) {
-        scroll.detach();
-        card.scrollIntoView({ block: "center", behavior: "smooth" });
-      } else {
-        store?.open(jumpCollab.id, jumpCollab.member);
-      }
-      onConsumedJumpCollab?.();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [jumpCollab, data, scroll, store, onConsumedJumpCollab]);
-
   const control = useCallback(async (action: string, fields: Input) => {
     const digest = JSON.stringify([action, fields]);
     if (controlOp.current?.digest !== digest) controlOp.current = { digest, key: crypto.randomUUID() };
@@ -306,7 +315,8 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   const deliver = useCallback((item: Outgoing) => {
     sending.current = sending.current.then(async () => {
       try {
-        const sent = await groupApi<{ id: string }>("send", { ...item.body, groupId: id, clientId: item.clientId });
+        const sent = await groupApi<{ id: string; workId?: string }>("send", { ...item.body, groupId: id, clientId: item.clientId });
+        setWorkChoice((current) => current?.clientId === item.clientId ? undefined : current);
         setOutgoing((list) => list.map((o) => o.clientId === item.clientId ? { ...o, sentId: sent.id, error: undefined } : o));
         refreshGroups();
       } catch (failure) {
@@ -347,14 +357,30 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   const consenting = data.dispatchConsent;
   const failedCopy = new Map(outgoing.map((o) => [o.message.id, o]));
 
+  if (continueWork) continueWork.current = (item) => {
+    if (group.archived || !item.status) return;
+    setSelection(null);
+    setWorkChoice({ work: item });
+    composer.current?.focus({ preventScroll: true });
+  };
+  // Reserve the choice for one queued message. A failure makes it available
+  // again, and a late acknowledgement cannot clear a newer selection.
+  const nextWork = workChoice && !outgoing.some((o) => o.clientId === workChoice.clientId && !o.error)
+    ? workChoice.work : undefined;
   const send = (text: string, mentions: string[], files: GroupFile[], discuss?: GroupDiscuss) => {
     const clientId = crypto.randomUUID();
+    const chosen = discuss ? undefined : nextWork;
+    if (chosen) setWorkChoice({ work: chosen, clientId });
     const item: Outgoing = {
       clientId,
-      body: { content: text, mentions, ...(discuss ? { discuss } : {}), quoteId: quote?.id, fileIds: files.map((file) => file.id) },
+      body: {
+        content: text, mentions, quoteId: quote?.id, fileIds: files.map((file) => file.id),
+        ...(discuss ? { discuss } : {}), ...(chosen ? { workId: chosen.id } : {}),
+      },
       message: {
         id: `optimistic:${clientId}`, rootId: `optimistic:${clientId}`, seq: Number.MAX_SAFE_INTEGER, senderId: null, author: initial || "我",
-        content: text, mentions, quoteId: quote?.id ?? null, files, route: discuss ? "discuss" : "sending", note: "", createdAt: Date.now(),
+        content: text, mentions, quoteId: quote?.id ?? null, files, route: discuss ? "discuss" : "sending",
+        note: chosen ? formatWorkTitle(chosen) : "", createdAt: Date.now(),
         ...(discuss ? { discuss } : {}),
       },
     };
@@ -412,6 +438,11 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
       setError(userErrorText(failure, "找不到引用的消息"));
     }
   };
+  if (jumpMessage) {
+    jumpMessage.current = (messageId: string) => {
+      void jump(messageId);
+    };
+  }
   const copy = async (m: GroupMessage) => {
     try {
       await navigator.clipboard.writeText(m.content);
@@ -534,6 +565,19 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
           {members.slice(0, 5).map((bot) => <AgentAvatar key={str(bot.id)} bot={bot} allBots={bots} size={22}/>)}
           {members.length > 5 ? <span className="group-members-more">+{members.length - 5}</span> : null}
         </button>
+        {onToggleBoard ? (
+          <button
+            type="button"
+            className={`icon-button group-board-toggle${boardOpen ? " is-active" : ""}`}
+            aria-label={boardText(boardOpen ? "groupBoard.close" : "groupBoard.open")}
+            title={boardText("groupBoard.title")}
+            aria-expanded={boardOpen}
+            aria-controls="group-board-panel"
+            onClick={(event) => onToggleBoard(event.currentTarget)}
+          >
+            <ClipboardList size={18} aria-hidden="true"/>
+          </button>
+        ) : null}
         <button type="button" className="icon-button" aria-label="群资料" onClick={() => edit(group)}><MoreHorizontal size={18}/></button>
       </div>
     </header>
@@ -593,7 +637,8 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
             scroll.detach();
             card.scrollIntoView({ block: "center", behavior: "smooth" });
           }}/>
-          <GroupComposer key={id} composer={composer} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId} canDiscuss={data.canDiscuss === true} mention={mention}
+          <GroupComposer key={id} composer={composer} groupId={id} name={group.name} members={members} bots={bots} leadId={group.leadId} canDiscuss={data.canDiscuss === true && !nextWork} mention={mention}
+            nextWork={nextWork} clearWork={() => setWorkChoice(undefined)}
             quote={quote} clearQuote={() => setQuote(undefined)} onError={setError} onSend={send}
             onStop={open.length ? stopAll : undefined} stopping={busy}/></>}
     </div>
@@ -776,11 +821,12 @@ function WhoMenu({ members, bots, leadId, canDiscuss, answer, onSelect, focusFie
   </div>;
 }
 
-function GroupComposer({ composer, groupId, name, members, bots, leadId, canDiscuss, mention, quote, clearQuote, onSend, onStop, stopping, onError }: {
+function GroupComposer({ composer, groupId, name, members, bots, leadId, canDiscuss, mention, nextWork, clearWork, quote, clearQuote, onSend, onStop, stopping, onError }: {
   composer: RefObject<HTMLTextAreaElement | null>;
   groupId: string; name: string; members: RecordRow[]; bots: RecordRow[]; leadId: string | null; canDiscuss: boolean;
   /** Set here so an avatar in the conversation can put its name into the field. */
   mention: RefObject<(bot: RecordRow) => void>;
+  nextWork?: GroupBoardWork; clearWork(): void;
   quote?: GroupMessage; clearQuote(): void; onError(message: string): void;
   onSend(text: string, mentions: string[], files: GroupFile[], discuss?: GroupDiscuss): void; onStop?: () => void; stopping: boolean;
 }) {
@@ -902,6 +948,11 @@ function GroupComposer({ composer, groupId, name, members, bots, leadId, canDisc
     }
   };
   return <div className="composer-area">
+    {nextWork ? <div className="quote-bar group-work-choice">
+      <ClipboardList size={16} aria-hidden="true"/>
+      <div role="status"><strong>{boardText("groupBoard.work.next")}</strong><span title={formatWorkTitle(nextWork)}>{formatWorkTitle(nextWork)}</span></div>
+      <button type="button" aria-label={boardText("groupBoard.work.cancel")} onClick={() => { clearWork(); field.current?.focus({ preventScroll: true }); }}><X size={16}/></button>
+    </div> : null}
     {quote ? <div className="quote-bar"><div><strong>引用 {quote.senderId ? quote.author : "我"}</strong><span>{cleanGroupPreview(quote.content).slice(0, 140)}</span></div><button type="button" aria-label="取消引用" onClick={clearQuote}><X size={14}/></button></div> : null}
     {matches.length ? <div className="at-menu" role="listbox" aria-label="群成员">{matches.map((bot, index) => <button type="button" role="option" aria-selected={index === selected} key={str(bot.id)} className={index === selected ? "selected" : ""} onMouseDown={(event) => { event.preventDefault(); pick(bot); }}>
       <AgentAvatar bot={bot} allBots={bots} size={28}/>

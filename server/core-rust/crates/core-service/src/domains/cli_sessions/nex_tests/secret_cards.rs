@@ -68,7 +68,7 @@ impl VaultSessions for OkVaultSessions {
     }
 }
 
-async fn owner_context(wid: Uuid, method: &str, path: &'static str) -> WorkspaceContext {
+pub(super) async fn owner_context(wid: Uuid, method: &str, path: &'static str) -> WorkspaceContext {
     let route = RouteId(path);
     let env = RouteEnvelope {
         version: 1,

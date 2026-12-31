@@ -1,7 +1,7 @@
 // Collaboration ("协作") preferences inside SettingsPage (design section 9.6).
 import { Switch } from "../ui";
 import { useEffect, useState } from "react";
-import { Check, Minus, Plus } from "lucide-react";
+import { Check, ChevronRight, Minus, Plus } from "lucide-react";
 import type { PlushId } from "../../../shared/personal-appearance";
 import { AgentAvatar } from "../components/AgentAvatar";
 import type { CliEngine } from "../../../shared/cli-agents";
@@ -17,6 +17,8 @@ import {
   type CliTeamDispatchMode,
   type CliTeamSettings,
 } from "./team";
+import { WorkerHistoryDialog } from "./WorkerHistoryDialog";
+import { workerHistoryText } from "./worker-history-i18n";
 
 const DISPATCH_OPTIONS: Array<{ mode: CliTeamDispatchMode; hint: string; crew: PlushId[]; asleep?: boolean }> = [
   { mode: "prompt", hint: "你在对话中提出协作后，由主会话自行拆解和派活", crew: ["blue"] },
@@ -45,6 +47,7 @@ export function TeamSettings({ active }: { active: boolean }) {
   const [scriptSaved, setScriptSaved] = useState(false);
   const [error, setError] = useState("");
   const [scriptError, setScriptError] = useState("");
+  const [workerHistoryOpen, setWorkerHistoryOpen] = useState(false);
 
   useEffect(() => {
     if (!active) return;
@@ -168,6 +171,16 @@ export function TeamSettings({ active }: { active: boolean }) {
               onChange={(mode: CliNetworkProxyMode) => void update({ networkProxy: mode })}
             />
           </div>
+          <button
+            type="button"
+            className="pref-row pref-row-link team-history-row"
+            onClick={() => setWorkerHistoryOpen(true)}
+          >
+            <div className="pref-copy">
+              <strong>{workerHistoryText("workerHistory.entry")}</strong>
+            </div>
+            <ChevronRight size={16} aria-hidden="true" />
+          </button>
         </div>
       </section>
 
@@ -262,6 +275,10 @@ export function TeamSettings({ active }: { active: boolean }) {
         {error ? <p className="preferences-notice" role="alert">{error}</p> : null}
       </section>
       </div>
+      <WorkerHistoryDialog
+        open={workerHistoryOpen}
+        onClose={() => setWorkerHistoryOpen(false)}
+      />
     </div>
   );
 }

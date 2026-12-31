@@ -100,8 +100,16 @@ fn activity(member: &Value) -> Option<String> {
     (cleaned != "未知").then_some(cleaned)
 }
 
+fn ended(card: &Value) -> bool {
+    !card["endedAt"].is_null()
+        || matches!(
+            card["status"].as_str(),
+            Some("completed" | "failed" | "cancelled" | "accepted" | "reviewing")
+        )
+}
+
 fn priority(card: &Value) -> u8 {
-    if !card["endedAt"].is_null() {
+    if ended(card) {
         return 3;
     }
     let members = card["members"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -136,21 +144,17 @@ fn ago(member: &Value, at: i64) -> String {
 }
 
 fn status_label(card: &Value) -> &'static str {
-    if card["answer"]["pending"] == true {
-        return "用户已答，等继续";
-    }
-    let lead_failed = card["members"]
-        .as_array()
-        .and_then(|m| m.first())
-        .is_some_and(|m| m["status"] == "failed");
-    if card["status"] == "reviewing" && lead_failed {
-        return "执行失败，待验收";
-    }
     match card["status"].as_str().unwrap_or("") {
-        "running" => "进行中",
-        "reviewing" => "待验收",
-        "accepted" => "已验收",
+        "completed" | "accepted" => "已完成",
+        "failed" => "执行失败",
         "cancelled" => "已取消",
+        // Older cards encode the turn outcome on the lead member.
+        "reviewing" => match card["members"][0]["status"].as_str() {
+            Some("failed") => "执行失败",
+            Some("stopped") => "已取消",
+            _ => "已完成",
+        },
+        _ if card["answer"]["pending"] == true => "用户已答，等继续",
         "needs_user" => "等用户",
         _ => "进行中",
     }
@@ -171,10 +175,7 @@ fn role_label(status: &str) -> &'static str {
 fn current_member(card: &Value) -> Option<&Value> {
     let members = card["members"].as_array()?;
     let lead = members.first()?;
-    if !card["endedAt"].is_null()
-        || card["question"].as_str().is_some_and(|q| !q.is_empty())
-        || card["status"] == "reviewing"
-    {
+    if ended(card) || card["question"].as_str().is_some_and(|q| !q.is_empty()) {
         return Some(lead);
     }
     let active: Vec<&Value> = members.iter().filter(|m| m["replaced"] != true).collect();
@@ -297,7 +298,7 @@ pub fn format_status(mut items: Vec<BotStatusItem>, live: &Value, detail: bool, 
             entry.insert("next".into(), json!(line(next)));
         }
         entry.insert("changes".into(), card["changes"].clone());
-        if !card["endedAt"].is_null()
+        if ended(card)
             && let Some(conclusion) = activity(lead)
         {
             entry.insert("conclusion".into(), json!(conclusion));

@@ -150,9 +150,12 @@ fn mcp_catalog_matches_dispatch() {
         panic!("tools")
     };
     let catalog = v["result"]["tools"].as_array().expect("schema");
-    assert_eq!(catalog.len(), 36);
+    assert_eq!(catalog.len(), 42);
     for item in catalog {
-        let args = json!({"id":"i","book":"b","page":"p","chatId":"dm","botId":"b","taskId":"t","key":"k","deviceId":"d","secretId":"s","attachmentId":"a"});
+        let mut args = json!({"id":"i","book":"b","page":"p","chatId":"dm","botId":"b","taskId":"t","key":"k","deviceId":"d","secretId":"s","attachmentId":"a"});
+        if item["name"].as_str().unwrap().starts_with("nex_group_") {
+            args["groupId"] = json!("g");
+        }
         assert!(matches!(
             mcp::request(
                 &json!({"method":"tools/call","params":{"name":item["name"],"arguments":args}})
@@ -164,6 +167,124 @@ fn mcp_catalog_matches_dispatch() {
         mcp::request(&json!({"method":"notifications/initialized"})),
         Ok(mcp::Rpc::Immediate(None))
     ));
+}
+
+#[test]
+fn work_tools_select_their_own_action_and_match_native_schemas() {
+    let catalog: Value = serde_json::from_str(include_str!("tools.json")).unwrap();
+    let runtime: Value = serde_json::from_str(include_str!("../runtime/catalog.json")).unwrap();
+    for (suffix, extra) in [
+        ("search", json!({"query":"topic"})),
+        ("create", json!({"title":"topic","goal":"goal"})),
+        ("attach", json!({"workId":"w"})),
+        ("update", json!({"workId":"w","status":"waiting"})),
+    ] {
+        let name = format!("nex_group_work_{suffix}");
+        let mut call = json!({"method":"tools/call","params":{"name":name,"arguments":extra}});
+        assert!(mcp::request(&call).is_err());
+        let mut args = extra;
+        args["groupId"] = json!("g");
+        args["deliveryId"] = json!("d");
+        args["action"] = json!("spoof");
+        call["params"]["arguments"] = args.clone();
+        let mcp::Rpc::Call(request) = mcp::request(&call).unwrap() else {
+            panic!("work operation");
+        };
+        assert_eq!(request.op, Op::GroupWork);
+        assert!(!request.op.read_only());
+        assert_eq!(request.object, "g");
+        args["action"] = json!(suffix);
+        assert_eq!(request.data, args);
+
+        let tool = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        let broker = runtime["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["action"] == format!("group.work.{suffix}"))
+            .unwrap();
+        let mut schema = broker["entry"]["parameters"].clone();
+        schema["properties"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("action");
+        assert_eq!(
+            schema["required"].as_array_mut().unwrap().remove(0),
+            "action"
+        );
+        assert_eq!(tool["inputSchema"], schema, "{name}");
+    }
+}
+
+#[test]
+fn board_tools_use_group_routes_and_match_broker_fields() {
+    let catalog: Value = serde_json::from_str(include_str!("tools.json")).unwrap();
+    let runtime: Value = serde_json::from_str(include_str!("../runtime/catalog.json")).unwrap();
+    for (suffix, op) in [("read", Op::GroupBoardRead), ("write", Op::GroupBoardWrite)] {
+        let name = format!("nex_group_board_{suffix}");
+        let mut call = json!({"method":"tools/call","params":{"name":name,"arguments":{}}});
+        assert!(mcp::request(&call).is_err());
+        let args = if op == Op::GroupBoardWrite {
+            json!({"groupId":"g","clientId":"c","deliveryId":"d","scope":"work","action":"update",
+                "entryId":"i","expectedVersion":3,"summary":"updated","notifyBotId":"peer"})
+        } else {
+            json!({"groupId":"g","scope":"work","workId":"r","afterSeq":0,"includeClosed":true})
+        };
+        call["params"]["arguments"] = args.clone();
+        let mcp::Rpc::Call(request) = mcp::request(&call).unwrap() else {
+            panic!("board operation");
+        };
+        assert_eq!(request.op, op);
+        assert_eq!(request.object, "g");
+        assert_eq!(request.data, args);
+        let tool = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap();
+        let broker = runtime["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["action"] == format!("group.board.{suffix}"))
+            .unwrap();
+        let properties = &tool["inputSchema"]["properties"];
+        let native = &broker["entry"]["parameters"];
+        if op == Op::GroupBoardWrite {
+            assert_eq!(properties["notifyBotId"], json!({"type":"string"}));
+            assert_eq!(
+                native["properties"]["notifyBotId"],
+                properties["notifyBotId"]
+            );
+            assert_eq!(
+                native["required"],
+                json!(["action", "groupId", "boardAction"])
+            );
+            assert_eq!(
+                tool["inputSchema"]["required"],
+                json!(["groupId", "clientId", "action"])
+            );
+        } else {
+            assert!(properties.get("notifyBotId").is_none());
+            assert!(native["properties"].get("notifyBotId").is_none());
+        }
+        for (key, field) in native["properties"].as_object().unwrap() {
+            if key != "action" {
+                let key = if key == "boardAction" {
+                    "action"
+                } else {
+                    key.as_str()
+                };
+                assert_eq!(&properties[key], field, "{name}.{key}");
+            }
+        }
+    }
 }
 
 #[test]

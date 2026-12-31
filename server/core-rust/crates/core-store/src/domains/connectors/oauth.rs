@@ -447,6 +447,10 @@ impl PgWrite {
         if n.rows_affected() != 1 {
             return self.oauth_error(id, CHANGED).await;
         }
+        if p == "github" {
+            self.cancel_pending_auto_events_for_connector(&cid, now)
+                .await?;
+        }
         sqlx::query("UPDATE app.connector_oauth SET status='connected',connector_id=$3,verifier=NULL,state_hash=NULL,device=NULL WHERE wid=$1 AND id=$2").bind(wid).bind(id).bind(&cid).execute(self.connection()).await.map_err(db_error)?;
         svc.port.audit(self, "connector.connect", &cid).await?;
         Ok(json!({"ok":true}))
@@ -460,7 +464,20 @@ impl PgWrite {
 impl PgWrite {
     pub async fn next_connector_tick(&mut self) -> Result<u64> {
         job(self)?;
-        let delay:Option<i64>=sqlx::query_scalar("SELECT min(poll_after)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint FROM app.connector_oauth WHERE wid=$1 AND status='pending'").bind(self.context().wid()).fetch_one(self.connection()).await.map_err(db_error)?;
-        Ok(delay.unwrap_or(15000).clamp(1, 15000) as u64)
+        let oauth_delay: Option<i64> = sqlx::query_scalar(
+            "SELECT min(poll_after)-floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+             FROM app.connector_oauth WHERE wid=$1 AND status='pending'",
+        )
+        .bind(self.context().wid())
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        let auto_delay = self.next_auto_event_delay().await?;
+        let delay = match (oauth_delay, auto_delay) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 15000,
+        };
+        Ok(delay.clamp(1, 15000) as u64)
     }
 }

@@ -561,6 +561,8 @@ describe("native nex launcher and native session identity", () => {
       const names = ((listed.result as Rec).tools as Array<{ name: string }>).map((tool) => tool.name);
       expect(names).toContain("nex_devices");
       expect(names).toContain("nex_start");
+      expect(names).not.toContain("nex_message");
+      expect(names).not.toContain("nex_message_id");
       expect(names).not.toContain("nex_secret_list");
       expect(names).not.toContain("nex_todo_list");
       expect(names).not.toContain("nex_memory_recall");
@@ -657,6 +659,7 @@ describe("native nex launcher and native session identity", () => {
     daemon.loaded = [XID(1)];
 
     let tablePaused: Promise<void> | null = null;
+    let lookupStarted = false;
     const procs = makeProcTable([
       { pid: 4301, ppid: 1, createTime: LSTART, name: "claude" },
       { pid: 8801, ppid: 1, createTime: LSTART, name: "codex" },
@@ -685,7 +688,10 @@ describe("native nex launcher and native session identity", () => {
       codexDaemon: { connect: async () => daemon.peer, detect: async () => true, listEveryMs: 0, retryMs: 60_000 },
       createHookServer: (opts) => new HookServer({ ...opts, enableHttpFallback: true }),
       nativeProcessTable: async () => {
-        if (tablePaused) await tablePaused;
+        if (tablePaused) {
+          lookupStarted = true;
+          await tablePaused;
+        }
         return new Map(procs.table);
       },
     });
@@ -769,6 +775,9 @@ describe("native nex launcher and native session identity", () => {
     }
 
     // 4. Mid-flight unlink/token rotation aborts an in-progress native identity lookup without calling Core.
+    // A new caller PID forces a lookup even while the previous HTTP snapshot is cached.
+    const nextPid = Math.max(...procs.table.keys()) + 1;
+    procs.registerChild(nextPid, httpCaller.ppid);
     const releaseTable: { fn?: () => void } = {};
     tablePaused = new Promise<void>((resolve) => { releaseTable.fn = resolve; });
     const countBeforeRotate = t.messages.filter((m) => m.type === "cli.team.call").length;
@@ -777,12 +786,15 @@ describe("native nex launcher and native session identity", () => {
       kind: "team",
       command: "status",
       args: {},
-      caller: httpCaller,
+      caller: { ...httpCaller, pid: nextPid },
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    t.bridge.unlink();
-    releaseTable.fn?.();
-    tablePaused = null;
+    try {
+      await until(() => lookupStarted);
+      t.bridge.unlink();
+    } finally {
+      releaseTable.fn?.();
+      tablePaused = null;
+    }
     const rotatedReply = await inflightHttp;
     expect(rotatedReply.body.ok).toBe(false);
     expect(t.messages.filter((m) => m.type === "cli.team.call")).toHaveLength(countBeforeRotate);
@@ -945,7 +957,7 @@ describe("native nex launcher and native session identity", () => {
       data: { runId: "run-3", ids: ["mail-9"] },
     });
     const brokenOut = await brokenHook;
-    expect(brokenOut.code).toBe(0);
+    expect(brokenOut.code, brokenOut.stderr).toBe(0);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(t.messages.filter((m) => m.type === "cli.team.call" && m.command === "pull-ack")).toHaveLength(ackCountBeforeBroken);
   });
@@ -1016,6 +1028,7 @@ describe("native nex launcher and native session identity", () => {
     const t = setup({
       nativeNex: true,
       agyDir,
+      resolveCli: async (engine) => engine === "agy" ? "/fake/bin/agy" : null,
       agyWriters: async () => ({
         sessions: new Set([agyIdExplicit]),
         pidsBySession: new Map([[agyIdExplicit, [6201]]]),

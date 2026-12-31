@@ -149,6 +149,7 @@ async function mount(rows: { devices: ReturnType<typeof device>[]; sessions: Ret
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Offline fixture")));
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
   HTMLElement.prototype.showPopover ??= function () {}; HTMLElement.prototype.hidePopover ??= function () {};
   localStorage.clear();
@@ -217,7 +218,7 @@ describe("Agent attention snapshots", () => {
   };
   const recent = Date.now();
   const row = (title: string, order = 0) => session({ title, nativeId: "attention-" + order, lastActivityAt: recent - order });
-  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
+  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, completed: 40, failed: 40, cancelled: 40, idle: 40 };
   function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
     return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
   }
@@ -236,7 +237,7 @@ describe("Agent attention snapshots", () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   it("keeps attention on the original rows with no duplicate section or owner marks", async () => {
-    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲", "返修", "验收"].map(row);
+    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲", "续派", "旧单"].map(row);
     rows[4].state = "running";
     rows[1].state = "waiting";
     await mount({ devices: [device()], sessions: rows }, undefined, { bots });
@@ -245,15 +246,15 @@ describe("Agent attention snapshots", () => {
       view(rows[0], "error"), view(rows[1], "needs_you"),
       view(rows[2], "decide", { dispatch: { ...dispatch, status: "needs_user", question: "继续吗？" } }),
       view(rows[3], "done"), view(rows[4], "working"), view(rows[5], "dispatched", { dispatch }),
-      view(rows[6], "idle"), view(rows[7], "dispatched", { dispatch: { ...dispatch, reworkCount: 1 } }),
-      view(rows[8], "reviewing", { dispatch }),
+      view(rows[6], "idle"), view(rows[7], "dispatched", { dispatch: { ...dispatch, reworkCount: 3 } }),
+      view(rows[8], "completed"),
     );
     expect(container.querySelector(".na-active")).toBeNull();
     expect(text()).not.toContain("进行中");
     const item = (title: string) => container.querySelector('.cli-device .cli-row-main[title="' + title + '"]')!;
     for (const [title, tone, label] of [
       ["故障", "failed", "出错"], ["待处理", "waiting", "等你处理"], ["决策", "waiting", "待你决定"],
-      ["执行", "bot", "派活中"], ["返修", "bot", "返工 1/2"], ["验收", "muted", "待验收"],
+      ["执行", "bot", "派活中"], ["续派", "bot", "续派 3 次"], ["旧单", "done", "已完成"],
     ]) expect(item(title).querySelector(`.cli-waiting-tag[data-tone="${tone}"]`)?.textContent).toBe(label);
     expect(item("运行").querySelector(".cli-waiting-tag")).toBeNull();
     expect(item("完成").querySelector('[aria-label="有新结果"]')).toBeTruthy();
@@ -465,17 +466,9 @@ describe("Agent attention snapshots", () => {
     const side = row("右侧固定会话", 25);
     const previousWidth = window.innerWidth;
     Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
-    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
-      matches: true,
-      media: query,
-      onchange: null,
-      addListener() {},
-      removeListener() {},
-      addEventListener() {},
-      removeEventListener() {},
-      dispatchEvent: () => false,
-    }));
     try {
+      expect(window.matchMedia("(min-width: 1024px)").matches).toBe(true);
+      expect(window.matchMedia("(max-width: 720px)").matches).toBe(false);
       await mount({ devices: [device()], sessions: [main, side] }, main.key, { bots });
       await act(async () => socket.open());
       await push();
@@ -743,6 +736,8 @@ describe("session list", () => {
   });
 
   it("keeps parallel workers at one level and returns to the lead only for jumps from it", async () => {
+    // In the project directory the subline shows team progress. Recent shows the project name.
+    localStorage.setItem("nexagent.mobileTimeSort", "0");
     const media = window.matchMedia.bind(window);
     const match = vi.spyOn(window, "matchMedia").mockImplementation(query =>
       media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
@@ -761,9 +756,12 @@ describe("session list", () => {
         })),
       } }));
       const levels = () => [...container.querySelectorAll(".cli-list .cli-row")].map(row => row.getAttribute("data-level"));
+      expect(levels()).toEqual(["0"]);
+      await click(container.querySelector('.na-child-count[aria-expanded="false"]'));
       expect(levels()).toEqual(["0", "1", "1"]);
       await click(container.querySelector(".na-child-count"));
       expect(levels()).toEqual(["0"]);
+      expect(container.querySelector(".na-child-count")?.getAttribute("aria-label")).toContain("有待处理");
       expect(container.querySelector(".na-row-sub")?.textContent).toContain("1 项待处理");
       await click(container.querySelector(".na-child-count"));
       await click(container.querySelector(".cli-row[data-parent] .cli-row-main"));
@@ -1128,7 +1126,7 @@ describe("session pane", () => {
   it("continues a stopped session with the model and effort picked in the composer", async () => {
     fixture.continueSession.mockResolvedValue({ key: "dev1:claude:s9" });
     const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "attach"] } });
-    await mount({ devices: [capable], sessions: [session({ state: "stopped", terminal: undefined })] }, "dev1:claude:s1");
+    await mount({ devices: [capable], sessions: [session({ state: "stopped", terminal: undefined, effort: "high" })] }, "dev1:claude:s1");
     await pickModel("Opus");
     expect(document.querySelector(".na-model-menu .model-menu-stops [aria-pressed=true]")?.textContent).toBe("高");
     await pickEffort("中");
@@ -1150,6 +1148,7 @@ describe("session pane", () => {
     const capable = device({ cliAgents: { ...device().cliAgents!, features: ["claudeSettings"] } });
     await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
     await pickModel("Sonnet");
+    await pickEffort("高");
     const input = container.querySelector("textarea")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "下一步");
@@ -1280,7 +1279,7 @@ describe("session pane", () => {
     });
     const capable = device({ cliAgents: { ...device().cliAgents!, features: ["launchOptions", "models", "claudeSettings"] } });
     await mount({ devices: [capable], sessions: [session()] }, "dev1:claude:s1");
-    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "claude");
+    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "claude", undefined);
     await click(container.querySelector('button[aria-label="模型设置"]'));
     const rows = [...document.querySelectorAll(".na-model-menu [role=option] .model-menu-name")].map((entry) => entry.textContent);
     expect(rows).toEqual(["默认", "Opus", "Claude Opus 5.5 · routing group"]);
@@ -1288,6 +1287,8 @@ describe("session pane", () => {
     expect(document.querySelector(".na-model-menu [role=option] small")?.textContent).toBe("Claude Opus 5.5 · routing group");
     await pickModel("Claude Opus 5.5 · routing group");
     expect([...document.querySelectorAll(".na-model-menu .model-menu-stops button")].map((entry) => entry.textContent)).toEqual(["低", "中", "高", "很高", "最高"]);
+    expect(document.querySelector(".na-model-menu .model-menu-stops [aria-pressed=true]")).toBeNull();
+    await pickEffort("高");
     const input = container.querySelector("textarea")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "继续");
@@ -1346,7 +1347,7 @@ describe("session pane", () => {
       model: undefined,
     });
     await mount({ devices: [capable], sessions: [zcodeSession] }, "dev1:zcode:s1");
-    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "zcode");
+    expect(fixture.fetchModels).toHaveBeenCalledWith("dev1", "zcode", undefined);
     const trigger = container.querySelector('button[aria-label="模型设置"]')!;
     expect(trigger.textContent).toContain("GLM-5.3-Flash");
     expect(trigger.textContent).toContain("最高");
@@ -1821,7 +1822,10 @@ describe("session pane", () => {
     const row = session({ engine: "codex" });
     fixture.sendMessage.mockResolvedValueOnce({ status: "sent", delivery: "unconfirmed", nativeQueued: true });
     await mount({ devices: [device()], sessions: [row] }, row.key);
-    await act(async () => socket.open());
+    await act(async () => {
+      socket.open();
+      socket.push({ type: "attention", sessions: [], needsYou: 0, unread: 0 });
+    });
     await typeText(container.querySelector("textarea")!, "hello");
     await click(container.querySelector('button[type="submit"]'));
     expect(transcript().querySelector("[data-testid=cli-working]")).not.toBeNull();
@@ -1830,19 +1834,29 @@ describe("session pane", () => {
     const request = questionRequest({ key: row.key, tool: "TerminalPrompt", summary: "Hooks need review",
       questions: [{ header: "Codex", question, options: labels.map(label => ({ label })), multiSelect: false, allowOther: false }],
     });
-    await act(async () => socket.push({ type: "requests", key: row.key, requests: [request] }));
-    const card = container.querySelector("section.cli-pane .cli-request")!;
-    expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
-    expect(card.textContent).toContain("outside the sandbox");
-    const inputs = card.querySelectorAll<HTMLInputElement>('input[type="radio"]');
-    expect(inputs).toHaveLength(3);
-    expect(card.querySelector("input:checked")).toBeNull();
-    expect(button("提交", card)?.disabled).toBe(true);
-    await click(inputs[2]!);
-    expect(fixture.answerRequest).not.toHaveBeenCalled();
-    await click(button("提交", card));
-    expect(fixture.answerRequest).toHaveBeenCalledWith(request.id, "allow", { [question]: labels[2] }, undefined);
-    expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => socket.push({ type: "requests", key: row.key, requests: [request] }));
+      expect(transcript().querySelector("[data-testid=cli-working]")).toBeNull();
+      const card = container.querySelector("section.cli-pane .cli-request")!;
+      expect(card.textContent).toContain("outside the sandbox");
+      const inputs = card.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+      expect(inputs).toHaveLength(3);
+      expect(card.querySelector("input:checked")).toBeNull();
+      // The sheet blocks actions for the first 500 ms, independently of the selection.
+      expect(button("拒绝", card)?.getAttribute("aria-disabled")).toBe("true");
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(button("拒绝", card)?.getAttribute("aria-disabled")).not.toBe("true");
+      expect(button("提交", card)?.getAttribute("aria-disabled")).toBe("true");
+      await click(button("提交", card));
+      expect(fixture.answerRequest).not.toHaveBeenCalled();
+      await click(inputs[2]!);
+      expect(inputs[2]!.checked).toBe(true);
+      expect(fixture.answerRequest).not.toHaveBeenCalled();
+      await click(button("提交", card));
+      expect(fixture.answerRequest).toHaveBeenCalledWith(request.id, "allow", { [question]: labels[2] }, undefined);
+      expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
   });
 
   it("names the agent once per reply and shows its work as dots in the conversation", async () => {
@@ -2045,7 +2059,7 @@ describe("session pane", () => {
     expect(container.querySelector("[data-testid=cli-composer-note]")).toBeNull();
   });
 
-  it.each(["idle", "running"] as const)("shows local images during a slow upload and keeps one copy through dispatch (%s)", async state => {
+  it.each(["idle", "running"] as const)("shows local images once and keeps busy uploads out of the transcript until dispatch (%s)", async state => {
     const row = session({ state, nativeId: `images-${state}` });
     const images = ["one.png", "two.png"].map(name => new File([name], name, { type: "image/png" }));
     const paths = images.map((_, i) => `/api/cli-agents/images/12345678-0000-4000-8000-00000000000${i}`);
@@ -2068,6 +2082,7 @@ describe("session pane", () => {
       const paste = new Event("paste", { bubbles: true, cancelable: true });
       Object.defineProperty(paste, "clipboardData", { value: { files: images, items: [] } });
       await act(async () => { box.dispatchEvent(paste); });
+      expect([...composer.querySelectorAll(".na-file-thumb")].map(img => img.getAttribute("src"))).toEqual(["blob:fixture-0", "blob:fixture-1"]);
       await typeText(box, "看这两张图");
       await click(button("发送", composer));
       const expectImages = () => {
@@ -2076,27 +2091,37 @@ describe("session pane", () => {
         expect(transcript().textContent).not.toMatch(/正在上传|\/api\/cli-agents\/images\//);
         expect(transcript().querySelector(".message-image-loading")).toBeNull();
       };
-      expectImages();
+      const expectUploading = () => {
+        if (state === "idle") return expectImages();
+        expect(composer.querySelector('[type="submit"]')?.getAttribute("aria-busy")).toBe("true");
+        expect(transcript().querySelector(".message-media, [data-testid=cli-user-echo]")).toBeNull();
+        expect(transcript().textContent).not.toContain("看这两张图");
+        expect(queueRows()).toHaveLength(0);
+      };
+      expectUploading();
       await act(async () => finish[1]());
-      expectImages();
+      expectUploading();
       expect(fixture.sendMessage).not.toHaveBeenCalled();
       await act(async () => finish[0]());
       if (state === "running") {
         expect(queueRows()).toHaveLength(1);
-        expect(queueRows()[0].textContent).toContain("看这两张图");
+        expect(queueRows()[0].querySelector(".na-queue-row-text")?.textContent).toBe("[图片×2] 看这两张图");
+        expect(transcript().textContent).not.toContain("看这两张图");
       } else {
         expectImages();
       }
       expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
       expect(fixture.sendMessage.mock.calls[0][1]).toBe(`看这两张图\n\n![one.png](${paths[0]})\n\n![two.png](${paths[1]})`);
       await act(async () => acknowledge());
-      if (state !== "running") expectImages();
+      expect(queueRows()).toHaveLength(0);
+      expectImages();
     } finally { local.mockRestore(); clearLocalCache(); }
   });
 
   it.each(["receipt first", "stream first"] as const)("reconciles a queued send to one tray row (%s)", async (order) => {
-    const row = session({ state: "running" });
-    const snapshot = snapshotQueue();
+    // An unresolved send holds the composer lock by session, including across remounts.
+    const row = session({ state: "running", nativeId: order === "receipt first" ? "receipt-first" : "stream-first" });
+    const snapshot = snapshotQueue({ sessionKey: row.key });
     // A tool-only turn can carry the preview on an invisible marker. Its device
     // timestamp is ahead of the queue receipt even though the preview came first.
     fixture.fetchItems.mockResolvedValue({ view: "conversation", epoch: 1, more: false, items: [{
@@ -2124,21 +2149,27 @@ describe("session pane", () => {
       expect(composer.querySelector(".na-queue-message")).toBeNull();
       return queueRows()[0];
     };
-    expect(expectSingleRow().querySelector("button")).toBeNull();
+    const expectPendingRow = () => {
+      const pending = expectSingleRow();
+      expect(pending.querySelector(".na-queue-row-actions")?.getAttribute("data-pending")).toBe("1");
+      expect(button("更多操作", pending)?.disabled).toBe(true);
+      expect(pending.querySelector("button:enabled")).toBeNull();
+    };
+    expectPendingRow();
     if (order === "stream first") {
       const clientMessageId = fixture.sendMessage.mock.calls[0][2].clientMessageId;
       expect(clientMessageId).toEqual(expect.any(String));
       snapshot.entries[0] = queueEntry({ clientMessageId });
       await act(async () => { socket.open(); socket.push({ type: "queue", queue: snapshot }); });
-      expect(button("更多操作", expectSingleRow())).not.toBeNull();
+      expect(button("更多操作", expectSingleRow())?.disabled).toBe(false);
     }
     await act(async () => acknowledge());
-    if (order === "receipt first") expect(expectSingleRow().querySelector("button")).toBeNull();
-    else expect(button("更多操作", expectSingleRow())).not.toBeNull();
+    if (order === "receipt first") expectPendingRow();
+    else expect(button("更多操作", expectSingleRow())?.disabled).toBe(false);
     await act(async () => resolveQueue(snapshot));
     const item = expectSingleRow();
     expect(transcript().querySelector("[data-testid=cli-user-echo]")).toBeNull();
-    expect(button("更多操作", item)).not.toBeNull();
+    expect(button("更多操作", item)?.disabled).toBe(false);
     await click(button("引导", item));
     expect(fixture.steerQueued).toHaveBeenCalledWith("q1", 1, { questionId: undefined });
   });
@@ -3417,6 +3448,7 @@ describe("new session", () => {
     // approval card keyed to launch.target surfaces directly on the launching pane
     await act(async () => {
       socket.open();
+      socket.push({ type: "attention", sessions: [], needsYou: 0, unread: 0 });
       socket.push({
         type: "requests",
         key: "dev1:claude:new-trust",

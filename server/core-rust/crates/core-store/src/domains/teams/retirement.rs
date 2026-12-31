@@ -66,11 +66,16 @@ impl PgWrite {
     ) -> Result<()> {
         // Do not rewrite reported dispatches, failed tasks or past approvals.
         // A failed seat can still have a live process after a delivery error.
+        // Pool sources must retain their delivery status for selection and
+        // delayed idle confirmation. A finished run grants no execution rights.
         let workers = rows!(
             self,
             "WITH released AS (
-            UPDATE app.cli_team_workers SET status='stopped',updated_at=$2
-            WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('active','starting')
+            UPDATE app.cli_team_workers w SET status='stopped',updated_at=$2
+            WHERE w.wid=app.current_wid() AND w.run_id=$1 AND w.status IN ('active','starting')
+              AND NOT EXISTS(SELECT FROM app.cli_team_worker_pool p
+                WHERE (p.wid,p.session_key,p.source_worker_id)=(w.wid,w.session_key,w.id)
+                  AND p.state<>'disabled')
             RETURNING id,run_id,session_key)
             SELECT to_jsonb(w) FROM released w WHERE session_key IS NOT NULL
             UNION ALL

@@ -265,7 +265,7 @@ impl<M: Send> PgTx<M> {
                    AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
                         OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND bd.status IN ('running','reviewing','needs_user'))",
+                 AND bd.status IN ('running','needs_user'))",
         )
         .bind(wid)
         .bind(card_id)
@@ -318,7 +318,7 @@ impl<M: Send> PgTx<M> {
                    AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
                         OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND (bd.status IN ('running','reviewing','needs_user')
+                 AND (bd.status IN ('running','needs_user')
                       OR (bd.created_at<=$3 AND bd.updated_at>=$3)))",
         )
         .bind(wid)
@@ -627,7 +627,7 @@ impl<M: Send> PgTx<M> {
                    AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
                         OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND bd.status IN ('running','reviewing','needs_user'))
+                 AND bd.status IN ('running','needs_user'))
              ORDER BY s.last_activity_at DESC, s.key
              LIMIT 200",
         )

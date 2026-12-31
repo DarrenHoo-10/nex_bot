@@ -733,7 +733,7 @@ struct ChatView: View {
                     transcriptRows(conv)
                     optimisticRows(conv)
                     ChatStreamingRows(conversation: conv) { part in
-                        StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
+                        StreamingRow(text: part.text, taskID: part.taskId, conversation: conv, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
                     }
                     ForEach(livePlans) { plan in
                         if isPhone && plan.status == .waiting {

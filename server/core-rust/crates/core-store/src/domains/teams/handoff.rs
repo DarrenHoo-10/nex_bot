@@ -723,6 +723,9 @@ impl PgWrite {
         if old.is_null() {
             return Err(CoreError::NotFound);
         }
+        if old["parked"] == true {
+            return Err(conflict("该工人已释放名额，无法换人接手"));
+        }
         let old_id = s(&old, "id");
         if !old["review_replaced_by"].is_null()
             || one!(
@@ -877,7 +880,9 @@ impl PgWrite {
             );
         }
 
-        // Retire old worker in DB so it exits seat occupancy and old session can be stopped cleanly.
+        // Retire old worker in DB so it exits seat occupancy, leaves any pool
+        // eligibility permanently disabled, and old session can be stopped cleanly.
+        self.team_pool_disable(old_id, now).await?;
         self.cli_cancel_supervision(s(&old, "session_key"), "handoff", now)
             .await?;
         self.team_close_scope(closure::Scope::Worker(run, old_id), now)
@@ -1461,6 +1466,7 @@ impl PgWrite {
                     "role": new["role"],
                     "accountId": h["account_id"],
                     "callRequestId": &req,
+                    "reuse": "never",
                 }));
                 let task_status = if deps_ready { "ready" } else { "waiting" };
                 let task_id = id();
@@ -1529,7 +1535,7 @@ impl PgWrite {
                     }
                     // Gated handoff workers are dispatched once by `team_advance`.
                 } else {
-                    self.team_launch(cipher, &new_id, &task_id, json!({}), now)
+                    self.team_launch(cipher, facts, &new_id, &task_id, json!({}), now)
                         .await?;
                 }
                 changed = true;

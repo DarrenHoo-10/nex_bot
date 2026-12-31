@@ -2,7 +2,7 @@ import XCTest
 @testable import NexClientKit
 
 final class CliSessionOutlineTests: XCTestCase {
-    private let links = ["review": "worker", "worker": "lead", "qa": "lead", "solo": "hidden"]
+    private let links = ["review": "worker", "worker": "lead", "qa": "lead", "orphan": "hidden"]
     private let eligible: Set<String> = ["lead", "review", "worker", "qa", "solo"]
 
     func testMostRecentGrandchildRaisesWholeBranchOnce() {
@@ -17,7 +17,7 @@ final class CliSessionOutlineTests: XCTestCase {
     }
 
     func testSearchRetainsOnlyEligiblePathAndCollapseKeepsCount() {
-        let rows = CliSessionOutline.rows(ranked: ["review", "hidden"], eligible: eligible,
+        let rows = CliSessionOutline.rows(ranked: ["review", "hidden", "orphan"], eligible: eligible.union(["orphan"]),
                                           parent: { links[$0] }, closed: { _ in false })
         XCTAssertEqual(rows.map(\.id), ["lead", "worker", "review"])
         let folded = CliSessionOutline.rows(ranked: ["review", "qa"], eligible: eligible,
@@ -26,11 +26,23 @@ final class CliSessionOutlineTests: XCTestCase {
         XCTAssertEqual(folded[1].childCount, 1)
     }
 
-    func testCyclicMetadataKeepsEachSessionOnce() {
-        let rows = CliSessionOutline.rows(ranked: ["a", "b", "c"], eligible: ["a", "b", "c"],
-                                          parent: { ["a": "b", "b": "a", "c": "c"][$0] }, closed: { _ in false })
-        XCTAssertEqual(rows.map(\.id), ["b", "a", "c"])
-        XCTAssertEqual(rows.map(\.depth), [0, 1, 0])
+    func testCyclicMetadataAndDescendantsAreNotPromoted() {
+        let links = ["a": "b", "b": "a", "c": "c", "d": "a"]
+        let rows = CliSessionOutline.rows(ranked: ["d", "a", "b", "c", "solo"], eligible: ["a", "b", "c", "d", "solo"],
+                                          parent: { links[$0] }, closed: { _ in false })
+        XCTAssertEqual(rows.map(\.id), ["solo"])
+    }
+
+    func testDeepProjectSearchPreservesPathAndSortsRootsIndependentlyOfHits() {
+        let keys = (0...48).map { "node-\($0)" }
+        let parents = Dictionary(uniqueKeysWithValues: zip(keys.dropFirst(), keys))
+        let rows = CliSessionOutline.rows(
+            ranked: ["node-48", "first"], eligible: Set(keys + ["first"]),
+            parent: { parents[$0] }, closed: { _ in false }, orderRoots: { $0.sorted() }
+        )
+        XCTAssertEqual(rows.map(\.id), ["first"] + keys)
+        XCTAssertEqual(rows.last?.depth, 48)
+        XCTAssertEqual(rows.last?.rootKey, "node-0")
     }
 
     func testSessionReorderDragRejectsExternalPlainTextAfterCancelledDrag() throws {

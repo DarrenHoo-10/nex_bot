@@ -351,7 +351,8 @@ export async function scanHistory(configDir: string, options: ScanHistoryOptions
             }
             if (!info.isFile()) continue;
             const entry: Candidate = { file, sessionId, size: info.size, mtimeMs: info.mtimeMs, bornMs: info.birthtimeMs > 0 ? info.birthtimeMs : info.mtimeMs, archived };
-            if (archived) archivedFound.push(entry);
+            if (archived && include.has(sessionId)) wanted.push(entry);
+            else if (archived) archivedFound.push(entry);
             else if (info.mtimeMs >= cutoff) found.push(entry);
             else if (include.has(sessionId)) wanted.push(entry);
           }

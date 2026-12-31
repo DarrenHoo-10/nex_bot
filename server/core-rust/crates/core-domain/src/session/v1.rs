@@ -1,5 +1,6 @@
 //! Durable canonical events. Workspace comes from the transaction, never the payload.
 pub use core_wire::content::{Content, Delivery, ToolCall, ToolOutcome, ToolResult};
+pub use core_wire::runner::v1::SummarySegment;
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u16 = 1;
@@ -64,6 +65,8 @@ pub enum Event {
         source_last_ms: i64,
         from: u64,
         summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        segments: Vec<SummarySegment>,
         checkpoint: String,
         episode: Option<String>,
         keep_from: String,

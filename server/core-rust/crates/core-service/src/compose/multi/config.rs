@@ -90,7 +90,7 @@ struct Directory {
     job_concurrency: http::jobs::JobConcurrency,
 }
 
-fn private_dir(path: &Path) -> Result<()> {
+pub(super) fn private_dir(path: &Path) -> Result<()> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(CoreError::Invalid);
     }
@@ -122,7 +122,7 @@ fn create_private_dir(path: &Path) -> Result<()> {
     private_dir(path)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -217,7 +217,7 @@ pub(super) fn provision_directory(
     result
 }
 
-fn read(path: &Path) -> Result<Zeroizing<String>> {
+pub(super) fn read(path: &Path) -> Result<Zeroizing<String>> {
     let mut data = Zeroizing::new(String::new());
     admission::open_private(path)?
         .take(PRIVATE_FILE_LIMIT + 1)

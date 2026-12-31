@@ -1162,6 +1162,200 @@ async fn stop_unknown_holds_only_until_the_exact_late_success() {
 }
 
 #[tokio::test]
+async fn worker_history_rechecks_each_native_key_and_never_expands_a_board() {
+    const PATH: &str = "sessions/worker-history";
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["sessionManage".into()]);
+        let mut incoming = IncomingFrames::new(Round::default());
+        let mut directory = json!({"type":"cli.sessions","full":true,"seq":2,"removes":[],"upserts":[
+            {"engine":"pi","nativeId":"test","cwd":"/tmp","configDir":"","state":"stopped","title":"old","lastActivityAt":5},
+            {"engine":"pi","nativeId":"new","cwd":"/tmp","configDir":"","state":"stopped","title":"new","lastActivityAt":5,"workerSpace":true},
+            {"engine":"pi","nativeId":"lead","cwd":"/tmp","configDir":"","state":"stopped","title":"lead","lastActivityAt":5}
+        ]});
+        h.receive_frame("d", socket, &mut incoming, &mut directory)
+            .await
+            .unwrap();
+        db.seed(&h.0.store, job, &f, "
+            INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,parent_id,created_at,updated_at)
+            VALUES(app.current_wid(),'lead','d:pi:lead','d','pi','main',NULL,1,1),
+                  (app.current_wid(),'old','d:pi:test','d','pi','worker','lead',1,1),
+                  (app.current_wid(),'new','d:pi:new','d','pi','worker','lead',1,1),
+                  (app.current_wid(),'child','d:pi:other','d','pi','worker','old',1,1);
+            INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at,finished_at)
+            VALUES(app.current_wid(),'worker-history','d:pi:lead','d','task','/tmp','{}','finished',1,10,10);
+            INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+            VALUES(app.current_wid(),'w','worker-history','one','pi','d','d:pi:test','/tmp','full','stopped',1,10),
+                  (app.current_wid(),'w2','worker-history','two','pi','d','d:pi:new','/tmp','full','stopped',1,10);
+        ").await;
+        let (frames, mut rx) = mpsc::channel(2);
+        h.0.test_frames.set(frames).unwrap();
+        assert_eq!(
+            h.sessions(job, Some("d:pi:new")).await.unwrap()[0]["workerSpace"],
+            true
+        );
+        let preview = || async {
+            h.change(job, PATH, json!({"action":"preview"}), &call())
+                .await
+        };
+        assert_eq!(preview().await.unwrap(), json!({"items":[]}));
+        h.links().unwrap().get_mut("d").unwrap().cap.features =
+            Some(vec!["sessionManage".into(), "workerHistoryV1".into()]);
+        let item = json!({"key":"d:pi:test","lastActivityAt":5});
+        let request = |action: &str| {
+            json!({"action":action,"items":[
+                {"key":"d:pi:lead","lastActivityAt":5},item,{"key":"d:pi:new","lastActivityAt":5}
+            ]})
+        };
+        assert!(
+            h.change(job, PATH, request("delete"), &call())
+                .await
+                .is_err()
+        );
+        let mut short = call();
+        short.deadline = Instant::now() + Duration::from_millis(500);
+        assert_eq!(
+            h.change(job, PATH, request("archive"), &short)
+                .await
+                .unwrap(),
+            json!({"succeeded":[],"failed":["d:pi:lead","d:pi:test","d:pi:new"]})
+        );
+        assert!(rx.try_recv().is_err());
+        for (action, archive) in [("archive", true), ("restore", false)] {
+            // Simulate a previous receipt arriving after its waiter left.
+            // Both directions must use the synced device, not the stale board.
+            db.seed(
+                &h.0.store,
+                job,
+                &f,
+                "UPDATE app.cli_agent_workbench SET archived=1-archived
+                 WHERE wid=app.current_wid() AND id='old'",
+            )
+            .await;
+            assert_eq!(
+                preview().await.unwrap(),
+                json!({"items":[{"key":"d:pi:test","engine":"pi","title":"old",
+                    "lastActivityAt":5,"archived":!archive}]})
+            );
+            let opposite = if archive { "restore" } else { "archive" };
+            assert_eq!(
+                h.change(job, PATH, request(opposite), &call())
+                    .await
+                    .unwrap()["succeeded"],
+                json!([])
+            );
+            let mut stale = request(action);
+            stale["items"][1]["lastActivityAt"] = json!(4);
+            assert_eq!(
+                h.change(job, PATH, stale, &call()).await.unwrap()["succeeded"],
+                json!([])
+            );
+            assert!(rx.try_recv().is_err());
+            let apply = async { h.change(job, PATH, request(action), &call()).await };
+            let device = async {
+                let (_, target, frame) = rx.recv().await.unwrap();
+                assert_eq!(target, socket);
+                assert_eq!(frame["op"], "archive");
+                assert_eq!(
+                    frame["args"],
+                    json!({"ref":"pi:test","archived":archive,"workerHistoryAt":5})
+                );
+                directory["upserts"][0]["archived"] = json!(archive);
+                directory["seq"] = json!(if archive { 3 } else { 4 });
+                h.receive_frame("d", socket, &mut incoming, &mut directory)
+                    .await
+                    .unwrap();
+                let mut reply =
+                    json!({"type":"cli.reply","opId":frame["opId"],"ok":true,"result":{}});
+                h.receive_frame("d", socket, &mut incoming, &mut reply)
+                    .await
+                    .unwrap();
+            };
+            let (result, _) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(apply, device)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result.unwrap(),
+                json!({"succeeded":["d:pi:test"],"failed":["d:pi:lead","d:pi:new"]})
+            );
+            assert!(rx.try_recv().is_err());
+            let mut read = h.0.store.read(job).await.unwrap();
+            for id in ["lead", "child", "new", "old"] {
+                let board = read.cli_view(id).await.unwrap();
+                assert_eq!(board["archived"], id == "old" && archive);
+                let version = match (id, archive) {
+                    ("old", true) => 2,
+                    ("old", false) => 3,
+                    _ => 1,
+                };
+                assert_eq!(board["version"], version);
+                assert_eq!(board["deleted"], false);
+            }
+        }
+        // Pending work, an approval, and a pool reservation each block the
+        // otherwise eligible worker. Closing each one makes it visible again.
+        for (open, close) in [
+            (
+                "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,status,created_at,updated_at)
+                 VALUES(app.current_wid(),'t','worker-history','w','task','spec','blocked',1,2)",
+                "UPDATE app.cli_team_tasks SET status='cancelled' WHERE wid=app.current_wid() AND id='t'",
+            ),
+            (
+                "INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
+                 VALUES(app.current_wid(),'q','d:pi:test','permission','test','{}','pending',4,9999999999999)",
+                "UPDATE app.cli_agent_requests SET status='resolved' WHERE wid=app.current_wid() AND id='q'",
+            ),
+            (
+                "INSERT INTO app.cli_team_worker_pool(wid,id,lead_key,source_worker_id,session_key,checkpoint_at,privacy_epoch,state,updated_at,expires_at)
+                 VALUES(app.current_wid(),'p','d:pi:lead','w','d:pi:test',5,0,'available',10,9999999999999)",
+                "UPDATE app.cli_team_worker_pool SET expires_at=11 WHERE wid=app.current_wid() AND id='p'",
+            ),
+            (
+                "UPDATE app.cli_team_worker_pool SET state='reserved',reserved_worker_id='w' WHERE wid=app.current_wid() AND id='p'",
+                "UPDATE app.cli_team_worker_pool SET state='available',reserved_worker_id=NULL WHERE wid=app.current_wid() AND id='p'",
+            ),
+            (
+                "UPDATE app.cli_team_worker_pool SET state='bound',reserved_worker_id='w' WHERE wid=app.current_wid() AND id='p'",
+                "UPDATE app.cli_team_worker_pool SET state='disabled' WHERE wid=app.current_wid() AND id='p'",
+            ),
+        ] {
+            db.seed(&h.0.store, job, &f, open).await;
+            assert_eq!(preview().await.unwrap(), json!({"items":[]}));
+            db.seed(&h.0.store, job, &f, close).await;
+            assert_eq!(preview().await.unwrap()["items"][0]["key"], "d:pi:test");
+        }
+        // A new assignment on the same native thread invalidates the preview,
+        // even when the device activity stamp has not yet changed.
+        db.seed(&h.0.store, job, &f, "
+            INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+            VALUES(app.current_wid(),'worker-history-active','d:pi:lead','d','task','/tmp','{}','paused',11,11);
+            INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+            VALUES(app.current_wid(),'w3','worker-history-active','three','pi','d','d:pi:test','/tmp','full','active',11,11);
+        ").await;
+        assert_eq!(preview().await.unwrap(), json!({"items":[]}));
+        assert_eq!(
+            h.change(job, PATH, request("archive"), &call())
+                .await
+                .unwrap()["succeeded"],
+            json!([])
+        );
+        assert!(rx.try_recv().is_err());
+        db.seed(&h.0.store, job, &f, "
+            UPDATE app.cli_team_runs SET status='finished',finished_at=15
+            WHERE wid=app.current_wid() AND id='worker-history-active';
+            INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+            VALUES(app.current_wid(),'user-op','d','d:pi:test','continue','{}','succeeded','user',12);
+        ").await;
+        assert_eq!(preview().await.unwrap(), json!({"items":[]}));
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn lifecycle_replaced_connection_before_dispatch_releases_boards_immediately() {
     async fn run(db: Database) {
         let (h, _) = linked(&db).await;

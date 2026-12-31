@@ -49,6 +49,7 @@ mod effects;
 mod registration;
 pub use registration::{CheckpointRegistration, ToolReceipt, UsageReceipt};
 mod claim;
+pub use claim::ClaimMetrics;
 mod history;
 mod lifecycle;
 mod opening;
@@ -202,6 +203,11 @@ impl PgWrite {
         if permit.expires_at <= at {
             return Err(CoreError::Unauthorized);
         }
+        let purpose_str = if purpose == Purpose::Answer {
+            "answer"
+        } else {
+            "compact"
+        };
         let issued: Option<(bool,)> = get!(self, "WITH issued AS (
           INSERT INTO app.model_invocations(wid,id,run_id,request_key,purpose,status,reserved_tokens,created_at,memory_tokens)
           SELECT l.wid,$1,l.run_id,$3,$4,'in_flight',$5,$6,$12 FROM app.run_lease l
@@ -213,10 +219,27 @@ impl PgWrite {
           ON CONFLICT DO NOTHING RETURNING wid,id)
           INSERT INTO app.audit_records(wid,id,workspace_id,actor_user_id,action,entity_type,entity_id,details_json,created_at)
           SELECT wid,$9,'personal',$10,'model.permit','invocation',id,$11,$6 FROM issued
-          RETURNING NOT EXISTS(SELECT FROM app.model_invocations m WHERE m.wid=app.current_wid() AND m.run_id=$2)",
-          &invoke_id,&run.id,key,if purpose==Purpose::Answer{"answer"}else{"compact"},
+          RETURNING ($4='answer') AND NOT EXISTS(
+            SELECT FROM app.model_invocations m
+            WHERE m.wid=app.current_wid() AND m.run_id=$2 AND m.purpose='answer'
+          )",
+          &invoke_id,&run.id,key,purpose_str,
           i64::from(tokens),at,run.generation,epoch,id(),actor,details,memory_tokens);
         let (first,) = issued.ok_or(CoreError::Conflict)?;
+        // Record submit -> first real answer model call once (explicitly excluding compact permits).
+        if purpose == Purpose::Answer && first && run.task.is_some() {
+            exec!(
+                self,
+                "UPDATE app.task_runs r
+                 SET first_answer_call_ms = greatest(
+                   0,
+                   $2 - coalesce((SELECT t.created_at FROM app.tasks t WHERE t.id=r.task_id), r.started_at)
+                 )
+                 WHERE r.id=$1 AND r.first_answer_call_ms IS NULL",
+                &run.id,
+                at
+            );
+        }
         Ok((
             Message::ModelPermit {
                 invoke_id,

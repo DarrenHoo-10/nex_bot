@@ -391,6 +391,7 @@ export interface ScreenTerminal {
   instance?: string;
   /** Ownership binding captured at prompt discovery time so `press` never hits a reused terminal (P1.06). */
   launchId?: string;
+  teamBindingId?: string;
   scopeKey?: string;
   hcGeneration?: number;
 }
@@ -401,6 +402,7 @@ function sameTerminal(a: ScreenTerminal, b: ScreenTerminal): boolean {
     a.address === b.address &&
     a.instance === b.instance &&
     a.launchId === b.launchId &&
+    a.teamBindingId === b.teamBindingId &&
     a.scopeKey === b.scopeKey &&
     a.hcGeneration === b.hcGeneration
   );
@@ -565,6 +567,8 @@ export class ScreenPrompts {
           expiresAt: now + (this.options.ttlMs ?? SCREEN_TTL_MS),
         };
     if (this.clearGeneration !== scanGen) return;
+    // Preserve discovery-time ownership even if the request is first sent on relink.
+    if (terminal.teamBindingId) message.teamBindingId = terminal.teamBindingId;
     const entry: Open = { id: message.id, terminal, prompt, message, announced: false };
     this.open.set(terminal.ref, entry);
     if (this.options.linked() && this.options.emit(message)) entry.announced = true;

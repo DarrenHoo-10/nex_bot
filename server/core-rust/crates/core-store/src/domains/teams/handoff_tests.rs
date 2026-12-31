@@ -2213,11 +2213,11 @@ async fn case_11_waiting_dependency_handoff_dependency_failed_matches_normal_wai
 }
 
 // ============================================================================
-// T11-1 / T13-4 / T13-5: Upgrade 1050 -> 1061 backfills existing role grants,
-//                        passes verify.sql, and creates (wid, old_worker_id) index.
+// T11-1 / T13-4 / T19: Upgrade 1066 -> 1070 backfills existing role grants,
+//                      passes verify.sql, and creates (wid, old_worker_id) index.
 // ============================================================================
 #[tokio::test]
-async fn migration_1050_to_1061_grants_existing_roles_and_passes_verify() {
+async fn migration_1066_to_1070_grants_existing_roles_and_passes_verify() {
     use crate::postgres::fixture::before_team_handoff;
     use sqlx::Executor;
     use std::path::Path;
@@ -2226,7 +2226,7 @@ async fn migration_1050_to_1061_grants_existing_roles_and_passes_verify() {
         let shared_name = format!("shared_ho_{}", Uuid::new_v4().simple());
         let shared_pool = db.shared_role_pool(&[db.wid], &shared_name, 2).await;
 
-        // Provision site-level nex_controller / nex_return_reader as grants.sql does at 1050.
+        // Provision site-level nex_controller / nex_return_reader as grants.sql does at 1066.
         for (role, extra) in [
             ("nex_controller", "BYPASSRLS"),
             ("nex_return_reader", "BYPASSRLS"),
@@ -2260,7 +2260,7 @@ async fn migration_1050_to_1061_grants_existing_roles_and_passes_verify() {
             .await
             .unwrap();
 
-        // Apply 1061_cli_team_handoff.sql on the already-provisioned 1050 DB.
+        // Apply 1070_cli_team_handoff.sql on the already-provisioned 1066 DB.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
         crate::postgres::migrate(&db.admin, crate::postgres::Migration::Apply(&path))
             .await
@@ -2313,7 +2313,7 @@ async fn migration_1050_to_1061_grants_existing_roles_and_passes_verify() {
         .fetch_one(&db.admin)
         .await
         .unwrap();
-        assert!(verify_ok, "verify.sql table privilege checks must pass after 1050->1061 upgrade");
+        assert!(verify_ok, "verify.sql table privilege checks must pass after 1066->1070 upgrade");
 
         // 4) Index on app.cli_team_handoffs(wid, old_worker_id) exists for supervision exclusion.
         let has_old_idx: bool = sqlx::query_scalar(
@@ -2329,7 +2329,7 @@ async fn migration_1050_to_1061_grants_existing_roles_and_passes_verify() {
         .unwrap();
         assert!(
             has_old_idx,
-            "migration 1061 must create cli_team_handoffs_old index on (wid, old_worker_id)"
+            "migration 1070 must create cli_team_handoffs_old index on (wid, old_worker_id)"
         );
 
         // 5) Runtime store can actually query app.cli_team_handoffs without 42501.
@@ -3483,6 +3483,703 @@ async fn t13_3_handoff_restop_respects_two_second_interval_and_five_retry_cap() 
             .unwrap();
         assert_eq!(ho2["ok"], true, "user must be able to handoff again after retry cap rollback");
         tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T19-1: Replaced worker never enters candidate pool, cannot be selected by
+//        --reuse auto / --reuse <poolId>, and replacement worker never reuses
+//        the replaced worker's session (always launches fresh).
+// ============================================================================
+#[tokio::test]
+async fn t19_1_replaced_worker_excluded_from_pool_and_replacement_never_reuses_old_session() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[29; 32]).unwrap();
+        let mut facts = base_facts();
+        facts.devices[0]["teamResumeV1"] = json!(true);
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let now = tx.team_time().await.unwrap();
+        seed_session_row(&mut tx, "dev:pi:lead", "pi", "lead", "running").await;
+        seed_session_row(&mut tx, "dev:codex:old-s", "codex", "old-s", "idle").await;
+
+        // Run 1: codex-1 reports success so it enters the candidate pool.
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "t19-1-s1",
+                    "start",
+                    json!({
+                        "agent": "codex",
+                        "role": "实现",
+                        "area": "teams/handoff",
+                        "title": "实现换人逻辑",
+                        "body": "原任务内容",
+                        "runTitle": "第一场"
+                    }),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run1 = s(&r1["data"], "runId").to_owned();
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "ref": "codex:old-s", "sessionKey": "dev:codex:old-s", "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "delivered"})
+            }
+        })
+        .await;
+        // Mark the task mail read as the worker would when running `nex task`, so no unread
+        // pending/delivered mail blocks pool delivery eligibility, and keep worker session idle.
+        sqlx::query("UPDATE app.cli_team_mail SET status='read',read_at=$1 WHERE wid=app.current_wid() AND run_id=$2")
+            .bind(now)
+            .bind(&run1)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let rep1 = tx
+            .team_call(
+                &worker_call(
+                    "codex:old-s",
+                    "t19-1-rep1",
+                    "report",
+                    json!({"outcome": "succeeded", "brief": "第一阶段交付", "body": "已完成第一阶段"}),
+                ),
+                &worker_facts(&facts, "codex:old-s"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep1["ok"], true);
+        // Settle the worker->lead report mail so no pending mail or effect blocks pool entry.
+        let _ = claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "status": "delivered"})).await;
+        sqlx::query("UPDATE app.cli_team_mail SET status='read',read_at=$1 WHERE wid=app.current_wid() AND run_id=$2")
+            .bind(tx.team_time().await.unwrap())
+            .bind(&run1)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let done1 = tx
+            .team_call(
+                &lead_call("t19-1-done1", "done", json!({"text": "第一场收尾"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(done1["ok"], true);
+        let pool_list1 = tx
+            .team_call(
+                &lead_call("t19-1-pool1", "pool", json!({"action": "list"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let pool_id = s(&pool_list1["data"]["pool"][0], "poolWorkerId").to_owned();
+        assert!(
+            pool_id.starts_with('W'),
+            "finished verified worker must be registered in pool: {pool_list1}"
+        );
+        // Settle any finish-time stop effects (none for pooled worker).
+        let _ = claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
+
+        // Run 2: resume that pooled codex worker via --reuse <pool_id>, then hand it off to another codex worker.
+        facts.sessions.insert(
+            "dev:codex:old-s".into(),
+            json!({"state": "idle", "online": true, "synced": true, "workerSpace": true}),
+        );
+        let r2 = tx
+            .team_call(
+                &lead_call(
+                    "t19-1-s2",
+                    "start",
+                    json!({
+                        "agent": "codex",
+                        "role": "实现",
+                        "area": "teams/handoff",
+                        "reuse": pool_id,
+                        "title": "继续实现换人逻辑",
+                        "body": "第二场任务说明",
+                        "runTitle": "第二场"
+                    }),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run2 = s(&r2["data"], "runId").to_owned();
+        let mut resumed_binding = String::new();
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                let bid = s(&op["args"]["team"]["resume"], "bindingId").to_owned();
+                resumed_binding = bid.clone();
+                json!({"ok": true, "ref": "codex:old-s", "sessionKey": "dev:codex:old-s", "cwd": "/repo", "teamBindingId": bid})
+            } else {
+                json!({"ok": true, "status": "delivered"})
+            }
+        })
+        .await;
+        assert!(!resumed_binding.is_empty(), "run2 must resume pooled worker");
+        facts.sessions.insert(
+            "dev:codex:old-s".into(),
+            json!({"state": "running", "online": true, "synced": true, "teamBindingId": resumed_binding}),
+        );
+
+        // Handoff codex-1 -> codex-2 (same engine/role/cwd): must disable pool entry AND launch fresh (no resume).
+        let handed = tx
+            .team_call(
+                &lead_call("t19-1-ho", "handoff", json!({"worker": "codex-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        assert_eq!(handed["data"]["worker"], "codex-2");
+
+        // Pool entry for the replaced worker's session must immediately be disabled & removed.
+        let pool_row: (String, bool) = sqlx::query_as(
+            "SELECT state, removed FROM app.cli_team_worker_pool WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&pool_id)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            pool_row,
+            ("disabled".into(), true),
+            "replaced worker's pool row must be disabled and removed"
+        );
+
+        // Confirm stop of old session -> sweep -> replacement codex-2 starts.
+        let stop_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop_job.operation["op"], "stop");
+        assert_eq!(stop_job.operation["force"], true);
+        tx.team_settle(&cipher, stop_job, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+        facts.sessions.insert(
+            "dev:codex:old-s".into(),
+            json!({"state": "stopped", "online": true, "synced": true}),
+        );
+        make_run_due(&mut tx, &run2).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let launch_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(launch_job.operation["op"], "start");
+        assert_eq!(launch_job.operation["workerName"], "codex-2");
+        assert!(
+            launch_job.operation["args"]["team"].get("resume").is_none(),
+            "handoff replacement must NEVER reuse/resume the replaced worker's session: {}",
+            launch_job.operation
+        );
+        tx.team_settle(
+            &cipher,
+            launch_job,
+            &json!({"ok": true, "ref": "codex:new-s", "sessionKey": "dev:codex:new-s", "cwd": "/repo"}),
+        )
+        .await
+        .unwrap();
+        let _ = claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "status": "delivered"})).await;
+
+        // Replacement reports & run2 finishes -> replaced worker's old session still MUST NOT appear in pool
+        // and cannot be selected by --reuse <pool_id>.
+        seed_session_row(&mut tx, "dev:codex:new-s", "codex", "new-s", "idle").await;
+        let rep2 = tx
+            .team_call(
+                &worker_call(
+                    "codex:new-s",
+                    "t19-1-rep2",
+                    "report",
+                    json!({"outcome": "succeeded", "brief": "接手完成", "body": "已完成全部任务"}),
+                ),
+                &worker_facts(&facts, "codex:new-s"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep2["ok"], true);
+        let done2 = tx
+            .team_call(
+                &lead_call("t19-1-done2", "done", json!({"text": "第二场完成"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(done2["ok"], true);
+
+        // Neither pool list nor explicit --reuse <old pool_id> can select the replaced worker.
+        let pool_after = tx
+            .team_call(
+                &lead_call("t19-1-pool2", "pool", json!({"action": "list"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let ids: Vec<&str> = pool_after["data"]["pool"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["poolWorkerId"].as_str())
+            .collect();
+        assert!(
+            !ids.contains(&pool_id.as_str()),
+            "replaced worker {pool_id} must not appear in pool list: {pool_after}"
+        );
+        let reuse_old = tx
+            .team_call(
+                &lead_call(
+                    "t19-1-s3",
+                    "start",
+                    json!({
+                        "agent": "codex",
+                        "role": "实现",
+                        "area": "teams/handoff",
+                        "reuse": pool_id,
+                        "title": "第三次任务",
+                        "body": "尝试复用被换下的工人",
+                        "runTitle": "第三场"
+                    }),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reuse_old["ok"], false,
+            "explicit --reuse of replaced worker must be rejected: {reuse_old}"
+        );
+
+        // Even a non-pooled worker from run1 that gets replaced cannot enter pool via history or finish.
+        let _ = (run1, now);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T19-2: Confirmed-stop gate applies equally to resumed workers from the pool:
+//        replacement worker MUST NOT start before old resumed session stop is
+//        confirmed (and team_authorize_stop authorizes the handoff stop on a
+//        resumed pooled session).
+// ============================================================================
+#[tokio::test]
+async fn t19_2_resumed_worker_handoff_waits_for_confirmed_stop_before_launch() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[30; 32]).unwrap();
+        let mut facts = base_facts();
+        facts.devices[0]["teamResumeV1"] = json!(true);
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev_socket = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+             VALUES(app.current_wid(),'dev','personal','local-owner','Mac','macos','1','bound','[]',1,1,$1)",
+        )
+        .bind(dev_socket)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_links(wid,device_id,socket) VALUES(app.current_wid(),'dev',$1)",
+        )
+        .bind(dev_socket)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        seed_session_row(&mut tx, "dev:pi:lead", "pi", "lead", "running").await;
+        seed_session_row(&mut tx, "dev:codex:pooled-1", "codex", "pooled-1", "idle").await;
+
+        // Seed a finished run1 + available pool entry, then resume it in run2.
+        sqlx::query(
+            "INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at,finished_at)
+             VALUES(app.current_wid(),'r-old','dev:pi:lead','dev','old','/repo','{}','finished',10,40,40),
+                   (app.current_wid(),'r-new','dev:pi:lead','dev','new','/repo','{}','active',50,50,NULL)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,role,title,permissions,status,created_at,updated_at,pool_worker_id,source_worker_id,reuse_mode,binding_id)
+             VALUES(app.current_wid(),'w-old','r-old','codex-1','codex','dev','dev:codex:pooled-1','/repo','实现','old','full','active',10,40,'W0000000099',NULL,'fresh',NULL),
+                   (app.current_wid(),'w-cur','r-new','codex-1','codex','dev','dev:codex:pooled-1','/repo','实现','new','full','active',50,50,'W0000000099','w-old','resume','bind-99')",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,after_json,status,rounds,created_at,updated_at)
+             VALUES(app.current_wid(),'t-new','r-new','w-cur','实现','new',$1,'{\"inTarget\":\"here\"}','[]','running',1,50,50)",
+        )
+        .bind(cipher.encrypt("接手前的原任务").unwrap())
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,start_op_id,status,created_at,updated_at)
+             VALUES(app.current_wid(),'d-new','t-new','w-cur','op-s','running',50,50)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_worker_pool(wid,id,lead_key,source_worker_id,session_key,checkpoint_at,privacy_epoch,state,reserved_worker_id,updated_at,expires_at)
+             VALUES(app.current_wid(),'W0000000099','dev:pi:lead','w-old','dev:codex:pooled-1',1,0,'bound','w-cur',50,9007199254740991)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        facts.sessions.insert(
+            "dev:codex:pooled-1".into(),
+            json!({"state": "running", "online": true, "synced": true, "managed": true, "teamBindingId": "bind-99"}),
+        );
+
+        // Initiate handoff on the resumed worker.
+        let handed = tx
+            .team_call(
+                &lead_call("t19-2-ho", "handoff", json!({"worker": "codex-1", "to": "claude"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        assert_eq!(handed["data"]["worker"], "claude-1");
+
+        // Sweep BEFORE stop is confirmed: must NOT launch claude-1.
+        make_run_due(&mut tx, "r-new").await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let new_w = tx.team_worker("r-new", "claude-1").await.unwrap();
+        assert!(
+            tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "replacement must not be scheduled before resumed old session stop is confirmed"
+        );
+
+        // Claim stop effect and verify team_authorize admits stopping this pooled/resumed session.
+        let stop_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop_job.operation["op"], "stop");
+        assert_eq!(stop_job.operation["sessionKey"], "dev:codex:pooled-1");
+        let live = json!({
+            "devices": [{"id": "dev", "online": true, "syncing": false, "generation": dev_socket.to_string()}],
+            "sessions": {
+                "dev:codex:pooled-1": {
+                    "key": "dev:codex:pooled-1",
+                    "deviceId": "dev",
+                    "engine": "codex",
+                    "nativeId": "pooled-1",
+                    "generation": dev_socket.to_string(),
+                    "synced": true,
+                    "online": true,
+                    "managed": true,
+                    "sessionGeneration": Uuid::new_v4().to_string(),
+                    "state": "running",
+                    "accountId": null,
+                    "turn": 0
+                }
+            }
+        });
+        let action = action::request(&stop_job.operation);
+        // Authorize via trusted job context.
+        let job_ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        tx.commit().await.unwrap();
+        let job_fence = job_ctx.claim(&store, &call()).await.unwrap();
+        let mut jtx = store.write(&job_ctx, &job_fence).await.unwrap();
+        jtx.team_authorize(&stop_job.operation, &action, &live)
+            .await
+            .expect("team_authorize must allow handoff stop of resumed pooled worker");
+
+        // Even after stop receipt arrives, while live snapshot still shows running -> still do NOT launch!
+        jtx.team_settle(&cipher, stop_job, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+        make_run_due(&mut jtx, "r-new").await;
+        jtx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            jtx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "must not launch replacement while snapshot still reports resumed session running"
+        );
+
+        // Next stop retry settles + snapshot now confirms stopped -> replacement launches exactly once.
+        let retry_past = jtx.team_time().await.unwrap() - 2_500;
+        sqlx::query("UPDATE app.cli_team_handoffs SET last_stop_at=$1 WHERE wid=app.current_wid() AND request_id='t19-2-ho'")
+            .bind(retry_past)
+            .execute(jtx.connection())
+            .await
+            .unwrap();
+        make_run_due(&mut jtx, "r-new").await;
+        jtx.team_sweep(&cipher, &facts).await.unwrap();
+        let stop_retry = jtx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop_retry.operation["op"], "stop");
+        jtx.team_settle(&cipher, stop_retry, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+
+        facts.sessions.insert(
+            "dev:codex:pooled-1".into(),
+            json!({"state": "stopped", "online": true, "synced": true}),
+        );
+        make_run_due(&mut jtx, "r-new").await;
+        jtx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let launch = jtx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(launch.operation["op"], "start");
+        assert_eq!(launch.operation["workerName"], "claude-1");
+        assert!(jtx.team_claim(&cipher, false, false).await.unwrap().is_none());
+        jtx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T19-3: Bot dispatch auto-completion (04519bebf) MUST NOT treat a task with an
+//        in-flight worker handoff as completed, and `nex done` rejects finishing
+//        while a handoff is in flight.
+// ============================================================================
+#[tokio::test]
+async fn t19_3_bot_dispatch_auto_completion_does_not_close_during_handoff() {
+    use core_domain::domains::{
+        groups::{Admission, Bot, Delivery, PendingAnswer, Reader, Runtime},
+        todos::Pending,
+    };
+    struct StubInputs;
+    impl Reader<PgWrite> for StubInputs {
+        fn bot<'a>(&'a self, _: &'a mut PgWrite, b: &'a str) -> Pending<'a, Bot> {
+            Box::pin(async move { Ok(Bot { name: b.to_owned(), external: false, ready: true }) })
+        }
+        fn joined<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, i64> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+    impl Runtime<PgWrite> for StubInputs {
+        fn pending_answers<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Vec<PendingAnswer>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn membership<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str, _: Option<i64>) -> Pending<'a, ()> {
+            unreachable!()
+        }
+        fn ancestors<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Vec<String>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn start<'a>(&'a self, _: &'a mut PgWrite, _: Delivery<'a>) -> Pending<'a, Admission> {
+            unreachable!()
+        }
+        fn task<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'static str) -> Pending<'a, ()> {
+            unreachable!()
+        }
+        fn dispatch<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'static str, _: V) -> Pending<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn erase<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Pending<'a, Vec<String>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn cleanup<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+            unreachable!()
+        }
+        fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'static str, _: &'a str, _: V) -> Pending<'a, ()> {
+            unreachable!()
+        }
+        fn public_prose(&self, _: &str) -> String { unreachable!() }
+        fn mime(&self, _: &[u8]) -> Result<String> { unreachable!() }
+        fn read_file(&self, _: &str, _: &str, _: &str) -> Result<V> { unreachable!() }
+    }
+    impl BotInputs<PgWrite> for StubInputs {
+        fn groups(&self) -> &(dyn Runtime<PgWrite> + 'static) { self }
+        fn approval<'a>(&'a self, _: &'a mut PgWrite, _: &'a V) -> InputRef<'a> { Box::pin(async { Ok("a".into()) }) }
+        fn notice<'a>(&'a self, _: &'a mut PgWrite, _: &'a V) -> InputRef<'a> { Box::pin(async { Ok("n".into()) }) }
+        fn group_card<'a>(&'a self, _: &'a mut PgWrite, _: &'a V) -> InputRef<'a> { Box::pin(async { Ok("g".into()) }) }
+        fn save_shot<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a shots::Image) -> InputRef<'a> { Box::pin(async { Ok("s".into()) }) }
+        fn answer<'a>(&'a self, _: &'a mut PgWrite, _: &'a V) -> InputRef<'a> { Box::pin(async { Ok("ans".into()) }) }
+        fn result<'a>(&'a self, _: &'a mut PgWrite, _: &'a V) -> InputRef<'a> { Box::pin(async { Ok("res".into()) }) }
+    }
+    static INPUTS: StubInputs = StubInputs;
+
+    async fn scenario(db: Database) {
+        let dev_ctx = context(db.wid).await;
+        let job_ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = dev_ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &dev_ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[31; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        seed_session_row(&mut tx, "dev:pi:lead", "pi", "lead", "idle").await;
+        seed_session_row(&mut tx, "dev:agy:w1", "agy", "w1", "running").await;
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t19-3-start",
+                    "start",
+                    json!({"agent": "agy", "title": "实现", "body": "做完功能", "runTitle": "派单换人"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "ref": "agy:w1", "sessionKey": "dev:agy:w1", "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "delivered"})
+            }
+        })
+        .await;
+        let disp_id = seed_bot_dispatch(&mut tx, &run).await;
+        let sent_at: i64 = sqlx::query_scalar(
+            "SELECT sent_at FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&disp_id)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+
+        // Start handoff agy-1 -> codex-1 (handoff status='stopping', new worker has no task yet).
+        facts.sessions.insert(
+            "dev:agy:w1".into(),
+            json!({"state": "running", "online": true, "synced": true}),
+        );
+        let handed = tx
+            .team_call(
+                &lead_call("t19-3-ho", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+
+        // 1) `nex done` must reject closing the run while handoff is in flight.
+        let done_attempt = tx
+            .team_call(
+                &lead_call("t19-3-done-early", "done", json!({"text": "误收尾"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            done_attempt["ok"], false,
+            "nex done must refuse to finish a run with an in-flight handoff: {done_attempt}"
+        );
+
+        // Lead finishes its turn -> team_turn queues pending_result on bot_cli_dispatches.
+        let now = tx.team_time().await.unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_turn_end(wid,session_key,turn,ended_at)
+             VALUES(app.current_wid(),'dev:pi:lead',1,$1)",
+        )
+        .bind(now)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        tx.team_turn(
+            &cipher,
+            "dev:pi:lead",
+            &json!({"turn": 1, "endedAt": now, "reason": "end"}),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // 2) Under Job context: neither team_due_result nor team_bot_result may auto-close
+        //    the dispatch while the linked run has an active handoff (even if run was paused or
+        //    somehow marked finished while a handoff row is still requested/stopping/launching).
+        let job_fence = job_ctx.claim(&store, &call()).await.unwrap();
+        let mut jtx = store.write(&job_ctx, &job_fence).await.unwrap();
+        assert!(
+            jtx.team_due_result().await.unwrap().is_none(),
+            "team_due_result must not pick a dispatch whose run is active with an in-flight handoff"
+        );
+        assert!(
+            !jtx.team_bot_result(
+                &INPUTS,
+                "dev:pi:lead",
+                1,
+                sent_at,
+                &json!({"reason": "end", "text": "lead ended"}),
+                None,
+            )
+            .await
+            .unwrap(),
+            "team_bot_result must not auto-complete dispatch while handoff is in flight"
+        );
+
+        // Even defensively if run status is not active/paused while a handoff row is still open,
+        // the explicit cli_team_handoffs guard still blocks auto-completion.
+        sqlx::query("UPDATE app.cli_team_runs SET status='finished',finished_at=$2 WHERE wid=app.current_wid() AND id=$1")
+            .bind(&run)
+            .bind(now)
+            .execute(jtx.connection())
+            .await
+            .unwrap();
+        assert!(
+            jtx.team_due_result().await.unwrap().is_none(),
+            "team_due_result must still block when an open cli_team_handoffs row exists"
+        );
+        assert!(
+            !jtx.team_bot_result(
+                &INPUTS,
+                "dev:pi:lead",
+                1,
+                sent_at,
+                &json!({"reason": "end", "text": "lead ended"}),
+                None,
+            )
+            .await
+            .unwrap(),
+            "team_bot_result must still block when an open cli_team_handoffs row exists"
+        );
+
+        // Once handoff settles to done AND run finishes, auto-completion works normally.
+        sqlx::query("UPDATE app.cli_team_handoffs SET status='done',updated_at=$1 WHERE wid=app.current_wid() AND request_id='t19-3-ho'")
+            .bind(now)
+            .execute(jtx.connection())
+            .await
+            .unwrap();
+        let due = jtx.team_due_result().await.unwrap();
+        assert!(due.is_some(), "dispatch becomes eligible once run and handoff are finished");
+        assert!(
+            jtx.team_bot_result(
+                &INPUTS,
+                "dev:pi:lead",
+                1,
+                sent_at,
+                &json!({"reason": "end", "text": "全部完成"}),
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        let final_status: String = sqlx::query_scalar(
+            "SELECT status FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&disp_id)
+        .fetch_one(jtx.connection())
+        .await
+        .unwrap();
+        assert_eq!(final_status, "completed");
+        jtx.commit().await.unwrap();
     }
     isolated(scenario).await;
 }

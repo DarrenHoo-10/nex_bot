@@ -1,5 +1,6 @@
 //! Only repositories inside this crate can see the SQLx transaction.
 pub(crate) mod capacity;
+mod boards;
 mod events;
 mod outbox;
 pub mod probe_todos;
@@ -91,6 +92,7 @@ pub struct Notice {
 
 #[derive(Clone)]
 pub struct PgStore {
+    boards: Arc<boards::Cache>,
     pool: PgPool,
     permit: Permit,
     edge: bool,
@@ -108,6 +110,8 @@ pub struct PgStore {
 }
 
 pub struct PgTx<Mode> {
+    boards: Arc<boards::Cache>,
+    board_edits: boards::Edits,
     cut_id: Uuid,
     sql: Transaction<'static, Postgres>,
     context: WorkspaceContext,
@@ -296,6 +300,7 @@ impl PgStore {
         }
         let views = Self::workspace_views(&pool).await?;
         Ok(Self {
+            boards: Arc::default(),
             pool,
             views,
             edge: false,
@@ -334,6 +339,7 @@ impl PgStore {
             Self::workspace_views(&pool).await?
         };
         Ok(Self {
+            boards: Arc::default(),
             pool,
             views,
             edge,
@@ -665,6 +671,7 @@ impl Store for PgStore {
             .filter(|_| self.generation.get().is_some())
             .map(|views| views.reader())
             .unwrap_or_default();
+        let board_edits = self.boards.read_edits();
         let mut sql = self.begin(ctx, true).await?;
         let result = sqlx::query("SELECT control.check_read($1,$2,$3)")
             .bind(self.permit.cut_id)
@@ -675,6 +682,8 @@ impl Store for PgStore {
             .map_err(db_error);
         self.checked(result)?;
         Ok(PgTx {
+            boards: self.boards.clone(),
+            board_edits,
             sql,
             context: ctx.clone(),
             edge: self.edge,
@@ -720,6 +729,8 @@ impl Store for PgStore {
             broken: false,
         };
         Ok(PgTx {
+            boards: self.boards.clone(),
+            board_edits: Default::default(),
             sql,
             context: ctx.clone(),
             edge: self.edge,

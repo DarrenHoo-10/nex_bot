@@ -18,6 +18,16 @@ describe("floating session directory", () => {
     expect(visible.map(row => row.title)).toEqual(["改名"]);
   });
 
+  it("shows a returned dispatch without displacing an active permission request", () => {
+    const s = session();
+    const result: CliAttentionView = { key: s.key, phase: "failed", since: 1000, rank: 40, counted: false };
+    const attention = { byKey: new Map([[s.key, result]]), needsYou: 0, unread: 0 };
+    const label = (pending: CliRequestView[]) =>
+      floatRows([s], [], mergePending(EMPTY_STORE, pending), 2000, () => undefined, attention)[0].label;
+    expect(label([])).toBe("失败");
+    expect(label([permissionRequest()])).toBe("等你批准");
+  });
+
   it("does not announce an initial directory or replayed cards, including split snapshots", () => {
     const tracker = new FloatTracker(1500);
     expect(tracker.observe(rows({ state: "running" }))).toEqual([]);
@@ -49,7 +59,7 @@ describe("floating session directory", () => {
     };
     expect(observe(1000, "working")).toEqual([]);
     expect(observe(1200)).toEqual([]);
-    expect(observe(1300, "reviewing")).toEqual([]);
+    expect(observe(1300, "completed")).toEqual([]);
     expect(observe(1400, "idle")).toEqual([]);
     expect(observe(1400, "done")).toMatchObject([{ kind: "ended" }]);
     expect(observe(1500, "done")).toEqual([]);

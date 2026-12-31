@@ -17,6 +17,7 @@ const BATCH_BUSY: u32 = 3;
 
 /// What this process remembers about a transaction, as of the item's start.
 pub(super) struct Item {
+    boards: super::boards::Edits,
     pending: HashMap<InputKey, RequestHash>,
     effects: usize,
     commit_checks: usize,
@@ -34,6 +35,7 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         self.mode.items.push(Item {
+            boards: self.board_edits.clone(),
             pending: self.mode.pending.clone(),
             effects: self.mode.effects.len(),
             commit_checks: self.mode.commit_checks.len(),
@@ -73,6 +75,7 @@ impl PgWrite {
             });
         }
         self.release_item().await?;
+        self.board_edits = item.boards;
         self.mode.pending = item.pending;
         self.mode.effects.truncate(item.effects);
         self.mode.commit_checks.truncate(item.commit_checks);

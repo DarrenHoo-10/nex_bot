@@ -223,12 +223,35 @@ impl Extensions for Delivery {
                 if !call.valid() {
                     return Err(CoreError::Invalid);
                 }
+                // A peer message has no team, worker or delegation authority.
+                // The device link supplies the sender. Do not create a run.
+                if call.command == "message" {
+                    let limit = Call {
+                        deadline: Instant::now() + Duration::from_secs(300),
+                        cancel: app.shutdown.child_token(),
+                    };
+                    let hub = app.service::<Hub>()?;
+                    let reply = hub
+                        .session_message(&ctx, device, socket, &call, &limit)
+                        .await;
+                    return Ok((reply, None));
+                }
                 let mut facts = app.service::<domains::teams::Teams>()?.0.snapshot(&ctx)?;
                 let key = format!(
                     "{device}:{}",
                     call.r#ref.as_deref().ok_or(CoreError::Invalid)?
                 );
                 let session = facts.sessions.get(&key).ok_or(CoreError::Forbidden)?;
+                // The hook attaches this proof on the authenticated device
+                // connection. Keep it intact for D23's current binding check.
+                if call.args.get("_teamBinding").is_some()
+                    && (session["managed"] != true
+                        || !facts.devices.iter().any(|d| {
+                            d["id"] == device && d["team"] == true && d["teamResumeV1"] == true
+                        }))
+                {
+                    return Err(CoreError::Forbidden);
+                }
                 if facts.generation != Some(socket)
                     || session["synced"] != true
                     || session["online"] != true

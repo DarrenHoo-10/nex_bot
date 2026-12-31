@@ -2213,7 +2213,7 @@ struct AgentSessionDetail: View {
     #if os(iOS)
     private func phoneHeader(_ session: CliSession, teamRuns: [CliTeamRunView], attach: Bool) -> some View {
         let activeRun = teamRuns.first { $0.status.isLive }
-        let hasHistory = teamRuns.contains { !$0.visibleWorkers.isEmpty }
+        let hasHistory = teamRuns.contains(where: \.hasHistory)
         let teamLabel: String? = activeRun != nil ? "协作" : (hasHistory ? "协作记录" : nil)
         return AgentPhoneSessionHeader(
             title: model.displayTitle(for: session),
@@ -2419,9 +2419,8 @@ struct AgentSessionDetail: View {
 
     #if os(iOS)
     private func stepDetailSession(_ delta: Int) {
-        let keys = model.visibleSessionKeys.isEmpty
-            ? model.displaySessions.filter { !model.isDeleted($0) && !model.isSideSession($0) && !model.isArchived($0) }.map(\.key)
-            : model.visibleSessionKeys
+        // An empty filtered directory has no navigation targets.
+        let keys = model.visibleSessionKeys
         guard let next = CliAttention.stepSession(visibleKeys: keys, selectedKey: key, delta: delta) else { return }
         onKeyChange(next)
     }
@@ -2664,7 +2663,7 @@ struct AgentSessionDetail: View {
                         onOpenLead: onKeyChange
                     )
                     #if os(iOS)
-                    if !usesSidePane {
+                    if !usesSidePane, workerBinding.isActiveRun {
                         AgentTeamSwitcher(model: model, run: workerBinding.run, selectedKey: key, onSelect: onKeyChange, picker: $teamSwitcher)
                     }
                     #endif
@@ -3003,7 +3002,7 @@ struct AgentSessionDetail: View {
             }
         }
         .sheet(isPresented: $phoneActionsOpen, onDismiss: performPendingPhoneAction) {
-            phoneActions(session, hasTeam: teamRuns.contains { $0.status.isLive || !$0.visibleWorkers.isEmpty })
+            phoneActions(session, hasTeam: teamRuns.contains { $0.status.isLive || $0.hasHistory })
         }
         .sheet(item: Binding(get: { regular ? nil : previewingPastedCard }, set: { previewingPastedCard = $0 })) { card in
             PastedTextPreviewPane(
@@ -3100,7 +3099,7 @@ struct AgentSessionDetail: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 let activeRun = teamRuns.first(where: { $0.status.isLive })
                 let visibleWorkers = activeRun?.visibleWorkers ?? []
-                let hasVisibleHistory = teamRuns.contains { $0.id != activeRun?.id && !$0.visibleWorkers.isEmpty }
+                let hasVisibleHistory = teamRuns.contains(where: \.hasHistory)
                 // Web order and icons: 协作 · 侧聊 · Git 工作区. The workspace button is always present and
                 // stays rightmost, so buttons that load later grow the group leftwards instead of pushing it around.
                 // The remote terminal lives in the workspace panel, as on Web.
@@ -3304,7 +3303,7 @@ struct AgentSessionDetail: View {
             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
             permissionRequest: { model.permissionRequest($0, $1) },
             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
-            deviceName: { model.device($0)?.name },
+            deviceName: { model.deviceDisplayName(for: $0) },
             embedded: embedded
         )
     }
@@ -3480,7 +3479,7 @@ struct AgentSessionDetail: View {
         let metaText = [agentName(session.engine), CliSessions.projectLabel(session), session.gitBranch ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
         let activeTeamRun = teamRuns.first { $0.status.isLive }
         let visibleActiveWorkers = activeTeamRun?.visibleWorkers ?? []
-        let hasVisibleHistoryRuns = teamRuns.contains { $0.id != activeTeamRun?.id && !$0.visibleWorkers.isEmpty }
+        let hasVisibleHistoryRuns = teamRuns.contains(where: \.hasHistory)
         let showTeamControl = activeTeamRun != nil || hasVisibleHistoryRuns
         let workerCount = visibleActiveWorkers.count
         let teamDotColor: Color? = activeTeamRun.flatMap { run in
@@ -3545,7 +3544,7 @@ struct AgentSessionDetail: View {
                             onRetryWorker: { try await model.retryTeamWorker(runId: $0, workerName: $1) },
                             permissionRequest: { model.permissionRequest($0, $1) },
                             onAnswer: { try await model.answerTeamPermission(key: $0, id: $1, decision: $2) },
-                            deviceName: { model.device($0)?.name }
+                            deviceName: { model.deviceDisplayName(for: $0) }
                         )
                         .frame(width: 360, height: 420)
                     }
@@ -4603,7 +4602,7 @@ struct AgentGuide: Equatable {
         func flushDispatches(before untilTs: Int?, inclusive: Bool = false) -> Int {
             let batch = dispatchCursor.take(before: untilTs, inclusive: inclusive)
             for worker in batch {
-                rows.append(DisplayRow(id: "team-dispatch:" + worker.id, byline: false, ts: worker.createdAt,
+                rows.append(DisplayRow(id: worker.participation.dispatchRowID, byline: false, ts: worker.createdAt,
                                        block: nil, teamDispatch: worker))
             }
             return batch.count
@@ -5833,6 +5832,7 @@ private struct AgentTranscript: View {
                                 cancel: { if !sending { revision = nil } }, submit: { regenerate(edit) })
         } else if let worker = row.teamDispatch {
             AgentTeamMessageCard(
+                model: model, leadKey: key,
                 card: CliTeamCard.dispatch(for: worker, leadEngine: engine),
                 liveStatus: worker.status,
                 onSelectSession: onSelectSession
@@ -5866,7 +5866,7 @@ private struct AgentTranscript: View {
         let autoCore = canTranslate && autoTranslate
         let revisionTag: String? = startRevision != nil ? target.map { "\($0.key)|\($0.epoch)|\($0.turnID)|\($0.messageID)" } : nil
         return AgentBlockView(
-            sessionKey: key,
+            model: model, sessionKey: key,
             block: block,
             guideStatus: guideStatus,
             loadImage: model.downloadImage,
@@ -6102,6 +6102,7 @@ private struct AgentTurnFooter: View, Equatable {
 private enum AgentTranslateTrigger: Equatable { case auto, settled, manual }
 
 private struct AgentBlockView: View, Equatable {
+    let model: CliAgentsModel
     let sessionKey: CliSessionKey
     let block: CliBlock
     let guideStatus: String?
@@ -6129,6 +6130,7 @@ private struct AgentBlockView: View, Equatable {
     private let footerIdentity: AgentTurnFooter.Identity?
 
     init(
+        model: CliAgentsModel,
         sessionKey: CliSessionKey,
         block: CliBlock,
         guideStatus: String? = nil,
@@ -6151,6 +6153,7 @@ private struct AgentBlockView: View, Equatable {
         branch: ((String) -> Void)?,
         footer: AgentTurnFooter? = nil
     ) {
+        self.model = model
         self.sessionKey = sessionKey
         self.block = block
         self.guideStatus = guideStatus
@@ -6179,7 +6182,7 @@ private struct AgentBlockView: View, Equatable {
     }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.sessionKey == rhs.sessionKey
+        lhs.model === rhs.model && lhs.sessionKey == rhs.sessionKey
             && lhs.block == rhs.block
             && lhs.guideStatus == rhs.guideStatus
             && lhs.persistedVerdict == rhs.persistedVerdict
@@ -6201,7 +6204,7 @@ private struct AgentBlockView: View, Equatable {
         switch block {
         case .user(let item):
             if item.pasteRanges == nil, let teamCard = CliTeamCard.parse(item.text) {
-                AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
+                AgentTeamMessageCard(model: model, leadKey: sessionKey, card: teamCard, onSelectSession: onSelectSession)
             } else if item.id.hasPrefix("guide:") {
                 AgentGuideMessageCard(
                     item: item,
@@ -6258,7 +6261,7 @@ private struct AgentBlockView: View, Equatable {
             }
         case .assistant(let item):
             if let teamCard = CliTeamCard.parse(item.text) {
-                AgentTeamMessageCard(card: teamCard, onSelectSession: onSelectSession)
+                AgentTeamMessageCard(model: model, leadKey: sessionKey, card: teamCard, onSelectSession: onSelectSession)
                 if let footer { footer }
             } else {
                 AgentReplyText(

@@ -21,8 +21,15 @@ describe("isOfflineStageableTeamCommand", () => {
     for (const command of ["report", "ask", "escalate", "note", "reply"] as const) {
       expect(isOfflineStageableTeamCommand(command, {})).toBe(true);
     }
-    expect(isOfflineStageableTeamCommand("send", { worker: "codex-1", body: "hi" })).toBe(true);
-    expect(isOfflineStageableTeamCommand("send", { worker: "codex-1", body: "hi", mode: "queue" })).toBe(true);
+    const target = { worker: "codex-1", body: "hi", runId: "run", workerId: "worker", assignmentId: "assignment" };
+    expect(isOfflineStageableTeamCommand("send", target)).toBe(true);
+    expect(isOfflineStageableTeamCommand("send", { ...target, mode: "queue" })).toBe(true);
+    expect(isOfflineStageableTeamCommand("send", { ...target, mode: "steer" })).toBe(false);
+    for (const field of ["runId", "workerId", "assignmentId"]) {
+      for (const value of [undefined, null, "", " ", 1]) {
+        expect(isOfflineStageableTeamCommand("send", { ...target, [field]: value })).toBe(false);
+      }
+    }
   });
 
   it("rejects side-effecting commands, steer sends, read-only commands, and native calls", () => {
@@ -41,6 +48,22 @@ describe("isOfflineStageableTeamCommand", () => {
 });
 
 describe("TeamCallQueue", () => {
+  it("rejects delayed short-name sends and stores only the original receipt key after a lost ACK", () => {
+    const queue = new TeamCallQueue();
+    const input = {
+      scopeKey: "scope", scopeEpoch: 1, ref: REF_A, command: "send",
+      args: { worker: "codex-1", body: "private", mode: "queue" }, requestId: "req",
+      verifiedLiveAtEnqueue: true, deadlineAt: Date.now() + 10_000, resolve: () => {},
+    };
+    expect(queue.enqueue({ ...input, deliveryState: "not_sent" })).toEqual({ ok: false, reason: "invalid_args" });
+    expect(queue.enqueue({ ...input, deliveryState: "ack_lost", requestId: undefined }).ok).toBe(false);
+    expect(queue.enqueue({ ...input, deliveryState: "ack_lost" }).ok).toBe(true);
+    expect(queue.take(queue.snapshot()[0]!.seq)?.args).toEqual({ _receiptOnly: true });
+    expect(queue.enqueue({ ...input, deliveryState: "ack_lost", command: "report",
+      args: { _teamBinding: "original", body: "private" } }).ok).toBe(true);
+    expect(queue.take(queue.snapshot()[0]!.seq)?.args).toEqual({ _receiptOnly: true, _teamBinding: "original" });
+  });
+
   it("enforces bounded total, per-session, and byte limits without evicting older entries", () => {
     vi.useFakeTimers();
     const now = 1_000_000;

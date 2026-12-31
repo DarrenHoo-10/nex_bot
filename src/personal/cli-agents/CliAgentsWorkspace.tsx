@@ -28,7 +28,7 @@ import {
   type LiveWorkbenchEntry,
 } from "./waiting-queue";
 import type { LiveAgentWaitingFeed } from "./use-waiting-queue";
-import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { forkParentKey, groupSessions, isChildSession, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { localCacheScope } from "../local-content-cache";
 import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "../idle-gate";
@@ -50,7 +50,7 @@ import { CliSessionActionsContext, type CliSessionActions } from "./session-acti
 import { TaskBoard } from "./TaskBoard";
 import { SupervisionPanel } from "./SupervisionPanel";
 import { FileTab } from "./FileTab";
-import { activeWorkingWorkers, isRunLive, type CliTeamRunView, type CliTeamWorkerView, type TeamWorkerBinding } from "./team";
+import { activeWorkingWorkers, isRunLive, teamSessionTitle, type CliTeamRunView, type CliTeamWorkerView, type TeamWorkerBinding } from "./team";
 import { CliFileOpenContext, useLocalDeviceId, type CliOpenFile } from "./file-open";
 import { resolveFileRef } from "../../../shared/cli-files";
 import { CliStream } from "./stream";
@@ -491,7 +491,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
   const stream = useMemo(() => provided ?? new CliStream(), [provided]);
-  const { devices, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
+  const { devices, deviceNames, sessions, setSessions, loaded, serverLoaded, error, setError, status, reload, requests, tree, teams, attention: snapshot,
     paused, pauseBusy, togglePause, pendingRemoval, removeFromDirectory, actionError, setActionError } = useWorkbench(stream, active, keepAlive);
   const attention = review ? undefined : snapshot;
   const attentionRef = useRef(attention);
@@ -519,6 +519,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       map.set(row.sessionKey, {
         title: row.title,
         parent: parent?.sessionKey ?? null,
+        parentId: row.parentId,
         kind: row.kind === "side" ? "side" : row.kind === "fork" ? "fork" : row.kind === "worker" ? "worker" : undefined,
         archived: row.archived,
         id: row.id,
@@ -534,7 +535,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     if (!active || !canViewTimeline) return "[]";
     return JSON.stringify(sessions.map((s): [CliSessionKey, RowName] => {
       const own = listMeta.get(s.key), binding = teams.index.workerBySession.get(s.key);
-      return [s.key, { title: listTitle(s, own?.title, binding?.worker.title), parent: own?.parent || binding?.run.leadKey || forkParentKey(s) || null }];
+      return [s.key, { title: listTitle(s, teamSessionTitle(teams.index, s.key, own?.title)), parent: binding?.run.leadKey || own?.parent || forkParentKey(s) || null }];
     }));
   }, [active, canViewTimeline, sessions, listMeta, teams.index]);
   const timelineNames = useMemo(
@@ -906,6 +907,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   }, [active, listNeedsSync, launcher.launches, sessions, pendingRemoval]);
   const groupsCacheRef = useRef<{
     devices: typeof devices;
+    deviceNames: typeof deviceNames;
     listed: typeof listed;
     value: ReturnType<typeof groupSessions>;
   } | null>(null);
@@ -916,13 +918,13 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     }
     const cached = groupsCacheRef.current;
     if (!listNeedsSync) return cached?.value ?? EMPTY_GROUPS;
-    if (cached && cached.devices === devices && cached.listed === listed) {
+    if (cached && cached.devices === devices && cached.deviceNames === deviceNames && cached.listed === listed) {
       return cached.value;
     }
-    const value = groupSessions(devices, listed, true);
-    groupsCacheRef.current = { devices, listed, value };
+    const value = groupSessions(devices, listed, true, deviceNames);
+    groupsCacheRef.current = { devices, deviceNames, listed, value };
     return value;
-  }, [active, listNeedsSync, devices, listed]);
+  }, [active, listNeedsSync, devices, deviceNames, listed]);
   const launching = launcher.launches.find((launch) => launch.key === selectedKey) ?? null;
   const devicesRef = useRef(devices);
   devicesRef.current = devices;
@@ -988,8 +990,8 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const sessionDisplayTitle = useCallback((key: CliSessionKey) => {
     const entry = sessionsRef.current.find(s => s.key === key);
     if (!entry) return listMeta.get(key)?.title || "会话";
-    return listTitle(entry, listMeta.get(key)?.title, teams.index.workerBySession.get(key)?.worker.title);
-  }, [listMeta, teams.index.workerBySession]);
+    return listTitle(entry, teamSessionTitle(teams.index, key, listMeta.get(key)?.title));
+  }, [listMeta, teams.index]);
   const sideHost = useMemo(() => review ? undefined : { meta: listMeta, title: sessionDisplayTitle, refresh: reload }, [review, listMeta, sessionDisplayTitle, reload]);
   const sideChats = useSideChats(selectedKey, sessions, sideHost, {
     pinnedEnabled: canPin,
@@ -1372,14 +1374,12 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       const meta = listMeta.get(session.key);
       if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
       if (meta?.archived || session.archived || session.hidden) return false;
-      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
-      const worker = teams.index.workerBySession.get(session.key);
-      if (worker && session.key !== selectedKey) return false;
-      return true;
+      return !isChildSession(session, review?.records[session.key] ?? meta)
+        && !teams.index.workerBySession.has(session.key);
     });
     rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
     return rows.slice(0, 24);
-  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession]);
 
   const readAll = useCallback(() => { void markSeen({ all: true }).catch(() => undefined); }, []);
   const recordVisibleOrder = useCallback((keys: CliSessionKey[]) => { visibleOrder.current = keys; }, []);
@@ -1449,7 +1449,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     <div className="rail-session-list" role="list" aria-label="最近会话">
       {compactRailSessions.map((session) => {
         const meta = listMeta.get(session.key);
-        const label = meta?.title?.trim() || listTitle(session);
+        const label = listTitle(session, teamSessionTitle(teams.index, session.key, meta?.title));
         const asked = pending.get(session.key) ?? 0;
         const baseTone = asked > 0 ? "waiting" : sessionTone(session);
         const isSelected = !showingSettings && !creating && selectedKey === session.key;
@@ -1557,7 +1557,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   selectedTeamRuns={selectedTeamRuns}
                   leadTitle={leadTitle}
                   meta={listMeta.get(paneSession.key)}
-                  title={listMeta.get(paneSession.key)?.title || selectedWorker?.worker.title || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
+                  title={teamSessionTitle(teams.index, paneSession.key, listMeta.get(paneSession.key)?.title) || (paneSession.title.trim() ? undefined : launcher.echo(paneSession.key)?.text.split("\n")[0])}
                   bots={bots}
                   onOpenBot={onOpenBot}
                   onCancelDispatch={confirmCancelDispatch}
@@ -1684,7 +1684,6 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                 : side ? (() => {
                   const isPinned = Boolean(sideChats.selected?.pinned);
                   const sideDevice = devices.find(d => d.id === side.deviceId);
-                  const sideWorker = teams.index.workerBySession.get(side.key);
                   return (
                     <SessionPane
                       key={logicalPaneKey(side.key)}
@@ -1695,7 +1694,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                       onOpenBot={isPinned ? onOpenBot : undefined}
                       onCancelDispatch={isPinned ? confirmCancelDispatch : undefined}
                       reportDraft={isPinned && !!attention && status === "open"}
-                      title={listMeta.get(side.key)?.title || sideWorker?.worker.title}
+                      title={teamSessionTitle(teams.index, side.key, listMeta.get(side.key)?.title)}
                       stream={stream}
                       paneVisible={transcriptPaneVisible}
                       compact

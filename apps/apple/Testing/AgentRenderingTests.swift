@@ -230,6 +230,20 @@ final class AgentRenderingTests: XCTestCase {
         XCTAssertEqual(media.images.map { $0.path }, [path])
     }
 
+    @MainActor func testSessionBranchCountAndAccessibility() {
+        typealias Branch = AgentSessionList.BranchDisclosure
+        let mixed = Branch(children: 2, history: 3, folded: true, autoOpen: false)
+        XCTAssertEqual(mixed.count, 2)
+        XCTAssertEqual(mixed.label(waiting: true), "展开 2 个子会话和 3 轮历史协作，有待处理")
+        let history = Branch(children: 0, history: 3, folded: false, autoOpen: false)
+        XCTAssertEqual(history.count, 3)
+        XCTAssertEqual(history.label(waiting: false), "收起 3 轮历史协作")
+        let search = Branch(children: 1, history: 0, folded: false, autoOpen: true)
+        XCTAssertEqual(search.count, 1)
+        XCTAssertEqual(search.label(waiting: false), "1 个子会话已展开")
+        XCTAssertEqual(Branch(children: 0, history: 0, folded: true, autoOpen: false).count, 0)
+    }
+
     /// The list (new-session button, pinned 进行中 with state dots, projects as headings) beside the new-session page.
     @MainActor func testListAndNewSessionPage() async throws {
         let model = try await model()

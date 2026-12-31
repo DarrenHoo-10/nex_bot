@@ -31,7 +31,7 @@ export function reason(error: unknown, status?: number): Reason {
   if (status && status >= 400) return "invalid_request";
   const detail = error instanceof Error ? error.message : "";
   if (/超出模型窗口|超出上下文窗口|资料太多/.test(detail)) return "context_overflow";
-  if (/上下文自动压缩失败/.test(detail)) return "compaction_failed";
+  if (/上下文(?:自动|应急)压缩失败/.test(detail)) return "compaction_failed";
   if (/截断/.test(detail)) return "truncated";
   if (/交接说明比原文更长/.test(detail)) return "summary_too_long";
   if (/交接说明.*(工具调用|为空|缺少|未完整)/.test(detail)) return "invalid_summary";

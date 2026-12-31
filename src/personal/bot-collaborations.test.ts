@@ -1,19 +1,20 @@
 import { describe, expect, it } from "vitest";
 import type { BotCollaboration, BotCollaborationMember, BotCollaborationStep } from "../../shared/bot-collaboration";
-import type { CliEngine, CliRequestView, CliSessionKey } from "../../shared/cli-agents";
+import type { CliRequestView, CliSessionKey } from "../../shared/cli-agents";
 import {
   activeMemberName,
+  answerCollaboration,
   buildRelayView,
+  collaborationOpen,
   collaborationOutcomeParts,
   collaborationState,
   collaborationStatusLine,
-  contactJobs,
+  openCollaborations,
   currentStep,
   decisionConflictMessage,
   elapsed,
   formatCollaborationDuration,
   handoffStartingText,
-  jobEngines,
   memberState,
   requestChoices,
   requestDetail,
@@ -69,6 +70,15 @@ const collab = (overrides: Partial<BotCollaboration> = {}): BotCollaboration => 
 });
 
 describe("answering in the card", () => {
+  it("keeps session messages out of Bot collaboration decisions", async () => {
+    const request: CliRequestView = {
+      id: "r", key: "d:claude:s", kind: "permission", tool: "nexbot:message:confirm",
+      summary: "发给乙", detail: "甲 → 乙\n你好", createdAt: 1, expiresAt: 2,
+    };
+    expect(requestChoices(request)).toBeUndefined();
+    await expect(answerCollaboration(request, "allow")).rejects.toThrow("请打开来源会话确认发送");
+  });
+
   it("never fills the button that backs out of a folder dialog", () => {
     const claude = ask("目录信任", "Trust this folder?\n/private/tmp/repo\nFiles here can run code without asking.", ["No, exit", "Yes, I trust this folder"]);
     expect(requestTitle(claude)).toBe("信任这个文件夹吗？");
@@ -186,14 +196,34 @@ describe("duration and status line helpers", () => {
     expect(collaborationState(collab({ status: "needs_user", question: "怎么办", answer: { text: "先放行", at: 2000, pending: true } }))).toEqual({ label: "继续做", tone: "run" });
     expect(collaborationState(collab({ status: "running", answer: { text: "先放行", at: 2000, pending: true } }))).toEqual({ label: "继续做", tone: "run" });
     expect(collaborationState(collab({ status: "needs_user", question: "怎么办", answer: { text: "先放行", at: 2000, pending: false } }))).toEqual({ label: "等你定", tone: "wait" });
-    expect(collaborationState(collab({ status: "accepted", endedAt: 5000 }))).toEqual({ label: "做完了", tone: "done" });
-    expect(collaborationState(collab({ status: "cancelled", endedAt: 5000, steps: [step("1"), step("2", { state: "failed" })] }))).toEqual({ label: "失败", tone: "fail" });
-    expect(collaborationState(collab({ status: "cancelled", endedAt: 5000 }))).toEqual({ label: "已停止", tone: "idle" });
+    expect(collaborationState(collab({ status: "accepted", endedAt: 5000 }))).toEqual({ label: "已完成", tone: "done" });
+    expect(collaborationState(collab({ status: "failed", endedAt: 5000 }))).toEqual({ label: "失败", tone: "fail" });
+    expect(collaborationState(collab({ status: "cancelled", endedAt: 5000 }))).toEqual({ label: "已取消", tone: "idle" });
     expect(memberState(member({ status: "waiting" }), false)).toEqual({ label: "等你定", tone: "wait" });
     expect(memberState(member({ status: "running" }), true)).toEqual({ label: "等你定", tone: "wait" });
   });
 
-  it("summarizes outcome and groups contact jobs by owner", () => {
+  it("treats returned turns as history even if a legacy response has no end time", () => {
+    const returned = [
+      collab({ status: "completed" }),
+      collab({ status: "failed" }),
+      collab({ status: "cancelled", steps: [step("1", { state: "failed" })] }),
+      collab({ status: "accepted", resultReason: "error" }),
+      collab({ status: "reviewing" }),
+      collab({ status: "reviewing", members: [member({ status: "failed" })] }),
+      collab({ status: "reviewing", members: [member({ status: "stopped" })] }),
+      collab({ status: "reviewing", resultReason: "interrupted", members: [member({ status: "failed" })] }),
+      collab({ status: "reviewing", steps: [step("1", { state: "failed" })] }),
+    ];
+    expect(returned.map(currentStep)).toEqual(["已完成", "失败", "已取消", "已完成", "已完成", "失败", "已取消", "已取消", "失败"]);
+    expect(returned.some(collaborationOpen)).toBe(false);
+    expect(returned.every(item => collaborationStatusLine(item) === null)).toBe(true);
+    const internalReview = collab({ members: [member({ phase: "reviewing", reviewRound: 2 })] });
+    expect(openCollaborations([...returned, internalReview])).toEqual([internalReview]);
+    expect(collaborationState(internalReview)).toEqual({ label: "复查中", tone: "run" });
+  });
+
+  it("summarizes outcomes and prioritizes pending work in the selected chat", () => {
     const done = collab({
       status: "accepted",
       endedAt: 5000,
@@ -211,10 +241,7 @@ describe("duration and status line helpers", () => {
     const a = collab({ id: "a", botId: "b1", createdAt: 100 });
     const b = collab({ id: "b", botId: "b1", status: "needs_user", question: "选哪个", createdAt: 50 });
     const g = collab({ id: "g", botId: "b1", group: { id: "g1", messageId: "m1" }, createdAt: 200 });
-    const map = contactJobs([a, b, g, done]);
-    expect(map.get("b1")?.map((item) => item.id)).toEqual(["b", "a"]);
-    expect(map.get("group:g1")?.map((item) => item.id)).toEqual(["g"]);
-    expect(jobEngines(collab({ steps: [step("1", { engine: "claude" }), step("2", { engine: "agy" }), step("3", { engine: "codex" })] }))).toEqual(["agy", "codex"] as CliEngine[]);
+    expect(openCollaborations([a, b, g, done], "b1").map((item) => item.id)).toEqual(["b", "a"]);
     expect(activeMemberName(collab())).toBe("codex-1");
   });
 

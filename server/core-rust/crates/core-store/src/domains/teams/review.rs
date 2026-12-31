@@ -534,7 +534,7 @@ impl PgWrite {
                 ) == 0 {
                     return Ok(());
                 }
-                self.team_launch(cipher, owner, s(&current, "id"), json!({}), now)
+                self.team_launch(cipher, facts, owner, s(&current, "id"), json!({}), now)
                     .await?;
             }
             return Ok(());
@@ -638,12 +638,12 @@ impl PgWrite {
                 author["base_ref"].as_str()
             );
             if prior["status"] == "ready" && prior["assignment_id"].is_null() {
-                self.team_launch(cipher, reviewer, s(&prior, "id"), json!({}), now)
+                self.team_launch(cipher, facts, reviewer, s(&prior, "id"), json!({}), now)
                     .await?;
             } else {
                 let task = id();
                 let spec = compact(
-                    json!({"engine":critic["engine"],"deviceId":author["device_id"],"inTarget":"here","cwd":author["cwd"],"permissions":"full","model":critic["model"],"effort":critic["effort"]}),
+                    json!({"engine":critic["engine"],"deviceId":author["device_id"],"inTarget":"here","cwd":author["cwd"],"permissions":"full","model":critic["model"],"effort":critic["effort"],"reuse":"never"}),
                 );
                 exec!(
                     self,
@@ -656,7 +656,7 @@ impl PgWrite {
                     spec.to_string(),
                     now
                 );
-                self.team_launch(cipher, reviewer, &task, json!({}), now)
+                self.team_launch(cipher, facts, reviewer, &task, json!({}), now)
                     .await?;
             }
         } else {

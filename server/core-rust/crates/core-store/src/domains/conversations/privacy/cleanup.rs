@@ -169,7 +169,14 @@ impl PgWrite {
              OR result_json IS DISTINCT FROM 'null' OR authorization_snapshot_json IS NOT NULL OR result_artifact_id IS NOT NULL OR media<>'[]') LIMIT $2)");
         page!(include_str!("note_history.sql"));
         page!("DELETE FROM app.conversation_note_items WHERE (conversation_id,id) IN
-            (SELECT conversation_id,id FROM app.conversation_note_items WHERE task_id=ANY($1) LIMIT $2)");
+            (SELECT conversation_id,id FROM app.conversation_note_items
+             WHERE task_id=ANY($1)
+                OR source IN (
+                  SELECT 'message:' || m.id FROM app.message m WHERE m.task_id=ANY($1)
+                  UNION ALL
+                  SELECT 'entry:' || p.event_id FROM app.chat_provenance p WHERE p.task_id=ANY($1)
+                )
+             LIMIT $2)");
         exec!(
             self,
             "UPDATE app.chat_dispatch SET stream_text='' WHERE task_id=ANY($1)",

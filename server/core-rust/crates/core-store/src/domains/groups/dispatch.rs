@@ -1,7 +1,7 @@
 use super::*;
 impl PgWrite {
-    /// D23 locks the dispatch row. Only the current sent_at can claim
-    /// a review. The corresponding D23 update is in this very same transaction.
+    /// The D23 claim checks the stored result and round under the dispatch
+    /// lock. The claim and the group delivery must commit together.
     pub async fn queue_group_dispatch(&mut self, port: &Port, dispatch: &Value) -> Result<bool> {
         trusted(self.context())?;
         let group = get(dispatch, "group_id")?;
@@ -15,9 +15,7 @@ impl PgWrite {
             JOIN app.native_groups g ON m.wid=g.wid AND m.group_id=g.id WHERE m.wid=$1 AND m.id=$2 AND m.group_id=$3 AND m.root_id=$4
             AND m.deleted_at IS NULL AND r.stopped=0 AND g.archived=0 AND g.lead_bot_id=$5")
             .bind(wid).bind(message).bind(group).bind(root).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let Some(msg) =
-            msg.filter(|_| dispatch["status"] == "reviewing" && dispatch["delivered_at"].is_null())
-        else {
+        let Some(msg) = msg.filter(|_| dispatch["delivered_at"].is_null()) else {
             return Ok(false);
         };
         if self
@@ -28,7 +26,7 @@ impl PgWrite {
         {
             return Ok(false);
         }
-        let prior:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries WHERE wid=$1 AND dispatch_id=$2 AND dispatch_sent_at=$3 AND bot_id=$4 AND status<>'stopped')")
+        let prior:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries WHERE wid=$1 AND dispatch_id=$2 AND dispatch_sent_at=$3 AND bot_id=$4)")
             .bind(wid).bind(id).bind(sent).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
         if prior
             || !port
@@ -36,19 +34,25 @@ impl PgWrite {
                     self,
                     group,
                     "claim-review",
-                    json!({"id":id,"botId":bot,"sentAt":sent}),
+                    json!({"id":id,"botId":bot,"sentAt":sent,"rootId":root,"messageId":message}),
                 )
                 .await?
         {
             return Ok(false);
         }
-        self.enqueue_group(
-            &msg,
-            bot,
-            &format!("review:{}", Uuid::new_v4()),
-            Some((id, sent)),
-        )
-        .await
+        if !self
+            .enqueue_group(
+                &msg,
+                bot,
+                &format!("review:{}", Uuid::new_v4()),
+                Some((id, sent)),
+            )
+            .await?
+        {
+            // Never commit a claim without the corresponding delivery.
+            return Err(CoreError::Conflict);
+        }
+        Ok(true)
     }
     /// D07 calls this in its withdrawal transaction. No deleted task may remain
     /// the source of a queued reply, a worker assignment or a cached projection.
@@ -61,9 +65,11 @@ impl PgWrite {
         trusted(self.context())?;
         let wid = self.context().wid();
         for id in messages {
-            let (root, owner): (String, bool) = sqlx::query_as(
-                "SELECT root_id,sender_id IS NULL FROM app.group_messages
-                WHERE wid=$1 AND group_id=$2 AND id=$3 AND deleted_at IS NOT NULL",
+            // Wait for the withdrawal and serialize work cleanup with this group's writers.
+            let (root, owner, deleted): (String, bool, bool) = sqlx::query_as(
+                "SELECT m.root_id,m.sender_id IS NULL,m.deleted_at IS NOT NULL FROM app.group_messages m
+                 JOIN app.native_groups g ON (g.wid,g.id)=(m.wid,m.group_id)
+                 WHERE m.wid=$1 AND m.group_id=$2 AND m.id=$3 FOR UPDATE OF m,g",
             )
             .bind(wid)
             .bind(group)
@@ -72,6 +78,9 @@ impl PgWrite {
             .await
             .map_err(db_error)?
             .ok_or(CoreError::NotFound)?;
+            if !deleted {
+                return Err(CoreError::NotFound);
+            }
             let deliveries:Vec<String>=sqlx::query_scalar("SELECT id FROM app.group_deliveries WHERE wid=$1 AND group_id=$2 AND message_id=$3 AND status IN ('waiting','queued','running')")
                 .bind(wid).bind(group).bind(id).fetch_all(self.connection()).await.map_err(db_error)?;
             for d in deliveries {
@@ -89,6 +98,8 @@ impl PgWrite {
                 self.end_group_work(port, group, Some(&root)).await?
             }
         }
+        self.board_forget_messages(group, messages).await?;
+        self.forget_work_messages(group, messages).await?;
         self.invalidate_group(port, group, false).await
     }
     async fn transfer_answer(
@@ -164,7 +175,7 @@ impl PgWrite {
             self.cancel_deliveries(port, group, None, None, Some(&id))
                 .await?;
         }
-        // D23 withdraws screenshots, updates the locked answer and dispatch rows, then queues fresh reviews.
+        // Only open work moves to the new lead. Finished results stay with the original bot.
         if !port
             .dispatch(
                 self,
@@ -199,6 +210,7 @@ impl PgWrite {
         .map_err(db_error)?;
         for id in groups {
             let mut room = self.room(port, &id).await?;
+            self.board_release_bot(&id, bot).await?;
             if room.lead.as_deref() == Some(bot) {
                 room.members.retain(|m| m.id != bot);
                 if let Some(lead) = room.select_lead(None)? {
@@ -300,6 +312,7 @@ impl PgWrite {
         if !live {
             return Err(CoreError::Forbidden);
         }
+        self.ensure_work(group, root, now).await?;
         let raw = get(v, "title")?;
         let redacted = self.vault_redact(svc.key, raw).await?;
         let content = dispatch_card_content(raw, &redacted, !room.outsiders().is_empty(), |s| {

@@ -38,7 +38,7 @@
   .na-stage .cli-app .cli-list :is(button.na-twist, .na-more, .na-nav-icon, .na-folder-new, .na-project-more) {
     width: 44px; min-width: 44px; height: 44px; opacity: 1;
   }
-  .na-stage .cli-app .cli-list :is(.na-older, .na-attention-filters button) { min-height: 44px; }
+  .na-stage .cli-app .cli-list :is(.na-older, .na-team-history-run-head, .na-attention-filters button) { min-height: 44px; }
   .na-stage .cli-app .cli-list .na-nav-tools { flex-wrap: wrap; gap: 2px; padding: 0; margin-top: 0; }
   .na-stage .cli-app .cli-list .na-nav-icons { margin-inline-start: auto; opacity: 1; }
   /* On phones the engine icon opens the row menu. Keep disclosure separate

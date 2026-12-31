@@ -100,7 +100,7 @@ struct MemorySettingsSection: View {
                     RecentMemories(workspace: workspace, scope: scope)
                         .id(scope)
                 }
-                modelField(backup: false)
+                processing(summary)
                 HStack {
                     Text("已用 Token")
                     Spacer()
@@ -115,8 +115,7 @@ struct MemorySettingsSection: View {
     private var advancedSettings: some View {
         VStack(alignment: .leading, spacing: 18) {
             if summary?.enabled == true {
-                organizer
-                modelField(backup: true)
+                if summary?.memoryModelSource != "platform" { modelField(backup: true) }
                 LibraryCompositionSetting(workspace: workspace, active: active && advanced)
             }
             RetrievalSection(workspace: workspace, active: active && advanced)
@@ -124,17 +123,63 @@ struct MemorySettingsSection: View {
         }
     }
 
-    @ViewBuilder private var organizer: some View {
-        if let summary, !summary.organizers.isEmpty {
-            ToneSelectField(label: "整理助手",
-                            selection: Binding(get: { summary.organizerBotId ?? "" }, set: { save(organizerBotId: $0) }),
-                            options: [ToneSelectOption(value: "", title: "不使用")] + summary.organizers.map { ToneSelectOption(value: $0.id, title: $0.name) },
-                            disabled: saving, identifier: "memory-organizer")
+    private func processing(_ current: MemorySummary) -> some View {
+        let bot = current.organizerBotId ?? ""
+        let source = current.memoryModelSource == "platform" ? "platform" : "custom"
+        let processor = bot.isEmpty ? source : "bot:" + bot
+        let offered = current.platformMemory?.available == true
+        var sources = [ToneSelectOption(value: "custom", title: "自定义模型")]
+        if offered || source == "platform" {
+            sources.insert(ToneSelectOption(value: "platform", title: "平台模型", disabled: !offered), at: 0)
+        }
+        var processors = sources + current.organizers.map { ToneSelectOption(value: "bot:" + $0.id, title: "外部助手 · " + $0.name) }
+        if !bot.isEmpty && !processors.contains(where: { $0.value == processor }) {
+            processors.append(ToneSelectOption(value: processor, title: "外部助手不可用", disabled: true))
+        }
+        return VStack(alignment: .leading, spacing: 16) {
+            if processors.count > 1 {
+                ToneSelectField(label: "记忆处理", selection: Binding(get: { processor }, set: { value in
+                    if value == "custom" || value == "platform" {
+                        // An empty string clears the assistant. Omitting it keeps the current selection.
+                        save(organizerBotId: bot.isEmpty ? nil : "", memoryModelSource: value)
+                    } else if value.hasPrefix("bot:") {
+                        save(organizerBotId: String(value.dropFirst(4)))
+                    }
+                }), options: processors, disabled: saving, identifier: "memory-processing")
+            }
+            if !bot.isEmpty && sources.count > 1 {
+                ToneSelectField(label: "兜底来源",
+                                selection: Binding(get: { source }, set: { save(memoryModelSource: $0) }),
+                                options: sources, disabled: saving, identifier: "memory-model-source")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                if source == "platform" {
+                    HStack {
+                        Text(modelTitle)
+                        Spacer()
+                        if let profile = current.platformMemory, profile.available {
+                            Text(profile.label ?? profile.model ?? "平台模型").foregroundStyle(Theme.muted)
+                        } else {
+                            Text("平台模型暂不可用").foregroundStyle(Theme.danger)
+                        }
+                    }.font(.subheadline)
+                } else {
+                    modelField(backup: false)
+                }
+                if !bot.isEmpty {
+                    Text("用于对话归档、删除复核和助手未接手的任务")
+                        .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 
+    private var modelTitle: String {
+        (summary?.organizerBotId ?? "").isEmpty ? "记忆模型" : "兜底模型"
+    }
+
     private func modelField(backup: Bool) -> some View {
-        let title = backup ? "备用模型" : "记忆模型"
+        let title = backup ? "备用模型" : modelTitle
         let value = (backup ? summary?.fallbackModel : summary?.model) ?? ""
         let selectedID = (backup ? summary?.fallbackConnectionId : summary?.modelConnectionId) ?? provider?.id
         let providers = (workspace.state?.connections ?? []).filter(\.usable)
@@ -154,7 +199,7 @@ struct MemorySettingsSection: View {
             }
             if unavailable {
                 Text("所选模型不可用 · " + value).font(.caption).foregroundStyle(Theme.danger)
-                Button(backup ? "不使用备用模型" : "恢复默认记忆模型") {
+                Button(backup ? "不使用备用模型" : "恢复默认" + title) {
                     if backup { save(fallbackModel: "") } else { save(model: "") }
                 }.disabled(disabled)
             }
@@ -182,7 +227,7 @@ struct MemorySettingsSection: View {
     }
 
     private func save(enabled: Bool? = nil, model: String? = nil, modelConnectionId: String? = nil,
-                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil) {
+                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, memoryModelSource: String? = nil) {
         guard active, let current = summary, !saving else { return }
         let mine = generation
         saving = true
@@ -193,7 +238,7 @@ struct MemorySettingsSection: View {
                 let value = try await workspace.saveMemorySettings(enabled: enabled ?? current.enabled, model: model,
                                                                   modelConnectionId: modelConnectionId, fallbackModel: fallbackModel,
                                                                   fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId,
-                                                                  version: current.version)
+                                                                  memoryModelSource: memoryModelSource, version: current.version)
                 if generation == mine { summary = value }
             } catch {
                 guard generation == mine else { return }

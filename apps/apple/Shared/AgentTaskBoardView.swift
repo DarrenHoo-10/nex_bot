@@ -32,7 +32,6 @@ struct AgentTaskBoardView: View {
     @State private var waitingErrors: [String: String] = [:]
     @State private var confirmingCancelDispatch: CliBoardDispatch?
     @State private var dispatchError: String?
-    @State private var acceptingDispatches: Set<String> = []
     #if os(macOS)
     private enum BoardFocusRow: Hashable {
         case waiting(String, CliSessionKey)
@@ -77,9 +76,9 @@ struct AgentTaskBoardView: View {
             if isPhoneLayout, model.board != nil || AgentSessionLayout.isPhone {
                 PhoneTaskList(
                     model: model, board: model.board ?? .empty, tab: tab, snoozed: snoozedWaiting,
-                    busy: busyWaiting, errors: waitingErrors, accepting: acceptingDispatches,
+                    busy: busyWaiting, errors: waitingErrors,
                     open: onOpenSession, peek: peekAction, snooze: snoozeWaiting, restore: restoreWaiting,
-                    answer: answerWaiting, accept: acceptDispatch, cancel: { confirmingCancelDispatch = $0 }
+                    answer: answerWaiting, cancel: { confirmingCancelDispatch = $0 }
                 )
                 .id(storageScope)
             } else {
@@ -390,7 +389,12 @@ struct AgentTaskBoardView: View {
 
     private func waitingRow(_ item: CliBoardWaitingItem) -> some View {
         let expanded = expandedWaiting.contains(item.id)
-        let detail = item.requestId.flatMap { model.permissionDetail(item.sessionKey, $0) }
+        let permission = item.requestId.flatMap { model.permissionRequest(item.sessionKey, $0) }
+        let message = permission?.isMessageConfirmation == true
+        let detail = permission?.permissionDetail
+        let kindLabel = message ? CliRequest.messageConfirmationTitle : item.kindLabel
+        let prompt = message ? (permission?.summary ?? item.text) : item.text
+        let hasReview = item.isPermissionRequest && (message || detail != nil)
         let titleText = waitingTitle(for: item)
         let relative = CliBoard.relativeTime(item.since, now: nowMs)
         let busyKey = busyWaiting[item.id]
@@ -405,14 +409,14 @@ struct AgentTaskBoardView: View {
                             .fill(item.kind == .error ? Theme.danger : Theme.approval)
                             .frame(width: 8, height: 8)
                             .padding(.top, 5)
-                            .accessibilityLabel(item.kindLabel)
+                            .accessibilityLabel(kindLabel)
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(titleText)
                                     .font(Theme.font(13.5, weight: .semibold))
                                     .foregroundStyle(Theme.nexAgentInk)
                                     .lineLimit(1)
-                                Text(item.kindLabel)
+                                Text(kindLabel)
                                     .font(Theme.font(10.5, weight: .semibold))
                                     .foregroundStyle(item.kind == .error ? Theme.danger : Theme.approval)
                                     .padding(.horizontal, 6)
@@ -429,11 +433,13 @@ struct AgentTaskBoardView: View {
                                         .monospacedDigit()
                                 }
                             }
-                            Text(item.text)
-                                .font(Theme.font(12.5))
-                                .foregroundStyle(Theme.nexAgentMuted)
-                                .lineLimit(expanded ? nil : 1)
-                                .fixedSize(horizontal: false, vertical: true)
+                            if !message || !expanded {
+                                Text(verbatim: prompt)
+                                    .font(Theme.font(12.5))
+                                    .foregroundStyle(Theme.nexAgentMuted)
+                                    .lineLimit(expanded ? nil : 1)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                         Spacer(minLength: 4)
                     }
@@ -462,7 +468,9 @@ struct AgentTaskBoardView: View {
                 .accessibilityLabel(expanded ? "收起内容" : "展开内容")
             }
 
-            if expanded, item.isPermissionRequest, let detail {
+            if expanded, message, let permission {
+                SessionMessageReview(request: permission)
+            } else if expanded, item.isPermissionRequest, let detail {
                 Text(detail).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             if let question = item.decision, let workspace {
@@ -471,14 +479,16 @@ struct AgentTaskBoardView: View {
                     .padding(.leading, 18)
             }
             HStack(spacing: 6) {
-                if item.isPermissionRequest && detail != nil && !expanded {
+                if hasReview && !expanded {
                     waitingActionButton("查看详情", tone: .neutral) { expandedWaiting.insert(item.id) }
-                } else if item.isPermissionRequest && detail != nil {
-                    waitingActionButton(busyKey == "allow" ? "允许中…" : "允许", tone: .primary, disabled: isBusy) {
-                        answerWaiting(item, decision: .allow, busyKey: "allow")
+                } else if hasReview {
+                    if !message || permission?.permissionContent.canAllow(inConversation: false) == true {
+                        waitingActionButton(busyKey == "allow" ? "允许中…" : (message ? "同意发送" : "允许"), tone: .primary, disabled: isBusy) {
+                            answerWaiting(item, decision: .allow, busyKey: "allow", reviewed: permission)
+                        }
                     }
                     waitingActionButton(busyKey == "deny" ? "拒绝中…" : "拒绝", tone: .danger, disabled: isBusy) {
-                        answerWaiting(item, decision: .deny, busyKey: "deny")
+                        answerWaiting(item, decision: .deny, busyKey: "deny", reviewed: permission)
                     }
                 } else if item.isSingleChoiceQuestion, let question = item.question {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -588,7 +598,8 @@ struct AgentTaskBoardView: View {
         _ item: CliBoardWaitingItem,
         decision: CliDecision,
         answers: [String: String]? = nil,
-        busyKey: String
+        busyKey: String,
+        reviewed: CliRequest? = nil
     ) {
         guard let requestId = item.requestId, busyWaiting[item.id] == nil else { return }
         busyWaiting[item.id] = busyKey
@@ -599,7 +610,8 @@ struct AgentTaskBoardView: View {
                     sessionKey: item.sessionKey,
                     requestId: requestId,
                     decision: decision,
-                    answers: answers
+                    answers: answers,
+                    reviewed: reviewed
                 )
             } catch {
                 waitingErrors[item.id] = CliAgentsModel.answerErrorText(error)
@@ -612,16 +624,6 @@ struct AgentTaskBoardView: View {
     }
 
     // MARK: - Dispatches ("派活")
-
-    private func acceptDispatch(_ dispatch: CliBoardDispatch) {
-        guard dispatch.status == .needsUser, acceptingDispatches.insert(dispatch.id).inserted else { return }
-        dispatchError = nil
-        Task {
-            defer { acceptingDispatches.remove(dispatch.id) }
-            do { try await model.acceptDispatch(id: dispatch.id) }
-            catch { dispatchError = CliErrorText.text(for: error, fallback: "验收派活失败") }
-        }
-    }
 
     private func dispatchesSection(_ dispatches: [CliBoardDispatch]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -712,20 +714,9 @@ struct AgentTaskBoardView: View {
                     .accessibilityAddTraits(expanded ? .isSelected : [])
                 }
 
-                if dispatch.isOpen && dispatch.status != .needsUser {
+                if dispatch.isOpen {
                     dispatchButton("取消派活", color: Theme.nexAgentMuted) { confirmingCancelDispatch = dispatch }
                 }
-            }
-
-            if dispatch.status == .needsUser {
-                HStack(spacing: 6) {
-                    dispatchButton("算完成", color: Theme.nexAgentAccent) {
-                        acceptDispatch(dispatch)
-                    }
-                    dispatchButton("取消这一单", color: Theme.nexAgentMuted) { confirmingCancelDispatch = dispatch }
-                }
-                .padding(.leading, 18)
-                .disabled(acceptingDispatches.contains(dispatch.id))
             }
 
             if expanded, !dispatch.doneWhen.isEmpty {
@@ -771,9 +762,10 @@ struct AgentTaskBoardView: View {
 
     private func dispatchSubtitle(_ dispatch: CliBoardDispatch) -> String {
         var parts: [String] = []
+        if !dispatch.isOpen { parts.append(dispatch.status.label) }
         if !dispatch.botName.isEmpty { parts.append(dispatch.botName) }
         if let title = sessionTitle(for: dispatch.sessionKey), !title.isEmpty { parts.append(title) }
-        if dispatch.reworkCount > 0 { parts.append("返工 \(dispatch.reworkCount)/2") }
+        if dispatch.reworkCount > 0 { parts.append("续派 \(dispatch.reworkCount) 次") }
         let relative = CliBoard.relativeTime(dispatch.updatedAt, now: nowMs)
         if !relative.isEmpty { parts.append(relative) }
         return parts.joined(separator: " · ")
@@ -782,9 +774,9 @@ struct AgentTaskBoardView: View {
     private func dispatchDotColor(_ status: CliBoardDispatchStatus) -> Color {
         switch status {
         case .running: Theme.nexAgentInk
-        case .reviewing: Theme.nexAgentMuted
         case .needsUser: Theme.approval
-        case .accepted: Theme.success
+        case .completed, .accepted, .reviewing: Theme.success
+        case .failed: Theme.danger
         case .cancelled: Theme.offline
         }
     }
@@ -927,11 +919,12 @@ struct AgentTaskBoardView: View {
                     .padding(.leading, 24)
             }
 
-            if (task.status == .failed || task.status == .blocked), let note = task.note, !note.isEmpty {
+            let problem = task.status == .failed || task.status == .blocked
+            if (problem || !run.isLive), let note = task.note, !note.isEmpty {
                 Text(note)
                     .font(Theme.font(11.5))
-                    .foregroundStyle(Theme.danger)
-                    .lineLimit(3)
+                    .foregroundStyle(problem ? Theme.danger : Theme.nexAgentMuted)
+                    .lineLimit(run.isLive ? 3 : nil)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 24)
             }
@@ -941,7 +934,9 @@ struct AgentTaskBoardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
 
-        if let key = task.sessionKey {
+        if run.isLive, task.runId == run.id, let key = task.sessionKey,
+           let binding = model.workerBinding(for: key), binding.isActiveRun,
+           binding.run.id == run.id, binding.run.leadKey == run.leadKey {
             Button { onOpenSession(key) } label: { rowBody }
                 .buttonStyle(.plain)
                 #if os(macOS)

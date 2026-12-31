@@ -430,7 +430,7 @@ impl PgWrite {
              FROM app.bot_cli_dispatches d
              LEFT JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id)
              LEFT JOIN app.external_bots e ON (e.wid,e.bot_id)=(d.wid,d.bot_id)
-             WHERE d.wid=app.current_wid() AND d.status IN ('running','reviewing','needs_user')
+             WHERE d.wid=app.current_wid() AND d.status IN ('running','needs_user')
              ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT 500"
         ) {
             let key = s(&row, "sessionKey").to_owned();
@@ -550,7 +550,7 @@ impl PgWrite {
             rows!(
                 self,
                 "WITH visible AS (
-                    SELECT d.id,d.updated_at,d.legacy_seq,d.status IN ('accepted','cancelled') AS ended
+                    SELECT d.id,d.updated_at,d.legacy_seq,d.status NOT IN ('running','needs_user') AS ended
                     FROM app.bot_cli_dispatches d
                     WHERE d.wid=app.current_wid() AND d.bot_id=$1 AND d.group_id=$2
                       AND EXISTS(SELECT FROM app.group_messages m WHERE (m.wid,m.group_id,m.id)=(d.wid,d.group_id,d.group_message_id) AND m.deleted_at IS NULL)
@@ -586,7 +586,7 @@ impl PgWrite {
             rows!(
                 self,
                 "WITH visible AS (
-                    SELECT d.id,d.updated_at,d.legacy_seq,d.status IN ('accepted','cancelled') AS ended
+                    SELECT d.id,d.updated_at,d.legacy_seq,d.status NOT IN ('running','needs_user') AS ended
                     FROM app.bot_cli_dispatches d
                     WHERE d.wid=app.current_wid() AND d.bot_id=$1 AND d.group_id IS NULL
                       AND NOT EXISTS(SELECT FROM app.group_task_origins o JOIN app.tasks g ON (g.wid,g.id)=(o.wid,o.task_id)

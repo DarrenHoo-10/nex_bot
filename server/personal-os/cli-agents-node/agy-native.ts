@@ -1,6 +1,6 @@
 // The official CLI and its ACP server share the same on-device conversations.
 // Discover metadata here, and open transcript content only for a read/watch/search.
-import { existsSync } from "node:fs";
+import { existsSync, openSync, closeSync, fstatSync, readSync, realpathSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import os from "node:os";
@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { CLI_LIMITS, MAX_SESSIONS, isCliModel, type CliItem } from "../../../shared/cli-agents.ts";
 import { buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, type LocalSession } from "./items.ts";
 import { getEnvVar } from "./account-env.ts";
+import { agyWorkerSummaries } from "./agy-worker.ts";
 import { defaultRunner, type CommandRunner } from "./liveness.ts";
 import { systemProxyEnvironment } from "./system-proxy.ts";
 
@@ -229,7 +230,8 @@ function parseAgyTimestamp(value: unknown): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, desktop = false, onError?: (error: unknown) => void): Promise<AgyNativeSession[]> {
+export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, desktop = false, onError?: (error: unknown) => void,
+  workerSpace = false): Promise<AgyNativeSession[]> {
   const [cached, last] = await Promise.all([
     agyJson(path.join(dir, "cache", "conversation_metadata.json"), onError),
     agyJson(path.join(dir, "cache", "last_conversations.json"), onError),
@@ -238,6 +240,13 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
   const cwdById = new Map(Object.entries(last).filter((pair): pair is [string, string] => isAgyId(pair[1])).map(([cwd, id]) => [id, cwd]));
   const { rows: summaryRows, hiddenIds } = nativeSummaries(dir, onError);
   const summaries = new Map(summaryRows.filter((row) => isAgyId(row.conversation_id)).map((row) => [row.conversation_id as string, row]));
+  if (workerSpace) {
+    try {
+      for (const row of agyWorkerSummaries(dir)) {
+        if (isAgyId(row.conversation_id) && !summaries.has(row.conversation_id)) summaries.set(row.conversation_id, row);
+      }
+    } catch (error) { onError?.(error); }
+  }
   const isInternalOrSubagent = (id: string) => {
     if (hiddenIds.has(id)) return true;
     const cachedRow = agyRecord(metadata[id]);
@@ -279,6 +288,7 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
       working,
       row: {
         engine: "agy", nativeId: id, cwd: cwd ?? "", configDir: dir, transcript, state: "stopped",
+        ...(workerSpace ? { workerSpace: true } : {}),
         title: clipUnits(agyString(summary?.title ?? fallback.Title) || path.basename(cwd ?? "") || "Antigravity", CLI_LIMITS.title),
         ...(createdAt > 0 ? { createdAt } : {}),
         lastActivityAt,
@@ -602,16 +612,41 @@ export async function agyLastStep(dir: string, id: string): Promise<number | und
 /** Returns the latest ERROR_MESSAGE text recorded after `afterStep` in the session's transcript.
  * Used when ACP settles a turn normally even though a mid-turn quota/API error interrupted it. */
 export async function agyTurnErrorSince(dir: string, id: string, afterStep: number): Promise<string | undefined> {
-  const file = await agyTranscript(dir, id);
-  if (!file) return undefined;
-  const handle = await open(file, "r").catch(() => null);
-  if (!handle) return undefined;
+  return agyTurnErrorSinceSync(dir, id, afterStep);
+}
+
+/** Synchronous variant of `agyTurnErrorSince` so `promptSettled` can inspect any
+ * local transcript ERROR_MESSAGE without deferring `endTurn` across async I/O ticks. */
+export function agyTurnErrorSinceSync(dir: string, id: string, afterStep: number): string | undefined {
+  if (!isAgyId(id) || !dir) return undefined;
+  let root: string;
   try {
-    const { size } = await handle.stat();
+    root = realpathSync(dir);
+  } catch {
+    return undefined;
+  }
+  let file = "";
+  for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
+    const requested = path.join(root, "brain", id, ".system_generated", "logs", name);
+    try {
+      const resolved = realpathSync(requested);
+      if (resolved === requested) {
+        file = resolved;
+        break;
+      }
+    } catch {
+      // absent
+    }
+  }
+  if (!file) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const { size } = fstatSync(fd);
     if (!size) return undefined;
     const length = Math.min(65536, size);
     const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+    const bytesRead = readSync(fd, buffer, 0, length, size - length);
     const raw = buffer.toString("utf8", 0, bytesRead);
     const lines = (length < size ? raw.slice(raw.indexOf("\n") + 1) : raw).split("\n");
     let found: string | undefined;
@@ -631,7 +666,9 @@ export async function agyTurnErrorSince(dir: string, id: string, afterStep: numb
   } catch {
     return undefined;
   } finally {
-    await handle.close();
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 

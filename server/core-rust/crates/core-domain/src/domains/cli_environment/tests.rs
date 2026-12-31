@@ -275,6 +275,17 @@ fn shanghai_midnight_rolls_calendar_and_owner_query() {
     let result = stats::combine(&q, "overview", &raw, &devices);
     assert_eq!(result["summary"]["outputTokens"], 4);
     assert_eq!(result["summary"]["generatedCodeLines"], 6);
+    assert!(result["summary"].get("messageCount").is_none());
+    let raw = json!({"summary":{"metrics":{
+        "generatedCodeLines":{"value":"0"},"codeAddedLines":{"value":"6"},
+        "messageCount":{"value":"0","supported":true},"userMessageCount":{"value":null,"supported":false},
+        "activeDurationMs":{"value":"42000"}
+    }}});
+    let normalized = stats::combine(&q, "overview", &raw, &devices);
+    assert_eq!(normalized["summary"]["generatedCodeLines"], 0);
+    assert_eq!(normalized["summary"]["messageCount"], 0);
+    assert!(normalized["summary"].get("userMessageCount").is_none());
+    assert_eq!(normalized["summary"]["activeTimeMs"], 42000);
     assert_eq!(result["availableAgents"][0], "pi");
 }
 #[test]

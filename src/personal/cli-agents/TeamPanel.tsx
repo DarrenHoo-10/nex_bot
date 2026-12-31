@@ -8,6 +8,7 @@ import { fetchTeamSettings } from "./api";
 import { CliModelMenu, type LaunchChoice } from "./CliModelMenu";
 import type { WaitingRequestTarget } from "./use-waiting-queue";
 import { AGENT_LABEL } from "./session-model";
+import { TeamHistory } from "./TeamHistory";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { Select } from "../ui/Select";
 import { ReviewIssues } from "../components/ReviewIssues";
@@ -16,8 +17,8 @@ import { reviewState } from "../review-phase";
 import { useCliSessionActions } from "./session-actions";
 import { usePhoneWidth } from "./use-phone-width";
 import { permissionRequestResult } from "./waiting-queue";
+import { MESSAGE_CONFIRM_TOOL } from "./requests";
 import {
-  buildTeamReportBrief,
   formatTeamStopReason,
   isRunLive,
   isWorkerLive,
@@ -25,6 +26,7 @@ import {
   remoteWorkerDeviceLabel,
   resolveWorkerRetryOptions,
   resolveWorkerRetryTarget,
+  teamHistoryRuns,
   TEAM_RUN_STATUS_LABEL,
   TEAM_WORKER_STATUS_LABEL,
   type CliTeamRetryOptions,
@@ -381,7 +383,7 @@ function WorkerRow({
               去处理
             </button>
           </div>
-          {!phone && detail && onAnswer ? (
+          {!phone && detail && onAnswer && (liveRequest?.tool ?? pendingRequest.tool) !== MESSAGE_CONFIRM_TOOL ? (
             <details key={pendingRequest.id}>
               <summary>查看详情</summary>
               <pre className="tb-approval-detail">{detail}</pre>
@@ -395,64 +397,6 @@ function WorkerRow({
       ) : null}
       {children}
     </div>
-  );
-}
-
-function HistoryRunItem({
-  run,
-  workers,
-  selectedKey,
-  busyKey,
-  deviceById,
-  fallbackLeadDeviceId,
-  onOpenSession,
-  onPeek,
-  onPin,
-}: {
-  run: CliTeamRunView;
-  workers: readonly CliTeamWorkerView[];
-  selectedKey: CliSessionKey;
-  busyKey: string | null;
-  deviceById: ReadonlyMap<string, Pick<CliDeviceView, "id" | "name">>;
-  fallbackLeadDeviceId?: string;
-  onOpenSession(key: CliSessionKey): void;
-  onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
-  onPin?(key: CliSessionKey): void;
-}) {
-  return (
-    <details className="na-team-history-run">
-      <summary className="na-team-history-run-head">
-        <ChevronRight size={13} className="na-team-history-run-chevron" aria-hidden="true" />
-        <strong title={run.title}>{run.title}</strong>
-        <small className="na-team-history-run-count">{workers.length} 人</small>
-        <span className="na-team-status" data-tone={run.status === "finished" ? "reported" : "stopped"}>
-          {TEAM_RUN_STATUS_LABEL[run.status]}
-        </span>
-      </summary>
-      <div className="na-team-history-run-body">
-        {run.summary ? (() => {
-          const brief = buildTeamReportBrief({ body: run.summary, outcome: run.status === "cancelled" ? "failed" : "succeeded" }).brief;
-          return brief ? <p className="na-team-history-summary" title={brief}>{brief}</p> : null;
-        })() : null}
-        <div className="na-team-worker-list">
-          {workers.map((worker) => (
-            <WorkerRow
-              key={worker.id}
-              worker={worker}
-              runId={run.id}
-              selectedKey={selectedKey}
-              allowStop={false}
-              busyKey={busyKey}
-              remoteDeviceName={remoteWorkerDeviceLabel(worker, run.leadKey, deviceById, fallbackLeadDeviceId)}
-              onOpen={onOpenSession}
-              onStop={() => undefined}
-              onPeek={onPeek}
-              onPin={onPin}
-            />
-          ))}
-        </div>
-      </div>
-    </details>
   );
 }
 
@@ -516,10 +460,8 @@ export function TeamPanel({
   const liveStateRef = useRef({ activeRun, deviceById });
   liveStateRef.current = { activeRun, deviceById };
   const activeWorkers = activeRun ? panelWorkers(activeRun.workers) : [];
-  const historyRuns = runs
-    .filter((run) => run.id !== activeRun?.id)
-    .map((run) => ({ run, workers: panelWorkers(run.workers) }))
-    .filter((entry) => entry.workers.length > 0);
+  const historyRuns = teamHistoryRuns(runs);
+  const history = <TeamHistory runs={historyRuns} deviceById={deviceById} fallbackLeadDeviceId={device?.id} />;
 
   async function runAction(key: string, fn: () => Promise<void>) {
     setBusyKey(key);
@@ -623,7 +565,7 @@ export function TeamPanel({
             <div className="na-team-worker-list">
               {activeWorkers.map((worker) => (
                 <WorkerRow
-                  key={worker.id}
+                  key={JSON.stringify([activeRun.id, worker.id])}
                   worker={worker}
                   runId={activeRun.id}
                   selectedKey={selectedKey}
@@ -722,41 +664,9 @@ export function TeamPanel({
                 <small>{historyRuns.length} 次</small>
                 <ChevronDown size={13} />
               </summary>
-              <div className="na-team-history-runs">
-                {historyRuns.map(({ run, workers }) => (
-                  <HistoryRunItem
-                    key={run.id}
-                    run={run}
-                    workers={workers}
-                    selectedKey={selectedKey}
-                    busyKey={busyKey}
-                    deviceById={deviceById}
-                    fallbackLeadDeviceId={device?.id}
-                    onOpenSession={onOpenSession}
-                    onPeek={onPeek}
-                    onPin={onPin}
-                  />
-                ))}
-              </div>
+              {history}
             </details>
-          ) : (
-            <div className="na-team-history-runs">
-              {historyRuns.map(({ run, workers }) => (
-                <HistoryRunItem
-                  key={run.id}
-                  run={run}
-                  workers={workers}
-                  selectedKey={selectedKey}
-                  busyKey={busyKey}
-                  deviceById={deviceById}
-                  fallbackLeadDeviceId={device?.id}
-                  onOpenSession={onOpenSession}
-                  onPeek={onPeek}
-                  onPin={onPin}
-                />
-              ))}
-            </div>
-          )
+          ) : history
         ) : null}
       </section>
       {handoffTarget ? (

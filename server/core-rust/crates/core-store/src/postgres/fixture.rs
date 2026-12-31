@@ -216,12 +216,12 @@ pub(super) async fn before_probe_use<F: Future<Output = ()> + Send + 'static>(
 ) {
     isolated_sources(case, Some(|v| v == 997)).await
 }
-/// Provision roles at dev's latest migration (1050) before applying 1061_cli_team_handoff.sql.
+/// Provision roles at dev's latest migration (1066) before applying 1070_cli_team_handoff.sql.
 #[cfg(test)]
 pub(crate) async fn before_team_handoff<F: Future<Output = ()> + Send + 'static>(
     case: impl FnOnce(Database) -> F + Send + 'static,
 ) {
-    isolated_sources(case, Some(|v| v >= 1061)).await
+    isolated_sources(case, Some(|v| v >= 1070)).await
 }
 
 async fn isolated_sources<F: Future<Output = ()> + Send + 'static>(

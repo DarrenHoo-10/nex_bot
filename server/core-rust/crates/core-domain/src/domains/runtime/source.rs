@@ -49,7 +49,7 @@ pub fn sources(action: &str) -> Option<Rule> {
             ],
             scoped: &[],
         },
-        "group.history" | "group.send" | "group.file" => Rule {
+        "group.history" | "group.send" | "group.file" | "group.board.read" => Rule {
             allowed: &[
                 OwnerChat,
                 PrivateTopic,
@@ -59,6 +59,11 @@ pub fn sources(action: &str) -> Option<Rule> {
                 Delegated,
                 ExternalBot,
             ],
+            scoped: &[Group],
+        },
+        "group.board.write" | "group.work.search" | "group.work.create" | "group.work.attach"
+        | "group.work.update" => Rule {
+            allowed: &[],
             scoped: &[Group],
         },
         // Reserved for old Stock report proposals. No private D19 operation

@@ -31,6 +31,7 @@ impl PgWrite {
     ) -> Result<()> {
         let worker = s(w, "id");
         let run = s(w, "run_id");
+        self.team_pool_disable(worker, now).await?;
         self.team_close_scope(closure::Scope::Worker(run, worker), now)
             .await?;
         self.team_release_run(cipher, run, Some(worker), now)
@@ -149,7 +150,9 @@ impl PgWrite {
         let task = self.team_task(worker).await?;
         let open =
             !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "failed" | "cancelled");
-        let released = !open && w["status"] == "active" && task["status"] == "succeeded";
+        let released = !open
+            && ((w["status"] == "active" && task["status"] == "succeeded")
+                || w["parked"] == true);
         let force = !released;
         if open && (by_user || gate["implementer"] == worker) {
             self.team_end_review_with_force(cipher, &gate, false, true, now, facts)
@@ -192,6 +195,14 @@ impl PgWrite {
                 "还有未决审查（{p}），请等待验收或用 nex decide 裁决。"
             )));
         }
+        if one!(
+            self,
+            "SELECT to_jsonb(true) FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('requested','stopping','launching') LIMIT 1",
+            run
+        ) == true
+        {
+            return Ok(fail("还有进行中的换人接手，请等接手完成或失败后再结束协作。"));
+        }
         // An unknown start still owns its seat until stopped or confirmed.
         let pending = rows!(
             self,
@@ -208,21 +219,34 @@ impl PgWrite {
                     .join(", ")
             )));
         }
+        if one!(
+            self,
+            "SELECT to_jsonb(true) FROM app.cli_team_workers w
+            JOIN app.cli_team_dispatches d ON (d.wid,d.worker_id)=(w.wid,w.id)
+            WHERE w.wid=app.current_wid() AND w.run_id=$1
+              AND d.status IN ('starting','running','unknown') LIMIT 1",
+            run
+        ) == true
+        {
+            return Ok(fail("还有未结算的指派，请先核对工人状态"));
+        }
         if exec!(
             self,
             "UPDATE app.cli_team_runs SET status='finished',summary=$2,updated_at=$3,finished_at=$3
-             WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$4 AND status IN ('active','paused')",
+            WHERE wid=app.current_wid() AND id=$1 AND lead_key=$4 AND xmin::text=$5 AND status IN ('active','paused')",
             run,
             c.cipher.encrypt(&summary)?,
             c.now,
-            s(&c.run,"_version")
+            &c.key,
+            s(&c.run, "_version")
         ) != 1 {
             return Err(CoreError::Conflict);
         }
+        self.team_pool_finish(c).await?;
         self.team_release_run(c.cipher, run, None, c.now).await?;
         self.team_finish_workers(c.cipher, run, c.now).await?;
         Ok(success(
-            "协作已结束，交付摘要已保存。工人进程将在空闲后自动回收。",
+            "协作已结束，交付摘要已保存。未保留复用的工人进程将在空闲后自动回收。",
             json!({"runId":run,"status":"finished"}),
         ))
     }

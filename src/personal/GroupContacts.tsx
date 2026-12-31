@@ -1,10 +1,8 @@
-import { Fragment, useEffect, useRef, useState } from "react";
-import type { BotCollaboration } from "../../shared/bot-collaboration";
+import { useEffect, useRef, useState } from "react";
 import type { PersonalGroup } from "../../shared/personal-groups";
 import { api, type RecordRow } from "./api";
 import type { Appearance } from "./avatars/appearance";
 import { AgentAvatar } from "./components/AgentAvatar";
-import { ContactJobRows } from "./components/ContactSidebar";
 import { UserAvatar } from "./components/UserAvatar";
 import { cleanGroupPreview } from "./group-discuss";
 import { PRIVACY_CHANGE } from "./workspace-sync";
@@ -196,12 +194,6 @@ function GroupLoadError({ text }: { text: string }) {
   return <div className="sidebar-empty" role="alert">{text}<button type="button" onClick={refreshGroups}>重试</button></div>;
 }
 
-function GroupLine({ group, work }: { group: PersonalGroup; work?: { text: string; wait: boolean } }) {
-  if (group.archived) return <span>已归档</span>;
-  if (work?.wait) return <span className="is-waiting">等你定：{work.text}</span>;
-  return <span>{cleanGroupPreview(group.preview ?? "")}</span>;
-}
-
 export function GroupContacts({
   appearances,
   visible,
@@ -210,16 +202,9 @@ export function GroupContacts({
   query,
   collapsed,
   open,
-  work,
-  jobsByOwner,
-  onOpenCollaboration,
 }: {
   appearances: ContactAppearances;
   visible: boolean;
-  /** What the Agents working for a group are doing, by `group:<id>`. */
-  work?: ReadonlyMap<string, { text: string; wait: boolean }>;
-  jobsByOwner?: ReadonlyMap<string, BotCollaboration[]>;
-  onOpenCollaboration?(item: BotCollaboration): void;
   initial: string;
   selected?: string;
   query: string;
@@ -235,35 +220,25 @@ export function GroupContacts({
       {!!groups.length && (
         <section>
           {!collapsed && <div className="sidebar-section-title">群组</div>}
-          {groups.map((g) => {
-            const ownerJobs = !collapsed ? jobsByOwner?.get(`group:${g.id}`) : undefined;
-            return (
-              <Fragment key={g.id}>
-                <button
-                  className={`contact-item ${selected === g.id ? "is-selected" : ""}`}
-                  title={g.name}
-                  onClick={() => open(g.id)}
-                >
-                  <GroupAvatar group={g} appearances={appearances} initial={initial} />
-                  {!collapsed && (
-                    <span className="contact-item-copy">
-                      <strong>{g.name}</strong>
-                      <span className="contact-item-preview">
-                        <GroupLine group={g} work={work?.get(`group:${g.id}`)} />
-                        {g.unread > 0 && <b className="contact-unread">{g.unread}</b>}
-                      </span>
-                    </span>
-                  )}
-                </button>
-                <ContactJobRows
-                  ownerName={g.name}
-                  jobs={ownerJobs}
-                  onOpenJob={onOpenCollaboration}
-                  onOpenOwner={() => open(g.id)}
-                />
-              </Fragment>
-            );
-          })}
+          {groups.map((g) => (
+            <button
+              key={g.id}
+              className={`contact-item ${selected === g.id ? "is-selected" : ""}`}
+              title={g.name}
+              onClick={() => open(g.id)}
+            >
+              <GroupAvatar group={g} appearances={appearances} initial={initial} />
+              {!collapsed && (
+                <span className="contact-item-copy">
+                  <strong>{g.name}</strong>
+                  <span className="contact-item-preview">
+                    <span>{g.archived ? "已归档" : cleanGroupPreview(g.preview ?? "")}</span>
+                    {g.unread > 0 && <b className="contact-unread">{g.unread}</b>}
+                  </span>
+                </span>
+              )}
+            </button>
+          ))}
         </section>
       )}
       {query.trim() && (

@@ -57,15 +57,27 @@ fn selections(settings: &Value) -> impl Iterator<Item = Value> + '_ {
 
 // A sizing hint only. Resolve version, permissions and actual limits again
 // in the write transaction before any paid call. No API key needs opening here.
-pub(super) async fn window(tx: &mut PgRead) -> Result<usize> {
+pub(super) async fn window(
+    tx: &mut PgRead,
+    settings: &Value,
+    platform: Option<usize>,
+) -> Result<usize> {
     use core_domain::domains::models::{Use, limits::Scope};
-    let settings = tx.memory_settings(OWNER).await?;
     if settings["enabled"] != 1 {
         return Ok(0);
     }
+    if settings["memoryModelSource"] == "platform" {
+        return Ok(platform.unwrap_or_else(|| {
+            if settings["organizerBotId"].is_string() {
+                8192
+            } else {
+                0
+            }
+        }));
+    }
     let book = tx.selection_book(None).await?;
     let mut available = None::<usize>;
-    for input in selections(&settings) {
+    for input in selections(settings) {
         let Ok(entry) = book.resolve(
             &Bot {
                 id: "",
@@ -124,6 +136,10 @@ impl Model {
             || tx.memory_settings(OWNER).await? != req.settings
         {
             return Err(CoreError::Forbidden);
+        }
+        if req.settings["memoryModelSource"] == "platform" {
+            // Never fall through to the user's chat credentials on a platform outage.
+            return memory_admin::model().map_err(|_| CoreError::Busy);
         }
         // The memory model belongs to the workspace. Do not silently pick
         // an assistant's per-chat override with a matching model name.
@@ -208,7 +224,15 @@ impl Model {
         let cfg = self
             .config(&mut self.store.read(&self.job).await?, req)
             .await?;
-        let send = knowledge::prepare(&cfg, &self.network, &req.instruction, &req.content).await?;
+        let public = Network::Public {
+            exceptions: Vec::new(),
+        };
+        let network = if req.settings["memoryModelSource"] == "platform" {
+            &public
+        } else {
+            &self.network
+        };
+        let send = knowledge::prepare(&cfg, network, &req.instruction, &req.content).await?;
         Ok((cfg, send))
     }
     async fn execute(
@@ -268,6 +292,12 @@ impl Model {
         if config.version != fresh.version || json!(config.selection) != json!(fresh.selection) {
             return Err(CoreError::Conflict);
         }
+        let background_timeout = if run.is_some() && req.settings["memoryModelSource"] == "platform"
+        {
+            Some(memory_admin::background_timeout(config.version)?)
+        } else {
+            None
+        };
         let invoice = Uuid::new_v4().to_string();
         let target = match &req.target {
             Target::Reflect(_) => ModelTarget::Reflect,
@@ -282,16 +312,29 @@ impl Model {
                 ModelTarget::Library(key, *version, &self.cipher)
             }
         };
+        let platform = if req.settings["memoryModelSource"] == "platform" {
+            let profile = config
+                .selection
+                .connection_id
+                .strip_prefix("platform:")
+                .ok_or(CoreError::Invalid)?;
+            Some((profile, config.version))
+        } else {
+            None
+        };
         if !tx
-            .reserve_usage(Reservation {
-                request: &invoice,
-                bot: &req.bot,
-                task: None,
-                conversation: None,
-                purpose: &req.purpose,
-                model: &config.selection.model,
-                tokens: send.tokens,
-            })
+            .reserve_memory_usage(
+                Reservation {
+                    request: &invoice,
+                    bot: &req.bot,
+                    task: None,
+                    conversation: None,
+                    purpose: &req.purpose,
+                    model: &config.selection.model,
+                    tokens: send.tokens,
+                },
+                platform,
+            )
             .await?
         {
             return Err(CoreError::Conflict);
@@ -305,7 +348,7 @@ impl Model {
         let result = tokio::select! {
             biased;
             ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
-            v=send.send()=>v
+            v=send.send(background_timeout)=>v
         };
         drop(effects);
         let _receipt = match run {
@@ -427,7 +470,10 @@ impl Dispatch {
 pub(super) async fn pump(r: Run) -> Result<Option<Instant>> {
     let db = r.db_permit("knowledge.model").await?;
     let dispatch = r.state.service::<Dispatch>()?;
-    dispatch.refresh(r.state.store()?, &r.context).await?;
+    if !dispatch.refresh(r.state.store()?, &r.context).await? {
+        // Leave queued work intact while the operator has paused this provider.
+        return Ok(Some(Instant::now() + Duration::from_secs(5)));
+    }
     let first = dispatch
         .model
         .library_first

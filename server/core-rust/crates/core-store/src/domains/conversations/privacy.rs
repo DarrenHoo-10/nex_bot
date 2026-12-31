@@ -446,6 +446,17 @@ impl PgWrite {
         // The job insertion also advances privacy for an empty topic or
         // when no live message still names the withdrawn content.
         let epoch = self.next_session_epoch(&conversations).await?;
+        if !refs.is_empty() && !conversations.is_empty() {
+            // Purge note/rule items (and their verbatim quotes) referencing withdrawn messages
+            // even when the rule item was edited in a later surviving task.
+            exec!(
+                self,
+                "DELETE FROM app.conversation_note_items
+                 WHERE conversation_id=ANY($1) AND (source=ANY($2) OR delete_source=ANY($2))",
+                &conversations,
+                &refs
+            );
+        }
         exec!(
             self,
             "INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at)

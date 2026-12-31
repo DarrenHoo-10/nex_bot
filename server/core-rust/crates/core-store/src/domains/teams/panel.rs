@@ -103,7 +103,7 @@ impl PgWrite {
             FROM app.cli_team_runs r JOIN app.bot_cli_dispatches d ON (r.wid,r.lead_key)=(d.wid,d.session_key)
             JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id)
             WHERE r.wid=app.current_wid() AND r.id=$1 AND b.owner_user_id='local-owner'
-            AND d.status IN ('running','reviewing','needs_user')
+            AND d.status IN ('running','needs_user')
             AND (d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))
               OR (d.team_runs_json IS NULL AND NOT EXISTS(
                 SELECT FROM app.bot_cli_dispatches other WHERE (other.wid,other.session_key)=(r.wid,r.lead_key)
@@ -347,6 +347,9 @@ impl PgWrite {
                 );
             }
             "stop" => {
+                if !matches!(s(&r, "status"), "active" | "paused") {
+                    return Err(conflict("协作已结束，无法操作历史工人"));
+                }
                 self.team_apply_run(&r, now, false).await?;
                 let result = self
                     .team_stop_with_facts(cipher, run, name, "用户停止", true, now, Some(facts))
