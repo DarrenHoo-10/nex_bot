@@ -198,6 +198,7 @@ pub(super) async fn connect(
 ) -> http::Reply {
     let hub = app.service::<Hub>()?.as_ref().clone();
     hub.bind_sync_from_state(&app);
+    hub.bind_vault_from_state(&app);
     hub.owner(&ctx, &stream.operation()).await?;
     let session = &ctx.session().ok_or(CoreError::Forbidden)?.id;
     let permit = {
@@ -337,7 +338,7 @@ impl Viewer {
         let page = tx.cli_page(key, None, compact, c).await?;
         let mut frames = partition(initial(key, page, None)?)?;
         frames.extend(partition(
-            json!({"type":"requests","key":key,"requests":tx.cli_requests(Some(key),c).await?}),
+            json!({"type":"requests","key":key,"requests":self.hub.requests_for_client(&mut tx, Some(key)).await?}),
         )?);
         if let Ok(q) = tx.cli_queue(key, c).await {
             frames.extend(partition(json!({"type":"queue","queue":q}))?);
@@ -477,7 +478,7 @@ impl Viewer {
                 )?);
                 frames.extend(partition(h.attention_snapshot_tx(&mut tx, true).await?)?);
                 let mut groups = std::collections::BTreeMap::<String, Vec<Value>>::new();
-                for card in tx.cli_requests(None, &h.0.cipher).await? {
+                for card in h.requests_for_client(&mut tx, None).await? {
                     groups
                         .entry(string(&card, "key")?.to_owned())
                         .or_default()
@@ -532,7 +533,7 @@ impl Viewer {
                     h.watch_key(key, tx.cli_history_epoch(key).await?)?;
                 }
                 let mut frames = partition(initial(key, page, v.get("known"))?)?;
-                frames.extend(partition(json!({"type":"requests","key":key,"requests":tx.cli_requests(Some(key),&h.0.cipher).await?}))?);
+                frames.extend(partition(json!({"type":"requests","key":key,"requests":h.requests_for_client(&mut tx, Some(key)).await?}))?);
                 if let Ok(q) = tx.cli_queue(key, &h.0.cipher).await {
                     frames.extend(partition(json!({"type":"queue","queue":q}))?)
                 }

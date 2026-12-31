@@ -1,11 +1,15 @@
 use super::*;
+use core_domain::domains::{
+    sync_push::preview::{
+        NotificationTextOptions, mobile_device_subtitle, mobile_session_title, notification_text,
+        notification_text_with_options,
+    },
+    vault::Masks,
+};
+use sqlx::Row;
+
 const GRACE: i64 = 20_000;
 const LATEST: i64 = 120_000;
-
-fn safe_preview(text: &str) -> bool {
-    !core_domain::domains::approvals::sensitive(text)
-        && !text.to_ascii_lowercase().contains("ticket=")
-}
 
 impl<M> PgTx<M> {
     pub async fn cli_mobile_deadline(&mut self) -> Result<Option<i64>> {
@@ -31,10 +35,18 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<()> {
         let end = counter(&event["endedAt"])?;
-        let row:Option<(i64,bool)>=sqlx::query_as("SELECT turn_ended_at,turn_by_bot=0 AND turn_reason IN ('end','error')
-            FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1 AND turn_device_ended_at=$2")
-            .bind(key).bind(end).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let Some((ended, eligible)) = row else {
+        let row: Option<(i64, bool, bool)> = sqlx::query_as(
+            "SELECT turn_ended_at, turn_by_bot=0 AND turn_reason IN ('end','error'),
+                    COALESCE(asked, false)
+             FROM app.cli_session_attention
+             WHERE wid=app.current_wid() AND session_key=$1 AND turn_device_ended_at=$2",
+        )
+        .bind(key)
+        .bind(end)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((ended, eligible, asked)) = row else {
             return Ok(());
         };
         let due = ended + GRACE;
@@ -44,29 +56,10 @@ impl PgWrite {
                 .cli_schedule("attention", key, &source, &json!({"mobile":true}), due, c)
                 .await;
         }
-        let mut asked = false;
-        let mut preview = None;
-        if event["reason"] == "end"
-            && let Ok((_, items)) = self.cli_next_context(key, c).await
-            && let Some(reply) = items
-                .iter()
-                .rev()
-                .take_while(|item| item["kind"] != "user")
-                .find(|item| item["kind"] == "assistant")
-            && let Some(text) = reply["text"].as_str()
-        {
-            asked = reply_question(text);
-            if safe_preview(text) {
-                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !line.is_empty() {
-                    preview = Some(c.encrypt(&line.chars().take(140).collect::<String>())?)
-                }
-            }
-        }
         let n=sqlx::query("INSERT INTO app.cli_mobile_pending AS p(wid,session_key,ended_at,due_at,asked,preview)
-         SELECT app.current_wid(),$1,$2,$3,$5,$6 WHERE NOT EXISTS(SELECT FROM app.cli_tasks WHERE wid=app.current_wid() AND kind='attention' AND source_key=$4)
-         ON CONFLICT(wid,session_key) DO UPDATE SET ended_at=$2,due_at=$3,desktop_seen=false,asked=$5,preview=$6 WHERE p.ended_at<$2")
-            .bind(key).bind(ended).bind(due).bind(format!("mobile:{}",hash(&json!([key,ended]).to_string()))).bind(asked).bind(preview).execute(self.connection()).await.map_err(db_error)?;
+         SELECT app.current_wid(),$1,$2,$3,$5,NULL WHERE NOT EXISTS(SELECT FROM app.cli_tasks WHERE wid=app.current_wid() AND kind='attention' AND source_key=$4)
+         ON CONFLICT(wid,session_key) DO UPDATE SET ended_at=$2,due_at=$3,desktop_seen=false,asked=$5,preview=NULL WHERE p.ended_at<$2")
+            .bind(key).bind(ended).bind(due).bind(format!("mobile:{}",hash(&json!([key,ended]).to_string()))).bind(asked).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() == 1 {
             let source = format!("mobile:{}", hash(&json!([key, ended]).to_string()));
             self.cli_schedule("attention", key, &source, &json!({"mobile":true}), due, c)
@@ -99,75 +92,203 @@ impl PgWrite {
         .map_err(db_error)?;
         Ok(())
     }
+
     pub async fn cli_mobile_batch(&mut self, at: i64, c: &WorkspaceCipher) -> Result<Vec<Value>> {
-        // Newer turns replace pending rows. Consume the exact rows locked by
-        // this transaction, including stale ones, before publishing one frame.
-        let mut rows:Vec<Value>=sqlx::query_scalar("WITH due AS (
-        DELETE FROM app.cli_mobile_pending WHERE wid=app.current_wid() AND session_key=ANY(ARRAY(
-          SELECT session_key FROM app.cli_mobile_pending p WHERE wid=app.current_wid() AND due_at<=$1
-          AND (due_at<$2 OR NOT EXISTS(SELECT FROM app.cli_agent_supervision_actions c WHERE c.wid=p.wid AND c.session_key=p.session_key AND c.status='pending'))
-          ORDER BY due_at,session_key LIMIT 200 FOR UPDATE SKIP LOCKED))
-        RETURNING wid,session_key,ended_at,due_at,desktop_seen,preview,asked)
-        SELECT jsonb_strip_nulls(jsonb_build_object('key',d.session_key,'phase',CASE WHEN d.asked THEN 'asked' ELSE a.phase END,'preview',d.preview,'rank',CASE WHEN a.phase='error' THEN 0 ELSE 20 END,
-            'counted',a.phase='error','since',d.ended_at,'error',CASE WHEN a.phase='error' THEN a.turn_error END,
-            'mobileTitle',coalesce(nullif(s.title,''),'Agent 会话'),'mobileSubtitle',coalesce((SELECT name FROM app.devices WHERE wid=d.wid AND id=s.device_id),s.device_id)))
-        FROM due d JOIN app.cli_session_attention a ON a.wid=d.wid AND a.session_key=d.session_key
-        JOIN app.cli_agent_sessions s ON s.wid=d.wid AND s.key=d.session_key
-        WHERE d.due_at>=$2 AND a.turn_ended_at=d.ended_at AND a.turn_by_bot=0 AND a.phase IN ('done','error')
-            AND (a.seen_at<d.ended_at OR d.desktop_seen) AND NOT s.derived AND s.hidden=0 AND s.state NOT IN ('running','waiting')
-            AND NOT EXISTS(SELECT FROM app.cli_agent_requests r WHERE r.wid=d.wid AND r.session_key=d.session_key AND r.status='pending')
-            AND NOT EXISTS(SELECT FROM app.cli_agent_supervision_actions c WHERE c.wid=d.wid AND c.session_key=d.session_key AND c.status='pending')
-            AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_agent_outbox q ON q.wid=w.wid AND q.workbench_id=w.id
-                            WHERE w.wid=d.wid AND w.session_key=d.session_key AND q.status IN ('pending','claimed','uncertain'))
-        ORDER BY (a.phase='error') DESC,d.ended_at DESC,d.session_key")
-        .bind(at).bind(at-LATEST).fetch_all(self.connection()).await.map_err(db_error)?;
-        if !rows.is_empty() {
-            let keys: Vec<String> = rows
-                .iter()
-                .filter_map(|row| row["key"].as_str().map(str::to_owned))
-                .collect();
-            let roots = self.cli_mobile_roots(&keys).await?;
-            rows.retain(|row| row["key"].as_str().is_some_and(|k| roots.contains(k)));
+        self.cli_mobile_batch_with_masks(at, c, &Masks::default())
+            .await
+    }
+
+    pub async fn cli_mobile_batch_with_masks(
+        &mut self,
+        at: i64,
+        c: &WorkspaceCipher,
+        masks: &Masks,
+    ) -> Result<Vec<Value>> {
+        // Consume due pending rows atomically. Because raw reply + asked live on
+        // app.cli_session_attention, APNs payload rendering still reads the real
+        // conclusion after cli_mobile_pending is drained.
+        let due_rows = sqlx::query(
+            "WITH due AS (
+               DELETE FROM app.cli_mobile_pending
+               WHERE wid=app.current_wid() AND session_key=ANY(ARRAY(
+                 SELECT session_key FROM app.cli_mobile_pending p
+                 WHERE wid=app.current_wid() AND due_at<=$1
+                   AND (due_at<$2 OR NOT EXISTS(
+                     SELECT FROM app.cli_agent_supervision_actions c
+                     WHERE c.wid=p.wid AND c.session_key=p.session_key AND c.status='pending'))
+                 ORDER BY due_at, session_key LIMIT 200 FOR UPDATE SKIP LOCKED))
+               RETURNING wid, session_key, ended_at, due_at, desktop_seen, preview
+             )
+             SELECT d.session_key, d.ended_at, d.preview AS legacy_preview,
+                    a.phase AS att_phase, a.turn_reason, a.turn_error, a.turn_device_ended_at,
+                    COALESCE(a.asked, false) AS asked, a.reply AS reply_enc,
+                    s.title AS session_title, s.device_id,
+                    (SELECT w.title FROM app.cli_agent_workbench w
+                     WHERE w.wid=d.wid AND w.session_key=d.session_key
+                       AND w.deleted_at IS NULL AND btrim(w.title)<>''
+                     ORDER BY w.updated_at DESC, w.legacy_seq DESC LIMIT 1) AS wb_title,
+                    (SELECT dev.name FROM app.devices dev
+                     WHERE dev.wid=d.wid AND dev.id=s.device_id AND dev.status<>'revoked') AS device_name
+             FROM due d
+             JOIN app.cli_session_attention a ON (a.wid, a.session_key)=(d.wid, d.session_key)
+             JOIN app.cli_agent_sessions s ON (s.wid, s.key)=(d.wid, d.session_key)
+             WHERE d.due_at>=$2
+               AND a.turn_ended_at=d.ended_at
+               AND a.turn_by_bot=0
+               AND a.turn_reason IN ('end','error')
+               AND (a.seen_at<d.ended_at OR d.desktop_seen)
+               AND NOT s.derived AND s.hidden=0 AND s.state NOT IN ('running','waiting','stopped')
+               AND NOT EXISTS(SELECT FROM app.cli_agent_requests r
+                 WHERE r.wid=d.wid AND r.session_key=d.session_key AND r.status='pending' AND r.expires_at>$1)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_supervision_actions c
+                 WHERE c.wid=d.wid AND c.session_key=d.session_key AND c.status IN ('pending','sent')
+                   AND c.ended_at=a.turn_device_ended_at)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
+                 JOIN app.cli_agent_outbox q ON (q.wid,q.workbench_id)=(w.wid,w.id)
+                 WHERE w.wid=d.wid AND w.session_key=d.session_key AND q.status IN ('pending','claimed','uncertain'))
+             ORDER BY (a.phase='error' AND a.turn_reason='error') DESC, d.ended_at DESC, d.session_key",
+        )
+        .bind(at)
+        .bind(at.saturating_sub(LATEST))
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+
+        if due_rows.is_empty() {
+            return Ok(vec![]);
         }
-        for row in &mut rows {
-            // Inspect the complete error before truncation. Keep the original
-            // in attention for supervision, never in a sensitive push frame.
-            let fields = row.as_object_mut().ok_or(CoreError::Internal)?;
-            let preview = fields.remove("preview");
-            if fields.get("counted") == Some(&Value::Bool(true)) {
-                if let Some(Value::String(error)) = fields.remove("error")
-                    && safe_preview(&error)
+
+        let keys: Vec<String> = due_rows
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("session_key").ok())
+            .collect();
+        let roots = self.cli_mobile_roots(&keys).await?;
+
+        let mut out = Vec::with_capacity(due_rows.len());
+        for row in due_rows {
+            let key: String = row.try_get("session_key").map_err(db_error)?;
+            if !roots.contains(&key) {
+                continue;
+            }
+            let ended_at: i64 = row.try_get("ended_at").map_err(db_error)?;
+            let legacy_preview: Option<String> = row.try_get("legacy_preview").map_err(db_error)?;
+            let att_phase: Option<String> = row.try_get("att_phase").map_err(db_error)?;
+            let turn_reason: String = row.try_get("turn_reason").map_err(db_error)?;
+            let turn_error: Option<String> = row.try_get("turn_error").map_err(db_error)?;
+            let turn_device_ended_at: Option<i64> =
+                row.try_get("turn_device_ended_at").map_err(db_error)?;
+            let mut asked: bool = row.try_get("asked").map_err(db_error)?;
+            let mut reply_enc: Option<String> = row.try_get("reply_enc").map_err(db_error)?;
+            let session_title: String = row.try_get("session_title").map_err(db_error)?;
+            let wb_title: Option<String> = row.try_get("wb_title").map_err(db_error)?;
+            let device_id: String = row.try_get("device_id").map_err(db_error)?;
+            let device_name: Option<String> = row.try_get("device_name").map_err(db_error)?;
+
+            let is_error = att_phase.as_deref() == Some("error") && turn_reason == "error";
+
+            // Transcript items can arrive slightly after cli.turn: retry once at 20s grace expiry.
+            if !is_error && reply_enc.is_none() {
+                let dev_end = turn_device_ended_at.unwrap_or(ended_at);
+                if let Some(extracted) = self
+                    .extract_turn_reply(&key, dev_end, None, ended_at, c)
+                    .await?
                 {
-                    fields.insert(
-                        "mobilePreview".into(),
-                        json!(error.chars().take(140).collect::<String>()),
-                    );
-                    fields.insert("error".into(), Value::String(error));
-                }
-            } else if let Some(Value::String(data)) = preview
-                && let Ok(s) = c.decrypt(&data)
-                && safe_preview(s.as_str())
-            {
-                fields.insert("mobilePreview".into(), json!(s.as_str()));
-            }
-        }
-        if !rows.is_empty() {
-            for row in &rows {
-                if let (Some(key), Some(phase), Some(since)) = (
-                    row["key"].as_str(),
-                    row["phase"].as_str(),
-                    row["since"].as_i64(),
-                ) {
-                    self.queue_apple_if_enabled(
-                        &format!("{key}:{phase}:{since}"),
-                        crate::domains::sync_push::Audience::Cli,
-                        at,
+                    let sealed = c.encrypt(&extracted.text)?;
+                    sqlx::query(
+                        "UPDATE app.cli_session_attention
+                         SET asked = $3, reply = $4
+                         WHERE wid = app.current_wid() AND session_key = $1
+                           AND turn_ended_at = $2 AND reply IS NULL",
                     )
-                    .await?;
+                    .bind(&key)
+                    .bind(ended_at)
+                    .bind(extracted.asked)
+                    .bind(&sealed)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    asked = extracted.asked;
+                    reply_enc = Some(sealed);
                 }
             }
+
+            let phase = if is_error {
+                "error"
+            } else if asked {
+                "asked"
+            } else {
+                "done"
+            };
+            let rank = if is_error {
+                0
+            } else if asked {
+                15
+            } else {
+                20
+            };
+
+            let raw_title = wb_title.as_deref().unwrap_or(&session_title);
+            let mobile_title = mobile_session_title(masks, raw_title);
+            let mobile_subtitle = device_name
+                .as_deref()
+                .and_then(|n| mobile_device_subtitle(masks, n, Some(&device_id)));
+            let mobile_preview = if is_error {
+                turn_error
+                    .as_deref()
+                    .map(|e| notification_text(masks, e, false, false))
+                    .filter(|s| !s.is_empty())
+            } else {
+                reply_enc
+                    .as_deref()
+                    .or(legacy_preview.as_deref())
+                    .and_then(|enc| c.decrypt(enc).ok())
+                    .map(|raw| {
+                        notification_text_with_options(
+                            masks,
+                            &raw,
+                            asked,
+                            NotificationTextOptions {
+                                truncated_head: false,
+                                skip_hollow: !asked,
+                            },
+                        )
+                    })
+                    .filter(|s| !s.is_empty())
+            };
+
+            let mut item = json!({
+                "key": key,
+                "phase": phase,
+                "rank": rank,
+                "counted": is_error,
+                "since": ended_at,
+                "mobileTitle": mobile_title,
+            });
+            if let Some(sub) = mobile_subtitle {
+                item["mobileSubtitle"] = json!(sub);
+            }
+            if let Some(prev) = mobile_preview {
+                item["mobilePreview"] = json!(prev);
+            }
+            if is_error
+                && let Some(err) = turn_error.as_deref()
+                && !notification_text(masks, err, false, false).is_empty()
+            {
+                item["error"] = json!(err);
+            }
+
+            self.queue_apple_if_enabled(
+                &format!("{key}:{phase}:{ended_at}"),
+                crate::domains::sync_push::Audience::Cli,
+                at,
+            )
+            .await?;
+            out.push(item);
+        }
+
+        if !out.is_empty() {
             self.notify_push_activity();
         }
-        Ok(rows)
+        Ok(out)
     }
 }

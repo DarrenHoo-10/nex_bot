@@ -103,11 +103,26 @@ impl PgWrite {
  VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7) ON CONFLICT(wid,session_key,turn_id) DO UPDATE SET started_at=$3,ended_at=$4,outcome=$5,digest_json=$6,updated_at=$7 WHERE old.outcome='open' OR excluded.outcome<>'open'")
  .bind(key).bind(field(t,"turnId")?).bind(start).bind(end).bind(outcome).bind(cipher.encrypt_json(t)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
                 }
+                let _ = self.backfill_turn_reply(key, cipher).await?;
             }
             "cli.turn" => {
                 let reason = field(v, "reason")?;
                 if !matches!(reason, "end" | "error" | "interrupted") {
                     return Err(CoreError::Invalid);
+                }
+                let ended_at = counter(&v["endedAt"])?;
+                let existing: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+                    "SELECT turn_ended_at, turn_device_ended_at
+                     FROM app.cli_session_attention
+                     WHERE wid = app.current_wid() AND session_key = $1",
+                )
+                .bind(key)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?;
+                let prev_device_end = existing.and_then(|(_, d)| d);
+                if prev_device_end == Some(ended_at) {
+                    return Ok(None);
                 }
                 let error = v["error"].as_str().filter(|s| !s.is_empty()).map(|s| {
                     let mut len = 0;
@@ -124,9 +139,21 @@ impl PgWrite {
                     WHERE wid=app.current_wid() AND session_key=$1 AND op IN ('send','steer','start','continue')
                     ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
                     .bind(key).bind(counter(&v["turn"])?.to_string()).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(false);
-                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot)
- VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8,$9) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8,turn_by_bot=$9 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
- .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(counter(&v["endedAt"])?).bind(reason).bind(error).bind(i64::from(!human)).execute(self.connection()).await.map_err(db_error)?;
+                let (asked, reply_enc) = if reason == "end" {
+                    if let Some(extracted) = self
+                        .extract_turn_reply(key, ended_at, prev_device_end, now, cipher)
+                        .await?
+                    {
+                        (extracted.asked, Some(cipher.encrypt(&extracted.text)?))
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                };
+                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,asked,reply)
+ VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8,turn_by_bot=$9,asked=$10,reply=$11 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
+ .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(ended_at).bind(reason).bind(error).bind(i64::from(!human)).bind(asked).bind(reply_enc).execute(self.connection()).await.map_err(db_error)?;
                 self.notify_push_activity();
             }
             _ => return Err(CoreError::Invalid),
@@ -456,6 +483,16 @@ impl<M> PgTx<M> {
         key: Option<&str>,
         cipher: &WorkspaceCipher,
     ) -> Result<Vec<Value>> {
+        self.cli_requests_with_masks(key, cipher, &core_domain::domains::vault::Masks::default())
+            .await
+    }
+
+    pub async fn cli_requests_with_masks(
+        &mut self,
+        key: Option<&str>,
+        cipher: &WorkspaceCipher,
+        masks: &core_domain::domains::vault::Masks,
+    ) -> Result<Vec<Value>> {
         let now = now_ms();
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.cli_agent_requests r WHERE wid=app.current_wid() AND status='pending' AND NOT team_held AND expires_at>$1 AND ($2::text IS NULL OR session_key=$2)
           AND NOT EXISTS(SELECT FROM app.approval_reviews a WHERE (a.wid,a.source,a.request_id)=(r.wid,split_part(r.session_key,':',2),r.id) AND a.deadline>$1) ORDER BY created_at,id LIMIT 500").bind(now).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
@@ -486,6 +523,7 @@ impl<M> PgTx<M> {
                 a_ts.cmp(&b_ts).then_with(|| a_id.cmp(b_id))
             });
         }
+        self.enrich_requests_mobile(&mut views, masks).await?;
         Ok(views)
     }
     pub async fn cli_view(&mut self, id: &str) -> Result<Value> {

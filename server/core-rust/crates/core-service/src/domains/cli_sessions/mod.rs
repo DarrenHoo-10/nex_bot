@@ -178,6 +178,7 @@ struct Inner {
     attention: attention::AttentionState,
     overview: overview::OverviewState,
     sync: OnceLock<Weak<crate::domains::sync_push::Sync>>,
+    vault: OnceLock<Arc<core_domain::domains::vault::VaultKey>>,
     cards: nex::Cards,
     vault_cli: tokio::sync::Mutex<VaultCliSync>,
     nex_scope: nex::Scope,
@@ -288,6 +289,7 @@ impl Hub {
             attention: Default::default(),
             overview: Default::default(),
             sync: OnceLock::new(),
+            vault: OnceLock::new(),
             cards: Mutex::default(),
             vault_cli: tokio::sync::Mutex::default(),
             nex_scope: OnceLock::new(),
@@ -318,6 +320,34 @@ impl Hub {
             .gateway
             .set(Arc::downgrade(g))
             .map_err(|_| CoreError::Conflict)
+    }
+    pub fn bind_vault(&self, vault: Arc<core_domain::domains::vault::VaultKey>) {
+        let _ = self.0.vault.set(vault);
+    }
+    pub(super) fn bind_vault_from_state(&self, state: &crate::http::AppState) {
+        if self.0.vault.get().is_none()
+            && let Ok(vault) = state.service::<core_domain::domains::vault::VaultKey>()
+        {
+            self.bind_vault(vault);
+        }
+    }
+    pub(super) async fn vault_masks<M: Send>(
+        &self,
+        tx: &mut core_store::postgres::PgTx<M>,
+    ) -> Result<core_domain::domains::vault::Masks> {
+        match self.0.vault.get() {
+            Some(key) => tx.vault_masks(key).await,
+            None => Ok(core_domain::domains::vault::Masks::default()),
+        }
+    }
+    pub(super) async fn requests_for_client<M: Send>(
+        &self,
+        tx: &mut core_store::postgres::PgTx<M>,
+        key: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let masks = self.vault_masks(tx).await?;
+        tx.cli_requests_with_masks(key, &self.0.cipher, &masks)
+            .await
     }
     /// The broker authorizes one key before and after this read. Do not
     /// forward caller-supplied views, segment selectors or alternate keys.
@@ -525,7 +555,7 @@ impl Hub {
         }
         let mut key_requests = Vec::with_capacity(dirty_keys.len());
         for key in &dirty_keys {
-            let rows = tx.cli_requests(Some(key), &self.0.cipher).await?;
+            let rows = self.requests_for_client(&mut tx, Some(key)).await?;
             key_requests.push((key.clone(), rows));
         }
         drop(tx);
@@ -1461,6 +1491,7 @@ macro_rules! worker {
                 Box::pin(async move {
                     let h = run.state.service::<Hub>()?;
                     h.bind_sync_from_state(&run.state);
+                    h.bind_vault_from_state(&run.state);
                     h.tick($kind, concat!("cli.", $kind), &run).await.map(Some)
                 })
             },

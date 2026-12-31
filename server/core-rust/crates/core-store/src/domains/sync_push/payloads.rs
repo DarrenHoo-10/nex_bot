@@ -54,7 +54,8 @@ pub struct PushCliAttention {
     pub turn_ended_at: i64,
     pub turn_reason: Option<String>,
     pub turn_error: Option<String>,
-    pub preview_enc: Option<String>,
+    pub asked: bool,
+    pub reply_enc: Option<String>,
 }
 
 pub struct PushActivityDevice {
@@ -245,7 +246,11 @@ impl<M: Send> PgTx<M> {
         let wid = self.context().wid();
         let row = sqlx::query(
             "SELECT r.session_key, r.kind, r.tool, r.summary_json, r.options_json,
-                    s.title, s.device_id, d.name AS device_name
+                    COALESCE((SELECT w.title FROM app.cli_agent_workbench w
+                      WHERE w.wid=s.wid AND w.session_key=s.key
+                        AND w.deleted_at IS NULL AND btrim(w.title)<>''
+                      ORDER BY w.updated_at DESC, w.legacy_seq DESC LIMIT 1), s.title) AS title,
+                    s.device_id, d.name AS device_name
              FROM app.cli_agent_requests r
              JOIN app.cli_agent_sessions s ON (s.wid,s.key)=(r.wid,r.session_key)
              JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status='bound'
@@ -291,16 +296,19 @@ impl<M: Send> PgTx<M> {
         }
         let wid = self.context().wid();
         let row = sqlx::query(
-            "SELECT s.title, s.device_id, s.state, d.name AS device_name,
+            "SELECT COALESCE((SELECT w.title FROM app.cli_agent_workbench w
+                      WHERE w.wid=s.wid AND w.session_key=s.key
+                        AND w.deleted_at IS NULL AND btrim(w.title)<>''
+                      ORDER BY w.updated_at DESC, w.legacy_seq DESC LIMIT 1), s.title) AS title,
+                    s.device_id, s.state, d.name AS device_name,
                     EXISTS(SELECT FROM app.devices x
                       JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(x.wid,x.id,x.connection)
                       WHERE x.wid=s.wid AND x.id=s.device_id AND x.status='bound') AS online,
                     a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
-                    p.preview
+                    COALESCE(a.asked, false) AS asked, a.reply
              FROM app.cli_agent_sessions s
              LEFT JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status<>'revoked'
              LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
-             LEFT JOIN app.cli_mobile_pending p ON (p.wid,p.session_key)=(s.wid,s.key)
              WHERE s.wid=$1 AND s.key=$2 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
                  AND bd.created_at<=$3 AND bd.updated_at>=$3)",
@@ -330,7 +338,8 @@ impl<M: Send> PgTx<M> {
                 .unwrap_or(0),
             turn_reason: row.try_get("turn_reason").map_err(db_error)?,
             turn_error: row.try_get("turn_error").map_err(db_error)?,
-            preview_enc: row.try_get("preview").map_err(db_error)?,
+            asked: row.try_get("asked").map_err(db_error)?,
+            reply_enc: row.try_get("reply").map_err(db_error)?,
         }))
     }
 

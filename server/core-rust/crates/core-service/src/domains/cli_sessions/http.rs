@@ -154,6 +154,7 @@ async fn query(
 ) -> Reply {
     let h = app.service::<Hub>()?;
     h.bind_sync_from_state(&app);
+    h.bind_vault_from_state(&app);
     h.owner(&ctx, &call).await?;
     response(h.query(&ctx, path(&uri), json!(q), &call).await)
 }
@@ -166,6 +167,7 @@ async fn change(
 ) -> Reply {
     let h = app.service::<Hub>()?;
     h.bind_sync_from_state(&app);
+    h.bind_vault_from_state(&app);
     h.owner(&ctx, &call).await?;
     response(
         h.change_with_state(&ctx, Some(&app), path(&uri), input.value, &call)
@@ -256,7 +258,7 @@ impl Hub {
                 } else {
                     None
                 };
-                let mut body = json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?});
+                let mut body = json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":self.requests_for_client(&mut tx, None).await?,"queues":queues,"paused":tx.cli_paused().await?});
                 if let Some(runs) = teams {
                     body["teams"] = json!(runs);
                 }
@@ -279,7 +281,10 @@ impl Hub {
             | "next-step/settings" => self.settings(ctx, path, call).await,
             "file" => self.file_view(ctx, call, &q).await,
             "queue" => Ok(json!({"queue":read().await?.cli_queue(string(&q,"key")?,c).await?})),
-            "requests" => Ok(json!({"requests":read().await?.cli_requests(key,c).await?})),
+            "requests" => {
+                let mut tx = read().await?;
+                Ok(json!({"requests":self.requests_for_client(&mut tx, key).await?}))
+            }
             "send-receipt" => {
                 read()
                     .await?

@@ -772,7 +772,7 @@ impl Hub {
                         // A definitive refusal can reopen an uncertain answer.
                         self.overview_mark_requests_dirty();
                         if let Ok(mut read) = self.0.store.read(job).await
-                            && let Ok(rows) = read.cli_requests(Some(&key), &self.0.cipher).await
+                            && let Ok(rows) = self.requests_for_client(&mut read, Some(&key)).await
                         {
                             if let Some(lane) = approvals.as_ref() {
                                 lane.resolved.publish(self, &key, rows, Some(&id))?;
@@ -1222,7 +1222,7 @@ impl Hub {
         let requests = if held {
             None
         } else {
-            Some(tx.cli_requests(Some(key), &self.0.cipher).await?)
+            Some(self.requests_for_client(&mut tx, Some(key)).await?)
         };
         let committed = tx.commit().await.map(|_| ());
         #[cfg(test)]
@@ -1246,12 +1246,8 @@ impl Hub {
                 // Verify an ambiguous COMMIT by id before retrying creation.
                 // A duplicate input alone must never cause a second broadcast.
                 requests = retry_connected!(self, d, socket, None, async {
-                    self.0
-                        .store
-                        .read(job)
-                        .await?
-                        .cli_requests(Some(key), &self.0.cipher)
-                        .await
+                    let mut read = self.0.store.read(job).await?;
+                    self.requests_for_client(&mut read, Some(key)).await
                 })?;
                 if !requests.iter().any(|row| row["id"] == id) {
                     return Err(error);

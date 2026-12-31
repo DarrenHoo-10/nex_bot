@@ -113,6 +113,7 @@ impl<M> PgTx<M> {
                 live_sessions: &empty_live,
                 watched_keys: None,
                 cipher: None,
+                masks: None,
             })
             .await?;
         Ok(out.frame)

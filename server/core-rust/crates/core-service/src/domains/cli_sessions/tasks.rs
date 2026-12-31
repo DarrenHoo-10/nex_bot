@@ -401,7 +401,10 @@ impl Hub {
             && let Ok(v) = &mut res
             && let Some(tx) = local.as_mut()
         {
-            let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
+            let masks = self.vault_masks(tx).await?;
+            let mobile = tx
+                .cli_mobile_batch_with_masks(now_ms(), &self.0.cipher, &masks)
+                .await?;
             if !mobile.is_empty() {
                 v["mobileCompletions"] = json!(mobile)
             }
@@ -417,13 +420,8 @@ impl Hub {
             m.remove("_cache");
         }
         if t.kind == "supervision" && v.get("questions").is_some() {
-            let requests = self
-                .0
-                .store
-                .read(ctx)
-                .await?
-                .cli_requests(Some(&t.key), &self.0.cipher)
-                .await?;
+            let mut read = self.0.store.read(ctx).await?;
+            let requests = self.requests_for_client(&mut read, Some(&t.key)).await?;
             self.emit(json!({"type":"requests","key":t.key,"requests":requests}));
             self.overview_mark_requests_dirty();
             self.sync_overview_best_effort(ctx).await;
@@ -469,7 +467,10 @@ impl Hub {
                 .await?
         {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
-            let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
+            let masks = self.vault_masks(&mut tx).await?;
+            let mobile = tx
+                .cli_mobile_batch_with_masks(now_ms(), &self.0.cipher, &masks)
+                .await?;
             let mut attention = self.attention_snapshot_tx(&mut tx, false).await?;
             tx.commit().await?;
             if !mobile.is_empty() {

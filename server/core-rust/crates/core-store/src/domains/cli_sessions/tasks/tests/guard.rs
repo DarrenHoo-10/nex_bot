@@ -196,7 +196,22 @@ async fn unknown_bot_and_fork_turns_only_refresh_desktop_and_pending_is_deferred
         tx.cli_event(KEY,&event,&c,"ws","owner").await.unwrap();
         tx.cli_plan_turn(KEY,&event,&c).await.unwrap();
         let at=now_ms()+20000;
-        if n<5 {assert_eq!(tx.cli_attention().await.unwrap()["sessions"][0]["turnByBot"],true)}
+        if n < 5 {
+            let turn_by_bot: i64 = sqlx::query_scalar(
+                "SELECT turn_by_bot FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1",
+            )
+            .bind(KEY)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(turn_by_bot, 1);
+            assert!(
+                tx.cli_attention().await.unwrap()["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
         if n==6 {
             sqlx::query("UPDATE app.cli_agent_sessions SET derived=false").execute(tx.connection()).await.unwrap();
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
@@ -809,7 +824,7 @@ async fn mobile_errors_strip_sensitive_fields_before_truncation_and_keep_supervi
                 assert_eq!(row["error"], error);
                 assert_eq!(
                     row["mobilePreview"],
-                    error.chars().take(140).collect::<String>()
+                    core_domain::domains::sync_push::preview::clip_preview(error, 140)
                 );
             }
             assert_eq!(

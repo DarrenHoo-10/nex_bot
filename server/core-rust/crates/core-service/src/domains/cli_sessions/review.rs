@@ -74,13 +74,8 @@ impl Hub {
         Ok(())
     }
     pub(crate) async fn publish_review_requests(&self, key: &str) -> Result<()> {
-        let cards = self
-            .0
-            .store
-            .read(&self.0.job)
-            .await?
-            .cli_requests(Some(key), &self.0.cipher)
-            .await?;
+        let mut read = self.0.store.read(&self.0.job).await?;
+        let cards = self.requests_for_client(&mut read, Some(key)).await?;
         self.emit(json!({"type":"requests","key":key,"requests":cards}));
         self.overview_mark_requests_dirty();
         self.sync_overview_best_effort(&self.0.job).await;

@@ -1,15 +1,21 @@
-//! Unified CLI mobile-root eligibility and attention snapshot computation.
-//!
-//! Single source of truth for:
-//! - `mobileNotify` on HTTP/WS session lists and `list.delta`
-//! - `attention` WebSocket frames and `/api/state` `cliAgents.needsYou`
-//! - APNs alert eligibility and Live Activity CLI items
+//! Unified CLI mobile-root eligibility, raw reply extraction, request-card
+//! mobile enrichment, and attention snapshot computation.
 use super::*;
+use core_domain::domains::{
+    sync_push::preview::{
+        NotificationTextOptions, clip_preview, mobile_device_subtitle, mobile_session_title,
+        notification_text, notification_text_with_options, request_preview,
+    },
+    vault::Masks,
+};
 use sqlx::Row;
 use std::collections::{HashMap, HashSet};
 
 pub const ATTENTION_GRACE_MS: i64 = 20_000;
 pub const TEAM_PROGRESS_GRACE_MS: i64 = 120_000;
+const FIRST_TURN_TAIL_MS: i64 = 30_000;
+const MAX_STORED_REPLY_CHARS: usize = 8_000;
+const LEDGER_REPLY_LIMIT: usize = 400;
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveSessionFact {
@@ -31,6 +37,7 @@ pub struct AttentionInput<'a> {
     /// direct store-level callers without stream watchers.
     pub watched_keys: Option<&'a HashSet<String>>,
     pub cipher: Option<&'a WorkspaceCipher>,
+    pub masks: Option<&'a Masks>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +46,13 @@ pub struct AttentionOutput {
     pub needs_you: i64,
     pub unread: i64,
     pub next_grace_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedReply {
+    pub text: String,
+    pub asked: bool,
+    pub truncated_head: bool,
 }
 
 struct PendingCard {
@@ -145,6 +159,8 @@ struct CandidateSession {
     turn_error: Option<String>,
     turn_by_bot: bool,
     seen_at: i64,
+    asked: bool,
+    reply_enc: Option<String>,
     span_state: Option<String>,
     span_started_at: Option<i64>,
     mobile_pending_due: Option<i64>,
@@ -177,57 +193,37 @@ fn is_counted_phase(phase: &str) -> bool {
     matches!(phase, "error" | "needs_you" | "decide")
 }
 
-fn clip_simple(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
+fn cap_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
         text.to_owned()
     } else {
-        format!(
-            "{}…",
-            text.chars()
-                .take(limit.saturating_sub(1))
-                .collect::<String>()
-        )
+        text.chars().take(max_chars).collect()
     }
 }
 
-fn basic_card_preview(card: &PendingCard, cipher: Option<&WorkspaceCipher>) -> String {
+fn pending_card_preview(
+    card: &PendingCard,
+    cipher: Option<&WorkspaceCipher>,
+    masks: &Masks,
+) -> String {
     if card.kind.starts_with("secret-") || card.tool.starts_with("nexbot:secret:") {
-        return if card.kind == "secret-fill" || card.tool == "nexbot:secret:fill" {
-            "请填写密钥".to_owned()
-        } else {
-            "允许使用密钥吗？".to_owned()
-        };
+        return request_preview(masks, &card.kind, &card.tool, &Value::Null, &Value::Null);
     }
-    if card.kind == "question" {
-        if let Some(c) = cipher {
-            if let Some(opts) = card
-                .options_enc
+    let summary_val = cipher
+        .and_then(|c| {
+            card.summary_enc
                 .as_deref()
-                .and_then(|s| c.decrypt_json::<Value>(s).ok())
-                && let Some(q) = opts["questions"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|v| v["question"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return clip_simple(q, 140);
-            }
-            if let Some(s) = card
-                .summary_enc
+                .and_then(|enc| c.decrypt_json::<Value>(enc).ok())
+        })
+        .unwrap_or(Value::Null);
+    let extra_val = cipher
+        .and_then(|c| {
+            card.options_enc
                 .as_deref()
-                .and_then(|s| c.decrypt_json::<Value>(s).ok())
-                && let Some(sum) = s["summary"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return clip_simple(sum, 140);
-            }
-        }
-        return "有个问题等你确认".to_owned();
-    }
-    "需要你确认一下".to_owned()
+                .and_then(|enc| c.decrypt_json::<Value>(enc).ok())
+        })
+        .unwrap_or(Value::Null);
+    request_preview(masks, &card.kind, &card.tool, &summary_val, &extra_val)
 }
 
 impl<M> PgTx<M> {
@@ -297,6 +293,351 @@ impl<M> PgTx<M> {
         Ok(rows.into_iter().collect())
     }
 
+    /// Resolves sanitized mobile titles preferring non-deleted non-empty workbench
+    /// titles over raw session titles (mirrors legacy `hub.mobileTitles`).
+    pub async fn cli_mobile_titles(
+        &mut self,
+        keys: &[String],
+        fallback_titles: Option<&HashMap<String, String>>,
+        masks: &Masks,
+    ) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let wb_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT session_key, title
+             FROM app.cli_agent_workbench
+             WHERE wid = app.current_wid()
+               AND session_key = ANY($1)
+               AND deleted_at IS NULL AND btrim(title) <> ''
+             ORDER BY updated_at DESC, legacy_seq DESC",
+        )
+        .bind(keys)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut wb = HashMap::with_capacity(wb_rows.len());
+        for (k, t) in wb_rows {
+            wb.entry(k).or_insert(t);
+        }
+        let loaded_sessions: Option<HashMap<String, String>> = if fallback_titles.is_some() {
+            None
+        } else {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT key, title FROM app.cli_agent_sessions
+                 WHERE wid = app.current_wid() AND key = ANY($1)",
+            )
+            .bind(keys)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            Some(rows.into_iter().collect())
+        };
+        let sess_map = fallback_titles.or(loaded_sessions.as_ref());
+        for k in keys {
+            let raw = wb
+                .get(k)
+                .map(String::as_str)
+                .or_else(|| sess_map.and_then(|m| m.get(k).map(String::as_str)))
+                .unwrap_or("");
+            out.insert(k.clone(), mobile_session_title(masks, raw));
+        }
+        Ok(out)
+    }
+
+    /// Resolves sanitized device display names as lock-screen subtitles
+    /// (mirrors legacy `hub.mobileSubtitles`).
+    pub async fn cli_mobile_subtitles(
+        &mut self,
+        keys: &[String],
+        masks: &Masks,
+    ) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let mut key_device: Vec<(&str, &str)> = Vec::with_capacity(keys.len());
+        let mut dev_ids: HashSet<String> = HashSet::new();
+        for k in keys {
+            if let Some((dev, _)) = session_key(k) {
+                key_device.push((k.as_str(), dev));
+                dev_ids.insert(dev.to_owned());
+            }
+        }
+        if dev_ids.is_empty() {
+            return Ok(out);
+        }
+        let dev_vec: Vec<String> = dev_ids.into_iter().collect();
+        let dev_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, name FROM app.devices
+             WHERE wid = app.current_wid() AND status <> 'revoked' AND id = ANY($1)",
+        )
+        .bind(&dev_vec)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut safe_names = HashMap::with_capacity(dev_rows.len());
+        for (id, name) in dev_rows {
+            if let Some(sub) = mobile_device_subtitle(masks, &name, Some(&id)) {
+                safe_names.insert(id, sub);
+            }
+        }
+        for (k, dev) in key_device {
+            if let Some(sub) = safe_names.get(dev) {
+                out.insert(k.to_owned(), sub.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attaches sanitized `mobileTitle`, `mobileSubtitle`, and `mobilePreview`
+    /// onto client-facing request cards.
+    pub async fn enrich_requests_mobile(
+        &mut self,
+        cards: &mut [Value],
+        masks: &Masks,
+    ) -> Result<()> {
+        if cards.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<String> = cards
+            .iter()
+            .filter_map(|c| c["key"].as_str().map(str::to_owned))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let titles = self.cli_mobile_titles(&keys, None, masks).await?;
+        let subtitles = self.cli_mobile_subtitles(&keys, masks).await?;
+        for card in cards {
+            let key = card["key"].as_str().unwrap_or("").to_owned();
+            let title = titles
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| "Agent 会话".to_owned());
+            let kind = card["kind"].as_str().unwrap_or("");
+            let tool = card["tool"].as_str().unwrap_or("");
+            let summary_obj = json!({"summary": card["summary"].as_str().unwrap_or("")});
+            let preview = request_preview(masks, kind, tool, &summary_obj, card);
+            card["mobileTitle"] = json!(title);
+            if let Some(sub) = subtitles.get(&key) {
+                card["mobileSubtitle"] = json!(sub);
+            }
+            card["mobilePreview"] = json!(preview);
+        }
+        Ok(())
+    }
+
+    /// Extracts the last official assistant reply for a finished turn, skipping
+    /// `commentary` and `artifact` phases, preferring full conversation items over
+    /// the 400-char turn ledger tail. Caps stored raw text at 8,000 chars while
+    /// classifying `asked` on the full text.
+    pub(super) async fn extract_turn_reply(
+        &mut self,
+        key: &str,
+        device_ended_at: i64,
+        prev_device_ended_at: Option<i64>,
+        turn_ended_at: i64,
+        cipher: &WorkspaceCipher,
+    ) -> Result<Option<ExtractedReply>> {
+        let after = prev_device_ended_at.unwrap_or_else(|| device_ended_at.saturating_sub(FIRST_TURN_TAIL_MS));
+
+        let latest_turn: Option<(String, i64)> = sqlx::query_as(
+            "SELECT digest_json, updated_at
+             FROM app.cli_agent_turns
+             WHERE wid = app.current_wid() AND session_key = $1
+             ORDER BY started_at DESC, legacy_seq DESC
+             LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+
+        let mut fallback_started: Option<i64> = None;
+        let mut fallback_ended: Option<i64> = None;
+        let mut fallback_reply: Option<String> = None;
+        let mut exact_ledger_reply: Option<String> = None;
+        if let Some((sealed, updated_at)) = latest_turn
+            && let Ok(digest) = cipher.decrypt_json::<Value>(&sealed)
+        {
+            let started = digest["startedAt"].as_i64().unwrap_or(0);
+            let ended = digest["endedAt"].as_i64();
+            let reply = digest["reply"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let matches = match ended {
+                None => {
+                    started > prev_device_ended_at.unwrap_or(0)
+                        && started <= device_ended_at
+                        && updated_at >= turn_ended_at.saturating_sub(FIRST_TURN_TAIL_MS)
+                }
+                Some(e) => e > after && e <= device_ended_at,
+            };
+            if matches {
+                if ended == Some(device_ended_at) && reply.is_some() {
+                    exact_ledger_reply = reply.clone();
+                }
+                fallback_started = Some(started);
+                fallback_ended = ended;
+                fallback_reply = reply;
+            }
+        }
+
+        // Prefer full untruncated assistant replies from conversation/items over ledger tail.
+        let mut raw_items: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM app.cli_current_conversation
+             WHERE wid = app.current_wid() AND session_key = $1
+             ORDER BY seq DESC, ts DESC, legacy_seq DESC
+             LIMIT 40",
+        )
+        .bind(key)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        if raw_items.is_empty() {
+            raw_items = sqlx::query_scalar(
+                "SELECT body FROM app.cli_agent_items
+                 WHERE wid = app.current_wid() AND session_key = $1
+                 ORDER BY seq DESC, ts DESC, legacy_seq DESC
+                 LIMIT 40",
+            )
+            .bind(key)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
+
+        let mut chosen: Option<(String, bool)> = None;
+        for sealed in raw_items {
+            let Ok(item) = cipher.decrypt_json::<Value>(&sealed) else {
+                continue;
+            };
+            let ts = item["ts"].as_i64().unwrap_or(0);
+            if device_ended_at > 0 && ts > device_ended_at {
+                continue;
+            }
+            if ts > 0 && (ts <= after || fallback_started.is_some_and(|st| ts < st)) {
+                break;
+            }
+            if exact_ledger_reply.is_none()
+                && let (Some(fe), Some(fr)) = (fallback_ended, fallback_reply.as_ref())
+                && ts > 0
+                && ts <= fe
+            {
+                let truncated = fr.chars().count() > LEDGER_REPLY_LIMIT;
+                chosen = Some((fr.clone(), truncated));
+                break;
+            }
+            let kind = item["kind"].as_str().unwrap_or("");
+            if (kind == "user" && item["queued"] != true)
+                || (kind == "turn" && item["phase"] == "started")
+            {
+                if let Some(exact) = exact_ledger_reply.as_ref() {
+                    let truncated = exact.chars().count() > LEDGER_REPLY_LIMIT;
+                    chosen = Some((exact.clone(), truncated));
+                } else if fallback_started.is_some_and(|st| ts > st) {
+                    return Ok(None);
+                }
+                break;
+            }
+            if kind == "assistant" {
+                let reply_phase = item["replyPhase"].as_str().unwrap_or("");
+                if matches!(reply_phase, "commentary" | "artifact") {
+                    continue;
+                }
+                let text = item["text"].as_str().unwrap_or("");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if let Some(exact) = exact_ledger_reply.as_ref() {
+                    if text.len() >= exact.len() && text.trim_end().ends_with(exact.trim_end()) {
+                        chosen = Some((text.to_owned(), false));
+                    } else {
+                        let truncated = exact.chars().count() > LEDGER_REPLY_LIMIT;
+                        chosen = Some((exact.clone(), truncated));
+                    }
+                } else {
+                    chosen = Some((text.to_owned(), false));
+                }
+                break;
+            }
+        }
+
+        let Some((full_text, truncated_head)) = chosen.or_else(|| {
+            exact_ledger_reply.or(fallback_reply).map(|text| {
+                let truncated = text.chars().count() > LEDGER_REPLY_LIMIT;
+                (text, truncated)
+            })
+        }) else {
+            return Ok(None);
+        };
+        if full_text.trim().is_empty() {
+            return Ok(None);
+        }
+        let asked = reply_question(&full_text);
+        let stored = cap_chars(&full_text, MAX_STORED_REPLY_CHARS);
+        Ok(Some(ExtractedReply {
+            text: stored,
+            asked,
+            truncated_head,
+        }))
+    }
+}
+
+impl PgWrite {
+    /// Opportunistically backfills `asked` + encrypted `reply` on an unseen
+    /// finished turn when transcript/turns arrive shortly after `cli.turn`.
+    pub(super) async fn backfill_turn_reply(
+        &mut self,
+        key: &str,
+        cipher: &WorkspaceCipher,
+    ) -> Result<bool> {
+        let pending: Option<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT turn_ended_at, turn_device_ended_at
+             FROM app.cli_session_attention
+             WHERE wid = app.current_wid() AND session_key = $1
+               AND turn_reason = 'end' AND reply IS NULL
+               AND turn_ended_at IS NOT NULL AND turn_ended_at > seen_at",
+        )
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((ended_at, dev_end)) = pending else {
+            return Ok(false);
+        };
+        let Some(extracted) = self
+            .extract_turn_reply(key, dev_end.unwrap_or(ended_at), None, ended_at, cipher)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let sealed = cipher.encrypt(&extracted.text)?;
+        let n = sqlx::query(
+            "UPDATE app.cli_session_attention
+             SET asked = $3, reply = $4
+             WHERE wid = app.current_wid() AND session_key = $1
+               AND turn_ended_at = $2 AND reply IS NULL",
+        )
+        .bind(key)
+        .bind(ended_at)
+        .bind(extracted.asked)
+        .bind(&sealed)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        if n.rows_affected() == 1 {
+            self.notify_push_activity();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+impl<M> PgTx<M> {
+
     /// Computes the authoritative CLI attention view for the current workspace.
     ///
     /// Scales with active/unseen sessions rather than total sessions in a 5000-row
@@ -307,6 +648,9 @@ impl<M> PgTx<M> {
         input: &AttentionInput<'_>,
     ) -> Result<AttentionOutput> {
         let at = input.now_ms;
+        let default_masks = Masks::default();
+        let masks = input.masks.unwrap_or(&default_masks);
+
         let db_online: Option<HashSet<String>> = if input.online_devices.is_some() {
             None
         } else {
@@ -354,10 +698,6 @@ impl<M> PgTx<M> {
             let key: String = row.try_get("session_key").map_err(db_error)?;
             let is_held: bool = row.try_get("is_held").map_err(db_error)?;
             let kind: String = row.try_get("kind").map_err(db_error)?;
-            if is_held && kind == "permission" {
-                held_req_keys.insert(key);
-                continue;
-            }
             if is_held {
                 held_req_keys.insert(key);
                 continue;
@@ -496,7 +836,7 @@ impl<M> PgTx<M> {
         let pending_req_keys_vec: Vec<String> = visible_reqs.keys().cloned().collect();
         let team_rows = sqlx::query(
             "WITH runs AS (
-               SELECT r.id, r.lead_key, r.status, r.created_at,
+               SELECT r.wid, r.id, r.lead_key, r.status, r.created_at,
                  EXISTS (
                    SELECT 1 FROM app.cli_team_mail m
                    WHERE m.wid = r.wid AND m.run_id = r.id AND m.recipient = 'lead'
@@ -526,7 +866,11 @@ impl<M> PgTx<M> {
                            AND pg_input_is_valid(ts.settings_json, 'jsonb')
                            AND (ts.settings_json::jsonb->>'dispatchMode' = 'off'
                                 OR (jsonb_typeof(ts.settings_json::jsonb->'enabledEngines') = 'array'
-                                    AND NOT (ts.settings_json::jsonb->'enabledEngines' ? w.engine)))
+                                    AND NOT EXISTS (
+                                      SELECT 1
+                                      FROM jsonb_array_elements_text(ts.settings_json::jsonb->'enabledEngines') e(v)
+                                      WHERE e.v = w.engine
+                                    )))
                        )
                        AND NOT EXISTS (
                          SELECT 1 FROM app.cli_team_dispatches x
@@ -549,8 +893,7 @@ impl<M> PgTx<M> {
         .await
         .map_err(db_error)?;
 
-        // 6. Collect the bounded union of candidate session keys so a 5000-session
-        // workspace never scans idle rows.
+        // 6. Bounded union of candidate session keys.
         let mut candidate_keys: HashSet<String> = HashSet::new();
         let active_keys: Vec<String> = sqlx::query_scalar(
             "SELECT key FROM app.cli_agent_sessions
@@ -593,11 +936,12 @@ impl<M> PgTx<M> {
 
         let candidate_vec: Vec<String> = candidate_keys.into_iter().collect();
 
-        // 7. Load visible candidate sessions + attention + open spans + mobile pending.
+        // 7. Load visible candidate sessions + attention (including asked & reply) + spans + pending.
         let session_rows = sqlx::query(
             "SELECT s.key, s.device_id, s.title, s.state, s.last_activity_at, s.derived,
-                    a.phase AS att_phase, a.phase_since, a.turn_ended_at, a.turn_device_ended_at,
+                    a.phase AS att_phase, a.phase_since, a.turn_ended_at,
                     a.turn_reason, a.turn_error, a.turn_by_bot, a.seen_at,
+                    COALESCE(a.asked, false) AS att_asked, a.reply AS att_reply,
                     sp.state AS span_state, sp.started_at AS span_started_at,
                     mp.due_at AS mp_due_at, mp.ended_at AS mp_ended_at,
                     COALESCE(mp.desktop_seen, false) AS mp_desktop_seen
@@ -659,6 +1003,8 @@ impl<M> PgTx<M> {
                         .try_get::<Option<i64>, _>("seen_at")
                         .map_err(db_error)?
                         .unwrap_or(0),
+                    asked: row.try_get("att_asked").map_err(db_error)?,
+                    reply_enc: row.try_get("att_reply").map_err(db_error)?,
                     span_state: row.try_get("span_state").map_err(db_error)?,
                     span_started_at: row.try_get("span_started_at").map_err(db_error)?,
                     mobile_pending_due: row.try_get("mp_due_at").map_err(db_error)?,
@@ -727,14 +1073,17 @@ impl<M> PgTx<M> {
                     if card.expires_at <= at {
                         continue;
                     }
-                    let name = worker_name.as_deref().unwrap_or("").trim();
-                    let prefix = if name.is_empty() {
+                    let clean_name = worker_name
+                        .as_deref()
+                        .map(|n| notification_text(masks, n, false, false))
+                        .unwrap_or_default();
+                    let prefix = if clean_name.is_empty() {
                         "工人：".to_owned()
                     } else {
-                        format!("工人 {name}：")
+                        format!("工人 {clean_name}：")
                     };
-                    let preview =
-                        clip_simple(&format!("{prefix}{}", basic_card_preview(card, input.cipher)), 140);
+                    let body = pending_card_preview(card, input.cipher, masks);
+                    let preview = clip_preview(&format!("{prefix}{body}"), 140);
                     team.cards.push((card.id.clone(), preview, card.created_at));
                     any = true;
                 }
@@ -763,7 +1112,6 @@ impl<M> PgTx<M> {
                         .map_or(run_created_at, |p| p.min(run_created_at)),
                 );
             }
-            // Parked or released/stopped/failed workers must never count as still working.
             if worker_parked
                 || matches!(worker_status.as_deref(), Some("stopped" | "failed") | None)
             {
@@ -810,7 +1158,7 @@ impl<M> PgTx<M> {
             }
         }
 
-        // 9. Turn routing + auto-sending + mobile roots (single batched query each).
+        // 9. Turn routing + auto-sending + mobile roots.
         let visible_keys: Vec<String> = sessions.keys().cloned().collect();
         let unseen_keys: Vec<String> = sessions
             .values()
@@ -910,7 +1258,6 @@ impl<M> PgTx<M> {
         // 10. Compute per-session attention phase, rank, counted, and stable `since`.
         struct ComputedView {
             key: String,
-            device_id: String,
             phase: &'static str,
             rank: i32,
             counted: bool,
@@ -967,8 +1314,13 @@ impl<M> PgTx<M> {
                                 .as_deref()
                                 .is_some_and(|lead| !lead.is_empty() && running_leads.contains(lead))))
             });
-            let draining =
-                online && session.state != "stopped" && auto_sending.contains(key);
+            let draining = online && session.state != "stopped" && auto_sending.contains(key);
+            let asked = !is_child_session
+                && has_result
+                && turn_reason != Some("error")
+                && !draining
+                && session.state != "running"
+                && session.asked;
             let failed_queue_at = failed_queue.get(key).copied();
             let queue_failed = failed_queue_at.is_some() && session.state != "running";
 
@@ -982,10 +1334,6 @@ impl<M> PgTx<M> {
 
             let has_worker_cards = team.is_some_and(|t| !t.cards.is_empty());
 
-            // Exact phase priority from compute() + spec B:
-            // needs_you > decide > queue_failed error > Bot pending_answer dispatched >
-            // (asked in Step D) > lead_error > worker_cards needs_you > dispatched >
-            // working > reviewing > team.working / draining > error > done > idle
             let mut from_direct_card = false;
             let mut from_worker_card = false;
             let mut from_team_decide = false;
@@ -1010,6 +1358,8 @@ impl<M> PgTx<M> {
                     "error"
                 } else if dispatch.is_some_and(|d| pending_answers.contains(&d.id)) {
                     "dispatched"
+                } else if asked {
+                    "asked"
                 } else if lead_error {
                     "error"
                 } else if has_worker_cards {
@@ -1051,6 +1401,7 @@ impl<M> PgTx<M> {
                 && session.mobile_desktop_seen
                 && is_root
                 && !session.turn_by_bot
+                && !session.asked
                 && session.state != "running"
                 && let (Some(due), Some(_ended)) =
                     (session.mobile_pending_due, session.mobile_pending_ended)
@@ -1060,9 +1411,7 @@ impl<M> PgTx<M> {
                 mobile_pending_result = true;
             }
 
-            let is_watched = input
-                .watched_keys
-                .map_or(true, |set| set.contains(key));
+            let is_watched = input.watched_keys.map_or(true, |set| set.contains(key));
             let in_snapshot = display_phase != "idle"
                 || dispatch.is_some()
                 || ((pending_result || mobile_pending_result) && is_watched);
@@ -1145,7 +1494,6 @@ impl<M> PgTx<M> {
 
             views.push(ComputedView {
                 key: key.clone(),
-                device_id: session.device_id.clone(),
                 phase: display_phase,
                 rank: phase_rank(display_phase),
                 counted,
@@ -1158,7 +1506,7 @@ impl<M> PgTx<M> {
             });
         }
 
-        // 11. Sort: rank ASC, since DESC, key ASC (exact match with old attention.ts).
+        // 11. Sort: rank ASC, since DESC, key ASC.
         views.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
@@ -1166,54 +1514,22 @@ impl<M> PgTx<M> {
                 .then_with(|| a.key.cmp(&b.key))
         });
 
-        // 12. Batch-fetch workbench titles & device names for eligible mobile roots.
+        // 12. Resolve sanitized workbench-preferred mobile titles & device subtitles.
         let mobile_keys: Vec<String> = views
             .iter()
             .filter(|v| v.dispatch.is_none() && v.phase != "idle" && v.is_mobile_root)
             .map(|v| v.key.clone())
             .collect();
-        let mut wb_titles: HashMap<String, String> = HashMap::new();
-        let mut device_names: HashMap<String, String> = HashMap::new();
-        if !mobile_keys.is_empty() {
-            let wb_rows: Vec<(String, String)> = sqlx::query_as(
-                "SELECT session_key, title
-                 FROM app.cli_agent_workbench
-                 WHERE wid = app.current_wid()
-                   AND session_key = ANY($1)
-                   AND deleted_at IS NULL AND btrim(title) <> ''
-                 ORDER BY updated_at DESC, legacy_seq DESC",
-            )
-            .bind(&mobile_keys)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?;
-            for (k, t) in wb_rows {
-                wb_titles.entry(k).or_insert(t);
-            }
+        let fallback_titles: HashMap<String, String> = sessions
+            .iter()
+            .map(|(k, s)| (k.clone(), s.title.clone()))
+            .collect();
+        let titles = self
+            .cli_mobile_titles(&mobile_keys, Some(&fallback_titles), masks)
+            .await?;
+        let subtitles = self.cli_mobile_subtitles(&mobile_keys, masks).await?;
 
-            let dev_ids: Vec<String> = views
-                .iter()
-                .filter(|v| v.dispatch.is_none() && v.phase != "idle" && v.is_mobile_root)
-                .map(|v| v.device_id.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            if !dev_ids.is_empty() {
-                let dev_rows: Vec<(String, String)> = sqlx::query_as(
-                    "SELECT id, name FROM app.devices
-                     WHERE wid = app.current_wid() AND status <> 'revoked' AND id = ANY($1)",
-                )
-                .bind(&dev_ids)
-                .fetch_all(self.connection())
-                .await
-                .map_err(db_error)?;
-                for (id, name) in dev_rows {
-                    device_names.insert(id, name);
-                }
-            }
-        }
-
-        // 13. Serialize views with mobile metadata.
+        // 13. Serialize views with strictly sanitized mobile* fields.
         let mut out_sessions = Vec::with_capacity(views.len());
         for v in views {
             let mut obj = json!({
@@ -1238,24 +1554,13 @@ impl<M> PgTx<M> {
                 obj["error"] = json!(err);
             }
             if v.dispatch.is_none() && v.phase != "idle" && v.is_mobile_root {
-                let raw_title = wb_titles
+                let title = titles
                     .get(&v.key)
-                    .map(String::as_str)
-                    .or_else(|| sessions.get(&v.key).map(|s| s.title.as_str()))
-                    .unwrap_or("")
-                    .trim();
-                let title = if raw_title.is_empty() {
-                    "Agent 会话".to_owned()
-                } else {
-                    clip_simple(raw_title, 28)
-                };
+                    .cloned()
+                    .unwrap_or_else(|| "Agent 会话".to_owned());
                 obj["mobileTitle"] = json!(title);
-                if let Some(name) = device_names
-                    .get(&v.device_id)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    obj["mobileSubtitle"] = json!(clip_simple(name, 32));
+                if let Some(sub) = subtitles.get(&v.key) {
+                    obj["mobileSubtitle"] = json!(sub);
                 }
                 if let Some(team) = leads.get(&v.key) {
                     if !team.cards.is_empty() {
@@ -1273,7 +1578,11 @@ impl<M> PgTx<M> {
                 if v.since < input.boot_ms && matches!(v.phase, "done" | "error" | "asked") {
                     obj["mobileSilent"] = json!(true);
                 }
-                let preview = match v.phase {
+                let detail = match v.phase {
+                    "error" => v
+                        .error
+                        .as_deref()
+                        .map(|e| notification_text(masks, e, false, false)),
                     "needs_you" => leads
                         .get(&v.key)
                         .and_then(|t| t.cards.first())
@@ -1282,11 +1591,25 @@ impl<M> PgTx<M> {
                             visible_reqs
                                 .get(&v.key)
                                 .and_then(|c| c.first())
-                                .map(|card| basic_card_preview(card, input.cipher))
+                                .map(|card| pending_card_preview(card, input.cipher, masks))
                         }),
+                    "done" | "asked" => sessions.get(&v.key).and_then(|s| {
+                        let enc = s.reply_enc.as_deref()?;
+                        let raw = input.cipher?.decrypt(enc).ok()?;
+                        let is_asked = v.phase == "asked";
+                        Some(notification_text_with_options(
+                            masks,
+                            &raw,
+                            is_asked,
+                            NotificationTextOptions {
+                                truncated_head: false,
+                                skip_hollow: !is_asked,
+                            },
+                        ))
+                    }),
                     _ => None,
                 };
-                if let Some(p) = preview.filter(|s| !s.is_empty()) {
+                if let Some(p) = detail.filter(|s| !s.is_empty()) {
                     obj["mobilePreview"] = json!(p);
                 }
             }

@@ -108,6 +108,7 @@ impl Hub {
     ) -> Result<AttentionOutput> {
         let (online, live) = self.live_attention_facts()?;
         let watched = self.watched_session_keys()?;
+        let masks = self.vault_masks(tx).await?;
         tx.compute_cli_attention(&AttentionInput {
             now_ms: now_ms(),
             boot_ms: self.0.boot_ms,
@@ -115,6 +116,7 @@ impl Hub {
             live_sessions: &live,
             watched_keys: Some(&watched),
             cipher: Some(&self.0.cipher),
+            masks: Some(&masks),
         })
         .await
     }

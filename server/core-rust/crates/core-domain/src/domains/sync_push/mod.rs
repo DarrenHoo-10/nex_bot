@@ -1,3 +1,4 @@
+pub mod preview;
 mod registration;
 use crate::{
     CoreError, Result,
