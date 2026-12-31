@@ -2344,3 +2344,148 @@ async fn live_activity_ignores_sse_stream_and_delays_remote_start_by_5s() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn quiet_hours_suppresses_remote_start_until_quiet_ends_while_existing_card_updates() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[35; 32]).unwrap();
+        // 2026-12-31 15:00:00Z = 23:00 Asia/Shanghai (inside 22:00-08:00 quiet window).
+        let quiet_ms = 1_798_729_200_000_i64;
+        // 2027-01-01 01:00:00Z = 09:00 Asia/Shanghai (after quiet window ends).
+        let day_ms = 1_798_765_200_000_i64;
+        let quiet_rules = json!({
+            "attention": true,
+            "completion": "always",
+            "replies": true,
+            "quiet": true,
+            "quietStart": 22 * 60,
+            "quietEnd": 8 * 60,
+            "timeZone": "Asia/Shanghai"
+        });
+
+        let tok_a = "d1".repeat(32);
+        let start_a = "d2".repeat(32);
+        let reg_a = Registration::parse(
+            &json!({
+                "token": tok_a, "startToken": start_a, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                "rules": quiet_rules
+            }),
+            "example",
+        )
+        .unwrap();
+
+        let tok_b = "d3".repeat(32);
+        let act_b = "d4".repeat(32);
+        let reg_b = Registration::parse(
+            &json!({
+                "token": tok_b, "activityToken": act_b, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                "rules": quiet_rules
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut client_b = client();
+        client_b.device_id = Some("phone-b".into());
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-a", &client(), &reg_a, &cipher, Uuid::new_v4())
+            .await
+            .unwrap();
+        tx.register_push("sess-b", &client_b, &reg_b, &cipher, Uuid::new_v4())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let active_state = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+
+        // 1. During quiet hours: Device A (no card) must NOT remote-start and must NOT mark started/active.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev_a = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_a))
+            .unwrap();
+        tx.schedule_activity(&dev_a, &active_state, quiet_ms)
+            .await
+            .unwrap();
+        // Device B (already has active card) MUST still update during quiet hours!
+        let dev_b = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_b))
+            .unwrap();
+        tx.schedule_activity(&dev_b, &active_state, quiet_ms)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let (a_seq, a_started, a_had): (i64, bool, bool) = sqlx::query_as(
+            "SELECT activity_seq, activity_start_round, activity_had_active
+             FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok_a))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(a_seq, 0, "quiet hours must not schedule live:start");
+        assert!(!a_started, "quiet hours must not mark activity_start_round");
+        assert!(!a_had, "quiet hours must not mark activity_had_active");
+
+        let b_seq: i64 = sqlx::query_scalar(
+            "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok_b))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(b_seq, 1, "existing card must still update during quiet hours");
+
+        // 2. Once quiet hours end while task is STILL running: Device A starts normally!
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev_a2 = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_a))
+            .unwrap();
+        tx.schedule_activity(&dev_a2, &active_state, day_ms)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let a_seq_after: i64 = sqlx::query_scalar(
+            "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok_a))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            a_seq_after, 1,
+            "when quiet hours end while task is still running, remote start must trigger"
+        );
+    })
+    .await;
+}

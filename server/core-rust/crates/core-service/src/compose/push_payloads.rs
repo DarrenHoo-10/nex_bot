@@ -715,6 +715,9 @@ impl Authoritative {
         }
         let (state, meta) = build_activity_state_meta(candidates, &dev.appearance);
         if is_start {
+            if dev.rules.as_ref().is_some_and(|r| r.is_quiet_at(at)) {
+                return Ok(None);
+            }
             if meta.waiting == 0 && meta.working == 0 {
                 return Ok(None);
             }

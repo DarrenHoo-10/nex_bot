@@ -72,6 +72,7 @@ pub struct PushActivityDevice {
     pub bot_enabled: bool,
     pub cli_enabled: bool,
     pub appearance: String,
+    pub rules: Option<NotificationRules>,
 }
 
 pub struct PushActivityApproval {
@@ -562,9 +563,9 @@ impl<M: Send> PgTx<M> {
         at: i64,
     ) -> Result<Option<PushActivityDevice>> {
         let wid = self.context().wid();
-        let row: Option<(bool, bool, String)> = if is_start {
+        let row: Option<(bool, bool, String, Option<serde_json::Value>)> = if is_start {
             sqlx::query_as(
-                "SELECT activity_bot_enabled, activity_cli_enabled, appearance
+                "SELECT activity_bot_enabled, activity_cli_enabled, appearance, rules_json
                  FROM app.apns_devices
                  WHERE wid=$1 AND binding=$2 AND start_hash=$3 AND session_id=$4
                    AND start_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
@@ -585,7 +586,7 @@ impl<M: Send> PgTx<M> {
             .map_err(db_error)?
         } else {
             sqlx::query_as(
-                "SELECT activity_bot_enabled, activity_cli_enabled, appearance
+                "SELECT activity_bot_enabled, activity_cli_enabled, appearance, rules_json
                  FROM app.apns_devices
                  WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND session_id=$4
                    AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
@@ -601,10 +602,12 @@ impl<M: Send> PgTx<M> {
             .map_err(db_error)?
         };
         Ok(row.map(
-            |(bot_enabled, cli_enabled, appearance)| PushActivityDevice {
+            |(bot_enabled, cli_enabled, appearance, rules_json)| PushActivityDevice {
                 bot_enabled,
                 cli_enabled,
                 appearance,
+                rules: rules_json
+                    .and_then(|v| serde_json::from_value::<NotificationRules>(v).ok()),
             },
         ))
     }

@@ -8,7 +8,7 @@ use core_domain::{
     CoreError, Result,
     domains::sync_push::{
         Client, LIVE_COALESCE_MS, LIVE_KEEPALIVE_MS, LIVE_MIN_INTERVAL_MS,
-        LIVE_START_COOLDOWN_MS, LIVE_START_DELAY_MS, LIVE_TOKEN_MAX_AGE_MS,
+        LIVE_START_COOLDOWN_MS, LIVE_START_DELAY_MS, LIVE_TOKEN_MAX_AGE_MS, NotificationRules,
         PUSH_DELIVERY_RETENTION_MS, ProviderResult, Registration, WITHDRAW_COALESCE_MS,
         WITHDRAW_MIN_INTERVAL_MS, fit_withdraw_batch, now_ms,
     },
@@ -963,6 +963,7 @@ pub struct ActivityDevice {
     pub activity_start_retry_at: i64,
     pub activity_start_round: bool,
     pub activity_dismissed_round: bool,
+    pub rules: Option<NotificationRules>,
 }
 pub struct ActivityContext<'a> {
     pub state: &'a serde_json::Value,
@@ -982,7 +983,8 @@ impl<M: Send> PgTx<M> {
                         session_id,activity_bot_enabled,activity_cli_enabled,appearance,updated_at,
                         activity_fingerprint,activity_last_sent_at,activity_token_at,
                         activity_waiting_sig,activity_had_active,activity_start_at,
-                        activity_start_retry_at,activity_start_round,activity_dismissed_round
+                        activity_start_retry_at,activity_start_round,activity_dismissed_round,
+                        rules_json
                  FROM app.apns_devices
                  WHERE wid=$1 AND bundle_id=$2
                    AND (activity_bot_enabled OR activity_cli_enabled)
@@ -1034,6 +1036,10 @@ impl<M: Send> PgTx<M> {
                     activity_dismissed_round: row
                         .try_get("activity_dismissed_round")
                         .map_err(db_error)?,
+                    rules: row
+                        .try_get::<Option<serde_json::Value>, _>("rules_json")
+                        .map_err(db_error)?
+                        .and_then(|v| serde_json::from_value::<NotificationRules>(v).ok()),
                 });
             }
             if !more {
@@ -1301,6 +1307,13 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
             }
+            return Ok(());
+        }
+
+        // Quiet hours must not remotely start Live Activity (start requires alert, which
+        // wakes the screen) and must not mark this round started/active so once quiet
+        // hours end while tasks are still running, remote start proceeds normally.
+        if device.rules.as_ref().is_some_and(|r| r.is_quiet_at(at)) {
             return Ok(());
         }
 
