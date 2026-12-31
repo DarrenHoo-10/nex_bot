@@ -133,6 +133,7 @@ impl ActiveDispatch {
 struct TeamDecide {
     #[allow(dead_code)]
     decision_id: Option<String>,
+    reason_enc: Option<String>,
     updated_at: i64,
 }
 
@@ -1011,8 +1012,8 @@ impl<M> PgTx<M> {
         let failed_queue: HashMap<String, i64> = failed_rows.into_iter().collect();
 
         // 4. Team review gates awaiting user decision.
-        let decide_rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT r.lead_key, g.decision_id, g.updated_at
+        let decide_rows: Vec<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+            "SELECT r.lead_key, g.decision_id, g.decision_reason, g.updated_at
              FROM app.cli_team_reviews g
              JOIN app.cli_team_runs r ON (r.wid, r.id) = (g.wid, g.run_id)
              WHERE g.wid = app.current_wid()
@@ -1024,9 +1025,10 @@ impl<M> PgTx<M> {
         .await
         .map_err(db_error)?;
         let mut team_decides: HashMap<String, TeamDecide> = HashMap::new();
-        for (lead_key, decision_id, updated_at) in decide_rows {
+        for (lead_key, decision_id, reason_enc, updated_at) in decide_rows {
             team_decides.entry(lead_key).or_insert(TeamDecide {
                 decision_id,
+                reason_enc,
                 updated_at,
             });
         }
@@ -1792,6 +1794,12 @@ impl<M> PgTx<M> {
                                 .and_then(|c| c.first())
                                 .map(|card| pending_card_preview(card, input.cipher, masks))
                         }),
+                    "decide" => team_decides.get(&v.key).and_then(|d| {
+                        let enc = d.reason_enc.as_deref()?;
+                        let raw = input.cipher?.decrypt(enc).ok()?;
+                        let cleaned = notification_text(masks, &raw, false, false);
+                        (!cleaned.is_empty()).then_some(cleaned)
+                    }),
                     "done" | "asked" => sessions.get(&v.key).and_then(|s| {
                         let enc = s.reply_enc.as_deref()?;
                         let raw = input.cipher?.decrypt(enc).ok()?;

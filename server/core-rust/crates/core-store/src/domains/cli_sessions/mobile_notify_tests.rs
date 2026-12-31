@@ -589,8 +589,12 @@ async fn attention_phases_asked_decide_dispatched_queue_error_grace_seen_and_new
             })
             .await
             .unwrap();
-        assert_eq!(find_session(&att_dec.frame, "dev1:pi:disp").unwrap()["phase"], "decide");
-        assert_eq!(find_session(&att_dec.frame, MAIN).unwrap()["phase"], "decide");
+        let disp_dec = find_session(&att_dec.frame, "dev1:pi:disp").unwrap();
+        assert_eq!(disp_dec["phase"], "decide");
+        assert_eq!(disp_dec["dispatch"]["question"], "继续发布吗？");
+        let main_dec = find_session(&att_dec.frame, MAIN).unwrap();
+        assert_eq!(main_dec["phase"], "decide");
+        assert_eq!(main_dec["mobilePreview"], "两轮审查未通过");
 
         // 5. Starting a new turn (idle -> running) clears old unseen result on `asked` session.
         sqlx::query("DELETE FROM app.cli_team_reviews WHERE wid=app.current_wid()")

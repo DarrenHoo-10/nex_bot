@@ -449,6 +449,7 @@ impl Authoritative {
             return Ok(None);
         };
 
+        let mut decide_reason_enc: Option<String> = None;
         let active = match phase.as_str() {
             "done" | "asked" => {
                 !matches!(row.state.as_str(), "running" | "waiting")
@@ -462,7 +463,14 @@ impl Authoritative {
                     && row.seen_at < since
                     && row.turn_reason.as_deref() == Some("error")
             }
-            "decide" => tx.push_cli_has_decide(&key, decision_id.as_deref()).await?,
+            "decide" => {
+                if let Some(reason_enc) = tx.push_cli_decide(&key, decision_id.as_deref()).await? {
+                    decide_reason_enc = reason_enc;
+                    true
+                } else {
+                    false
+                }
+            }
             "needs_you" => {
                 row.online
                     && row.state == "waiting"
@@ -489,7 +497,18 @@ impl Authoritative {
                     .unwrap_or_default();
                 format_error_line(&err_clean, "运行出错")
             }
-            "decide" => "需要你拍板决定".to_owned(),
+            "decide" => {
+                let cleaned = decide_reason_enc
+                    .as_deref()
+                    .and_then(|enc| self.cipher.decrypt(enc).ok())
+                    .map(|raw| notification_text(masks, &raw, false, false))
+                    .unwrap_or_default();
+                if cleaned.is_empty() {
+                    "需要你拍板决定".to_owned()
+                } else {
+                    cleaned
+                }
+            }
             "asked" => {
                 if decrypted_preview.is_empty() {
                     "有个问题等你确认".to_owned()
@@ -2703,6 +2722,204 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(seq_second, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn decide_preview_uses_sanitized_reason_in_attention_apns_and_live_activity() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            store.enable_apns("cn.example.app");
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[21; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[21; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let sock = Uuid::new_v4();
+            let token = "56".repeat(32);
+            let live_token = "78".repeat(32);
+            let version = Uuid::new_v4();
+            let reason = "审查 3 轮仍有 1 个 P1 问题：需要决定是否放行合并或再改一轮？";
+            let reason_enc = cipher.encrypt(reason).unwrap();
+            let unsafe_enc = cipher
+                .encrypt("审查失败：api_key=sk_live_secret_998877 暴露在日志里")
+                .unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'fixture','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','fixture','开发机','macos','1','bound','[]',1,1,'{sock}');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','{sock}');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:lead','dev1','pi','lead','','/repo','发布主会话','idle',false,{now},1,{now});
+                     INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'run-1','dev1:pi:lead','dev1','协作','/repo','{{}}','active',{now},{now});
+                     INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'w-impl','run-1','impl','pi','dev1','dev1:pi:impl','/repo','default','active',{now},{now}),
+                             (app.current_wid(),'w-rev','run-1','rev','pi','dev1','dev1:pi:rev','/repo','default','active',{now},{now});
+                     INSERT INTO app.cli_team_reviews(wid,run_id,implementer,reviewer,phase,max_rounds,decision_id,decision_kind,decision_reason,updated_at)
+                       VALUES(app.current_wid(),'run-1','w-impl','w-rev','needs_decision',3,'dec-1','fail','{reason_enc}',{now});"
+                ),
+            )
+            .await;
+
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": []
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+
+            // 1. Safe reason appears identically in APNs alert and Live Activity.
+            let alert = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: format!("dev1:pi:lead:decide:dec-1:{now}"),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("decide APNs alert");
+            let alert_json: Value = serde_json::from_str(&alert.body).unwrap();
+            assert_eq!(alert_json["aps"]["alert"]["body"], reason);
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("decide Live Activity");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let item = &act_json["aps"]["content-state"]["items"][0];
+            assert_eq!(item["phase"], "decide");
+            assert_eq!(item["preview"], reason);
+
+            // 2. Sensitive reason (contains token/secret) falls back to generic phrase in BOTH.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_team_reviews SET decision_reason='{unsafe_enc}' WHERE wid=app.current_wid() AND implementer='w-impl'"
+                ),
+            )
+            .await;
+
+            let alert_unsafe = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: format!("dev1:pi:lead:decide:dec-1:{now}"),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("unsafe decide falls back");
+            let alert_unsafe_json: Value = serde_json::from_str(&alert_unsafe.body).unwrap();
+            assert_eq!(alert_unsafe_json["aps"]["alert"]["body"], "需要你拍板决定");
+
+            let act_unsafe = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("unsafe decide Live Activity falls back");
+            let act_unsafe_json: Value = serde_json::from_str(&act_unsafe.body).unwrap();
+            assert_eq!(
+                act_unsafe_json["aps"]["content-state"]["items"][0]["preview"],
+                "需要你拍板决定"
+            );
+
+            // 3. Empty/NULL reason also falls back to generic phrase.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.cli_team_reviews SET decision_reason=NULL WHERE wid=app.current_wid() AND implementer='w-impl'",
+            )
+            .await;
+
+            let alert_empty = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: format!("dev1:pi:lead:decide:dec-1:{now}"),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("empty decide falls back");
+            let alert_empty_json: Value = serde_json::from_str(&alert_empty.body).unwrap();
+            assert_eq!(alert_empty_json["aps"]["alert"]["body"], "需要你拍板决定");
         })
         .await;
     }

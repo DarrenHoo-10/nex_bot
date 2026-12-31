@@ -456,26 +456,28 @@ impl<M: Send> PgTx<M> {
         }))
     }
 
-    pub async fn push_cli_has_decide(
+    pub async fn push_cli_decide(
         &mut self,
         key: &str,
         decision_id: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Option<String>>> {
         let wid = self.context().wid();
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(
-                SELECT FROM app.cli_team_reviews g
-                JOIN app.cli_team_runs r ON (r.wid,r.id)=(g.wid,g.run_id)
-                WHERE g.wid=$1 AND r.lead_key=$2 AND r.status IN ('active','paused')
-                  AND g.phase='needs_decision' AND ($3::text IS NULL OR g.decision_id=$3)
-            )",
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT g.decision_reason
+             FROM app.cli_team_reviews g
+             JOIN app.cli_team_runs r ON (r.wid,r.id)=(g.wid,g.run_id)
+             WHERE g.wid=$1 AND r.lead_key=$2 AND r.status IN ('active','paused')
+               AND g.phase='needs_decision' AND ($3::text IS NULL OR g.decision_id=$3)
+             ORDER BY g.updated_at DESC, g.implementer ASC
+             LIMIT 1",
         )
         .bind(wid)
         .bind(key)
         .bind(decision_id)
-        .fetch_one(self.connection())
+        .fetch_optional(self.connection())
         .await
-        .map_err(db_error)
+        .map_err(db_error)?;
+        Ok(row.map(|(reason,)| reason))
     }
 
     pub async fn push_cli_has_any_pending_request(&mut self, key: &str, at: i64) -> Result<bool> {
