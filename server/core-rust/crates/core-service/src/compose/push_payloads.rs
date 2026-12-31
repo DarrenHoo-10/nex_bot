@@ -172,8 +172,8 @@ impl Authoritative {
             let Ok(batch_id) = uuid::Uuid::parse_str(batch_str) else {
                 return Ok(None);
             };
-            let items = tx.push_withdraw_batch_items(&event.digest, batch_id).await?;
-            return Ok(apns::withdraw_payload(&items));
+            let (batched_at, items) = tx.push_withdraw_batch_items(&event.digest, batch_id).await?;
+            return Ok(apns::withdraw_payload(&items, batched_at));
         }
 
         let Some(dev) = tx
@@ -4005,6 +4005,189 @@ mod tests {
             .await
             .unwrap();
             assert!(cleared_hash.is_none(), "activity token >8h old must be treated as absent");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn withdraw_clears_unbatched_and_batched_keys_when_newer_delivery_arrives() {
+        use core_domain::domains::sync_push::ProviderResult;
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[31; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[31; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','会话1','idle',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:s2','dev1','pi','s2','','/src','会话2','idle',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:s3','dev1','pi','s3','','/src','会话3','idle',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_by_bot,seen_at,asked) VALUES
+                       (app.current_wid(),'dev1:pi:s1','personal','local-owner','done',{now},{now},{now},'end',0,0,false),
+                       (app.current_wid(),'dev1:pi:s2','personal','local-owner','done',{now},{now},{now},'end',0,0,false),
+                       (app.current_wid(),'dev1:pi:s3','personal','local-owner','done',{now},{now},{now},'end',0,0,false);"
+                ),
+            )
+            .await;
+
+            let tok = "a1".repeat(32);
+            let ver = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": tok, "platform": "ios", "environment": "sandbox",
+                    "bundleId": "cn.example.app", "cliEnabled": true, "replyMode": "all",
+                    "features": ["withdraw"]
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-race", &client(), &reg, &cipher, ver)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            // Pretend a withdraw was just sent so the next withdraw is rate-limited for 60s.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.apns_devices SET withdraw_last_sent_at={now} WHERE wid=app.current_wid()"
+                ),
+            )
+            .await;
+            let mut tx = store.write(&job, &fence).await.unwrap();
+
+            let make_ref = |ev: String| PushRef {
+                channel: Channel::Apns,
+                version: ver,
+                digest: hash(&tok),
+                event: ev,
+                expires_ms: exp,
+            };
+
+            // Deliver initial notifications for s1, s2, s3.
+            for (s, res) in [
+                ("dev1:pi:s1", ProviderResult::Accepted),
+                ("dev1:pi:s2", ProviderResult::Accepted),
+                ("dev1:pi:s3", ProviderResult::Accepted),
+            ] {
+                tx.push_result(&make_ref(format!("{s}:done:{now}")), res)
+                    .await
+                    .unwrap();
+            }
+
+            // 1. User views s1 and s3 -> unbatched withdraws queued (delayed 60s by rate limit).
+            tx.queue_withdraw("session", "dev1:pi:s1", now + 1_000)
+                .await
+                .unwrap();
+            tx.queue_withdraw("session", "dev1:pi:s3", now + 1_000)
+                .await
+                .unwrap();
+
+            // 30s later, new results arrive for s1 (Accepted) and s3 (Unknown).
+            tx.push_result(
+                &make_ref(format!("dev1:pi:s1:done:{}", now + 30_000)),
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+            tx.push_result(
+                &make_ref(format!("dev1:pi:s3:done:{}", now + 30_000)),
+                ProviderResult::Unknown,
+            )
+            .await
+            .unwrap();
+
+            // 60s later, schedule_due_withdraws must NOT schedule s1 or s3!
+            tx.schedule_due_withdraws("cn.example.app", now + 65_000)
+                .await
+                .unwrap();
+            let attempts = tx.claim_due("push", 4).await.unwrap();
+            assert!(
+                attempts.is_empty(),
+                "unbatched withdraws for s1/s3 must be cleared when newer notifications arrive"
+            );
+
+            // 2. Post-batch race: queue withdraw for s2 and a card, batch them at t_batch,
+            // then BEFORE sending, deliver a new notification for s2 -> s2 MUST be stripped
+            // from the rendered withdraw payload, while `withdraw.at` records t_batch.
+            tx.push_result(&make_ref("card:card-keep".into()), ProviderResult::Accepted)
+                .await
+                .unwrap();
+            tx.queue_withdraw("session", "dev1:pi:s2", now + 66_000)
+                .await
+                .unwrap();
+            tx.queue_withdraw("request", "card-keep", now + 66_000)
+                .await
+                .unwrap();
+            let t_batch = now + 75_000;
+            tx.schedule_due_withdraws("cn.example.app", t_batch)
+                .await
+                .unwrap();
+            let mut batched = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(batched.len(), 1);
+            let w_ref: PushRef = serde_json::from_str(&batched.pop().unwrap().payload_ref).unwrap();
+
+            // New notification for s2 arrives AFTER batching, BEFORE payload render/send.
+            tx.push_result(
+                &make_ref(format!("dev1:pi:s2:done:{}", t_batch + 1_000)),
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[31; 32], None).unwrap(),
+                vault,
+            );
+            let payload = reader
+                .current(&job, &w_ref, "sess-race", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("card-keep still needs withdraw");
+            let body: Value = serde_json::from_str(&payload.body).unwrap();
+            assert_eq!(body["withdraw"]["at"], t_batch);
+            assert_eq!(body["withdraw"]["requests"], json!(["card-keep"]));
+            assert_eq!(
+                body["withdraw"]["sessions"],
+                json!([]),
+                "s2 delivered after batching must be omitted from withdraw payload"
+            );
+
+            // Also verify alert payload includes top-level sentAt (ms).
+            let alert = reader
+                .current(
+                    &job,
+                    &make_ref(format!("dev1:pi:s1:done:{now}")),
+                    "sess-race",
+                    &Sounds::default(),
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("alert renders");
+            let alert_body: Value = serde_json::from_str(&alert.body).unwrap();
+            assert!(
+                alert_body["sentAt"].as_i64().is_some_and(|t| t >= now),
+                "alert payload must include top-level sentAt in ms"
+            );
         })
         .await;
     }

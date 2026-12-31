@@ -1762,3 +1762,151 @@ async fn state_stream_lists_first_then_watches_the_publisher_without_apns_dispat
     })
     .await;
 }
+
+#[tokio::test]
+async fn withdraw_clears_unbatched_and_strips_post_batch_deliveries_with_timestamps() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[31; 32]).unwrap();
+        let now = now_ms();
+        let exp = now + 600_000;
+        let tok = "a1".repeat(32);
+        let ver = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "platform": "ios", "environment": "sandbox",
+                "bundleId": "example", "cliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-race", &client(), &reg, &cipher, ver)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // Simulate a withdraw sent just now so the next withdraw waits 60s.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "UPDATE app.apns_devices SET withdraw_last_sent_at={now} WHERE wid=app.current_wid()"
+            ),
+        )
+        .await;
+
+        let make_ref = |ev: String| PushRef {
+            channel: Channel::Apns,
+            version: ver,
+            digest: hash(&tok),
+            event: ev,
+            expires_ms: exp,
+        };
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for s in ["dev1:pi:s1", "dev1:pi:s2", "dev1:pi:s3"] {
+            tx.push_result(&make_ref(format!("{s}:done:{now}")), ProviderResult::Accepted)
+                .await
+                .unwrap();
+        }
+
+        // Seen s1 and s3 -> queued unbatched withdraws delayed by 60s rate limit.
+        tx.queue_withdraw("session", "dev1:pi:s1", now + 1_000)
+            .await
+            .unwrap();
+        tx.queue_withdraw("session", "dev1:pi:s3", now + 1_000)
+            .await
+            .unwrap();
+
+        // 30s later, new results arrive for s1 (Accepted) and s3 (Unknown).
+        tx.push_result(
+            &make_ref(format!("dev1:pi:s1:done:{}", now + 30_000)),
+            ProviderResult::Accepted,
+        )
+        .await
+        .unwrap();
+        tx.push_result(
+            &make_ref(format!("dev1:pi:s3:done:{}", now + 30_000)),
+            ProviderResult::Unknown,
+        )
+        .await
+        .unwrap();
+
+        // 60s later, neither s1 nor s3 may be withdrawn.
+        tx.schedule_due_withdraws("example", now + 65_000)
+            .await
+            .unwrap();
+        let attempts = tx.claim_due("push", 4).await.unwrap();
+        assert!(
+            attempts.is_empty(),
+            "new deliveries must clear pending unbatched withdraws for s1/s3"
+        );
+
+        // Post-batch race: queue s2 + card-keep, batch at t_batch, then deliver new s2 before render.
+        tx.push_result(&make_ref("card:card-keep".into()), ProviderResult::Accepted)
+            .await
+            .unwrap();
+        tx.queue_withdraw("session", "dev1:pi:s2", now + 66_000)
+            .await
+            .unwrap();
+        tx.queue_withdraw("request", "card-keep", now + 66_000)
+            .await
+            .unwrap();
+        let t_batch = now + 75_000;
+        tx.schedule_due_withdraws("example", t_batch).await.unwrap();
+        let mut batched = tx.claim_due("push", 4).await.unwrap();
+        assert_eq!(batched.len(), 1);
+        let attempt = batched.pop().unwrap();
+        let w_ref: PushRef = serde_json::from_str(&attempt.payload_ref).unwrap();
+        let batch_id = Uuid::parse_str(w_ref.event.strip_prefix("withdraw:").unwrap()).unwrap();
+
+        // New notification for s2 arrives AFTER batching, BEFORE payload build.
+        tx.push_result(
+            &make_ref(format!("dev1:pi:s2:done:{}", t_batch + 1_000)),
+            ProviderResult::Accepted,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut read = store.read(&ctx).await.unwrap();
+        let (batched_at, items) = read
+            .push_withdraw_batch_items(&w_ref.digest, batch_id)
+            .await
+            .unwrap();
+        drop(read);
+        assert_eq!(batched_at, t_batch);
+        let payload = apns::withdraw_payload(&items, batched_at).expect("card-keep remains");
+        let body: Value = serde_json::from_str(&payload.body).unwrap();
+        assert_eq!(body["withdraw"]["at"], t_batch);
+        assert_eq!(body["withdraw"]["requests"], json!(["card-keep"]));
+        assert_eq!(body["withdraw"]["sessions"], json!([]));
+
+        // If the only remaining key in a batch is also superseded, cancelling via end_preflight
+        // must remove its batch rows so subsequent withdraws for the device are not wedged.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.end_preflight(&attempt, false).await.unwrap();
+        tx.commit().await.unwrap();
+        let leftover: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(leftover, 0, "cancelled withdraw batch must not leave wedged rows");
+    })
+    .await;
+}

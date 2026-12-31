@@ -323,8 +323,9 @@ pub const LIVE_START_COOLDOWN_MS: i64 = 10 * 60 * 1_000;
 pub const LIVE_TOKEN_MAX_AGE_MS: i64 = 8 * 60 * 60 * 1_000;
 
 /// Fits as many `(kind, target_id)` entries as possible into one APNs silent
-/// background withdraw payload respecting both the 40-ID cap and the 4KB limit.
-pub fn fit_withdraw_batch(items: &[(String, String)]) -> (Vec<usize>, String) {
+/// background withdraw payload respecting both the 40-ID cap and the 4KB limit,
+/// including the batch creation timestamp `at` (ms).
+pub fn fit_withdraw_batch(items: &[(String, String)], at: i64) -> (Vec<usize>, String) {
     let mut selected = Vec::new();
     let mut requests: Vec<&str> = Vec::new();
     let mut sessions: Vec<&str> = Vec::new();
@@ -348,6 +349,7 @@ pub fn fit_withdraw_batch(items: &[(String, String)]) -> (Vec<usize>, String) {
         let body = serde_json::json!({
             "aps": { "content-available": 1 },
             "withdraw": {
+                "at": at,
                 "requests": requests,
                 "sessions": sessions,
                 "bots": bots,
@@ -410,24 +412,44 @@ mod withdraw_tests {
 
     #[test]
     fn fit_withdraw_batch_enforces_40_id_and_4kb_limits() {
+        let batch_at = 1_798_700_000_000_i64;
         let many: Vec<(String, String)> = (0..55)
             .map(|i| ("request".to_owned(), format!("req-{i}")))
             .collect();
-        let (indices, body) = fit_withdraw_batch(&many);
+        let (indices, body) = fit_withdraw_batch(&many, batch_at);
         assert_eq!(indices.len(), 40);
         assert!(body.len() <= WITHDRAW_MAX_BYTES);
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["aps"]["content-available"], 1);
+        assert_eq!(parsed["withdraw"]["at"], batch_at);
         assert_eq!(parsed["withdraw"]["requests"].as_array().unwrap().len(), 40);
 
-        // Very long session keys hit the 4KB cap before 40 IDs.
+        // Very long session keys hit the 4KB cap before 40 IDs, accounting for `"at":<ms>`.
         let huge: Vec<(String, String)> = (0..30)
             .map(|i| ("session".to_owned(), format!("dev:{}:{}", i, "x".repeat(300))))
             .collect();
-        let (indices2, body2) = fit_withdraw_batch(&huge);
+        let (indices2, body2) = fit_withdraw_batch(&huge, batch_at);
         assert!(!indices2.is_empty());
         assert!(indices2.len() < 30);
         assert!(body2.len() <= WITHDRAW_MAX_BYTES);
+        let parsed2: Value = serde_json::from_str(&body2).unwrap();
+        assert_eq!(parsed2["withdraw"]["at"], batch_at);
+
+        // Exact boundary: a single entry that fits without `at` must be rejected once `at` pushes it over 4096 bytes.
+        let overhead_with_at = serde_json::json!({
+            "aps": { "content-available": 1 },
+            "withdraw": { "at": batch_at, "requests": [""], "sessions": [], "bots": [] }
+        })
+        .to_string()
+        .len();
+        let exact_fit = vec![("request".to_owned(), "a".repeat(WITHDRAW_MAX_BYTES - overhead_with_at))];
+        let (fit_idx, fit_body) = fit_withdraw_batch(&exact_fit, batch_at);
+        assert_eq!(fit_idx, vec![0]);
+        assert_eq!(fit_body.len(), WITHDRAW_MAX_BYTES);
+        let one_byte_over = vec![("request".to_owned(), "a".repeat(WITHDRAW_MAX_BYTES - overhead_with_at + 1))];
+        let (over_idx, over_body) = fit_withdraw_batch(&one_byte_over, batch_at);
+        assert!(over_idx.is_empty(), "entry pushed over 4KB by `at` must not fit");
+        assert!(over_body.is_empty());
     }
 }
 

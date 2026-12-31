@@ -121,20 +121,28 @@ impl<M: Send> PgTx<M> {
         &mut self,
         token_hash: &str,
         batch_id: Uuid,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<(i64, Vec<(String, String)>)> {
         let wid = self.context().wid();
-        sqlx::query_as(
-            "SELECT kind, target_id
-             FROM app.push_withdraw_queue
-             WHERE wid=$1 AND token_hash=$2 AND batch_id=$3
-             ORDER BY queued_at ASC, kind ASC, target_id ASC",
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT q.kind, q.target_id, COALESCE(q.batched_at, q.queued_at) AS batched_at
+             FROM app.push_withdraw_queue q
+             WHERE q.wid=$1 AND q.token_hash=$2 AND q.batch_id=$3
+               AND NOT EXISTS (
+                 SELECT 1 FROM app.push_deliveries d
+                 WHERE d.wid=q.wid AND d.token_hash=q.token_hash
+                   AND d.kind=q.kind AND d.target_id=q.target_id
+               )
+             ORDER BY q.queued_at ASC, q.kind ASC, q.target_id ASC",
         )
         .bind(wid)
         .bind(token_hash)
         .bind(batch_id)
         .fetch_all(self.connection())
         .await
-        .map_err(db_error)
+        .map_err(db_error)?;
+        let batched_at = rows.first().map_or(0, |(_, _, at)| *at);
+        let items = rows.into_iter().map(|(k, id, _)| (k, id)).collect();
+        Ok((batched_at, items))
     }
 }
 impl PgWrite {
@@ -400,7 +408,22 @@ impl PgWrite {
                 }
                 ProviderResult::NotExecuted => {
                     sqlx::query(
-                        "UPDATE app.push_withdraw_queue SET batch_id=NULL
+                        "DELETE FROM app.push_withdraw_queue q
+                         WHERE q.wid=$1 AND q.token_hash=$2 AND q.batch_id=$3
+                           AND EXISTS (
+                             SELECT 1 FROM app.push_deliveries d
+                             WHERE d.wid=q.wid AND d.token_hash=q.token_hash
+                               AND d.kind=q.kind AND d.target_id=q.target_id
+                           )",
+                    )
+                    .bind(w)
+                    .bind(&p.digest)
+                    .bind(batch_id)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    sqlx::query(
+                        "UPDATE app.push_withdraw_queue SET batch_id=NULL, batched_at=NULL
                          WHERE wid=$1 AND token_hash=$2 AND batch_id=$3",
                     )
                     .bind(w)
@@ -624,10 +647,23 @@ impl PgWrite {
         .bind(w)
         .bind(p.version)
         .bind(kind)
-        .bind(target_id)
+        .bind(&target_id)
         .bind(at)
         .bind(at + PUSH_DELIVERY_RETENTION_MS)
         .bind(&p.digest)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        // Cancel any unbatched withdraw for this same device+kind+target so a
+        // delayed silent withdraw cannot erase this newly delivered notification.
+        sqlx::query(
+            "DELETE FROM app.push_withdraw_queue
+             WHERE wid=$1 AND token_hash=$2 AND kind=$3 AND target_id=$4 AND batch_id IS NULL",
+        )
+        .bind(w)
+        .bind(&p.digest)
+        .bind(kind)
+        .bind(&target_id)
         .execute(self.connection())
         .await
         .map_err(db_error)?;
@@ -668,12 +704,13 @@ impl PgWrite {
                 .unwrap_or_else(|| at.saturating_add(WITHDRAW_COALESCE_MS))
                 .max(floor);
             sqlx::query(
-                "INSERT INTO app.push_withdraw_queue(wid,token_hash,kind,target_id,queued_at,due_at,batch_id)
-                 VALUES($1,$2,$3,$4,$5,$6,NULL)
+                "INSERT INTO app.push_withdraw_queue(wid,token_hash,kind,target_id,queued_at,due_at,batch_id,batched_at)
+                 VALUES($1,$2,$3,$4,$5,$6,NULL,NULL)
                  ON CONFLICT (wid,token_hash,kind,target_id) DO UPDATE
                  SET queued_at=excluded.queued_at,
                      due_at=LEAST(app.push_withdraw_queue.due_at, excluded.due_at),
-                     batch_id=NULL",
+                     batch_id=NULL,
+                     batched_at=NULL",
             )
             .bind(w)
             .bind(&token_hash)
@@ -744,7 +781,7 @@ impl PgWrite {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-            let (selected, _) = fit_withdraw_batch(&items);
+            let (selected, _) = fit_withdraw_batch(&items, at);
             if selected.is_empty() {
                 continue;
             }
@@ -757,7 +794,7 @@ impl PgWrite {
             }
             sqlx::query(
                 "UPDATE app.push_withdraw_queue q
-                 SET batch_id=$3
+                 SET batch_id=$3, batched_at=$6
                  FROM unnest($4::text[], $5::text[]) AS s(kind, target_id)
                  WHERE q.wid=$1 AND q.token_hash=$2 AND q.batch_id IS NULL
                    AND q.kind=s.kind AND q.target_id=s.target_id",
@@ -767,6 +804,7 @@ impl PgWrite {
             .bind(batch_id)
             .bind(&kinds)
             .bind(&ids)
+            .bind(at)
             .execute(self.connection())
             .await
             .map_err(db_error)?;
@@ -1398,6 +1436,23 @@ impl PgWrite {
             .execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if count != 1 {
             return Err(CoreError::StaleFence);
+        }
+        if !retry
+            && let Ok(p) = serde_json::from_str::<PushRef>(&a.payload_ref)
+            && p.channel == Channel::Apns
+            && let Some(batch_str) = p.event.strip_prefix("withdraw:")
+            && let Ok(batch_id) = Uuid::parse_str(batch_str)
+        {
+            sqlx::query(
+                "DELETE FROM app.push_withdraw_queue
+                 WHERE wid=$1 AND token_hash=$2 AND batch_id=$3",
+            )
+            .bind(w)
+            .bind(&p.digest)
+            .bind(batch_id)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         }
         Ok(())
     }

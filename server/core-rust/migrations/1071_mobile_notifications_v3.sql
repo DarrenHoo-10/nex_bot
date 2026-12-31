@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS app.push_withdraw_queue (
   queued_at bigint NOT NULL,
   due_at bigint NOT NULL,
   batch_id uuid,
+  batched_at bigint,
   PRIMARY KEY (wid, token_hash, kind, target_id),
   FOREIGN KEY (wid, token_hash) REFERENCES app.apns_devices(wid, token_hash) ON DELETE CASCADE
 );

@@ -220,8 +220,8 @@ pub(crate) struct ApnsRequest {
     pub body: String,
 }
 
-pub fn withdraw_payload(items: &[(String, String)]) -> Option<Payload> {
-    let (selected, body) = fit_withdraw_batch(items);
+pub fn withdraw_payload(items: &[(String, String)], at: i64) -> Option<Payload> {
+    let (selected, body) = fit_withdraw_batch(items, at);
     if selected.is_empty() || body.is_empty() {
         return None;
     }
@@ -521,6 +521,7 @@ impl Sounds {
         }
         out["aps"] = aps;
         out["pushSession"] = json!(session);
+        out["sentAt"] = json!(now);
         if let Some(stage) = alert.stage.filter(|s| !s.is_empty()) {
             out["stage"] = json!(stage);
         }
@@ -731,6 +732,7 @@ mod tests {
         assert_eq!(req.apns_priority, 10);
         assert_eq!(req.apns_expiration, 1_700_003_600);
         let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["sentAt"], now_ms);
         assert_eq!(body["stage"], "needs_you");
         assert_eq!(
             body["request"],
@@ -778,6 +780,7 @@ mod tests {
         assert_eq!(req.apns_topic, "cn.nexorai.nexbot.ios");
         assert_eq!(req.apns_priority, 10);
         let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["sentAt"], now_ms);
         assert_eq!(body["stage"], "needs_you");
         assert_eq!(
             body["request"],
@@ -848,6 +851,7 @@ mod tests {
             .unwrap();
         let req = build(Channel::Apns, "reply:m1", p);
         let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["sentAt"], now_ms);
         assert!(body.get("stage").is_none());
         assert!(body.get("request").is_none());
         assert!(body["aps"]["alert"].get("subtitle").is_none());
@@ -881,6 +885,7 @@ mod tests {
             .unwrap();
         let req = build(Channel::Apns, "reply:m2", p);
         let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["sentAt"], now_ms);
         assert_eq!(body["stage"], "done");
         assert!(body.get("request").is_none());
         assert_eq!(body["aps"]["alert"]["subtitle"], "有结果了");
@@ -999,11 +1004,14 @@ mod tests {
         assert_eq!(start_body["aps"]["stale-date"], 1_700_001_800);
 
         // 8. Silent withdraw background push snapshot -> background, priority 5, <=4KB
-        let p_withdraw = withdraw_payload(&[
-            ("request".into(), "card-1".into()),
-            ("session".into(), "dev1:pi:s1".into()),
-            ("bot".into(), "b1".into()),
-        ])
+        let p_withdraw = withdraw_payload(
+            &[
+                ("request".into(), "card-1".into()),
+                ("session".into(), "dev1:pi:s1".into()),
+                ("bot".into(), "b1".into()),
+            ],
+            now_ms,
+        )
         .expect("non-empty withdraw payload");
         let req_withdraw = build(Channel::Apns, "withdraw:batch-1", p_withdraw);
         assert_eq!(req_withdraw.apns_push_type, "background");
@@ -1018,6 +1026,7 @@ mod tests {
             json!({
                 "aps": {"content-available": 1},
                 "withdraw": {
+                    "at": now_ms,
                     "requests": ["card-1"],
                     "sessions": ["dev1:pi:s1"],
                     "bots": ["b1"],
