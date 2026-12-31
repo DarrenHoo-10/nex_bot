@@ -546,7 +546,7 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid multi-workspace configuration"))?;
     let listener = TcpListener::bind(settings.listen).await?;
     let admin = TcpListener::bind(settings.admin_listen).await?;
-    let operator = memory_admin::bind(&host).await?;
+    let memory_control = memory_admin::bind().await?;
     let initial = activate_startup(
         &host,
         settings.workspaces,
@@ -572,8 +572,8 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
         host.shutdown.cancelled().await;
         host.stop().await;
     };
-    let dashboard = memory_admin::serve(operator, host.clone());
-    let (business, control, (), (), dashboard) =
-        tokio::join!(business, control, cleanup, initial, dashboard);
-    business.and(control).and(dashboard)
+    let memory = memory_admin::serve(memory_control, host.clone());
+    let (business, control, (), (), memory) =
+        tokio::join!(business, control, cleanup, initial, memory);
+    business.and(control).and(memory)
 }

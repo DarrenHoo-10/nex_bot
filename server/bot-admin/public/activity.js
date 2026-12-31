@@ -1,3 +1,5 @@
+import { adminRequest } from "./api.js";
+
 const byId = id => document.getElementById(id);
 const show = (id, v) => { byId(id).textContent = String(v); };
 const fmt = n => n.toLocaleString("zh-CN");
@@ -237,6 +239,17 @@ function directory() {
     tr.insertCell().textContent = moment(u.firstLogin);
     tr.insertCell().textContent = u.missing?"数据缺失":moment(stats.last);
     for (const v of [stats.days, ...stats.periods[period-29]]) tr.insertCell().textContent = u.missing?"—":fmt(v);
+    const usage = tr.insertCell();
+    if (u.handle && !u.missing) {
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "view-memory";
+      link.dataset.memoryHandle = u.handle;
+      link.dataset.days = ["1", "7", "30"][period-29];
+      link.setAttribute("aria-label","查看 @"+u.handle+" 的记忆用量");
+      link.textContent = "查看";
+      usage.append(link);
+    } else usage.textContent = "—";
   }
   byId("noUsers").hidden = !!people.length;
   show("userCount",fmt(people.length)+" 个账号 · "+fmt(people.filter(active).length)+" 个活跃");
@@ -251,26 +264,22 @@ byId("nextUsers").onclick = () => { userPage++; directory(); };
 
 let generation = 0;
 let timer;
-function clearView() {
+let request;
+export function clearActivity() {
   generation++;
+  request?.abort();
   clearTimeout(timer);
   setReport(null);
 }
-async function refresh() {
-  if (document.hidden) return;
+export async function showActivity() {
+  if (document.hidden || byId("activity").hidden) return;
   clearTimeout(timer);
   const seq = ++generation;
+  request?.abort();
+  request=new AbortController();
   byId("reloadReport").disabled = true;
   try {
-    const response = await fetch("/api/activity",{cache:"no-store",redirect:"error",credentials:"same-origin",signal:AbortSignal.timeout(12000)});
-    if (seq!==generation) return;
-    if (response.status===401 || response.status===403) {
-      clearView();
-      window.location.replace("/");
-      return;
-    }
-    if (!response.ok) throw new Error();
-    const data=await response.json();
+    const data=await adminRequest("activity", {signal:request.signal});
     if (seq!==generation) return;
     if (data.version!==1 || !Array.isArray(data.users) || data.users.length!==data.all?.accounts) throw new Error();
     setReport(data);
@@ -284,12 +293,8 @@ async function refresh() {
   } finally {
     if (seq===generation) {
       byId("reloadReport").disabled=false;
-      timer=setTimeout(refresh, 60_000);
+      timer=setTimeout(showActivity,60_000);
     }
   }
 }
-byId("reloadReport").onclick = refresh;
-window.addEventListener("pagehide",clearView);
-window.addEventListener("pageshow",e=>{ if (e.persisted) void refresh(); });
-document.addEventListener("visibilitychange",()=>{ if (document.hidden) clearView(); else void refresh(); });
-void refresh();
+byId("reloadReport").onclick = showActivity;

@@ -15,7 +15,7 @@ pub struct BoundPath {
     _lock: fs::File,
 }
 
-fn remove_same_socket(path: &Path, original: &fs::Metadata) -> io::Result<()> {
+pub(crate) fn remove_same_socket(path: &Path, original: &fs::Metadata) -> io::Result<()> {
     let entry = fs::symlink_metadata(path)?;
     if !entry.file_type().is_socket()
         || (entry.dev(), entry.ino()) != (original.dev(), original.ino())
@@ -75,6 +75,25 @@ async fn bind_path(path: PathBuf) -> io::Result<(UnixListener, BoundPath)> {
     .await
 }
 
+/// Probe only after validating the private parent and establishing launch ownership.
+pub(crate) async fn remove_stale_socket(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            match timeout(Duration::from_secs(1), UnixStream::connect(path)).await {
+                Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    remove_same_socket(path, &meta)?;
+                }
+                Ok(Err(err)) => return Err(err),
+                _ => return Err(io::ErrorKind::AddrInUse.into()),
+            }
+        }
+        Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
 pub(crate) async fn bind_with(
     path: PathBuf,
     permissions: impl FnOnce(&Path) -> io::Result<()>,
@@ -90,20 +109,7 @@ pub(crate) async fn bind_with(
     // Serialize probe/unlink/bind across launchers. Never infer staleness
     // from a timeout, denied access, symlink or an unexpected connect error.
     let lock = lock_socket(&path).await?;
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            match timeout(Duration::from_secs(1), UnixStream::connect(&path)).await {
-                Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionRefused => {
-                    remove_same_socket(&path, &meta)?;
-                }
-                Ok(Err(err)) => return Err(err),
-                _ => return Err(io::ErrorKind::AddrInUse.into()),
-            }
-        }
-        Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
+    remove_stale_socket(&path).await?;
     let listener = UnixListener::bind(&path)?;
     let socket = BoundPath {
         original: fs::symlink_metadata(&path)?,

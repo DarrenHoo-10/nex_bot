@@ -9,3 +9,37 @@ location = /_private/nexbot/activity-v1 {
     add_header Cache-Control "private, no-store" always;
     access_log off;
 }
+
+location = /_private/nexbot/memory/overview {
+    if ($http_host != gcp-tw.nexbot.internal) { return 404; }
+    if ($ssl_client_verify != SUCCESS) { return 404; }
+    if ($request_method != GET) { return 405; }
+    client_max_body_size 1k;
+    proxy_pass_request_headers off;
+    proxy_set_header Host nexbot-memory.local;
+    proxy_set_header Content-Type application/json;
+    proxy_pass http://unix:/srv/nexbot-rust/cfg/memory/memory-control.sock:/overview;
+    proxy_next_upstream off;
+    proxy_connect_timeout 1s;
+    proxy_read_timeout 8s;
+    proxy_buffering off;
+    proxy_cache off;
+    access_log off;
+}
+
+location = /_private/nexbot/memory/config {
+    if ($http_host != gcp-tw.nexbot.internal) { return 404; }
+    if ($ssl_client_verify != SUCCESS) { return 404; }
+    if ($request_method != PUT) { return 405; }
+    client_max_body_size 1k;
+    proxy_pass_request_headers off;
+    proxy_set_header Host nexbot-memory.local;
+    proxy_set_header Content-Type application/json;
+    proxy_pass http://unix:/srv/nexbot-rust/cfg/memory/memory-control.sock:/config;
+    proxy_next_upstream off;
+    proxy_connect_timeout 1s;
+    proxy_read_timeout 8s;
+    proxy_buffering off;
+    proxy_cache off;
+    access_log off;
+}

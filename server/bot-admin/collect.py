@@ -85,7 +85,7 @@ def collect(edge, workspaces):
     for wid, internal, first, subject in directory:
         if not re.fullmatch(r"[0-9a-f]{32}", subject):
             raise ValueError("Unexpected identity subject, cannot reliably resolve user")
-        user = {"subject": subject, "firstLogin": first, "internal": internal, "missing": wid not in reports}
+        user = {"subject": subject, "workspace": wid, "firstLogin": first, "internal": internal, "missing": wid not in reports}
         for key, estimates in (("confirmed", False), ("inclusive", True)):
             series = summarize({wid: first}, reports, estimates, start, end)
             latest = max((r[7 if estimates else 6] or 0 for r in reports.get(wid, []) if r[0] == 31), default=0)
@@ -94,7 +94,7 @@ def collect(edge, workspaces):
         users.append(user)
     if len({u["subject"] for u in users}) != len(users):
         raise ValueError("Ambiguous account identity")
-    return {"version": 1, "asOf": end, "start": start, "users": users, **scopes}
+    return {"version": 2, "asOf": end, "start": start, "users": users, **scopes}
 
 
 def publish(folder, data):

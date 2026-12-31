@@ -1,21 +1,17 @@
-//! Optional platform memory service. Only the dedicated loopback listener
-//! can manage it. The existing signed G/W control protocol is unchanged.
+//! Private memory control for the single bot-admin site. No browser routes or login.
 use super::{MultiWorkspaceHost, config};
-use crate::{compose::admission, http};
+use crate::http;
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
+    extract::{DefaultBodyLimit, Query, State},
+    http::StatusCode,
     routing::{get, put},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use core_domain::{
     CoreError, Result,
     access::WorkspaceContext,
     domains::{
-        identity::{Key, now},
+        identity::now,
         models::{
             ModelConfig, Selection,
             network::{self, Network, Purpose},
@@ -29,13 +25,11 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     io,
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
     sync::{Semaphore, watch},
     time::timeout,
 };
@@ -47,8 +41,11 @@ pub(crate) struct Reader(pub(crate) WorkspaceContext);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
-    listen: SocketAddr,
-    operator_token_file: PathBuf,
+    // Read old catalogs without binding the former port or opening a login token.
+    #[serde(default, rename = "listen")]
+    _legacy_listen: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "operator_token_file")]
+    _legacy_token: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     profiles: Vec<Profile>,
 }
@@ -86,7 +83,6 @@ struct Choice {
 }
 
 struct Platform {
-    operator: Key,
     profiles: Vec<Loaded>,
     state_file: PathBuf,
     selected: watch::Sender<Choice>,
@@ -96,38 +92,17 @@ struct Platform {
 
 static PLATFORM: OnceLock<Platform> = OnceLock::new();
 const MAX_VERSION: i64 = 9_007_199_254_740_991;
-const ADDRESS: &str = "127.0.0.1";
 
 fn read_private(path: &Path) -> Result<Zeroizing<String>> {
     config::private_dir(path.parent().ok_or(CoreError::Invalid)?)?;
     config::read(path)
 }
 
-fn parse_operator(s: &str) -> Result<Key> {
-    if s.len() != 43 {
-        return Err(CoreError::Invalid);
-    }
-    let raw = Zeroizing::new(URL_SAFE_NO_PAD.decode(s).map_err(|_| CoreError::Invalid)?);
-    Key::new(&raw)
-}
-
 impl Platform {
-    fn load(path: &Path, host: &MultiWorkspaceHost) -> Result<(Self, SocketAddr)> {
+    fn load(path: &Path) -> Result<Self> {
         let catalog: Catalog =
             serde_json::from_str(&read_private(path)?).map_err(|_| CoreError::Invalid)?;
-        if !admission::endpoint(catalog.listen)
-            || catalog.listen.ip() != std::net::Ipv4Addr::LOCALHOST
-            || catalog.profiles.is_empty()
-            || catalog.profiles.len() > 64
-        {
-            return Err(CoreError::Invalid);
-        }
-        let token = read_private(&catalog.operator_token_file)?;
-        let operator = parse_operator(token.trim())?;
-        if [&host.incoming, &host.bridge, &host.admin]
-            .iter()
-            .any(|key| key.same_as(&operator))
-        {
+        if catalog.profiles.len() > 64 {
             return Err(CoreError::Invalid);
         }
         let mut profiles = Vec::new();
@@ -159,11 +134,7 @@ impl Platform {
             p.endpoint = network::endpoint(&Value::String(p.endpoint), &network, Purpose::Save)?;
             let raw = read_private(&p.api_key_file)?;
             let key = raw.trim();
-            if key.is_empty()
-                || key.len() > 8192
-                || key.chars().any(char::is_control)
-                || key == token.trim()
-            {
+            if key.is_empty() || key.len() > 8192 || key.chars().any(char::is_control) {
                 return Err(CoreError::Invalid);
             }
             profiles.push(Loaded {
@@ -176,7 +147,6 @@ impl Platform {
             .ok_or(CoreError::Invalid)?
             .join("memory-platform-active.json");
         if state_file == path
-            || state_file == catalog.operator_token_file
             || profiles
                 .iter()
                 .any(|p| p.profile.api_key_file == state_file)
@@ -196,17 +166,13 @@ impl Platform {
             return Err(CoreError::Invalid);
         }
         let (selected, _) = watch::channel(selected);
-        Ok((
-            Self {
-                operator,
-                profiles,
-                state_file,
-                selected,
-                publishing: Arc::new(Semaphore::new(1)),
-                reports: Semaphore::new(2),
-            },
-            catalog.listen,
-        ))
+        Ok(Self {
+            profiles,
+            state_file,
+            selected,
+            publishing: Arc::new(Semaphore::new(1)),
+            reports: Semaphore::new(2),
+        })
     }
 
     fn active(&self, s: &Choice) -> Option<&Loaded> {
@@ -215,17 +181,6 @@ impl Platform {
         }
         let id = s.profile_id.as_deref()?;
         self.profiles.iter().find(|p| p.profile.id == id)
-    }
-
-    fn authorize(&self, h: &HeaderMap) -> bool {
-        if h.contains_key(header::COOKIE) || h.get_all(header::AUTHORIZATION).iter().count() != 1 {
-            return false;
-        }
-        h.get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .and_then(|s| parse_operator(s).ok())
-            .is_some_and(|ref k| self.operator.same_as(k))
     }
 }
 
@@ -392,100 +347,136 @@ async fn configure(Json(mut proposed): Json<Choice>) -> WebResult<StatusCode> {
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
-async fn guard(request: Request, next: Next) -> Response {
-    let h = request.headers();
-    let host = h
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let local = host.split_once(':').map_or(host, |(s, _)| s);
-    let valid_origin = h
-        .get(header::ORIGIN)
-        .is_none_or(|v| v.to_str().ok() == Some(format!("http://{host}").as_str()));
-    let api = request.uri().path().starts_with("/memory-admin/api/");
-    let mut response = if !(local == ADDRESS || local == "localhost") || !valid_origin {
-        StatusCode::FORBIDDEN.into_response()
-    } else if api && !PLATFORM.get().is_some_and(|p| p.authorize(h)) {
-        StatusCode::UNAUTHORIZED.into_response()
-    } else {
-        next.run(request).await
-    };
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static(
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
-    response
-}
+// This router has no HTTP listener on a network interface. It is reachable
+// only by the local ingress through a socket in the private catalog directory.
+#[cfg(unix)]
 fn router(host: Arc<MultiWorkspaceHost>) -> Router {
     Router::new()
-        .route(
-            "/memory-admin/",
-            get(|| async { axum::response::Html(include_str!("memory_admin/index.html")) }),
-        )
-        .route(
-            "/memory-admin/admin.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("memory_admin/admin.js"),
-                )
-            }),
-        )
-        .route(
-            "/memory-admin/admin.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("memory_admin/admin.css"),
-                )
-            }),
-        )
-        .route("/memory-admin/api/overview", get(overview))
-        .route("/memory-admin/api/config", put(configure))
+        .route("/overview", get(overview))
+        .route("/config", put(configure))
         .layer(DefaultBodyLimit::max(2048))
-        .layer(middleware::from_fn(guard))
         .with_state(host)
 }
 
-pub(super) async fn bind(host: &MultiWorkspaceHost) -> io::Result<Option<TcpListener>> {
+#[cfg(unix)]
+pub(super) struct Control {
+    listener: tokio::net::UnixListener,
+    socket: SocketPath,
+}
+
+#[cfg(unix)]
+struct SocketPath(PathBuf, std::fs::Metadata);
+
+#[cfg(unix)]
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        let _ = http::private_socket::remove_same_socket(&self.0, &self.1);
+    }
+}
+
+#[cfg(unix)]
+impl Control {
+    async fn bind(path: PathBuf) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        // W has already claimed both configured listeners and checked the private
+        // catalog directory. Reuse its socket ownership checks on recovery.
+        http::private_socket::remove_stale_socket(&path).await?;
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let meta = path.symlink_metadata()?;
+        let socket = SocketPath(path, meta);
+        std::fs::set_permissions(&socket.0, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self { listener, socket })
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) struct Control;
+
+pub(super) async fn bind() -> io::Result<Option<Control>> {
     let Some(file) = std::env::var_os("CORE_MEMORY_PLATFORM_FILE") else {
         return Ok(None);
     };
-    let (platform, address) = Platform::load(Path::new(&file), host)
-        .map_err(|_| io::Error::other("invalid memory platform configuration"))?;
-    let listener = TcpListener::bind(address).await?;
-    PLATFORM
-        .set(platform)
-        .map_err(|_| io::Error::other("memory platform already configured"))?;
-    Ok(Some(listener))
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(io::Error::other(
+            "platform memory requires a Unix control socket",
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let path = Path::new(&file);
+        let platform = Platform::load(path)
+            .map_err(|_| io::Error::other("invalid memory platform configuration"))?;
+        let control = Control::bind(path.with_file_name("memory-control.sock")).await?;
+        PLATFORM
+            .set(platform)
+            .map_err(|_| io::Error::other("memory platform already configured"))?;
+        Ok(Some(control))
+    }
 }
 
 pub(super) async fn serve(
-    listener: Option<TcpListener>,
+    control: Option<Control>,
     host: Arc<MultiWorkspaceHost>,
 ) -> io::Result<()> {
-    let Some(listener) = listener else {
+    let Some(control) = control else {
         return Ok(());
     };
-    let _cancel = host.shutdown.clone().drop_guard();
-    http::serve(listener, router(host.clone()), host.shutdown.clone()).await
+    #[cfg(not(unix))]
+    {
+        let _ = (control, host);
+        Err(io::Error::other("unsupported platform memory transport"))
+    }
+    #[cfg(unix)]
+    {
+        let _cancel = host.shutdown.clone().drop_guard();
+        let result = http::serve(
+            control.listener,
+            router(host.clone()),
+            host.shutdown.clone(),
+        )
+        .await;
+        drop(control.socket);
+        result
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn operator_token_must_be_a_dedicated_32_byte_key() {
-        assert!(parse_operator("").is_err());
-        assert!(parse_operator(&URL_SAFE_NO_PAD.encode([0u8; 32])).is_err());
-        let a = parse_operator(&URL_SAFE_NO_PAD.encode([1u8; 32])).unwrap();
-        let b = parse_operator(&URL_SAFE_NO_PAD.encode([2u8; 32])).unwrap();
-        assert!(!a.same_as(&b));
-        assert!(a.same_as(&a));
+    fn old_catalog_does_not_require_an_operator_token_or_listener() {
+        assert!(serde_json::from_value::<Catalog>(json!({"profiles":[]})).is_ok());
+        assert!(
+            serde_json::from_value::<Catalog>(
+                json!({"listen":"127.0.0.1:1","operator_token_file":"unused","profiles":[]})
+            )
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_socket_does_not_replace_a_file_or_live_listener() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::Path::new("/tmp").join(Uuid::new_v4().simple().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("control.sock");
+        std::fs::write(&path, b"keep").unwrap();
+        assert!(Control::bind(path.clone()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+        let bound = Control::bind(path.clone()).await.unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(Control::bind(path.clone()).await.is_err());
+        drop(bound);
+        assert!(!path.exists());
+        drop(tokio::net::UnixListener::bind(&path).unwrap());
+        drop(Control::bind(path.clone()).await.unwrap());
+        assert!(!path.exists());
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn independent_background_budget_defaults_to_one_minute() {

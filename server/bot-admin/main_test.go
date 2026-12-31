@@ -63,7 +63,7 @@ func TestAdministratorBoundary(t *testing.T) {
 	check("/", "", 0, 303)
 	check("/api/activity", "", 1, 401)
 	check("/api/activity", cookie+"; user_session=other", 1, 401)
-	for _, path := range []string{"/", "/admin.css", "/activity.js", "/api/activity"} {
+	for _, path := range []string{"/", "/admin.css", "/app.js", "/api.js", "/activity.js", "/memory.js", "/api/activity"} {
 		check(path, cookie, 2, 403)
 		check(path, cookie, 1, 200)
 		check(path, cookie, 2, 403)
