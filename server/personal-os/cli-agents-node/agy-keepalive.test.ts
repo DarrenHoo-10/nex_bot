@@ -182,7 +182,8 @@ function createFakeAgyHarness(prefix: string) {
 
   const executable = process.platform === "win32" ? path.join(root, "agy.cmd") : path.join(root, "agy.sh");
   if (process.platform === "win32") {
-    writeFileSync(executable, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, "utf8");
+    // Use an npm-style shim so spawnCli resolves the script without a shell.
+    writeFileSync(executable, '@node "%~dp0fake-agy.mjs" %*\r\n', "utf8");
   } else {
     writeFileSync(executable, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { encoding: "utf8", mode: 0o700 });
   }

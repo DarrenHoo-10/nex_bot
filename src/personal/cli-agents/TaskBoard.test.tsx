@@ -9,6 +9,8 @@ import { BOARD_SNOOZE_MS, BOARD_WAITING_SNOOZE_KEY, snoozeWaitingItem } from "./
 import { permissionRequest, session } from "./fixtures";
 import type { CliStream, StreamEvent } from "./stream";
 import { TaskBoard, type TaskBoardProps } from "./TaskBoard";
+import WaitingSheet from "./WaitingSheet";
+import { useWaitingQueue, WAITING_SNOOZE_EVENT } from "./use-waiting-queue";
 
 vi.mock("./api", async (original) => {
   const actual = await original<typeof import("./api")>();
@@ -273,46 +275,65 @@ describe("TaskBoard", () => {
     board.runs[0]!.tasks.find(task => task.status === "failed")!.note = raw;
     vi.mocked(fetchBoard).mockResolvedValue(board);
     await renderBoard();
-    const waiting = container.querySelector<HTMLElement>(".tb-waiting-text")!;
-    expect(waiting.textContent).toBe(safe);
-    expect(waiting.title).toBe(safe);
+    const waiting = container.querySelector<HTMLElement>(phone ? ".tb-waiting-compact-line" : ".tb-waiting-text")!;
+    expect(waiting.textContent).toBe(phone ? `出错了：${safe}` : safe);
+    expect(waiting.title).toBe(phone ? "" : safe);
     if (phone) await act(async () => container.querySelector<HTMLButtonElement>(".tb-run-card .tb-row-main")!.click());
     const note = container.querySelector<HTMLElement>('.tb-task-row[data-status="failed"] .tb-task-error')!;
     expect(note.textContent).toBe(safe);
     expect(note.title).toBe(safe);
     if (phone) {
-      await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-item .tb-row-main")!.click());
-      await act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-tools [data-tone=muted]")!.click());
+      // The phone board consumes snoozes from the shared waiting sheet.
+      localStorage.setItem(BOARD_WAITING_SNOOZE_KEY, JSON.stringify(snoozeWaitingItem({}, board.waiting[0], Date.now())));
+      await act(async () => { window.dispatchEvent(new Event(WAITING_SNOOZE_EVENT)); });
+      expect(container.querySelector(".tb-waiting-compact-row")).toBeNull();
       expect(container.querySelector(".tb-later")?.textContent).toContain(safe);
     }
     expect(container.innerHTML).not.toContain("private upstream detail");
   });
 
-  it("expands a phone request in place and only allows a live, disclosed approval", async () => {
+  it("opens a phone request in the shared sheet and only allows a live, disclosed approval", async () => {
     phoneViewport();
-    vi.mocked(fetchBoard).mockResolvedValue({ at: NOW, dispatches: [], runs: [], waiting: [{
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const item: CliBoardWaitingItem = {
       id: "request:p1", sessionKey: LEAD_KEY, sessionTitle: "主控", kind: "request",
-      requestId: "p1", requestKind: "permission", text: "读取文件", since: NOW,
-    }] });
-    const onAnswerRequest = vi.fn().mockResolvedValue({ outcome: "ok" });
-    const { props } = await renderBoard({ permissionDetail: () => "cat README.md", onAnswerRequest });
-    const row = container.querySelector(".tb-waiting-item")!;
-    const toggle = row.querySelector<HTMLButtonElement>(".tb-row-main")!;
-    const allow = () => row.querySelector<HTMLButtonElement>('[data-tone="primary"]');
+      requestId: "p1", requestKind: "permission", tool: "Bash", text: "读取文件", since: NOW,
+    };
+    const waiting = [item];
+    vi.mocked(fetchBoard).mockResolvedValue({ at: NOW, dispatches: [], runs: [], waiting });
+    const stream = new FakeStream() as unknown as CliStream;
+    const onSelect = vi.fn();
+    const request = permissionRequest({ key: LEAD_KEY, id: "p1", createdAt: NOW, summary: "读取文件", detail: '{"command":"cat README.md"}' });
+    function PhoneBoard({ current }: { current: typeof request }) {
+      const queue = useWaitingQueue({
+        enabled: true, serverReady: true, account: "fixture", scope: "fixture", agentSection: true, showingAgent: true,
+        liveAgentFeed: { synced: true, closed: [], scope: "fixture", boardWaiting: waiting, requests: [current], sessions: [], devices: [] },
+        cliAgents: { waiting: 1, running: 0 }, approvals: [], bots: [],
+      });
+      return <>
+        <TaskBoard stream={stream} sessions={[]} titleOf={() => "主控"} onSelect={onSelect}
+          requestFor={() => current} onOpenWaitingItem={(row, opener) => queue.openBoardItem(row, current, opener)} />
+        <WaitingSheet queue={queue} dark={false} bots={[]} onOpenCliSession={onSelect} onOpenBot={vi.fn()} onReloadBotState={vi.fn()} />
+      </>;
+    }
+    await act(async () => root.render(<PhoneBoard current={request} />));
+    const open = () => act(async () => container.querySelector<HTMLButtonElement>(".tb-waiting-compact-row")!.click());
+    const allow = () => [...container.querySelectorAll("button")].find(b => b.textContent === "允许一次") ?? null;
     expect(allow()).toBeNull();
-    await act(async () => toggle.click());
-    expect(props.onSelect).not.toHaveBeenCalled();
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(row.querySelector(".tb-approval-detail")?.textContent).toBe("cat README.md");
-    expect(allow()?.textContent).toBe("允许一次");
-    await act(async () => toggle.click());
+    await open();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="dialog"] .na-sheet-code')?.textContent).toBe("cat README.md");
+    expect(allow()?.getAttribute("aria-disabled")).toBe("true");
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(allow()!.hasAttribute("aria-disabled")).toBe(false);
+    await act(async () => container.querySelector<HTMLElement>(".na-request-modal-overlay")!.click());
     expect(allow()).toBeNull();
-    await act(async () => toggle.click());
-    await act(async () => root.render(<TaskBoard {...props} permissionDetail={() => " "} />));
+    await act(async () => root.render(<PhoneBoard current={{ ...request, summary: "", detail: " " }} />));
+    await open();
     expect(allow()).toBeNull();
-    await act(async () => [...row.querySelectorAll("button")].find(b => b.textContent === "去处理")!.click());
-    expect(props.onSelect).toHaveBeenCalledWith(LEAD_KEY);
-    expect(onAnswerRequest).not.toHaveBeenCalled();
+    await act(async () => [...container.querySelectorAll("button")].find(b => b.textContent === "打开会话")!.click());
+    expect(onSelect).toHaveBeenCalledWith(LEAD_KEY);
+    expect(answerRequest).not.toHaveBeenCalled();
   });
 
   it("keeps phone decisions actionable and allows cancelling from dispatch details without acceptance", async () => {
@@ -717,7 +738,7 @@ describe("TaskBoard", () => {
     await renderBoard({ onSelect });
     const row = container.querySelector(".tb-waiting-item")!;
     expect(row.textContent).not.toContain("允许");
-    await act(async () => [...row.querySelectorAll("button")].find(b => b.textContent === "去处理")!.click());
+    await act(async () => [...row.querySelectorAll("button")].find(b => b.textContent === "打开会话")!.click());
     expect(onSelect).toHaveBeenCalledWith(LEAD_KEY);
   });
 
@@ -787,7 +808,11 @@ describe("TaskBoard", () => {
     const onSelect = vi.fn();
     const onPeek = vi.fn();
     const onAnswerRequest = vi.fn().mockResolvedValue({ outcome: "ok" });
-    await renderBoard({ onSelect, onPeek, onAnswerRequest, permissionDetail: () => "审核完整命令" });
+    const req = permissionRequest({
+      key: LEAD_KEY, id: "req-perm", createdAt: NOW - 60_000, summary: "审核完整命令",
+      detail: '{"command":"git push origin main --dry-run"}',
+    });
+    await renderBoard({ onSelect, onPeek, onAnswerRequest, requestFor: (key, id) => key === req.key && id === req.id ? req : undefined });
 
     // Waiting section renders even when dispatches and runs are empty
     const section = container.querySelector('section[aria-label="等你处理"]');

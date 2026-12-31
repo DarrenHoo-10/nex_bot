@@ -15,7 +15,9 @@ fn message(id: &str, text: &str) -> TeamCall {
 async fn direct_instruction_skips_only_one_matching_card() {
     async fn run(db: Database) {
         let (h, _, device, socket) = prepare(&db).await;
-        let user = workspace(db.wid, 1).0;
+        let user = secret_cards::owner_context(db.wid, "POST", "/api/cli-agents/answer").await;
+        let gateway = crate::domains::devices::tests::cli_reader_gateway(user.clone());
+        h.bind(&gateway).unwrap();
         let mut other = session();
         other["nativeId"] = json!("other");
         {

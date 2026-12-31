@@ -1017,6 +1017,7 @@ describe("parseCoreCliMessage", () => {
       account_probe: { includeQuota: true },
       account_shell_scan: {},
       account_shell_import: { ids: ["0123456789abcdef01234567"] },
+      account_pool_scan: {},
       auth_start: { flowId: "flow-1", accountId: "acc_1", method: "device" },
       auth_submit: { flowId: "flow-1", value: "code-123" },
       auth_cancel: { flowId: "flow-1" },

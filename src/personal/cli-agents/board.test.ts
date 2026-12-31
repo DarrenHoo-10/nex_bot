@@ -446,9 +446,22 @@ describe("fetchBoard", () => {
     const board = await fetchBoard(controller.signal);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0]![0]).toBe("/api/cli-agents/board");
-    expect(fetchMock.mock.calls[0]![1]).toEqual({ signal: controller.signal });
+    const init = fetchMock.mock.calls[0]![1]!;
+    expect(init.method ?? "GET").toBe("GET");
+    expect(init.body).toBeUndefined();
+    expect(init.headers).toEqual({});
+    expect(init.signal?.aborted).toBe(false);
     expect(board.at).toBe(12_345);
     expect(board.dispatches.map((d) => d.id)).toEqual(["d-good"]);
     expect(board.runs.map((r) => r.id)).toEqual(["r-good"]);
+
+    // The API combines the caller's cancellation with its own request deadline.
+    const pending = fetchBoard(controller.signal);
+    const activeSignal = fetchMock.mock.calls[1]![1]!.signal!;
+    expect(activeSignal.aborted).toBe(false);
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(activeSignal.aborted).toBe(true);
+    expect(init.signal?.aborted).toBe(false);
   });
 });
