@@ -568,8 +568,11 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
         self.id = id; self.key = key; self.kind = kind; self.tool = tool; self.summary = summary; self.detail = detail; self.options = options
         self.questions = questions; self.always = always; self.secret = secret; self.createdAt = createdAt; self.expiresAt = expiresAt
     }
+    public static let messageConfirmationTool = "nexbot:message:confirm"
+    public static let messageConfirmationTitle = "发送会话消息"
+    public var isMessageConfirmation: Bool { kind == .permission && tool == Self.messageConfirmationTool }
     /// Offers "本会话总是允许".
-    public var offersAlways: Bool { kind == .permission && always == true }
+    public var offersAlways: Bool { kind == .permission && !isMessageConfirmation && always == true }
 }
 
 // MARK: Errors

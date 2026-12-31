@@ -30,6 +30,9 @@ import {
   CLI_OP_MUTATING,
   CLI_OP_TIMEOUT_MS,
   HERDR_CORE_VERSION,
+  isAgentMessageDelivery,
+  isAgentMessagePrompt,
+  isAgentMessageRequestId,
   isExternalCliSession,
   isHiddenQueueCommand,
   MAX_ITEMS_PER_MESSAGE,
@@ -68,6 +71,7 @@ import {
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
 import { DEFAULT_TEAM_DEVICE_CONFIG } from "../../../shared/cli-team.ts";
+import { nexMessageArgsError } from "../../../shared/cli-message-args.mjs";
 import { boundedSessionActivity } from "../../../shared/cli-session-activity.ts";
 import {
   CLI_IMAGE_PREFIX,
@@ -138,6 +142,8 @@ import {
   codexMcpArgs,
   ensureTeamBin,
   ensureTeamGuard,
+  MESSAGE_BRIDGE_TIMEOUT_MS,
+  MESSAGE_UNKNOWN,
   prependPath,
   sessionInstruction,
   writeTeamGuardMode,
@@ -896,7 +902,7 @@ export class CliAgentBridge {
       proxy: () => this.resolveAccountProxyEnv(this.platform, piEnv),
       fetch: options.fetch,
       teamConfig: () => this.teamConfig,
-      teamEnv: id => this.teamSessionEnv(cliRef("pi", id)),
+      teamEnv: (id, isWorker) => this.teamSessionEnv(cliRef("pi", id), isWorker),
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
       emit: message => this.emitRequestMessage(message),
@@ -3359,6 +3365,16 @@ export class CliAgentBridge {
     return false;
   }
 
+  /** Recheck both ends on their own device. Core also verifies workbench lineage and workspace. */
+  private isMessageSession(ref: CliSessionRef): boolean {
+    const row = this.discovery.get(ref);
+    if (!row || row.archived || row.sideOf || row.state === "stopped" || this.isWorkerSession(ref)) return false;
+    if (row.engine === "pi") return row.sendVia === "rpc" && this.pi.hasManagedSession(row.nativeId);
+    if (row.engine === "agy") return row.sendVia === "acp" && this.agy.hasManagedSession(row.nativeId);
+    return (row.engine === "claude" || row.engine === "codex") &&
+      row.liveIn === "nexbot" && !!row.terminal && this.addressFor(ref) === row.terminal;
+  }
+
   private hasActiveTeamOwnershipForDraining(ref: CliSessionRef, command: string): boolean {
     if (this.activeLeadRefs.has(ref)) return true;
     // Only an already-active lead owning an active/paused run may dispatch `start` during draining.
@@ -3599,6 +3615,17 @@ export class CliAgentBridge {
   ): Promise<HookTeamResult> {
     const native = options?.native === true;
     const signal = options?.signal;
+    if (command === "message") {
+      // Only a live, session-bound launch can speak for this ref. No team run is required.
+      if (native || !this.isMessageSession(ref)) {
+        return Promise.resolve({ ok: false, error: "仅限 NexBot 托管的独立主会话" });
+      }
+      if (!isAgentMessageRequestId(requestId)) {
+        return Promise.resolve({ ok: false, error: "消息请求缺少有效的 requestId" });
+      }
+      const error = nexMessageArgsError(args);
+      if (error) return Promise.resolve({ ok: false, error, requestId });
+    }
     if (this.detached) {
       return Promise.resolve({
         ok: false,
@@ -3630,7 +3657,7 @@ export class CliAgentBridge {
       const deviceGate = this.gateCrossDeviceReady(command, "device", requestId);
       if (deviceGate) return Promise.resolve(deviceGate);
     }
-    const isReadOnlyCommand = READ_ONLY_TEAM_COMMANDS.has(command);
+    const isReadOnlyCommand = READ_ONLY_TEAM_COMMANDS.has(command) || (command === "message" && args.self === true);
     if (this.options.canAcceptNewWork?.() === false) {
       if (this.options.canContinueActiveTurn?.() === true) {
         // S3.03 (draining): allow read-only queries and mutating writes ONLY from an active lead
@@ -3662,7 +3689,9 @@ export class CliAgentBridge {
         : command === "start" && (args.device !== undefined || (typeof args.in === "string" && args.in !== "here" && args.in !== "worktree"))
           ? 120_000
           : DEFAULT_TEAM_CALL_TIMEOUT_MS;
-    const timeoutMs = Math.max(50, this.options.teamCallTimeoutMs ?? defaultTimeoutMs);
+    const timeoutMs = command === "message" && !args.self
+      ? MESSAGE_BRIDGE_TIMEOUT_MS
+      : Math.max(50, this.options.teamCallTimeoutMs ?? defaultTimeoutMs);
     const now = this.now();
     const deadlineAt = now + timeoutMs;
     const canTransmitNow = this.link_ !== null && this.syncedForRound;
@@ -3766,7 +3795,12 @@ export class CliAgentBridge {
         retryableAttempts: 0,
         fromQueue: false,
         ...(signal ? { signal } : {}),
-        resolve,
+        // Independent messages have no team inbox or status entry to consult after a lost reply.
+        resolve: command !== "message" ? resolve : (result) => {
+          if (!result.uncertain && result.status !== "unknown") return resolve(result);
+          resolve(args.self ? { ok: false, requestId, error: "获取通信 ID 失败，请重试" }
+            : buildTeamUnknownResult(requestId, MESSAGE_UNKNOWN));
+        },
       });
     });
   }
@@ -3886,7 +3920,9 @@ export class CliAgentBridge {
   }
 
   private isWorkerSession(ref: CliSessionRef): boolean {
-    if (this.workerRefs.has(ref) || this.activeWorkerRefs.has(ref)) return true;
+    if (this.workerRefs.has(ref) || this.activeWorkerRefs.has(ref) || this.workerTeamRunByRef.has(ref)) return true;
+    if (ref.startsWith("pi:") && this.pi.isManagedWorker(ref.slice(3))) return true;
+    if (ref.startsWith("agy:") && this.agy.isManagedWorker(ref.slice(4))) return true;
     const addr = this.addressFor(ref);
     return Boolean(addr && this.terminals.get(addr)?.teamRun);
   }
@@ -5670,6 +5706,7 @@ export class CliAgentBridge {
           const { ref, regenerateFrom } = message.args;
           if (Date.now() >= deadline) throw new OpFailure("unknown");
           if (!regenerateFrom) return this.opSend(message.args, deadline);
+          if (isAgentMessageDelivery(message.args)) throw new OpFailure("invalid");
           // Raw terminal input bypasses the per-ref operation lock.
           const address = this.addressFor(ref);
           if (address && this.streams.hasWriter(address)) throw new OpFailure("busy");
@@ -7504,6 +7541,7 @@ export class CliAgentBridge {
         pipe: teamEnv.NEX_PIPE,
         httpUrl: teamEnv.NEX_HTTP,
         sessionToken: teamEnv.NEX_SESSION,
+        isWorker,
       });
       const key = createHash("sha256").update(ref).digest("hex").slice(0, 16);
       const file = path.join(this.options.dir, `claude-mcp-${key}.json`);
@@ -8264,6 +8302,7 @@ export class CliAgentBridge {
             pipe: teamEnv.NEX_PIPE,
             httpUrl: teamEnv.NEX_HTTP,
             sessionToken: teamEnv.NEX_SESSION,
+            isWorker,
             allowInAsk: this.teamConfig.allowNexInAsk,
             takenServerNames: this.codexTakenMcpNames(plan.env, codexHome ?? (fork && !resolvedAccount ? fork.row.configDir : undefined)),
           }));
@@ -8551,6 +8590,7 @@ export class CliAgentBridge {
           pipe: teamEnv.NEX_PIPE,
           httpUrl: teamEnv.NEX_HTTP,
           sessionToken: teamEnv.NEX_SESSION,
+          isWorker,
           allowInAsk: this.teamConfig.allowNexInAsk,
           takenServerNames: this.codexTakenMcpNames(plan.env, effectiveConfigDir),
         }));
@@ -9450,8 +9490,16 @@ export class CliAgentBridge {
     const alreadyLocalized = !!resumedAddress;
     if (args.text.length === 0) throw new OpFailure("invalid");
     if (utf8ByteLength(args.text) > MAX_SEND_TEXT) throw new OpFailure("too_large");
+    const agentMessage = isAgentMessageDelivery(args);
+    if (agentMessage) {
+      // Never resume a stopped session, reroute to an external writer or interpret inline media.
+      if (!this.isMessageSession(args.ref)) throw new OpFailure("stopped");
+      if (!isAgentMessagePrompt(args.text) || !plainCodexInput(args.text) || args.recoverTerminal || args.claudeSettings) {
+        throw new OpFailure("invalid");
+      }
+    }
     // A replacement belongs to the already validated live session. Never restart it.
-    if (!steer && !checkQuestion && !args.regenerateFrom && !resumedAddress) await this.healStale(args.ref, deadline - Date.now() - 5000);
+    if (!agentMessage && !steer && !checkQuestion && !args.regenerateFrom && !resumedAddress) await this.healStale(args.ref, deadline - Date.now() - 5000);
     if (args.recoverTerminal && !steer && !args.regenerateFrom && !checkQuestion && !this.addressFor(args.ref)) {
       resumedAddress = await this.resumeLostTerminal(args.ref, args.recoverTerminal, deadline);
       args = { ref: args.ref, text: args.text, claudeSettings: args.claudeSettings };
@@ -9459,7 +9507,7 @@ export class CliAgentBridge {
     const managedAddress = this.addressFor(args.ref);
     if (resumedAddress && managedAddress !== resumedAddress) throw new OpFailure("stopped");
     const outsideRow = managedAddress ? null : this.discovery.get(args.ref);
-    if (!checkQuestion && !args.regenerateFrom && !alreadyLocalized && (args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
+    if (!agentMessage && !checkQuestion && !args.regenerateFrom && !alreadyLocalized && (args.ref.startsWith("claude:") || args.ref.startsWith("codex:")) && (managedAddress || (outsideRow && outsideRow.state !== "stopped"))) {
       const localized = await this.localizeCliMedia(args.ref, args.text);
       if (localized !== args.text) args = { ...args, text: localized };
     }
@@ -9473,8 +9521,9 @@ export class CliAgentBridge {
     }
     const address = this.terminalOf(args.ref);
     if (resumedAddress && (address !== resumedAddress || this.link_ !== link)) throw new OpFailure("stopped");
-    // Managed Claude sessions with a live native inbox can receive multiline/team messages directly without PTY paste (Phase 0 verified).
-    if (!steer && !args.claudeSettings && args.ref.startsWith("claude:") && !args.text.trimStart().startsWith("/") && utf8ByteLength(args.text) <= 8192) {
+    // The native Claude inbox prepends "用户本人". Never use that route for an agent message,
+    // even when the body quotes a team envelope.
+    if (!agentMessage && !steer && !args.claudeSettings && args.ref.startsWith("claude:") && !args.text.trimStart().startsWith("/") && utf8ByteLength(args.text) <= 8192) {
       const row = this.discovery.get(args.ref);
       const route = this.discovery.routeFor(args.ref);
       if (row && route?.via === "inbox" && args.text.includes("<!-- nexagent-team:")) {

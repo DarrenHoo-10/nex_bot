@@ -18,6 +18,7 @@ import {
   type CliTeamWorkerView,
   type CliDispatchLink,
 } from "./cli-team.ts";
+import { nexMessageArgsError } from "./cli-message-args.mjs";
 import {
   DISPATCH_DONE_WHEN_MAX,
   dispatchOutcome,
@@ -381,6 +382,21 @@ export type CliItem = { turnId?: string; turnInfo?: CliTurnInfo } & (
   | { kind: "turn"; id: string; ts: number; seq?: number; phase: CliTurnPhase }
 );
 
+/** A transcript marker for injected text, never proof of sender identity or permission. */
+export function isAgentMessagePrompt(text: string): boolean {
+  return stripLeadingMemoryContext(text).trimStart().startsWith("[NexAgent 主会话消息]");
+}
+
+/** Core reserves this outbox ID prefix for user-authorized session messages. */
+export function isAgentMessageDelivery(args: CliOpArgs["send"]): boolean {
+  return args.clientMessageId?.startsWith("agent-message:") === true;
+}
+
+export function isAgentMessageRequestId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= CLI_LIMITS.requestId &&
+    value.trim() === value && !/[\p{Cc}\p{Cs}]/u.test(value);
+}
+
 /** Only the newest delivered prompt of the live turn may be regenerated. A
  * projected turn can finish before discovery observes the idle transition. */
 export function cliRegenerationTarget(items: readonly CliItem[], active: boolean): Extract<CliItem, { kind: "user" }> | undefined {
@@ -395,7 +411,7 @@ export function cliRegenerationTarget(items: readonly CliItem[], active: boolean
     if (item.kind === "assistant" && item.replyPhase === "final") return;
     if (item.kind === "notice" && item.level === "error") return;
     if (item.kind !== "user" || item.queued || target) continue;
-    if (isInterruptRecord(item.text) || /^\s*<!--\s*nexagent-team:/.test(item.text)) return;
+    if (isInterruptRecord(item.text) || isAgentMessagePrompt(item.text) || /^\s*<!--\s*nexagent-team:/.test(item.text)) return;
     target = item;
     if (!turn) break;
   }
@@ -3176,6 +3192,10 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         const callId = str(o.callId, CLI_LIMITS.opId, 1);
         const requestId = optRequestId(o);
         const args = plainJson(rec(o.args), 0) as Record<string, unknown>;
+        if (o.command === "message") {
+          if (!isAgentMessageRequestId(o.requestId) || nexMessageArgsError(args)) fail();
+          if (Object.keys(o).some((key) => !["type", "callId", "requestId", "ref", "command", "args"].includes(key))) fail();
+        }
         if (o.ref === null) {
           if (o.command !== "open" || present(o, "native")) fail();
           return pick({ type: "cli.team.call" as const, callId, requestId, ref: null, command: "open" as const, args });

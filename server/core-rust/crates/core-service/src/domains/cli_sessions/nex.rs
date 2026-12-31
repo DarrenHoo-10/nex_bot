@@ -181,6 +181,11 @@ impl Hub {
         if !matches!(ctx.principal(), Principal::User(_)) {
             return Err(CoreError::Forbidden);
         }
+        if waiter.card.tool == SESSION_MESSAGE_TOOL
+            && (b["always"] == true || !b["answers"].is_null())
+        {
+            return Err(CoreError::Invalid);
+        }
         let allow = match string(b, "decision")? {
             "allow" => true,
             "deny" => false,
@@ -312,26 +317,56 @@ impl Hub {
             binding,
             expires,
         };
+        self.await_nex_card(
+            live,
+            card,
+            (&p.summary, &p.detail),
+            matches!(family, Family::Memory | Family::Kb),
+            call,
+            until,
+        )
+        .await
+    }
+
+    /// All Core-managed prompts share the same authenticated owner decision,
+    /// expiry, restart recovery and disconnect cleanup.
+    pub(super) async fn await_nex_card(
+        &self,
+        live: &Live,
+        card: NexApproval,
+        preview: (&str, &str),
+        restricted: bool,
+        call: &Call,
+        until: Instant,
+    ) -> Result<bool> {
+        let id = card.id.clone();
+        let expires = card.expires;
         let mut changes = self.0.receipts.subscribe();
         let (send, mut rx) = oneshot::channel();
         let waiter = Arc::new(Waiter {
             card,
             project: live.project.clone(),
             group: live.group,
-            restricted: matches!(family, Family::Memory | Family::Kb),
+            restricted,
             decision: Mutex::new(Some(send)),
         });
         let mut tx = self.write(&self.0.job, call).await?;
-        tx.cli_open_nex_card(&waiter.card, &p.summary, &p.detail, &self.0.cipher)
+        tx.cli_open_nex_card(&waiter.card, preview.0, preview.1, &self.0.cipher)
             .await?;
         if !self.card_current(&waiter.card) {
             return Err(CoreError::Busy);
         }
-        self.0
-            .cards
-            .lock()
-            .map_err(|_| CoreError::Internal)?
-            .insert(id.clone(), waiter.clone());
+        {
+            let mut cards = self.0.cards.lock().map_err(|_| CoreError::Internal)?;
+            if waiter.card.tool == SESSION_MESSAGE_TOOL
+                && cards.values().any(|pending| {
+                    pending.card.tool == SESSION_MESSAGE_TOOL && pending.card.key == live.key
+                })
+            {
+                return Err(CoreError::Busy);
+            }
+            cards.insert(id.clone(), waiter.clone());
+        }
         let mut registration = Registration {
             hub: self,
             id: id.clone(),

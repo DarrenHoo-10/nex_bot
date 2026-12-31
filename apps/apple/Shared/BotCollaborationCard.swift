@@ -459,10 +459,10 @@ struct BotCollaborationAsk: View {
         VStack(alignment: .leading, spacing: 10) {
             (Text(who.map { $0 + " " } ?? "").foregroundColor(Theme.approval) + Text(request.inlineTitle))
                 .font(Theme.font(14, weight: .semibold))
-            if request.kind == .permission && !AgentSessionLayout.isPhone {
+            if request.kind == .permission && (!AgentSessionLayout.isPhone || request.isMessageConfirmation) {
                 if let detail = request.detail {
                     Text(verbatim: detail).font(.caption.monospaced()).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                 }
             } else if let detail = request.inlineDetail {
                 Text(detail).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.muted).lineLimit(6)

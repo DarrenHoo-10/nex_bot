@@ -711,16 +711,25 @@ impl Hub {
                         .iter()
                         .all(|k| b.get(k).is_none())
                 {
-                    if matches!(ctx.principal(), Principal::User(_)) && r.starts_with("agy:") {
-                        self.awake(ctx, d, &source, call).await?;
-                        self.ensure_agy_desktop_takeover(ctx, &source, &key, None, call)
+                    // A short-form owner send has no queue IDs. Give explicit
+                    // message instructions the same authenticated, single-use
+                    // outbox record as a regular send. Other prompts stay direct.
+                    if self.message_instruction(ctx, &key, &b).is_some() {
+                        b["delivery"] = json!("send");
+                        b["clientMessageId"] = json!(source);
+                        b["requestId"] = json!(source);
+                    } else {
+                        if matches!(ctx.principal(), Principal::User(_)) && r.starts_with("agy:") {
+                            self.awake(ctx, d, &source, call).await?;
+                            self.ensure_agy_desktop_takeover(ctx, &source, &key, None, call)
+                                .await?;
+                        }
+                        let result = self
+                            .send_direct(ctx, app, &source, d, &key, r, text, call)
                             .await?;
+                        let _ = self.touch_worktree_for_session(ctx, &key, call).await;
+                        return Ok(result);
                     }
-                    let result = self
-                        .send_direct(ctx, app, &source, d, &key, r, text, call)
-                        .await?;
-                    let _ = self.touch_worktree_for_session(ctx, &key, call).await;
-                    return Ok(result);
                 }
                 if path == "regenerate"
                     && (b["delivery"] != "send" || !b["revisesMessageId"].is_string())
@@ -794,7 +803,11 @@ impl Hub {
             }
             p if p.starts_with("queue/") => {
                 let mut tx = self.write(ctx, call).await?;
-                let v = tx.cli_edit(path, &b, c).await?;
+                let v = tx
+                    .cli_edit_with_instruction(path, &b, c, |session, edited| {
+                        self.message_instruction(ctx, session, edited)
+                    })
+                    .await?;
                 if path == "queue/edit"
                     && b["text"]
                         .as_str()

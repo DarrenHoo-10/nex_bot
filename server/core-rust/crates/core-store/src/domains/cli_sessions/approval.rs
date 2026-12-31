@@ -106,6 +106,15 @@ impl PgWrite {
         let mut recent = Vec::new();
         for item in items {
             let v: Value = cipher.decrypt_json(&item)?;
+            // Native transcripts echo queued agent messages as user input.
+            // Keep the attributed outbox copy below as the review evidence.
+            if v["kind"] == "user"
+                && v["text"]
+                    .as_str()
+                    .is_some_and(|t| t.trim_start().starts_with(messages::NOTICE))
+            {
+                continue;
+            }
             if matches!(v["kind"].as_str(), Some("user" | "assistant")) {
                 recent
                     .push(json!({"role":v["kind"],"text":v["text"].as_str().unwrap_or_default()}));

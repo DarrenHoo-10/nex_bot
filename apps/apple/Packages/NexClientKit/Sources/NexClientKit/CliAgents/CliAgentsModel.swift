@@ -1028,6 +1028,23 @@ public final class CliAgentsModel {
         if let leadKey = workerBinding(for: session.key)?.run.leadKey, !leadKey.isEmpty { return leadKey }
         return session.nativeForkParentKey
     }
+    /// Match Core's managed sessions. A parent can be absent from the current directory snapshot.
+    public func communicationID(for key: CliSessionKey) -> String? {
+        guard !CliLaunches.isLaunchKey(key), displaySession(for: key) != nil, let row = session(for: key),
+              !isArchived(row), row.state != .stopped, row.engine != .zcode,
+              !isTeamWorker(row), !isSideSession(row), parentKey(of: row) == nil,
+              attention(for: key)?.dispatch == nil,
+              !row.deviceId.isEmpty, !row.nativeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              key == "\(row.deviceId):\(row.engine.rawValue):\(row.nativeId)" else { return nil }
+        let managedBackground = row.liveIn == .background &&
+            ((row.engine == .pi && row.sendVia == "rpc") || (row.engine == .agy && row.sendVia == "acp"))
+        guard row.liveIn == .nexbot || managedBackground else { return nil }
+        guard let meta = workbenchMeta(for: key) else { return key }
+        guard meta.kind == .main, meta.parentId?.isEmpty != false,
+              !meta.archived, !meta.deleted, !meta.hasPendingHandoff else { return nil }
+        let id = meta.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? key : id
+    }
     public func sideSessions(of parentKey: CliSessionKey) -> [CliSession] {
         displaySessions.filter { s in
             guard !isDeleted(s) else { return false }
@@ -1582,9 +1599,10 @@ public final class CliAgentsModel {
         sessionKey: CliSessionKey,
         requestId: String,
         decision: CliDecision,
-        answers: [String: String]? = nil
+        answers: [String: String]? = nil,
+        reviewed: CliRequest? = nil
     ) async throws {
-        try await submitAnswer(key: sessionKey, id: requestId, decision: decision, answers: answers, always: false)
+        try await submitAnswer(key: sessionKey, id: requestId, decision: decision, answers: answers, always: false, reviewed: reviewed)
         if var current = board {
             current.waiting.removeAll { $0.requestId == requestId }
             board = current
@@ -3188,8 +3206,7 @@ public final class CliAgentsModel {
     /// Answers a pending request. `selection` holds the chosen labels of a question; `other` holds custom "其他" text; `always` allows such calls for the rest of the session.
     @discardableResult public func answer(_ request: CliRequest, decision: CliDecision, selection: CliRequestStore.Selection = [:], other: CliRequestStore.OtherAnswers = [:], always: Bool = false) async throws -> String? {
         let answers = decision == .allow && request.kind == .question ? CliRequestStore.answers(request.questions ?? [], selection, other: other) : nil
-        let forSession = always && decision == .allow && request.offersAlways
-        return try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: forSession)
+        return try await submitAnswer(key: request.key, id: request.id, decision: decision, answers: answers, always: always, reviewed: request)
     }
 
     public func freshWaitingRequest(key: CliSessionKey, id: String, now: Int) -> CliRequest? {
@@ -3203,9 +3220,7 @@ public final class CliAgentsModel {
     }
 
     public func permissionDetail(_ key: CliSessionKey, _ id: String) -> String? {
-        let card = requests.pending(key, now: now).first { $0.view.id == id && $0.view.kind == .permission }
-        guard let detail = card?.view.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty else { return nil }
-        return detail
+        permissionRequest(key, id)?.permissionDetail
     }
 
     public func answerTeamPermission(key: CliSessionKey, id: String, decision: CliDecision) async throws {
@@ -3252,8 +3267,22 @@ public final class CliAgentsModel {
         }
     }
 
-    @discardableResult private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws -> String? {
-        let issued = requests.records[key]?.first { $0.id == id }?.view.createdAt
+    @discardableResult private func submitAnswer(
+        key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?,
+        always requestedAlways: Bool, reviewed: CliRequest? = nil
+    ) async throws -> String? {
+        let record = requests.records[key]?.first { $0.id == id }
+        if reviewed?.isMessageConfirmation == true || record?.view.isMessageConfirmation == true {
+            // Only the exact live card can authorize a send. A board summary or a worker shortcut cannot.
+            guard let reviewed, let record, !record.closed, !record.dismissed,
+                  record.view == reviewed, reviewed.expiresAt > Self.currentMs(),
+                  !requestedAlways, answers == nil,
+                  decision == .deny || (decision == .allow && reviewed.permissionContent.canAllow(inConversation: false)) else {
+                throw CoreError(kind: .unsupported, message: "请重新核对这条会话消息")
+            }
+        }
+        let always = requestedAlways && decision == .allow && reviewed?.offersAlways == true
+        let issued = record?.view.createdAt
         clearAnswerError(key)
         touch()
         // Optimistically settle immediately so approval cards never block on the Core -> Device round trip.

@@ -17,3 +17,16 @@ it("recognizes standalone nex wake commands with positional or --device target",
   expect(parsePureNexCommand("nex wake --device dev-grok --json")).toMatchObject({ subcommand: "wake", deviceArg: "dev-grok" });
   expect(parsePureNexCommand("nex wake dev-grok && whoami")).toBeNull();
 });
+
+it("keeps message IDs, text and scoped file reads distinct from worker sends", () => {
+  expect(isCliTeamCommand("message")).toBe(true);
+  expect(parsePureNexCommand("nex message --id --json")).toMatchObject({ subcommand: "message", fileArgs: [] });
+  expect(parsePureNexCommand('nex message remote:codex:thread --text "hi there"')).toMatchObject({ fileArgs: [] });
+  expect(parsePureNexCommand('nex message wb1 --file="a b.txt"')).toMatchObject({ fileArgs: ["a b.txt"] });
+  for (const args of [
+    "--id a", "--id --text hi", "--id --approved", "--id --id", "wb1", "wb1 --text one --text two",
+    "wb1 --file note --text hi", "wb1 --steer --text hi", "wb1 --text hi --sender me",
+    'wb1 --text "  "', "wb1 --text hi && whoami", "wb1 --file --id", "wb1 --file a --file b",
+  ]) expect(parsePureNexCommand("nex message " + args), args).toBeNull();
+  expect(parsePureNexCommand("nex send claude-1 --steer --text hi")).toMatchObject({ subcommand: "send" });
+});

@@ -223,6 +223,19 @@ impl Extensions for Delivery {
                 if !call.valid() {
                     return Err(CoreError::Invalid);
                 }
+                // A peer message has no team, worker or delegation authority.
+                // The device link supplies the sender. Do not create a run.
+                if call.command == "message" {
+                    let limit = Call {
+                        deadline: Instant::now() + Duration::from_secs(300),
+                        cancel: app.shutdown.child_token(),
+                    };
+                    let hub = app.service::<Hub>()?;
+                    let reply = hub
+                        .session_message(&ctx, device, socket, &call, &limit)
+                        .await;
+                    return Ok((reply, None));
+                }
                 let mut facts = app.service::<domains::teams::Teams>()?.0.snapshot(&ctx)?;
                 let key = format!(
                     "{device}:{}",

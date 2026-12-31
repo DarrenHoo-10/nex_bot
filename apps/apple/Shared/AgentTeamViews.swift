@@ -254,7 +254,8 @@ struct AgentTeamPanel: View {
     private func pendingRow(_ request: CliTeamPendingRequest, key: CliSessionKey) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? request.tool : request.summary))
+                let fallback = request.tool == CliRequest.messageConfirmationTool ? CliRequest.messageConfirmationTitle : request.tool
+                Text(request.trust == true ? "等你确认目录信任" : (request.summary.isEmpty ? fallback : request.summary))
                     .lineLimit(1)
                 Spacer()
                 Button("去处理") {
@@ -267,7 +268,8 @@ struct AgentTeamPanel: View {
                     onOpenSession(key)
                 }
             }
-            if !AgentSessionLayout.isPhone, request.kind == .permission, let source = permissionRequest(key, request.id) {
+            if !AgentSessionLayout.isPhone, request.kind == .permission, request.tool != CliRequest.messageConfirmationTool,
+               let source = permissionRequest(key, request.id), !source.isMessageConfirmation {
                 DisclosureGroup("查看详情") {
                     Text(verbatim: [source.summary, source.detail].compactMap { $0 }.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     HStack {

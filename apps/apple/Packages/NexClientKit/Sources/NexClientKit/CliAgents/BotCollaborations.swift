@@ -256,6 +256,7 @@ public extension CliRequest {
     struct Choice: Sendable, Equatable { public let label: String; public let decision: CliDecision; public let answers: [String: String]? }
     /// The choices offered in place, or nil when the request needs its own session.
     var inlineChoices: [Choice]? {
+        if isMessageConfirmation { return nil }
         switch kind {
         case .secretFill, .secretReveal: return nil
         case .permission: return [Choice(label: "允许", decision: .allow, answers: nil), Choice(label: "拒绝", decision: .deny, answers: nil)]
@@ -281,9 +282,13 @@ public extension CliRequest {
     private var questionLines: [String] {
         (questions?.first?.question ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
-    var inlineTitle: String { asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary) }
+    var inlineTitle: String {
+        if isMessageConfirmation { return permissionPreview }
+        return asksTrust ? "信任这个文件夹吗？" : questionLines.first ?? (summary.isEmpty ? tool : summary)
+    }
     /// What the user should see before answering: the command, the folder, or the rest of a long question.
     var inlineDetail: String? {
+        if isMessageConfirmation { return detail }
         let text: String
         if kind == .permission { text = detail ?? "" }
         else if asksTrust { text = questionLines.first { $0.range(of: #"^(?:[\\/~]|[A-Za-z]:[\\/])"#, options: .regularExpression) != nil } ?? "" }

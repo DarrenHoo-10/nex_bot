@@ -677,13 +677,14 @@ struct AgentSessionList: View {
         return query.isEmpty && (foldedBranches[key] ?? defaultClosed)
     }
 
-    private func copySessionID(_ session: CliSession) {
-        let id = session.nativeId
+    private func copySessionID(_ session: CliSession, communication: Bool = false) {
+        let label = communication ? "通信 ID" : "会话 ID"
+        let id = communication ? (model.communicationID(for: session.key) ?? "") : session.nativeId
         guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !CliLaunches.isLaunchKey(session.key),
               let current = model.displaySession(for: session.key),
-              current.nativeId == id, model.isArchived(current) == archivedMode else {
-            copyNotice = (UUID(), "会话 ID 不可用")
+              current.nativeId == session.nativeId, model.isArchived(current) == archivedMode else {
+            copyNotice = (UUID(), "\(label) 不可用")
             return
         }
         #if os(macOS)
@@ -697,7 +698,7 @@ struct AgentSessionList: View {
         pasteboard.string = id
         let copied = pasteboard.changeCount != before
         #endif
-        copyNotice = (UUID(), copied ? "已复制会话 ID" : "复制会话 ID 失败")
+        copyNotice = (UUID(), copied ? "已复制\(label)" : "复制\(label) 失败")
     }
 
     private func canFork(_ session: CliSession) -> (allowed: Bool, reason: String?) {
@@ -2869,6 +2870,11 @@ struct AgentSessionList: View {
         Button {
             copySessionID(session)
         } label: { Label("复制会话 ID", systemImage: "doc.on.doc") }
+        if model.communicationID(for: session.key) != nil {
+            Button {
+                copySessionID(session, communication: true)
+            } label: { Label("复制通信 ID", systemImage: "bubble.left.and.bubble.right") }
+        }
     }
 
     #if os(iOS)

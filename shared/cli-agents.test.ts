@@ -760,6 +760,24 @@ describe("parseDeviceCliMessage", () => {
     }
   });
 
+  it("requires a managed message request with exactly self or target and plain text", () => {
+    const msg = { type: "cli.team.call", callId: "m", requestId: "r", ref, command: "message" };
+    const send = { target: "workbench-1", text: "🙂".repeat(1000) };
+    for (const args of [{ self: true }, send, { target: "remote:pi:session-1", text: " 一\r\n二\t " }]) {
+      expect(parseDeviceCliMessage({ ...msg, args })).toEqual({ ...msg, args });
+    }
+    for (const args of [
+      {}, { self: false }, { self: true, target: send.target }, { ...send, self: true },
+      { ...send, sender: "me" }, { ...send, approved: true }, { ...send, ref }, { ...send, native: false },
+      { target: "codex:partial", text: "hi" }, { target: " ", text: "hi" }, { target: "a", text: 42 },
+      ...["", " \t\r\n", "\0", "\u001b[0m", "\ud800", send.text + "x"].map(text => ({ ...send, text })),
+    ]) expect(parseDeviceCliMessage({ ...msg, args })).toBeNull();
+    for (const override of [
+      { native: true }, { ref: null }, { approved: true }, { sender: "fake" },
+      ...[undefined, "", "  ", "r\0", "r".repeat(CLI_LIMITS.requestId + 1)].map(requestId => ({ requestId })),
+    ]) expect(parseDeviceCliMessage({ ...msg, args: { self: true }, ...override })).toBeNull();
+  });
+
   it("validates top-level native flag on cli.team.call, limits ref:null to legacy open refusal, and never promotes args.native", () => {
     expect(parseDeviceCliMessage({
       type: "cli.team.call", callId: "n-1", ref, command: "pull", args: {}, native: true,
@@ -1577,6 +1595,7 @@ describe("regeneration target", () => {
     expect(cliRegenerationTarget([prompt, { ...prompt, id: "new" }], true)?.id).toBe("new");
     expect(cliRegenerationTarget([prompt, { ...prompt, id: "queued", queued: true }], true)).toBe(prompt);
     expect(cliRegenerationTarget([prompt, { ...prompt, id: "stop", text: "[Request interrupted by user]" }], true)).toBeUndefined();
+    expect(cliRegenerationTarget([{ ...prompt, text: "[NexAgent 主会话消息] 来自另一会话" }], true)).toBeUndefined();
   });
   it.each(["ended", "aborted", "failed"] as const)("honors %s before the session status catches up", state => {
     expect(cliRegenerationTarget([{ ...prompt, turnInfo: { ...prompt.turnInfo, state } }, reply], true)).toBeUndefined();
