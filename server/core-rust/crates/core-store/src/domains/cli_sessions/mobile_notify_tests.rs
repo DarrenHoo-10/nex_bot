@@ -1278,17 +1278,20 @@ async fn ended_bot_dispatch_releases_mobile_root_and_never_emits_reviewing() {
         seed_base(&db, &store, &ctx, &fence, "").await;
 
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        for (idx, (status, reason)) in [
-            ("reviewing", "end"),
-            ("completed", "end"),
-            ("failed", "error"),
-            ("cancelled", "interrupted"),
-            ("accepted", "end"),
+        let body_enc = cipher.encrypt_json(&json!({"text":"next queued"})).unwrap();
+        for (idx, (status, reason, result_reason, asked_flag)) in [
+            ("reviewing", "end", None, true),
+            ("reviewing", "error", Some("error"), false),
+            ("completed", "end", Some("end"), true),
+            ("failed", "error", Some("error"), false),
+            ("cancelled", "interrupted", Some("interrupted"), false),
+            ("accepted", "end", Some("end"), false),
         ]
         .into_iter()
         .enumerate()
         {
             let key = format!("dev1:pi:disp-{idx}");
+            let wb_id = format!("wb-disp-{idx}");
             sqlx::query(
                 "INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at)
                  VALUES(app.current_wid(),$1,'dev1','pi',$2,'','/repo','派单会话','idle',false,$3,1,$3)",
@@ -1300,26 +1303,52 @@ async fn ended_bot_dispatch_releases_mobile_root_and_never_emits_reviewing() {
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
-                 VALUES(app.current_wid(),$1,'b1',$2,'派活任务',$3,$4,$4,$5)",
+                "INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,created_at,updated_at)
+                 VALUES(app.current_wid(),$1,$2,'dev1','pi','main',$3,$3)",
+            )
+            .bind(&wb_id)
+            .bind(&key)
+            .bind(now)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+            // Even with a pending outbox item (`draining = true`) and `asked = true`,
+            // an ended/legacy-reviewing Bot dispatch must stay settled history.
+            sqlx::query(
+                "INSERT INTO app.cli_agent_outbox(wid,id,workbench_id,session_key,seq,client_message_id,request_id,body,delivery,status,created_at,updated_at)
+                 VALUES(app.current_wid(),$1,$2,$3,1,$1,$1,$4,'queue','pending',$5,$5)",
+            )
+            .bind(format!("ob-disp-{idx}"))
+            .bind(&wb_id)
+            .bind(&key)
+            .bind(&body_enc)
+            .bind(now)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,result_reason,sent_at,created_at,updated_at)
+                 VALUES(app.current_wid(),$1,'b1',$2,'派活任务',$3,$4,$5,$5,$6)",
             )
             .bind(format!("bd-{idx}"))
             .bind(&key)
             .bind(status)
+            .bind(result_reason)
             .bind(now - 5_000)
             .bind(now + 100)
             .execute(tx.connection())
             .await
             .unwrap();
             sqlx::query(
-                "INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,seen_at)
-                 VALUES(app.current_wid(),$1,'ws','owner',$2,$3,$3,$3,$4,$5,1,0)",
+                "INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,seen_at,asked)
+                 VALUES(app.current_wid(),$1,'ws','owner',$2,$3,$3,$3,$4,$5,1,0,$6)",
             )
             .bind(&key)
             .bind(if reason == "error" { "error" } else { "done" })
             .bind(now)
             .bind(reason)
             .bind((reason == "error").then_some("boom"))
+            .bind(asked_flag)
             .execute(tx.connection())
             .await
             .unwrap();
@@ -1331,7 +1360,7 @@ async fn ended_bot_dispatch_releases_mobile_root_and_never_emits_reviewing() {
             );
         }
 
-        // Closed/legacy dispatches must not emit `reviewing`, `dispatch`, or bump counts.
+        // Closed/legacy dispatches must not emit `reviewing`, `working`, `asked`, `done`, `error`, or bump counts.
         let att = tx
             .compute_cli_attention(&AttentionInput {
                 now_ms: now + 30_000,
@@ -1348,12 +1377,48 @@ async fn ended_bot_dispatch_releases_mobile_root_and_never_emits_reviewing() {
         assert_eq!(att.unread, 0);
         assert!(
             att.frame["sessions"].as_array().unwrap().is_empty(),
-            "ended bot dispatches must not emit reviewing or unread rows: {}",
+            "ended bot dispatches must not emit reviewing, working, asked, or unread rows: {}",
             att.frame
         );
 
-        // An independent pending request on a released session still surfaces `needs_you`.
+        // A subsequent human turn after the legacy reviewing dispatch ended (`turn_ended_at > d.updated_at`)
+        // surfaces normally as unread `done` without being suppressed by the old dispatch row.
         let released_key = "dev1:pi:disp-0";
+        sqlx::query("DELETE FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND session_key=$1")
+            .bind(released_key)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE app.cli_session_attention
+             SET phase='done', phase_since=$2, turn_ended_at=$2, turn_device_ended_at=$2,
+                 turn_reason='end', turn_error=NULL, turn_by_bot=0, asked=false
+             WHERE wid=app.current_wid() AND session_key=$1",
+        )
+        .bind(released_key)
+        .bind(now + 1_000)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        let att_human = tx
+            .compute_cli_attention(&AttentionInput {
+                now_ms: now + 30_000,
+                boot_ms: 0,
+                online_devices: None,
+                live_sessions: &HashMap::new(),
+                watched_keys: None,
+                cipher: Some(&cipher),
+                masks: None,
+            })
+            .await
+            .unwrap();
+        let human_row = find_session(&att_human.frame, released_key)
+            .expect("human turn after ended dispatch must surface");
+        assert_eq!(human_row["phase"], "done");
+        assert!(human_row.get("dispatch").is_none());
+        assert_eq!(att_human.unread, 1);
+
+        // An independent pending request on a released session still surfaces `needs_you`.
         tx.cli_event(
             released_key,
             &json!({"type":"cli.request","id":"req-released","kind":"permission","tool":"Bash","summary":"run","expiresAt":now + 600_000}),

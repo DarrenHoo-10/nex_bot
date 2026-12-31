@@ -172,8 +172,39 @@ struct CandidateSession {
 struct TurnRoute {
     finished_lead: bool,
     worker_lead: Option<String>,
-    dispatch_status: Option<String>,
+    /// Normalized dispatch status matching `shared/cli-dispatch.ts::parseDispatchStatus`
+    /// (`running` | `needs_user` | `completed` | `failed` | `cancelled`).
+    dispatch_status: Option<&'static str>,
     supervised: bool,
+}
+
+/// Mirrors `shared/cli-dispatch.ts::dispatchOutcome` (04519bebf).
+fn dispatch_outcome(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("error") => "failed",
+        Some("interrupted") => "cancelled",
+        _ => "completed",
+    }
+}
+
+/// Mirrors `shared/cli-dispatch.ts::parseDispatchStatus` (04519bebf).
+/// Normalizes legacy `reviewing` and `accepted` rows into terminal outcomes
+/// so attention never handles `reviewing` as an active or pending phase.
+fn normalize_dispatch_status(status: &str, reason: Option<&str>) -> Option<&'static str> {
+    match status {
+        "running" => Some("running"),
+        "needs_user" => Some("needs_user"),
+        "completed" | "accepted" => Some("completed"),
+        "failed" => Some("failed"),
+        "cancelled" => Some("cancelled"),
+        "reviewing" => Some(dispatch_outcome(reason)),
+        _ => None,
+    }
+}
+
+/// Mirrors `shared/cli-dispatch.ts::isDispatchOpen` (04519bebf).
+fn is_dispatch_open(status: &str) -> bool {
+    matches!(status, "running" | "needs_user")
 }
 
 fn phase_rank(phase: &str) -> i32 {
@@ -1371,7 +1402,7 @@ impl<M> PgTx<M> {
         let mut auto_sending: HashSet<String> = HashSet::new();
         if !unseen_keys.is_empty() {
             let route_rows = sqlx::query(
-                "SELECT a.session_key,
+                "SELECT a.session_key, a.turn_reason,
                    CASE WHEN a.turn_reason = 'error' THEN EXISTS (
                      SELECT 1 FROM app.cli_team_runs r
                      WHERE r.wid = a.wid AND r.lead_key = a.session_key AND r.status = 'finished'
@@ -1391,13 +1422,8 @@ impl<M> PgTx<M> {
                              COALESCE(w.parked, false) ASC,
                              w.created_at DESC
                     LIMIT 1) AS worker_lead,
-                   (SELECT d.status
-                    FROM app.bot_cli_dispatches d
-                    JOIN app.bots b ON (b.wid, b.id) = (d.wid, d.bot_id)
-                    WHERE d.wid = a.wid AND d.session_key = a.session_key
-                      AND d.created_at <= a.turn_ended_at AND d.updated_at >= a.turn_ended_at
-                    ORDER BY d.created_at DESC, d.legacy_seq DESC
-                    LIMIT 1) AS dispatch_status,
+                   bd.status AS dispatch_status,
+                   bd.result_reason AS dispatch_result_reason,
                    EXISTS (
                      SELECT 1 FROM app.cli_agent_supervision_actions sa
                      WHERE sa.wid = a.wid AND sa.session_key = a.session_key
@@ -1405,6 +1431,15 @@ impl<M> PgTx<M> {
                        AND sa.status IN ('pending', 'sent')
                    ) AS supervised
                  FROM app.cli_session_attention a
+                 LEFT JOIN LATERAL (
+                   SELECT d.status, d.result_reason
+                   FROM app.bot_cli_dispatches d
+                   JOIN app.bots b ON (b.wid, b.id) = (d.wid, d.bot_id)
+                   WHERE d.wid = a.wid AND d.session_key = a.session_key
+                     AND d.created_at <= a.turn_ended_at AND d.updated_at >= a.turn_ended_at
+                   ORDER BY d.created_at DESC, d.legacy_seq DESC
+                   LIMIT 1
+                 ) bd ON true
                  WHERE a.wid = app.current_wid() AND a.session_key = ANY($1)",
             )
             .bind(&unseen_keys)
@@ -1413,6 +1448,13 @@ impl<M> PgTx<M> {
             .map_err(db_error)?;
             for row in route_rows {
                 let key: String = row.try_get("session_key").map_err(db_error)?;
+                let raw_status: Option<String> = row.try_get("dispatch_status").map_err(db_error)?;
+                let raw_reason: Option<String> =
+                    row.try_get("dispatch_result_reason").map_err(db_error)?;
+                let turn_reason: Option<String> = row.try_get("turn_reason").map_err(db_error)?;
+                let dispatch_status = raw_status.as_deref().and_then(|st| {
+                    normalize_dispatch_status(st, raw_reason.as_deref().or(turn_reason.as_deref()))
+                });
                 routing.insert(
                     key,
                     TurnRoute {
@@ -1421,7 +1463,7 @@ impl<M> PgTx<M> {
                             .map_err(db_error)?
                             .unwrap_or(false),
                         worker_lead: row.try_get("worker_lead").map_err(db_error)?,
-                        dispatch_status: row.try_get("dispatch_status").map_err(db_error)?,
+                        dispatch_status,
                         supervised: row.try_get("supervised").map_err(db_error)?,
                     },
                 );
@@ -1501,21 +1543,24 @@ impl<M> PgTx<M> {
                 || is_live_derived
                 || (route.is_some() && !mobile_roots.contains(key))
                 || route.is_some_and(|r| r.worker_lead.is_some());
-            let child = is_child_session
-                || dispatch.is_some()
-                || route.is_some_and(|r| r.dispatch_status.is_some());
+            let dispatch_open = dispatch.is_some()
+                || route.is_some_and(|r| r.dispatch_status.is_some_and(is_dispatch_open));
+            let dispatch_ended = !dispatch_open
+                && route.is_some_and(|r| r.dispatch_status.is_some_and(|s| !is_dispatch_open(s)));
+            let child = is_child_session || dispatch_open;
+            // A settled Bot dispatch turn (including legacy reviewing/accepted
+            // normalized to completed/failed/cancelled) is history per 04519bebf:
+            // never surface it as unread done/asked/error or draining working.
             let has_result = route.is_some()
+                && !dispatch_ended
                 && turn_reason != Some("interrupted")
                 && (!session.turn_by_bot || child);
             let handling = route.is_some_and(|r| {
-                matches!(
-                    r.dispatch_status.as_deref(),
-                    Some("completed" | "failed" | "cancelled" | "accepted" | "reviewing")
-                ) || (!paused
+                !paused
                     && (r.supervised
                         || r.worker_lead.as_deref().is_some_and(|lead| {
                             !lead.is_empty() && running_leads.contains(lead)
-                        })))
+                        }))
             });
             let draining = online && session.state != "stopped" && auto_sending.contains(key);
             let asked = !is_child_session
