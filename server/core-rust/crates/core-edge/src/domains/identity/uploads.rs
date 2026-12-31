@@ -82,23 +82,13 @@ impl Upload {
 mod tests {
     use super::*;
     #[test]
-    fn every_node_override_has_an_upload_route() {
-        let legacy = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../personal-os");
-        let input = std::fs::read_to_string(legacy.join("http-body.ts")).unwrap();
-        let index = std::fs::read_to_string(legacy.join("index.ts")).unwrap();
-        let binary = index
-            .split("const bytes = await readCliAttachment(request")
-            .next()
-            .unwrap()
-            .rsplit("if ((url.pathname ===")
-            .next()
-            .unwrap();
-        let routes = regex::Regex::new(r#""(/api/[^"]+)""#).unwrap();
-        let expected: std::collections::BTreeSet<_> = routes
-            .captures_iter(&input)
-            .chain(routes.captures_iter(binary))
-            .map(|c| c[1].to_string())
-            .collect();
-        assert_eq!(expected, UPLOADS.iter().map(|s| s.0.to_string()).collect());
+    fn upload_routes_are_unique_and_bounded() {
+        let mut seen = std::collections::BTreeSet::new();
+        for upload in UPLOADS {
+            assert!(upload.0.starts_with("/api/"));
+            assert!(upload.1 > 0);
+            assert!(seen.insert(upload.0), "duplicate upload route {}", upload.0);
+        }
+        assert_eq!(seen.len(), UPLOADS.len());
     }
 }

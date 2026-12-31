@@ -7,6 +7,9 @@ struct NicknameOnboardingView: View {
     let model: AppModel
     var onLogout: (@MainActor () async -> String?)? = nil
 
+    #if os(iOS)
+    var onSubmittingSession: ((String?) -> Void)?
+    #endif
     @State private var nickname = ""
     @State private var hasEdited = false
     @State private var isSubmitting = false
@@ -14,13 +17,22 @@ struct NicknameOnboardingView: View {
     @State private var error: String?
     /// Only tracks discardable nickname submission; logout runs in an uncancellable task owned by `AppModel`.
     @State private var submitTask: Task<Void, Never>?
+    #if os(iOS)
+    @State private var focused = false
+    #else
     @FocusState private var focused: Bool
+    #endif
 
     private var busy: Bool { isSubmitting || isLoggingOut || model.isLoggingOut }
 
     var body: some View {
-        OnboardingCardBackdrop {
-            card
+        Group {
+            #if os(iOS)
+            AuthSheet { card }
+                .preference(key: AuthPresentationKey.self, value: AuthPresentation(step: .nickname, busy: busy, error: error))
+            #else
+            OnboardingCardBackdrop { card }
+            #endif
         }
         .onAppear {
             resetForCurrentSession()
@@ -46,14 +58,13 @@ struct NicknameOnboardingView: View {
                 BrandMark(size: 38)
                 Text("怎么称呼你").font(Theme.font(21, weight: .semibold))
                 #else
-                BrandMark(size: 40)
-                Text("怎么称呼你").font(.title2.weight(.semibold))
+                Text("怎么称呼你").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 #endif
             }
 
             VStack(alignment: .leading, spacing: 14) {
                 AuthFieldContainer(label: "昵称", active: focused, isError: error != nil) {
-                    TextField("输入你的昵称", text: Binding(
+                    let input = Binding(
                         get: { nickname },
                         set: { next in
                             let clamped = Self.clamped(next)
@@ -63,16 +74,21 @@ struct NicknameOnboardingView: View {
                                 error = nil
                             }
                         }
-                    ))
+                    )
                     #if os(iOS)
-                    .textContentType(.nickname)
+                    AuthInput(prompt: "输入你的昵称", label: "昵称", text: input, focused: $focused,
+                              frozen: busy, type: .nickname, returnKey: .done, submit: submit)
+                    #else
+                    TextField("输入你的昵称", text: input)
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .onSubmit(submit)
+                        .accessibilityLabel("昵称")
                     #endif
-                    .focused($focused)
-                    .submitLabel(.done)
-                    .onSubmit(submit)
-                    .accessibilityLabel("昵称")
                 }
+                #if os(macOS)
                 .disabled(busy)
+                #endif
 
                 if let error {
                     AuthErrorBanner(text: error)
@@ -87,8 +103,17 @@ struct NicknameOnboardingView: View {
                 )
             }
 
-            Button((isLoggingOut || model.isLoggingOut) ? "正在退出…" : "退出登录") {
-                logout()
+            Group {
+                #if os(iOS)
+                Button(action: logout) {
+                    Text((isLoggingOut || model.isLoggingOut) ? "正在退出…" : "退出登录")
+                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+                #else
+                Button((isLoggingOut || model.isLoggingOut) ? "正在退出…" : "退出登录") {
+                    logout()
+                }
+                #endif
             }
             .buttonStyle(.plain)
             .font(Self.footerFont)
@@ -127,8 +152,13 @@ struct NicknameOnboardingView: View {
         }
         let sessionKey = model.activeSessionKey
         isSubmitting = true
+        #if os(iOS)
+        onSubmittingSession?(sessionKey)
+        #endif
         error = nil
+        #if os(macOS)
         focused = false
+        #endif
         submitTask?.cancel()
         submitTask = Task {
             defer {
@@ -139,8 +169,14 @@ struct NicknameOnboardingView: View {
             }
             do {
                 _ = try await model.completeOnboardingNickname(trimmed)
+                #if os(iOS)
+                if model.activeSessionKey == sessionKey && model.needsNickname { onSubmittingSession?(nil) }
+                #endif
             } catch {
                 guard !Task.isCancelled, model.activeSessionKey == sessionKey else { return }
+                #if os(iOS)
+                onSubmittingSession?(nil)
+                #endif
                 self.error = CoreError.wrap(error).message
                 focused = true
             }

@@ -82,6 +82,7 @@ import {
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { killCliTree, spawnCli } from "../../procs.ts";
 import { AgyError, AgyRuntime, type AgyAccountTarget, type AgyHostMemorySample } from "./agy.ts";
+import { AgyPoolProxy } from "./agy-pool.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
@@ -970,6 +971,32 @@ export class CliAgentBridge {
       },
       onProcessSpawned: (pid) => { this.recordOwnedRuntimeProcess("agy", pid); },
       onProcessExited: (pid) => { this.markOwnedRuntimeProcessExited("agy", pid); },
+      poolProxy: async (accountId, sessionId) => {
+        const resolved = this.accounts.resolveById(accountId, "agy");
+        if (!resolved?.row.pool) return undefined;
+        const registration = await this.accounts.agyPoolRegistration(resolved);
+        if (!registration) throw new AgyError("invalid", "账号池未接入，请重新接入");
+        const proxy = new AgyPoolProxy(registration, sessionId, {
+          env: options.env ?? process.env,
+          platform: this.platform,
+          systemProxy: (platform, env) => this.resolveAccountProxyEnv(platform, env),
+          onError: (err) => {
+            const status = err.failure === "revoked" ? "unauth" : err.failure === "exhausted" ? "ok" : "unknown";
+            this.accounts.markStatus(accountId, status, err.message);
+          },
+          onRecovered: () => {
+            this.accounts.markStatus(accountId, "ok");
+          },
+        });
+        const endpoint = await proxy.listen();
+        return {
+          endpoint,
+          setSessionId: (id: string) => proxy.setSessionId(id),
+          lastError: () => proxy.lastError(),
+          clearLastError: () => proxy.clearLastError(),
+          close: () => proxy.close(),
+        };
+      },
       scopeEpoch: () => this.scopeEpoch,
       stdioProxy: () => this.ensureScopedStdioProxy(),
     });
@@ -1312,7 +1339,12 @@ export class CliAgentBridge {
         const resolved = this.accounts.resolveById(accountId, engine);
         if (accountId && !resolved) throw new OpFailure("not_found", "账号不存在");
         if (!resolved) return undefined;
-        return { dir: resolved.effectiveDir, builtIn: resolved.row.builtIn, accountId: resolved.row.id };
+        return {
+          dir: resolved.effectiveDir,
+          builtIn: resolved.row.builtIn,
+          accountId: resolved.row.id,
+          ...(resolved.row.pool ? { usesPool: true } : {}),
+        };
       },
       prepareAgyResume: (ref, configDir, explicitAccountId, rowAccountId, launch) =>
         prepareAgyResume(this.accounts, this.store, this.platform, ref, configDir, explicitAccountId, rowAccountId, launch),
@@ -5788,10 +5820,15 @@ export class CliAgentBridge {
           throw error;
         }
       }
+      case "account_pool_scan":
+        return await this.accounts.scanAgyPool();
       case "auth_start": {
         try {
           const input = args as CliOpArgs["auth_start"];
           if (this.accounts.usesApi(input.accountId)) throw new OpFailure("invalid", "API 配置不需要登录，请编辑地址或 Key");
+          if (this.accounts.resolveById(input.accountId, "agy")?.row.pool) {
+            throw new OpFailure("invalid", "账号池请登录本机默认 Antigravity 或重新接入");
+          }
           if (input.accountId && this.accounts.resolveById(input.accountId, "agy")) {
             this.assertAccountIdle(input.accountId, "该 Antigravity 账号仍有正在运行的会话，请先停止后再登录");
           }
@@ -8063,7 +8100,12 @@ export class CliAgentBridge {
             ) {
               throw new OpFailure("conflict", "账号配置已变更，请重试");
             }
-            target = { dir: current.effectiveDir, builtIn: current.row.builtIn, accountId: current.row.id };
+            target = {
+              dir: current.effectiveDir,
+              builtIn: current.row.builtIn,
+              accountId: current.row.id,
+              ...(current.row.pool ? { usesPool: true } : {}),
+            };
           }
           const started = await customStart(args, cwd, budget, target);
           if (resolved && !this.store.isClosed && this.accounts.resolveById(resolved.row.id, args.engine)) {
@@ -10041,7 +10083,12 @@ export async function prepareAgyResume<T>(
         throw new OpFailure("conflict", "账号配置已变更，请重试");
       }
     }
-    target = { dir: current.effectiveDir, builtIn: current.row.builtIn, accountId: current.row.id };
+    target = {
+      dir: current.effectiveDir,
+      builtIn: current.row.builtIn,
+      accountId: current.row.id,
+      ...(current.row.pool ? { usesPool: true } : {}),
+    };
   }
   return launch(target);
 }

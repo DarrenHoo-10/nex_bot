@@ -14,6 +14,7 @@ import {
   isCliErrorCode,
   parseCliAccountView,
   parseCliAccountViews,
+  parseCliAgyPoolLocalImport,
   parseCliShellImports,
   parseCliAuthFlowView,
   parseCliHarnessStatus,
@@ -39,6 +40,7 @@ import {
   parseCliSessionView,
   type CliAccountUpsertInput,
   type CliAccountView,
+  type CliAgyPoolLocalImport,
   type CliShellImport,
   type CliAuthFlowView,
   type CliAuthStartInput,
@@ -524,15 +526,22 @@ export async function fetchAccounts(deviceId: string, signal?: AbortSignal): Pro
 }
 
 /** What this computer's NexBot can do besides sign-ins; an older one can do neither. */
-export async function fetchAccountSupport(deviceId: string): Promise<{ api: boolean; shell: boolean }> {
+export async function fetchAccountSupport(deviceId: string): Promise<{ api: boolean; shell: boolean; pool: boolean }> {
   const data = await call<{ api?: unknown; shell?: unknown }>(`/accounts?deviceId=${encodeURIComponent(deviceId)}`, undefined, "GET");
-  return { api: data.api === true, shell: data.shell === true };
+  return { api: data.api === true, shell: data.shell === true, pool: (data as { pool?: unknown }).pool === true };
 }
 
 export async function scanShellAccounts(deviceId: string): Promise<CliShellImport[]> {
   const data = await call<{ imports?: unknown }>("/accounts/shell-scan", { deviceId });
   const parsed = parseCliShellImports(data.imports);
   if (!parsed) throw new CliApiError("终端配置格式不对");
+  return parsed;
+}
+
+export async function scanAgyPool(deviceId: string): Promise<CliAgyPoolLocalImport> {
+  const data = await call<unknown>("/accounts/pool-scan", { deviceId });
+  const parsed = parseCliAgyPoolLocalImport(data);
+  if (!parsed) throw new CliApiError("账号池检测结果格式不对");
   return parsed;
 }
 

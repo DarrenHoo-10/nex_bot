@@ -3,7 +3,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import path from "node:path";
 import { DeviceNode, type AgentModeOptions, type DeviceNodeRuntimeOptions } from "./node.ts";
-import type { Row } from "./store.ts";
+import type { Row } from "./node-utils.ts";
 
 function sealer(key: Buffer) {
   if (key.length !== 32) throw new Error("Invalid client vault key");

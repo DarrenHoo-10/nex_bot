@@ -22,7 +22,8 @@ vi.mock("./api", async (importOriginal) => ({
   get desktop() { return fixture.desktop; },
 }));
 vi.mock("./local-content-cache", () => ({ clearLocalCache: vi.fn(), purgeLocalCache: vi.fn(async () => {}) }));
-import { AccountDeletion, LoginGate } from "./auth";
+import { DuoAuthStage } from "./components/DuoAuthStage";
+import { AccountDeletion, LoginGate, useAccount } from "./auth";
 import { resetSessionAuthVersion } from "./api";
 import { AccountMethods } from "./AccountMethods";
 import { LoginMethods, shownLoginMethods, type LoginSession } from "./LoginMethods";
@@ -107,6 +108,57 @@ it("hides the method dropdown when Core offers only password and continues into 
   expect(fixture.api).toHaveBeenCalledWith("auth/start", expect.not.objectContaining({ method: expect.anything() }), expect.any(AbortSignal));
   expect(fixture.api).toHaveBeenCalledWith("auth/respond", { transactionId: "t", bindingToken: "b", stepId: "s", password: "synthetic-password" }, expect.any(AbortSignal));
   expect(finish).toHaveBeenCalledWith(session);
+});
+
+function phoneViewport() {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(max-width: 720px)" || query === "(prefers-reduced-motion: reduce)",
+    addEventListener() {}, removeEventListener() {},
+  }));
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+}
+
+it("keeps the phone stage across methods and discards edits during email lookup without dropping focus", async () => {
+  phoneViewport();
+  let resolveLookup!: (value: { status: string }) => void;
+  core({
+    "client/identity": () => ({ loginMethods: ["password", "sms", "browser:google", "browser:apple"] }),
+    "auth/email/continue": () => new Promise(resolve => { resolveLookup = resolve; }),
+  });
+  await act(async () => root.render(createElement(DuoAuthStage, { children: createElement(Harness) })));
+  const scene = host.querySelector(".duo-scene");
+  expect(scene).not.toBeNull();
+  expect(host.querySelector(".select-trigger")).toBeNull();
+  expect([...host.querySelectorAll(".duo-methods button")].map(node => node.textContent)).toEqual(["手机号", "Google", "Apple"]);
+  expect(document.activeElement).not.toBe(input("email"));
+  await click(button("手机号"));
+  expect(document.activeElement).toBe(input("phone"));
+  expect(input("code").autocomplete).toBe("one-time-code");
+  await click(button("返回"));
+  await type(input("email"), "user@example.test");
+  await submit();
+  expect(input("email").disabled).toBe(false);
+  expect(document.activeElement).toBe(input("email"));
+  await type(input("email"), "ignored");
+  expect(input("email").value).toBe("user@example.test");
+  await act(async () => { resolveLookup({ status: "login" }); });
+  expect(host.querySelector(".duo-scene")).toBe(scene);
+  expect(document.activeElement).toBe(input("password"));
+  expect(input("password").value).toBe("");
+  expect(input("password").type).toBe("password");
+  expect(input("password").autocomplete).toBe("current-password");
+  await submit();
+  expect(host.querySelector(".login-error")?.textContent).toBe("请输入密码");
+  expect(routesCalled()).toEqual(["client/identity", "auth/email/continue"]);
+});
+
+it("keeps the dropdown in a narrow Windows client", async () => {
+  phoneViewport();
+  fixture.desktop = { mode: "client", platform: "win32" };
+  core({ "client/identity": () => ({ loginMethods: ["password", "sms"] }) });
+  await act(async () => root.render(createElement(DuoAuthStage, { children: createElement(Harness) })));
+  expect(host.querySelector(".duo-scene")).toBeNull();
+  expect(host.querySelector(".select-trigger")?.textContent).toBe("邮箱");
 });
 
 it("skips email/continue and enters Step 2a directly when passwordOnly is true", async () => {
@@ -590,6 +642,32 @@ it("uses Android's browser bridge and asks before linking the selected Google id
 });
 
 const renderGate = (child: ReactNode = createElement(AccountDeletion)) => act(async () => root.render(createElement(LoginGate, { children: child })));
+
+it("opens a chat only on the Android workspace mount following nickname completion", async () => {
+  phoneViewport();
+  fixture.desktop = { mode: "client", platform: "android" };
+  let needsNickname = true;
+  core({
+    "auth/status": () => ({ authenticated: true, initialized: true, coreId: "core", sessionId: "s",
+      account: { needsNickname, suggestedNickname: "Alex" } }),
+    "user/nickname": () => {
+      needsNickname = false;
+      return { nickname: "Alex", version: 1, isCustom: true, needsNickname, quota: { used: 0, limit: 3, remaining: 3 } };
+    },
+  });
+  function Workspace() {
+    const { openDefaultChat } = useAccount();
+    const [initialChat] = useState(openDefaultChat);
+    return createElement("span", null, initialChat ? "chat" : "directory");
+  }
+  await renderGate(createElement(Workspace));
+  expect(host.querySelector('.duo-scene[data-step="nickname"]')).not.toBeNull();
+  await submit();
+  expect(host.textContent).toBe("chat");
+  await act(async () => root.render(null));
+  await renderGate(createElement(Workspace));
+  expect(host.textContent).toBe("directory");
+});
 
 it("blocks workspace with Step 4 nickname onboarding until nickname is saved, and gates Windows workspaceReady", async () => {
   const forgetLogin = vi.fn(async () => {});

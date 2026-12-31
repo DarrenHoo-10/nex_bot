@@ -16,6 +16,7 @@ import {
   type CliAccountUpsertInput,
   type CliAccountView,
   type CliAccountWeeklyWindow,
+  type CliAgyPoolLocalImport,
   type CliEngine,
   type CliShellImport,
 } from "../../../shared/cli-agents.ts";
@@ -33,6 +34,7 @@ import {
   writeCodexApiKey,
   type AccountApiSecret,
 } from "./account-api.ts";
+import { checkAgyPoolRegistration, loadAgyPoolToken, readImportedAgyPool, registerAgyPool, saveAgyPoolToken, type AgyPoolRegistration, AgyPoolError } from "./agy-pool.ts";
 import {
   CLAUDE_STRIP_ENV_VARS,
   HOST_AUTH_STRIP_ENV_VARS,
@@ -331,10 +333,44 @@ export class CliAccountManager {
     return resolved.row.api ? readApiSecret(this.accountDir(resolved.row.engine as CliAccountEngine, resolved.row.id)) : null;
   }
 
-  /** A Claude Code API account only changes the endpoint and key. It works in a folder that belongs to a sign-in
-   * (the usual one unless the alias named another), so its chats, settings and skills are the user's. */
+  private poolTokenFile(id: string): string {
+    return this.pathApi.join(this.accountDir("agy", id), "pool.json");
+  }
+
+  private poolRequestOptions(timeoutMs?: number): {
+    env: NodeJS.ProcessEnv;
+    platform: NodeJS.Platform;
+    systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>;
+    timeoutMs?: number;
+  } {
+    return {
+      env: this.env,
+      platform: this.platform,
+      systemProxy: this.options.systemProxy,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
+  }
+
+  /** Read-only check for an existing `~/.config/agy-rotate-client` installation on this machine.
+   * Never returns the machine token or machine ID. */
+  async scanAgyPool(): Promise<CliAgyPoolLocalImport> {
+    const imported = await readImportedAgyPool(this.homedir);
+    if (!imported) return { available: false };
+    const added = this.allResolved("agy").some((acc) => acc.row.pool?.gatewayUrl === imported.gatewayUrl);
+    return { available: true, gatewayUrl: imported.gatewayUrl, added };
+  }
+
+  async agyPoolRegistration(resolved: ResolvedAccount): Promise<AgyPoolRegistration | null> {
+    if (resolved.row.engine !== "agy" || !resolved.row.pool) return null;
+    const saved = await loadAgyPoolToken(this.poolTokenFile(resolved.row.id));
+    if (saved && saved.gatewayUrl === resolved.row.pool.gatewayUrl) return saved;
+    return null;
+  }
+
+  /** Claude API and AGY account-pool entries only change the endpoint/transport; they reuse the
+   * machine's existing sign-in directory so local credentials, settings and sessions stay intact. */
   private borrowsDir(row: StoredAccountRow): boolean {
-    return row.engine === "claude" && row.api !== null;
+    return (row.engine === "claude" && row.api !== null) || (row.engine === "agy" && row.pool !== null);
   }
 
   /** What a Claude Code launch under this account must read as command-line settings, and where to keep them. */
@@ -425,13 +461,15 @@ export class CliAccountManager {
     // Antigravity CLI: 1.5 joins `--app-data-dir` beneath `--gemini-dir`. Non-built-in
     // profiles set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 (1.5.16+) plus legacy
     // AGY_ACP_FORCE_FILE_STORAGE=1 and SSH_CONNECTION (1.5.15) to avoid the OS keychain.
-    if (row.builtIn) {
+    // Account-pool entries borrow the host's default AGY directory for local Google auth.
+    const usesDefaultDir = row.builtIn || (this.borrowsDir(row) && !row.configDir.trim());
+    if (usesDefaultDir) {
       const effectiveDir = defaultEngineDir("agy", this.homedir, this.env, this.platform, this.options.defaultAgyDir);
       return {
         row,
         effectiveDir,
         continuationKey: `agy:home:${normalizeFsKey(effectiveDir, this.platform)}`,
-        dirLabel: compactDirLabel(effectiveDir, this.homedir, this.platform),
+        dirLabel: row.pool ? "" : compactDirLabel(effectiveDir, this.homedir, this.platform),
         managed: false,
       };
     }
@@ -716,7 +754,7 @@ export class CliAccountManager {
   /** Read-only validation of a non-built-in account's directory safety and uniqueness (never creates dirs). */
   async assertAccountDirValid(resolved: ResolvedAccount): Promise<void> {
     if (this.disposed) throw new AccountConfigError("conflict", "账号管理器已关闭");
-    if (resolved.row.builtIn) return;
+    if (resolved.row.builtIn || (this.borrowsDir(resolved.row) && !resolved.row.configDir.trim())) return;
     assertSafeLocalDir(resolved.effectiveDir, this.homedir, this.platform);
     if (resolved.agyGeminiDir) assertSafeLocalDir(resolved.agyGeminiDir, this.homedir, this.platform);
     if (resolved.codexLayout) assertSafeLocalDir(resolved.codexLayout.sharedHomePath, this.homedir, this.platform);
@@ -844,6 +882,7 @@ export class CliAccountManager {
 
   /** Prepare directory/shadow home on disk before launching or logging in. */
   async prepareForUse(resolved: ResolvedAccount): Promise<void> {
+    if (resolved.row.engine === "agy" && resolved.row.pool && !resolved.row.configDir.trim()) return;
     await this.assertAccountDirValid(resolved);
     if (resolved.row.engine === "codex" && resolved.codexLayout) {
       await materializeCodexShadowHome(resolved.codexLayout, this.platform);
@@ -880,6 +919,7 @@ export class CliAccountManager {
       ...(rt?.statusDetail ? { statusDetail: rt.statusDetail } : {}),
       ...(rt?.weekly && rt.weekly.length > 0 ? { weekly: rt.weekly } : {}),
       ...(resolved.row.api ? { api: resolved.row.api } : {}),
+      ...(resolved.row.pool ? { agyPool: resolved.row.pool } : {}),
       ...(resolved.row.team ? { team: true } : {}),
     };
   }
@@ -920,6 +960,10 @@ export class CliAccountManager {
       }
 
       if (input.api && !supportsCliApi(input.engine)) throw new AccountConfigError("invalid", "这个运行工具不支持 API 配置");
+      if (input.agyPool && input.engine !== "agy") throw new AccountConfigError("invalid", "账号池仅支持 Antigravity");
+      if (existing && input.agyPool && !existing.pool) {
+        throw new AccountConfigError("invalid", "登录账号不能改成账号池，请新建一个");
+      }
       if (existing && input.api && !existing.api) {
         throw new AccountConfigError("invalid", "登录账号不能改成 API 配置，请新建一个");
       }
@@ -955,6 +999,8 @@ export class CliAccountManager {
       const api = input.api && key
         ? { baseUrl: input.api.baseUrl, keyHint: accountKeyHint(key), ...(model ? { model } : {}) }
         : existing?.api ?? null;
+      const pool = input.agyPool ? { gatewayUrl: input.agyPool.gatewayUrl } : existing?.pool ?? null;
+      if (pool && (input.api || existing?.api)) throw new AccountConfigError("invalid", "账号池不能和 API 配置同时使用");
       const candidate: StoredAccountRow = {
         id,
         engine: input.engine,
@@ -965,10 +1011,42 @@ export class CliAccountManager {
         mainDir: nextMainDir,
         configDir: nextConfigDir,
         api,
+        pool,
         team: input.team ?? existing?.team ?? false,
         createdAt: existing?.createdAt ?? Date.now(),
         updatedAt: Date.now(),
       };
+
+      if (input.agyPool?.accessCode) {
+        let registration: AgyPoolRegistration;
+        try {
+          registration = await registerAgyPool(
+            input.agyPool.gatewayUrl,
+            input.agyPool.accessCode,
+            name,
+            this.poolRequestOptions(remainingTimeoutMs(opts?.deadlineAt, 15_000) ?? 15_000),
+          );
+        } catch (error) {
+          if (error instanceof AgyPoolError) {
+            throw new AccountConfigError(error.failure === "invalid" ? "invalid" : "conflict", error.message);
+          }
+          throw error;
+        }
+        if (registration.gatewayUrl !== pool?.gatewayUrl) throw new AccountConfigError("conflict", "账号池地址发生变化，请重试");
+        // Persist machine token immediately so a failed follow-up step never loses a one-time access code.
+        await saveAgyPoolToken(this.poolTokenFile(id), registration);
+      } else if (input.agyPool?.importLocal) {
+        const imported = await readImportedAgyPool(this.homedir);
+        if (!imported || imported.gatewayUrl !== pool?.gatewayUrl) {
+          throw new AccountConfigError("invalid", "未找到这台电脑已接入的账号池，请填写接入码");
+        }
+        await saveAgyPoolToken(this.poolTokenFile(id), imported);
+      } else if (pool) {
+        const savedToken = await loadAgyPoolToken(this.poolTokenFile(id));
+        if (!savedToken || savedToken.gatewayUrl !== pool.gatewayUrl) {
+          throw new AccountConfigError("invalid", "请填写接入码，或导入这台电脑已接入的账号池");
+        }
+      }
 
       let resolved: ResolvedAccount;
       try {
@@ -1053,6 +1131,7 @@ export class CliAccountManager {
           mainDir: candidate.mainDir,
           configDir: candidate.configDir,
           api: candidate.api,
+          pool: candidate.pool,
           team: candidate.team,
         });
       } catch (error) {
@@ -1068,11 +1147,11 @@ export class CliAccountManager {
       if (apiCredentialChanged && input.engine === "claude") {
         await removeClaudeLaunchFiles(secretDir, opts?.activeLaunchFiles?.(saved.id)).catch(() => {});
       }
-      if (identityChanged || input.api) this.runtime.delete(saved.id);
+      if (identityChanged || input.api || input.agyPool) this.runtime.delete(saved.id);
       this.invalidateCache(saved.id);
       const view = opts?.probe === false
         ? this.toView(this.resolveRow(saved))
-        : await this.probeOne(this.resolveRow(saved), false, true, opts?.deadlineAt);
+        : await this.probeOne(this.resolveRow(saved), false, true, opts?.deadlineAt).catch(() => this.toView(this.resolveRow(saved)));
       this.emit();
       return view;
     });
@@ -1098,6 +1177,7 @@ export class CliAccountManager {
         await removeApiFiles(this.accountDir(existing.engine as CliAccountEngine, id));
         if (existing.engine === "codex") removeCodexApiKey(this.resolveRow(existing).effectiveDir);
       }
+      if (existing.pool) await removeApiFiles(this.accountDir("agy", id));
       this.runtime.delete(id);
       this.invalidateCache(id);
       this.emit();
@@ -1276,7 +1356,7 @@ export class CliAccountManager {
     }
     const prev = this.runtime.get(id);
     if (!force && prev?.probedAt && Date.now() - prev.probedAt < PROBE_CACHE_MS && (!includeQuota || prev.weekly !== undefined || prev.status !== "ok")) {
-      if (resolved.row.engine === "agy" && !resolved.row.builtIn) {
+      if (resolved.row.engine === "agy" && !resolved.row.builtIn && !resolved.row.pool) {
         const seqAtStart = this.probeSeq.get(id) ?? 0;
         const isCurrentCache = () =>
           !this.disposed
@@ -1372,6 +1452,48 @@ export class CliAccountManager {
       if (check.ok === undefined) return commitRuntime({ status: "unknown", statusDetail: "接口连不上", models: prev?.models, probedAt });
       if (!check.ok) return commitRuntime({ status: "unknown", statusDetail: "密钥被拒绝", probedAt });
       return commitRuntime({ status: "ok", models: check.models, probedAt, lastVerifiedOkAt: probedAt });
+    }
+    if (resolved.row.pool) {
+      const registration = await this.agyPoolRegistration(resolved);
+      if (!registration) return commitRuntime({ status: "conflict", statusDetail: "账号池未接入，请重新接入", probedAt });
+      const timeoutMs = remainingTimeoutMs(deadlineAt, 10_000) ?? 10_000;
+      try {
+        await checkAgyPoolRegistration(registration, this.poolRequestOptions(timeoutMs));
+      } catch (error) {
+        if (error instanceof AgyPoolError && error.failure === "revoked") return commitRuntime({ status: "unauth", statusDetail: error.message, probedAt });
+        if (error instanceof AgyPoolError && error.failure === "exhausted") return commitRuntime({ status: "ok", statusDetail: error.message, probedAt });
+        return commitRuntime({ status: "unknown", statusDetail: error instanceof Error ? error.message : "账号池无法连接", probedAt });
+      }
+      // Verify host AGY binary and local Google sign-in without leaking host weekly quota onto the pool row.
+      const agyBin = await this.options.findCli("agy");
+      if (isStale()) return this.toView(resolved);
+      if (!agyBin) return commitRuntime({ status: "missing", statusDetail: "未安装 Antigravity CLI", probedAt });
+      const hasFileToken = (await readAgyTokenFile(resolved.effectiveDir, this.env, this.platform)) !== null;
+      if (!hasFileToken) {
+        const builtInRt = this.runtime.get(defaultCliAccountId("agy"));
+        if (builtInRt?.status === "unauth") {
+          return commitRuntime({ status: "unauth", statusDetail: "需要先登录本机 Antigravity", probedAt });
+        }
+        if (builtInRt?.status !== "ok") {
+          const runProbe = this.options.probeAgyUsage ?? probeAgyUsage;
+          const proxyEnv = await this.resolveProxyEnv();
+          if (isStale()) return this.toView(resolved);
+          const loginCheck = await runProbe({
+            executable: agyBin,
+            appDataDir: resolved.effectiveDir,
+            builtIn: true,
+            baseEnv: this.env,
+            platform: this.platform,
+            proxyEnv,
+            deadlineAt,
+          }).catch((): AgyUsageProbeResult => ({ kind: "failed" }));
+          if (isStale()) return this.toView(resolved);
+          if (loginCheck.kind === "unauth") {
+            return commitRuntime({ status: "unauth", statusDetail: "需要先登录本机 Antigravity", probedAt });
+          }
+        }
+      }
+      return commitRuntime({ status: "ok", probedAt, lastVerifiedOkAt: probedAt });
     }
     if (!resolved.row.builtIn && !resolved.managed && engine !== "agy" && !existsSync(checkDir)) {
       return commitRuntime({ status: "missing", statusDetail: "目录不存在", probedAt });

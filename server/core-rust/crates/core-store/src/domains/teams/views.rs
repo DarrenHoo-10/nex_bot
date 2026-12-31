@@ -1,7 +1,21 @@
 use super::*;
-pub(super) fn projected(w: &V, session: &V) -> &'static str {
+pub(super) fn projected(w: &V, session: &V, run_live: bool) -> &'static str {
     match (s(w, "status"), s(w, "dispatch"), s(w, "task_status")) {
         ("failed", _, _) => "failed",
+        ("stopped", "reported", t)
+            if !run_live
+                && !matches!(t, "failed" | "cancelled")
+                && !matches!(s(w, "phase"), "cancelled" | "failed") =>
+        {
+            "reported"
+        }
+        ("stopped", d, "succeeded")
+            if !run_live
+                && !matches!(d, "stopped" | "failed")
+                && !matches!(s(w, "phase"), "cancelled" | "failed") =>
+        {
+            "reported"
+        }
         ("stopped", _, _) | (_, "stopped", _) => "stopped",
         (_, "failed", _) => "failed",
         (_, "unknown", _) | (_, _, "blocked") => "waiting",
@@ -378,6 +392,7 @@ fn format_team_view(
         }
         v["tasks"] = json!(items);
     } else {
+        let run_live = matches!(s(r, "status"), "active" | "paused");
         let mut workers = vec![];
         for w in raw {
             let session = facts.sessions.get(s(w, "session_key")).unwrap_or(&V::Null);
@@ -387,7 +402,7 @@ fn format_team_view(
                 V::Null
             };
             let mut item = compact(
-                json!({"id":w["id"],"runId":run,"dispatchId":dispatch,"taskId":w["task"],"name":w["name"],"engine":w["engine"],"deviceId":w["device_id"],"cwd":w["cwd"],"role":w["role"],"title":w["title"],"permissions":w["permissions"],"model":w["model"],"status":projected(w,session),"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"summary":result["summary"],"unreadCount":(w["unread"]!=0).then_some(&w["unread"]),"findingsCount":result["findings"].as_array().map(Vec::len).filter(|n|*n>0),"context":session["context"],"createdAt":w["created_at"],"updatedAt":w["updated_at"]}),
+                json!({"id":w["id"],"runId":run,"dispatchId":dispatch,"taskId":w["task"],"name":w["name"],"engine":w["engine"],"deviceId":w["device_id"],"cwd":w["cwd"],"role":w["role"],"title":w["title"],"permissions":w["permissions"],"model":w["model"],"status":projected(w,session,run_live),"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"summary":result["summary"],"unreadCount":(w["unread"]!=0).then_some(&w["unread"]),"findingsCount":result["findings"].as_array().map(Vec::len).filter(|n|*n>0),"context":session["context"],"createdAt":w["created_at"],"updatedAt":w["updated_at"]}),
             );
             item["sessionKey"] = w["session_key"].clone();
             let stats = cards::stats(w, session, at);
@@ -612,8 +627,36 @@ mod tests {
     #[test]
     fn unknown_is_not_running() {
         assert_eq!(
-            projected(&json!({"dispatch":"unknown","status":"starting"}), &V::Null),
+            projected(
+                &json!({"dispatch":"unknown","status":"starting"}),
+                &V::Null,
+                true
+            ),
             "waiting"
         );
+    }
+    #[test]
+    fn finished_run_preserves_reported_status_after_seat_retirement() {
+        let reported = json!({"status":"stopped","dispatch":"reported","task_status":"succeeded"});
+        // Active run keeps seat-released worker as "stopped" so follow-up/stop controls stay accurate.
+        assert_eq!(projected(&reported, &V::Null, true), "stopped");
+        // Finished/closed run keeps completed workers as "reported" instead of misleading "stopped".
+        assert_eq!(projected(&reported, &V::Null, false), "reported");
+
+        let accepted_review =
+            json!({"status":"stopped","dispatch":"reported","task_status":"succeeded","phase":"accepted"});
+        assert_eq!(projected(&accepted_review, &V::Null, false), "reported");
+
+        // Workers actually cancelled, stopped mid-flight, or failed remain stopped/failed.
+        let aborted = json!({"status":"stopped","dispatch":"stopped","task_status":"cancelled"});
+        assert_eq!(projected(&aborted, &V::Null, false), "stopped");
+
+        let cancelled_review =
+            json!({"status":"stopped","dispatch":"reported","task_status":"succeeded","phase":"cancelled"});
+        assert_eq!(projected(&cancelled_review, &V::Null, false), "stopped");
+
+        let failed_report =
+            json!({"status":"stopped","dispatch":"reported","task_status":"failed"});
+        assert_eq!(projected(&failed_report, &V::Null, false), "stopped");
     }
 }

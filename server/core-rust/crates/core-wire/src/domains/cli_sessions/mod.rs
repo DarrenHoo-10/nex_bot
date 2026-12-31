@@ -32,6 +32,7 @@ pub const FEATURES: &[&str] = &[
     "harnessInstall",
     "accountApi",
     "accountShell",
+    "agyPool",
 ];
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

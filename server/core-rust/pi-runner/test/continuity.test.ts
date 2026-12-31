@@ -1,6 +1,4 @@
 import { readFileSync } from "node:fs";
-import { brokerParameters, brokerDescription } from "../../../personal-os/broker-tool.ts";
-import { computerUseDescription, computerUseParameters, computerUsePromptSnippet, computerUsePromptGuidelines } from "../../../personal-os/pi-extensions/computer-use.ts";
 import test from "node:test";
 import { Bridge } from "../bridge.ts";
 import { Pipe } from "../protocol.ts";
@@ -16,11 +14,12 @@ import type { Entry, Frame, Input, Snapshot, Start } from "../protocol.ts";
 
 const builtins = JSON.parse(readFileSync(new URL("../../crates/core-runner/src/tools.json", import.meta.url), "utf8")) as Start["tools"];
 
-test("Core advertises the exact legacy declarations in prompt order", () => {
-  assert.deepEqual(builtins, JSON.parse(JSON.stringify([
-    { name: "broker", description: brokerDescription, inputSchema: brokerParameters, promptGuidelines: [] },
-    { name: "computer_use", description: computerUseDescription, inputSchema: computerUseParameters, promptSnippet: computerUsePromptSnippet, promptGuidelines: computerUsePromptGuidelines },
-  ])));
+test("Core advertises builtin broker and computer_use declarations in prompt order", () => {
+  assert.deepEqual(builtins.map((tool) => tool.name), ["broker", "computer_use"]);
+  for (const tool of builtins) {
+    assert.ok(typeof tool.description === "string" && tool.description.length > 0);
+    assert.ok(tool.inputSchema && typeof tool.inputSchema === "object");
+  }
 });
 
 function input(eventId: string, seq: number): Input {

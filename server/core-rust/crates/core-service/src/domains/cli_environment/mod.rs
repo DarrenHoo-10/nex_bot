@@ -55,6 +55,7 @@ macro_rules! route {
 pub const ROUTES: &[Route] = &[
     route!("accounts", get),
     route!("accounts/default", post),
+    route!("accounts/pool-scan", post, read_post, Normal).authenticate_only(),
     route!("accounts/probe", post),
     route!("accounts/remove", post),
     route!("accounts/shell-import", post),
@@ -214,7 +215,7 @@ impl Request<'_> {
             .await?;
         let l = self.link(dev);
         Ok(
-            json!({"accounts":a,"api":l.as_ref().is_some_and(|l|l.has("accountApi")),"shell":l.as_ref().is_some_and(|l|l.has("accountShell"))}),
+            json!({"accounts":a,"api":l.as_ref().is_some_and(|l|l.has("accountApi")),"shell":l.as_ref().is_some_and(|l|l.has("accountShell")),"pool":l.as_ref().is_some_and(|l|l.has("agyPool"))}),
         )
     }
     async fn edit_tree(&self, route: &str, v: &Value) -> Result<Value> {

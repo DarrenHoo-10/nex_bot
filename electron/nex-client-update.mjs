@@ -103,6 +103,31 @@ export function compareVersions(a, b) {
   return 0;
 }
 
+const publicStatuses = new Set(["idle", "checking", "current", "downloading", "ready", "installing", "error", "unsupported"]);
+const publicIssues = new Set(["scope", "cleanup", "profile", "package", "network", "handoff"]);
+
+export function handoffIssue(reason) {
+  if (reason === "profile_scope_unverified") return "scope";
+  if (reason === "profile_cleanup_pending") return "cleanup";
+  if (reason === "installer_changed") return "package";
+  return typeof reason === "string" && reason.startsWith("profile_") ? "profile" : "handoff";
+}
+
+// Never serialize updater errors, release notes or profile/installer details into the renderer.
+export function publicUpdateState(state) {
+  const version = (value) => typeof value === "string" && /^\d+(?:\.\d+){1,3}$/.test(value) ? value : undefined;
+  const issue = publicIssues.has(state.issue) ? state.issue : state.error ? "network" : undefined;
+  return {
+    status: publicStatuses.has(state.status) ? state.status : "error",
+    current: version(state.current),
+    version: version(state.version),
+    ...(Number.isFinite(state.progress) ? { progress: Math.max(0, Math.min(1, state.progress)) } : {}),
+    ...(state.status === "installing" && state.waiting === true
+      ? { waiting: true, canCancel: state.canCancel === true } : {}),
+    ...(issue ? { issue } : {}),
+  };
+}
+
 /**
  * Checks Core for a newer Windows client, downloads it in the background and
  * verifies its size and SHA-256 before offering it. Continues checking even
@@ -153,11 +178,13 @@ export class ClientUpdater {
       version: this.offer?.version,
       progress: this.progress,
       ...(this.status === "installing" && this.waiting ? { waiting: true } : {}),
+      ...(this.issue ? { issue: this.issue } : {}),
+      ...(this.canCancel ? { canCancel: true } : {}),
       error: this.error,
       notes: this.offer?.notes,
     };
   }
-  set(status, extra = {}) { Object.assign(this, { waiting: false, ...extra, status }); this.changed(this.state()); }
+  set(status, extra = {}) { Object.assign(this, { waiting: false, canCancel: false, issue: undefined, ...extra, status }); this.changed(this.state()); }
   hasReadyFile() { return Boolean(this.readyOffer && this.readyFile && existsSync(this.readyFile)); }
   clearReady() {
     this.readyOffer = undefined;
@@ -192,11 +219,11 @@ export class ClientUpdater {
     }
     return removed;
   }
-  restoreReady(error) {
+  restoreReady(error, issue) {
     if (!this.hasReadyFile()) return false;
     this.offer = this.readyOffer;
     this.file = this.readyFile;
-    this.set("ready", { progress: 1, error });
+    this.set("ready", { progress: 1, error, issue });
     return true;
   }
   sameOffer(first, second) {
@@ -292,6 +319,7 @@ export class ClientUpdater {
           return this.state();
         }
         const offer = result.offer;
+        const sameReady = this.readyOffer && this.sameOffer(this.readyOffer, offer);
         const targetFile = path.join(this.directory, offer.file);
         if (await this.matchesFile(targetFile, offer)) {
           this.readyOffer = offer;
@@ -299,7 +327,7 @@ export class ClientUpdater {
           this.offer = offer;
           this.file = targetFile;
           this.cleanupStaleFiles(targetFile);
-          if (!background || this.status !== "ready" || this.error) this.set("ready", { progress: 1, error: undefined });
+          if (!background || !sameReady || this.status !== "ready" || this.error) this.set("ready", { progress: 1, error: undefined });
           return this.state();
         }
         this.offer = offer;
@@ -319,7 +347,8 @@ export class ClientUpdater {
           }
         } else {
           this.clearReady();
-          this.set("error", { error: message, progress: undefined });
+          const issue = ["更新文件大小不符", "更新文件校验失败"].includes(message) ? "package" : "network";
+          this.set("error", { error: message, issue, progress: undefined });
         }
       } finally {
         this.busy = false;
@@ -377,7 +406,7 @@ export class ClientUpdater {
     }
     if (!(await this.matchesFile(this.readyFile, this.readyOffer))) {
       this.clearReady();
-      this.set("error", { error: "更新文件已丢失或损坏，请重新检查更新", progress: undefined });
+      this.set("error", { error: "更新文件已丢失或损坏，请重新检查更新", issue: "package", progress: undefined });
       throw new Error("更新文件已丢失或损坏，请重新检查更新");
     }
     return { action: "install", file: this.readyFile, offer: this.readyOffer };
@@ -922,10 +951,11 @@ export async function prepareWindowsUpdateHandoff({
     for (const rec of activeRecords) {
       if (rec.phase !== "draining") continue;
       const handle = ipcByProfile.get(rec.profileDir);
-      if (handle) {
-        try { if (!(await handle.cancelDraining())?.ok) cancelled = false; } catch { cancelled = false; }
-      }
-      rec.phase = "deferred";
+      // An unacknowledged release must remain visible to the caller and journal.
+      try {
+        if ((await handle?.cancelDraining())?.ok) rec.phase = "deferred";
+        else cancelled = false;
+      } catch { cancelled = false; }
     }
     return cancelled;
   };
@@ -935,9 +965,13 @@ export async function prepareWindowsUpdateHandoff({
       : defaultConnectProfileIpc({ daemonModule, profileDir, runtime, fixtureMode, requireCodeSignature, platform });
 
   const defer = async (reason, error) => {
-    await cancelAllDraining();
+    const released = await cancelAllDraining();
     closeAllIpc();
-    journal.phase = journal.stopIntent ? "stop_preempted" : "deferred";
+    journal.phase = journal.stopIntent ? "stop_preempted" : released ? "deferred" : "blocked_unverified";
+    if (!released && !journal.stopIntent) {
+      reason = "drain_release_unverified";
+      error = "无法确认后台已恢复接收任务，请检查后台状态";
+    }
     journal.error = error;
     persist();
     return { ok: false, status: journal.phase, reason, error, journalPath, journal };
@@ -995,6 +1029,7 @@ export async function prepareWindowsUpdateHandoff({
         journal.phase = "deferred";
         persist();
       }
+      if (!idleWait.stillCurrent()) return false;
       waited = true;
       await idleWait.onWaiting?.();
       await new Promise((resolve) => setTimeout(resolve, idleWait.pollIntervalMs ?? 2_000));
@@ -1008,12 +1043,14 @@ export async function prepareWindowsUpdateHandoff({
           if (!await resumeWaiting()) return await changed();
           continue;
         }
+        if (!idleWait.stillCurrent()) return await changed();
         if (waited) {
           // A long wait may outlive the downloaded file, the login, or even the set
           // of profiles sharing this installation. Revalidate before touching any daemon.
           if (!await idleWait.verifyInstaller()) return await defer("installer_changed", "更新文件已丢失或损坏，请重新检查更新");
           const current = await daemonModule.inspectInstallProfilesForHandoff({ listProfilesStrict, platform });
-          if (!current.canProceed || current.profiles.length !== inspection.profiles.length ||
+          if (!current.canProceed) return await defer(current.reason, current.error ?? "无法核实后台配置");
+          if (current.profiles.length !== inspection.profiles.length ||
               !inspection.profiles.every((old) => current.profiles.some((p) =>
                 p.profileDir === old.profileDir && p.active === old.active && p.ownerPid === old.ownerPid &&
                 p.ownerCreateTime === old.ownerCreateTime && p.initialCommandSeq === old.initialCommandSeq &&
@@ -1050,10 +1087,13 @@ export async function prepareWindowsUpdateHandoff({
         await new Promise((resolve) => setTimeout(resolve, pollIntervalMs).unref?.());
       }
 
+      if (idleWait?.beforeCommit) await idleWait.beforeCommit();
       for (const rec of activeRecords) {
         if (idleWait && !idleWait.stillCurrent() && !activeRecords.some((r) => r.phase === "prepared")) {
           return await changed();
         }
+        // Last cancellable point. No await between the final check and first prepare.
+        if (!activeRecords.some((r) => r.phase === "prepared")) idleWait?.onCommitting?.();
         const prep = await ipcByProfile.get(rec.profileDir).prepareHandoff().catch(() => null);
         if (!prep?.ok) {
           if (prep?.reason === "stop_preempted") {

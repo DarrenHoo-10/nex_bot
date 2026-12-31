@@ -294,12 +294,15 @@
 }
 
 /* ---------- 3. Character tints (plush-art.ts), scoped to the places that stage a companion ---------- */
-:root { --tint-blue: #4579ff; --tint-green: #23c590; --tint-apricot: #ffa40e; --tint-iris: #9655eb; --tint-petal: #ff7186; --tint-slate: #52698c; }
+:root { --tint-blue: #4579ff; --tint-green: #23c590; --tint-apricot: #ffa40e; --tint-iris: #9655eb; --tint-petal: #ff7186; --tint-slate: #52698c; --tint-gold: #ffbd16; --tint-lagoon: #00bad6; --tint-berry: #dc1955; }
 :is(.welcome, .profile-top):has(.plush-avatar[data-avatar="green"]) { --tint: var(--tint-green); }
 :is(.welcome, .profile-top):has(.plush-avatar[data-avatar="apricot"]) { --tint: var(--tint-apricot); }
 :is(.welcome, .profile-top):has(.plush-avatar[data-avatar="iris"]) { --tint: var(--tint-iris); }
 :is(.welcome, .profile-top):has(.plush-avatar[data-avatar="petal"]) { --tint: var(--tint-petal); }
 :is(.welcome, .profile-top):has(.plush-avatar[data-avatar="slate"]) { --tint: var(--tint-slate); }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="gold"]) { --tint: var(--tint-gold); }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="lagoon"]) { --tint: var(--tint-lagoon); }
+:is(.welcome, .profile-top):has(.plush-avatar[data-avatar="berry"]) { --tint: var(--tint-berry); }
 
 /* ---------- 4. Companion header in right inspector: 96px mascot, no outer circle rim ---------- */
 .rk-workspace .profile-top { gap: 4px; padding: 6px 0 16px; }
