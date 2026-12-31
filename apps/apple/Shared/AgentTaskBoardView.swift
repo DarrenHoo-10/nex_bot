@@ -32,7 +32,6 @@ struct AgentTaskBoardView: View {
     @State private var waitingErrors: [String: String] = [:]
     @State private var confirmingCancelDispatch: CliBoardDispatch?
     @State private var dispatchError: String?
-    @State private var acceptingDispatches: Set<String> = []
     #if os(macOS)
     private enum BoardFocusRow: Hashable {
         case waiting(String, CliSessionKey)
@@ -77,9 +76,9 @@ struct AgentTaskBoardView: View {
             if isPhoneLayout, model.board != nil || AgentSessionLayout.isPhone {
                 PhoneTaskList(
                     model: model, board: model.board ?? .empty, tab: tab, snoozed: snoozedWaiting,
-                    busy: busyWaiting, errors: waitingErrors, accepting: acceptingDispatches,
+                    busy: busyWaiting, errors: waitingErrors,
                     open: onOpenSession, peek: peekAction, snooze: snoozeWaiting, restore: restoreWaiting,
-                    answer: answerWaiting, accept: acceptDispatch, cancel: { confirmingCancelDispatch = $0 }
+                    answer: answerWaiting, cancel: { confirmingCancelDispatch = $0 }
                 )
                 .id(storageScope)
             } else {
@@ -613,16 +612,6 @@ struct AgentTaskBoardView: View {
 
     // MARK: - Dispatches ("派活")
 
-    private func acceptDispatch(_ dispatch: CliBoardDispatch) {
-        guard dispatch.status == .needsUser, acceptingDispatches.insert(dispatch.id).inserted else { return }
-        dispatchError = nil
-        Task {
-            defer { acceptingDispatches.remove(dispatch.id) }
-            do { try await model.acceptDispatch(id: dispatch.id) }
-            catch { dispatchError = CliErrorText.text(for: error, fallback: "验收派活失败") }
-        }
-    }
-
     private func dispatchesSection(_ dispatches: [CliBoardDispatch]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             sectionHeader("派活", count: dispatches.count)
@@ -712,20 +701,9 @@ struct AgentTaskBoardView: View {
                     .accessibilityAddTraits(expanded ? .isSelected : [])
                 }
 
-                if dispatch.isOpen && dispatch.status != .needsUser {
+                if dispatch.isOpen {
                     dispatchButton("取消派活", color: Theme.nexAgentMuted) { confirmingCancelDispatch = dispatch }
                 }
-            }
-
-            if dispatch.status == .needsUser {
-                HStack(spacing: 6) {
-                    dispatchButton("算完成", color: Theme.nexAgentAccent) {
-                        acceptDispatch(dispatch)
-                    }
-                    dispatchButton("取消这一单", color: Theme.nexAgentMuted) { confirmingCancelDispatch = dispatch }
-                }
-                .padding(.leading, 18)
-                .disabled(acceptingDispatches.contains(dispatch.id))
             }
 
             if expanded, !dispatch.doneWhen.isEmpty {
@@ -771,9 +749,10 @@ struct AgentTaskBoardView: View {
 
     private func dispatchSubtitle(_ dispatch: CliBoardDispatch) -> String {
         var parts: [String] = []
+        if !dispatch.isOpen { parts.append(dispatch.status.label) }
         if !dispatch.botName.isEmpty { parts.append(dispatch.botName) }
         if let title = sessionTitle(for: dispatch.sessionKey), !title.isEmpty { parts.append(title) }
-        if dispatch.reworkCount > 0 { parts.append("返工 \(dispatch.reworkCount)/2") }
+        if dispatch.reworkCount > 0 { parts.append("续派 \(dispatch.reworkCount) 次") }
         let relative = CliBoard.relativeTime(dispatch.updatedAt, now: nowMs)
         if !relative.isEmpty { parts.append(relative) }
         return parts.joined(separator: " · ")
@@ -782,9 +761,9 @@ struct AgentTaskBoardView: View {
     private func dispatchDotColor(_ status: CliBoardDispatchStatus) -> Color {
         switch status {
         case .running: Theme.nexAgentInk
-        case .reviewing: Theme.nexAgentMuted
         case .needsUser: Theme.approval
-        case .accepted: Theme.success
+        case .completed, .accepted, .reviewing: Theme.success
+        case .failed: Theme.danger
         case .cancelled: Theme.offline
         }
     }

@@ -24,6 +24,141 @@ async fn setup(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
 }
 
 #[tokio::test]
+async fn group_results_claim_once_and_only_the_current_round_reaches_the_lead() {
+    isolated(|db| async move {
+        let (store, ctx, fence) = setup(&db).await;
+        let port = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).unwrap();
+        let svc = Services { key: &key, port: &port };
+        db.seed(&store, &ctx, &fence, "
+            UPDATE app.native_groups SET dispatch_consent=1 WHERE wid=app.current_wid() AND id='one';
+            INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,note,created_at,return_pending)
+              VALUES(app.current_wid(),'card','one','root','b','b','开始：修复','[]','quiet','',2,0);
+            INSERT INTO app.group_cli_sessions VALUES(app.current_wid(),'dev:pi:group','one'),(app.current_wid(),'dev:pi:other','two');
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id)
+              VALUES(app.current_wid(),'dispatch','b','dev:pi:group','修复','running',10,1,1,'one','root','card');").await;
+        let mut sent = 10_i64;
+        for (status, reason, has_result, notify) in [
+            ("cancelled", "end", true, false),
+            ("cancelled", "interrupted", false, false),
+            ("cancelled", "interrupted", true, true),
+            ("reviewing", "error", true, true),
+            ("accepted", "end", true, true),
+            ("failed", "error", true, true),
+            ("completed", "end", true, true),
+        ] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            sent += 1;
+            let row: Value = sqlx::query_scalar(
+                "UPDATE app.bot_cli_dispatches d SET status=$2,result_reason=$3,sent_at=$4,
+                   result_at=CASE WHEN $5 THEN $4::bigint+1 END,result_text='internal-result',delivered_at=NULL,delivery_attempts=0
+                 WHERE wid=$1 AND id='dispatch' RETURNING to_jsonb(d)"
+            ).bind(db.wid).bind(status).bind(reason).bind(sent).bind(has_result)
+                .fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(tx.queue_group_dispatch(&port, &row).await.unwrap(), notify);
+            assert!(!tx.queue_group_dispatch(&port, &row).await.unwrap());
+            let mut probe = json!({"id":"dispatch","botId":"b","rootId":"root","sentAt":sent});
+            assert_eq!(tx.team_group_dispatch("one", "current-review", &probe).await.unwrap(), notify);
+            assert!(!tx.team_group_dispatch("two", "current-review", &probe).await.unwrap());
+            probe["botId"] = json!("c");
+            assert!(!tx.team_group_dispatch("one", "current-review", &probe).await.unwrap());
+            probe["botId"] = json!("b");
+            probe["sentAt"] = json!(sent - 1);
+            assert!(!tx.team_group_dispatch("one", "current-review", &probe).await.unwrap());
+            assert!(!tx.team_group_dispatch("one", "has-open", &Value::Null).await.unwrap());
+            if !notify {
+                tx.commit().await.unwrap();
+                continue;
+            }
+            tx.drain_groups(&svc, false).await.unwrap();
+            let (bot, input) = port.dispatch_inputs.lock().unwrap().pop().unwrap();
+            assert_eq!(bot, "b");
+            assert!(input.contains("internal-result") && input.contains(reason));
+            assert!(input.contains("dev:pi:group") && input.contains(r#""dispatchId":"dispatch""#));
+            let expected = match status {
+                "accepted" => "completed",
+                "reviewing" => "failed",
+                other => other,
+            };
+            assert!(input.contains(&format!(r#""status":"{expected}""#)));
+            let task: String = sqlx::query_scalar(
+                "SELECT task_id FROM app.group_deliveries WHERE wid=$1 AND dispatch_sent_at=$2 AND status='running'"
+            ).bind(db.wid).bind(sent).fetch_one(tx.connection()).await.unwrap();
+            let implicit = json!({"key":"dev:pi:group","text":"继续"});
+            let explicit = json!({"key":"dev:pi:group","text":"继续","dispatchId":"dispatch"});
+            for args in [&implicit, &explicit] {
+                let permission = tx.check_group_tool(&port, &task, "cli.send", args).await;
+                assert_eq!(matches!(permission, Ok(ToolPermission::Allowed)), status != "cancelled");
+            }
+            for args in [
+                json!({"key":"dev:pi:other","dispatchId":"dispatch"}),
+                json!({"key":"dev:pi:group","dispatchId":"wrong"}),
+            ] {
+                assert!(tx.check_group_tool(&port, &task, "cli.send", &args).await.is_err());
+            }
+            if status == "completed" {
+                sqlx::query("UPDATE app.bot_cli_dispatches SET sent_at=sent_at+1,status='running',delivered_at=NULL WHERE wid=$1")
+                    .bind(db.wid).execute(tx.connection()).await.unwrap();
+                assert!(tx.check_group_tool(&port, &task, "cli.send", &implicit).await.is_err());
+            }
+            sqlx::query("UPDATE app.tasks SET status='succeeded',ended_at=5,result_summary='public-summary' WHERE wid=$1 AND id=$2")
+                .bind(db.wid).bind(&task).execute(tx.connection()).await.unwrap();
+            tx.settle_group(&svc, &task).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*),count(*) FILTER(WHERE status='stopped'),count(*) FILTER(WHERE status='done')
+             FROM app.group_deliveries WHERE wid=$1 AND dispatch_id='dispatch'"
+        ).bind(db.wid).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(counts, (5, 1, 4));
+        let leaked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.group_messages WHERE wid=$1 AND (content LIKE '%internal-result%' OR content LIKE '%dev:pi:group%'))"
+        ).bind(db.wid).fetch_one(tx.connection()).await.unwrap();
+        assert!(!leaked);
+        tx.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn ordinary_group_turn_needs_explicit_id_and_replacement_fences_queued_result() {
+    isolated(|db| async move {
+        let (store, ctx, fence) = setup(&db).await;
+        let port = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).unwrap();
+        let svc = Services { key: &key, port: &port };
+        db.seed(&store, &ctx, &fence, "
+            UPDATE app.native_groups SET dispatch_consent=1 WHERE wid=app.current_wid() AND id='one';
+            INSERT INTO app.group_cli_sessions VALUES(app.current_wid(),'dev:pi:group','one');
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
+              VALUES(app.current_wid(),'source','one','root','old','b','reply','running','','t',0,1);
+            INSERT INTO app.group_task_origins VALUES(app.current_wid(),'t','root','one',1);
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id,result_at,result_reason)
+              VALUES(app.current_wid(),'dispatch','b','dev:pi:group','修复','completed',10,1,11,'one','root','old',11,'end');").await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let row: Value = sqlx::query_scalar("SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE wid=$1")
+            .bind(db.wid).fetch_one(tx.connection()).await.unwrap();
+        assert!(tx.queue_group_dispatch(&port, &row).await.unwrap());
+        let mut args = json!({"key":"dev:pi:group","text":"继续"});
+        assert!(tx.check_group_tool(&port, "t", "cli.send", &args).await.is_err());
+        args["dispatchId"] = json!("dispatch");
+        assert!(matches!(tx.check_group_tool(&port, "t", "cli.send", &args).await,
+            Ok(ToolPermission::Allowed)));
+        sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id)
+                VALUES($1,'new','b','dev:pi:group','替代','cancelled',12,12,13,'one','root','old')")
+            .bind(db.wid).execute(tx.connection()).await.unwrap();
+        assert!(tx.check_group_tool(&port, "t", "cli.send", &args).await.is_err());
+        tx.cancel_deliveries(&port, "one", None, None, Some("source")).await.unwrap();
+        tx.drain_groups(&svc, false).await.unwrap();
+        let state: String = sqlx::query_scalar("SELECT status FROM app.group_deliveries WHERE wid=$1 AND dispatch_id='dispatch'")
+            .bind(db.wid).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(state, "stopped");
+        assert!(port.dispatch_inputs.lock().unwrap().is_empty());
+        tx.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
 async fn source_cli_labels_protect_cross_group_send() {
     async fn scenario(db: Database) {
         let (store, ctx, f) = setup(&db).await;

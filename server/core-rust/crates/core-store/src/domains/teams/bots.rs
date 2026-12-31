@@ -21,7 +21,7 @@ fn decision_error(msg: &'static str) -> CoreError {
 const OPEN: &str = "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name)
     FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id)
     WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted'
-    AND d.status IN ('running','reviewing','needs_user')
+    AND d.status IN ('running','needs_user')
     AND (d.group_id IS NULL OR EXISTS(SELECT FROM app.group_messages m WHERE
         (m.wid,m.id,m.group_id)=(d.wid,d.group_message_id,d.group_id) AND m.deleted_at IS NULL))
     ORDER BY d.updated_at DESC,d.legacy_seq DESC LIMIT $1";
@@ -32,7 +32,7 @@ macro_rules! history {
             "SELECT to_jsonb(d)||jsonb_build_object('bot_name',b.name)
     FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id)
     WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status<>'deleted'
-    AND d.status IN ('accepted','cancelled') AND d.updated_at>=$1 ",
+    AND d.status IN ('completed','failed','cancelled','accepted','reviewing') AND d.updated_at>=$1 ",
             $scope,
             "
     AND (d.group_id IS NULL OR EXISTS(SELECT FROM app.group_messages m WHERE
@@ -44,10 +44,32 @@ macro_rules! history {
 pub(super) const HISTORY: &str = history!("");
 pub(super) const HISTORY_BOT: &str = history!("AND d.bot_id=$3");
 pub(super) const HISTORY_GROUP: &str = history!("AND d.group_id=$3");
-pub(super) fn dispatch_view_item(d: &V) -> V {
-    let closed = matches!(s(d, "status"), "accepted" | "cancelled");
+
+fn result_status(reason: &str) -> &'static str {
+    match reason {
+        "error" => "failed",
+        "interrupted" => "cancelled",
+        _ => "completed",
+    }
+}
+
+fn dispatch_status(d: &V) -> &str {
+    match s(d, "status") {
+        "accepted" => "completed",
+        "reviewing" => result_status(s(d, "result_reason")),
+        status => status,
+    }
+}
+
+fn dispatch_summary(d: &V) -> V {
+    let status = dispatch_status(d);
     let pending = d["status"] == "needs_user" && !d["answer_ref"].is_null();
-    let mut v = json!({"id":d["id"],"botId":d["bot_id"],"sessionKey":d["session_key"],"title":d["title"],"status":if pending{"running"}else{s(d,"status")},"reworkCount":d["rework_count"],"createdAt":d["created_at"],"updatedAt":d["updated_at"]});
+    let mut v = json!({"id":d["id"],"botId":d["bot_id"],"sessionKey":d["session_key"],"title":d["title"],"status":if pending{"running"}else{status},"reworkCount":d["rework_count"],"createdAt":d["created_at"],"updatedAt":d["updated_at"]});
+    v["endedAt"] = if matches!(status, "completed" | "failed" | "cancelled") {
+        d["updated_at"].clone()
+    } else {
+        V::Null
+    };
     if d["status"] == "needs_user" && !pending && !d["question"].is_null() {
         v["question"] = d["question"].clone();
         v["questionId"] = question(d).into();
@@ -72,7 +94,13 @@ pub(super) fn dispatch_view_item(d: &V) -> V {
         v["teamRunId"] = (*last).into();
         v["teamRunIds"] = json!(ids)
     }
+    v
+}
+
+pub(super) fn dispatch_view_item(d: &V) -> V {
+    let mut v = dispatch_summary(d);
     v["_dispatch"] = d.clone();
+    v["_dispatch"]["status"] = dispatch_status(d).into();
     let mut shots = parse(d, "shots_json");
     if let Some(items) = shots.as_array_mut() {
         for item in items {
@@ -85,11 +113,6 @@ pub(super) fn dispatch_view_item(d: &V) -> V {
         }
         v["shots"] = shots
     }
-    v["endedAt"] = if closed {
-        d["updated_at"].clone()
-    } else {
-        V::Null
-    };
     v
 }
 
@@ -118,33 +141,7 @@ impl PgRead {
                 result.push(dispatch_view_item(&d));
                 continue;
             }
-            let closed = matches!(s(&d, "status"), "accepted" | "cancelled");
-            let pending = d["status"] == "needs_user" && !d["answer_ref"].is_null();
-            let mut v = json!({"id":d["id"],"botId":d["bot_id"],"sessionKey":d["session_key"],"title":d["title"],"status":if pending{"running"}else{s(&d,"status")},"reworkCount":d["rework_count"],"createdAt":d["created_at"],"updatedAt":d["updated_at"]});
-            if d["status"] == "needs_user" && !pending && !d["question"].is_null() {
-                v["question"] = d["question"].clone();
-                v["questionId"] = question(&d).into();
-                if d["options_json"].is_string() {
-                    v["options"] = parse(&d, "options_json")
-                }
-            }
-            if d["answer_text"].is_string() {
-                v["answer"] = json!({"text":d["answer_text"],"at":d["answer_at"],"pending":pending})
-            }
-            if !d["group_id"].is_null() {
-                v["group"] = json!({"id":d["group_id"],"messageId":d["group_message_id"]})
-            }
-            let links = parse(&d, "team_runs_json");
-            let ids: Vec<_> = links
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|link| link["id"].as_str())
-                .collect();
-            if let Some(last) = ids.last() {
-                v["teamRunId"] = (*last).into();
-                v["teamRunIds"] = json!(ids)
-            }
+            let mut v = dispatch_summary(&d);
             v["botName"] = d["bot_name"].clone();
             v["doneWhen"] = parse(&d, "done_when_json");
             v["checks"] = parse(&d, "checks_json");
@@ -154,7 +151,7 @@ impl PgRead {
                     "SELECT to_jsonb(r.id) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 AND (status IN ('active','paused') OR coalesce(finished_at,updated_at)>=$2) AND (NOT $3 OR created_at<=$4) AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches b WHERE b.wid=r.wid AND b.session_key=r.lead_key AND b.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
                     s(&d, "session_key"),
                     d["created_at"].as_i64(),
-                    closed,
+                    !v["endedAt"].is_null(),
                     d["updated_at"].as_i64()
                 );
                 if !legacy.is_null() {
@@ -238,7 +235,7 @@ impl PgWrite {
     pub(super) async fn team_expire_bots(&mut self, facts: &Snapshot, now: i64) -> Result<bool> {
         let list = rows!(
             self,
-            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.next_check<=$1 AND NOT d.send_uncertain AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.bot_dispatch_id=d.id AND e.operation='bot-send') AND ((d.status='running' AND d.updated_at<=$1-1800000) OR (d.status='reviewing' AND d.updated_at<=$1-7200000)) ORDER BY d.next_check,d.legacy_seq LIMIT 10 FOR UPDATE SKIP LOCKED",
+            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.next_check<=$1 AND NOT d.send_uncertain AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.bot_dispatch_id=d.id AND e.operation='bot-send') AND d.status='running' AND d.updated_at<=$1-1800000 ORDER BY d.next_check,d.legacy_seq LIMIT 10 FOR UPDATE SKIP LOCKED",
             now
         );
         for d in &list {
@@ -247,22 +244,13 @@ impl PgWrite {
             }
             let session = facts.sessions.get(s(d, "session_key")).unwrap_or(&V::Null);
             let key = s(d, "id");
-            let skip = if d["status"] == "reviewing" {
-                one!(
+            let skip = session["online"] != true
+                || matches!(s(session, "state"), "waiting" | "running")
+                || one!(
                     self,
-                    "SELECT to_jsonb(true) FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND status IN ('queued','running','awaiting_approval','paused','needs_reconciliation','cancelling') LIMIT 1",
-                    s(d, "bot_id")
-                ) == true
-            } else {
-                let online = session["online"] == true;
-                !online
-                    || matches!(s(session, "state"), "waiting" | "running")
-                    || one!(
-                        self,
-                        "SELECT to_jsonb(true) FROM app.cli_team_runs WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
-                        s(d, "session_key")
-                    ) == true
-            };
+                    "SELECT to_jsonb(true) FROM app.cli_team_runs WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
+                    s(d, "session_key")
+                ) == true;
             if skip {
                 exec!(
                     self,
@@ -302,7 +290,7 @@ impl PgWrite {
         }
         let d = one!(
             self,
-            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id) WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status='active' AND (($1<>'' AND d.id=$1) OR ($1='' AND d.session_key=$2 AND d.status IN ('running','reviewing','needs_user'))) ORDER BY d.created_at DESC,d.legacy_seq DESC LIMIT 1 FOR UPDATE OF d",
+            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d JOIN app.bots b ON (d.wid,d.bot_id)=(b.wid,b.id) WHERE d.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status='active' AND (($1<>'' AND d.id=$1) OR ($1='' AND d.session_key=$2 AND d.status IN ('running','needs_user'))) ORDER BY d.created_at DESC,d.legacy_seq DESC LIMIT 1 FOR UPDATE OF d",
             &token,
             key
         );
@@ -353,7 +341,7 @@ impl PgWrite {
         let changed = if accept {
             d["status"] == "needs_user" && d["answer_ref"].is_null()
         } else {
-            matches!(s(&d, "status"), "running" | "reviewing" | "needs_user")
+            matches!(s(&d, "status"), "running" | "needs_user")
         };
         let mut res = json!({"ok":true});
         res[match op {
@@ -368,9 +356,9 @@ impl PgWrite {
             self.team_release_dispatch(cipher, dispatch, now).await?;
             exec!(
                 self,
-                "UPDATE app.bot_cli_dispatches SET status=$2,question=CASE WHEN $2='accepted' THEN NULL ELSE question END,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+                "UPDATE app.bot_cli_dispatches SET status=$2,question=CASE WHEN $2='completed' THEN NULL ELSE question END,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
                 dispatch,
-                if accept { "accepted" } else { "cancelled" },
+                if accept { "completed" } else { "cancelled" },
                 now
             );
             if op == "stop" {
@@ -399,6 +387,39 @@ impl PgWrite {
         }
         Ok(res)
     }
+    // D07 can reuse a task for multiple inputs. The input receipt at the time
+    // of the call narrows the binding, but only delivery_task_id can grant it.
+    // Legacy tasks without an input receipt still have that durable binding.
+    async fn private_dispatch_callback(&mut self, scope: &BotScope<'_>, call: &V) -> Result<V> {
+        let bound = one!(
+            self,
+            "WITH latest AS (
+                SELECT regexp_replace(client_message_id,':r[0-9]+$','') AS source,status,created_at
+                FROM app.conversation_inputs
+                WHERE wid=app.current_wid() AND task_id=$1 AND bot_id=$2 AND conversation_id=$3
+                ORDER BY (created_at<=$5) DESC,input_seq DESC LIMIT 1
+             )
+             SELECT jsonb_build_object('id',d.id,'valid',d.delivery_task_id=$1 AND
+                 (i.source IS NULL OR (i.status='accepted' AND i.created_at<=$5 AND
+                    i.source='cli-dispatch:'||d.id||':'||d.sent_at::text)))
+             FROM app.bot_cli_dispatches d LEFT JOIN latest i ON true
+             WHERE d.wid=app.current_wid() AND d.session_key=$4 AND d.group_id IS NULL
+               AND d.bot_id=$2 AND d.conversation_id=$3
+               AND ((i.source IS NULL AND d.delivery_task_id=$1)
+                 OR regexp_replace(i.source,':[0-9]+$','')='cli-dispatch:'||d.id)
+             ORDER BY d.created_at DESC,d.legacy_seq DESC LIMIT 1",
+            s(call, "task"),
+            scope.bot,
+            scope.conversation,
+            scope.session,
+            call["created"].as_i64()
+        );
+        if !bound.is_null() && bound["valid"] != true {
+            return Err(conflict("派活已变更，请重新确认 dispatchId"));
+        }
+        Ok(bound["id"].clone())
+    }
+
     /// A D08 tool call is admitted only for its already bound bot, conversation
     /// and session. The tool runner supplies these values, never model arguments.
     pub async fn team_bot_tool(
@@ -436,7 +457,16 @@ impl PgWrite {
         }
         let call = one!(
             self,
-            "SELECT jsonb_build_object('task',t.id,'group',g.group_id,'root',g.root_id,'name',b.name,'session',t.authorized_session_id,'action',c.tool_name,'state',c.status,'taskStatus',t.status,'bound',g.dispatch_id) FROM app.tool_calls c JOIN app.tasks t ON (t.wid,t.id,t.bot_id,t.conversation_id)=(c.wid,c.task_id,c.bot_id,c.conversation_id) JOIN app.conversations v ON (v.wid,v.id,v.bot_id)=(t.wid,t.conversation_id,t.bot_id) JOIN app.bots b ON (b.wid,b.id)=(v.wid,v.bot_id) LEFT JOIN app.group_deliveries g ON (g.wid,g.task_id,g.bot_id)=(t.wid,t.id,t.bot_id) AND g.status='running' WHERE c.wid=app.current_wid() AND c.id=$1 AND c.bot_id=$2 AND c.conversation_id=$3 AND v.status='open' AND b.status='active' AND b.owner_user_id='local-owner' AND c.arguments_json::jsonb=$4 AND c.target_kind='device' AND c.target_id=$5 AND c.owner_user_id='local-owner'",
+            "SELECT jsonb_build_object('task',t.id,'group',g.group_id,'root',g.root_id,'name',b.name,
+                'session',t.authorized_session_id,'action',c.tool_name,'state',c.status,'taskStatus',t.status,
+                'created',c.created_at,'bound',g.dispatch_id,'boundSent',g.dispatch_sent_at)
+             FROM app.tool_calls c JOIN app.tasks t ON (t.wid,t.id,t.bot_id,t.conversation_id)=(c.wid,c.task_id,c.bot_id,c.conversation_id)
+             JOIN app.conversations v ON (v.wid,v.id,v.bot_id)=(t.wid,t.conversation_id,t.bot_id)
+             JOIN app.bots b ON (b.wid,b.id)=(v.wid,v.bot_id)
+             LEFT JOIN app.group_deliveries g ON (g.wid,g.task_id,g.bot_id)=(t.wid,t.id,t.bot_id) AND g.status='running'
+             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.bot_id=$2 AND c.conversation_id=$3 AND v.status='open'
+               AND b.status='active' AND b.owner_user_id='local-owner' AND c.arguments_json::jsonb=$4
+               AND c.target_kind='device' AND c.target_id=$5 AND c.owner_user_id='local-owner'",
             request,
             bot,
             conversation,
@@ -459,6 +489,15 @@ impl PgWrite {
         }
         if port.groups().bot(self, bot).await?.external {
             return Err(CoreError::Forbidden);
+        }
+        // Lock the session before checking receipts or selecting its latest
+        // dispatch. Row locks alone cannot exclude a concurrent new dispatch.
+        if action != "cli.approve" {
+            exec!(
+                self,
+                "SELECT pg_advisory_xact_lock(hashtextextended('bot-dispatch:'||app.current_wid()::text||$1,0))",
+                session
+            );
         }
         let caller = format!("bot:{bot}:{conversation}");
         let cached = self.team_cache(&caller, "bot-tool", request).await?;
@@ -486,34 +525,51 @@ impl PgWrite {
                 .team_bot_approve(cipher, port, scope, &call, a, now)
                 .await;
         }
-        let active = one!(
-            self,
-            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('running','reviewing','needs_user') ORDER BY created_at DESC,legacy_seq DESC LIMIT 1 FOR UPDATE",
-            session
-        );
         let title = field(a, &["title"], 40);
         let text = prepared.map_or_else(|| s(a, "text"), |v| v.0).trim();
         if !title.is_empty() && (a.get("dispatchId").is_some() || !verdict.is_empty()) {
             return Err(invalid("新派活不能指定 dispatchId"));
         }
-        let dispatch = if title.is_empty() {
-            s(&active, "id").to_owned()
-        } else {
-            id()
-        };
-        let bound = one!(
+        // Pick the newest dispatch across all owners and states first. Even
+        // a cancelled replacement supersedes the previous dispatch forever.
+        let latest = one!(
             self,
-            "SELECT to_jsonb(id) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND delivery_task_id=$1 AND session_key=$2 ORDER BY updated_at DESC LIMIT 1",
-            task,
+            "SELECT to_jsonb(d) FROM app.bot_cli_dispatches d WHERE wid=app.current_wid() AND session_key=$1
+             ORDER BY created_at DESC,legacy_seq DESC LIMIT 1 FOR UPDATE",
             session
         );
-        if (a.get("dispatchId").is_some() && a["dispatchId"] != dispatch)
-            || (title.is_empty()
-                && (!bound.is_null() && bound != dispatch
-                    || !call["bound"].is_null() && call["bound"] != dispatch))
-        {
-            return Err(conflict("派活已变更，请重新确认 dispatchId"));
+        let previous = latest["sent_at"].as_i64().unwrap_or_default();
+        let now = now.max(previous.checked_add(1).ok_or(CoreError::Conflict)?);
+        let open = matches!(s(&latest, "status"), "running" | "needs_user");
+        let mut linked = open;
+        // A new title may replace a pending question. A delayed callback for
+        // another dispatch must not cancel that newer question either.
+        if title.is_empty() || latest["status"] == "needs_user" {
+            let bound = if call["group"].is_null() {
+                self.private_dispatch_callback(scope, &call).await?
+            } else {
+                if !call["bound"].is_null() && call["boundSent"] != latest["sent_at"] {
+                    return Err(conflict("派活轮次已变更，请核对最新结果"));
+                }
+                call["bound"].clone()
+            };
+            let explicit = a.get("dispatchId");
+            if explicit.is_some_and(|id| !id.is_string() || id != &latest["id"])
+                || !bound.is_null() && bound != latest["id"]
+            {
+                return Err(conflict("派活已变更，请重新确认 dispatchId"));
+            }
+            // Preserve supplements to ongoing private work. Never infer a
+            // historical target just from the session key.
+            linked |= explicit.is_some() || !bound.is_null();
+            if !linked && (!verdict.is_empty() || call["group"].is_string()) {
+                return Err(conflict("请提供原派活的 dispatchId"));
+            }
+            if linked && !open && !matches!(dispatch_status(&latest), "completed" | "failed") {
+                return Err(conflict("派活不存在或已取消，请核对 dispatchId"));
+            }
         }
+        let active = if linked { latest } else { V::Null };
         if !active.is_null()
             && (active["bot_id"] != bot
                 || active["group_id"] != call["group"]
@@ -521,24 +577,44 @@ impl PgWrite {
         {
             return Err(CoreError::Forbidden);
         }
+        let dispatch = if title.is_empty() {
+            s(&active, "id").to_owned()
+        } else {
+            id()
+        };
+        let resume = linked && !open;
+        if resume
+            && (active["result_at"].as_i64().is_some_and(|at| at < previous)
+                || active["result_turn"]
+                    .as_i64()
+                    .is_some_and(|turn| turn <= active["after_turn"].as_i64().unwrap_or_default()))
+        {
+            return Err(conflict("派活结果已过期，请核对最新结果"));
+        }
+        if open && !matches!(verdict, "" | "cancelled") {
+            return Err(conflict(if active["status"] == "running" {
+                "这一单还在进行中，请等本轮结果返回"
+            } else {
+                "这一单正等用户决定，用户答复后不带 title 用 cli.send 继续"
+            }));
+        }
         if !active.is_null() {
             let prior = s(&active, "id");
             if verdict == "cancelled" || (!title.is_empty() && active["status"] == "needs_user") {
                 self.team_close_scope(closure::Scope::Dispatch(prior), now)
                     .await?;
                 self.team_release_dispatch(cipher, prior, now).await?;
-            } else if active["status"] == "running"
-                && (active["send_uncertain"] == true
-                    || one!(
+            } else if active["send_uncertain"] == true
+                || active["status"] == "running"
+                    && one!(
                         self,
                         "SELECT to_jsonb(true) FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key) WHERE e.wid=app.current_wid() AND e.bot_dispatch_id=$1 AND e.operation='bot-send' AND o.state IN ('sending','unknown') LIMIT 1",
                         prior
-                    ) == true)
+                    ) == true
             {
                 return Err(conflict("派活投递未确认，请核对会话或先取消这单派活"));
             }
         }
-        let now = now.max(active["sent_at"].as_i64().unwrap_or(0).saturating_add(1));
         let dir = if !title.is_empty() {
             shots::wants(&a["shots"], &title, text).then(shots::folder)
         } else {
@@ -548,7 +624,7 @@ impl PgWrite {
                 .map(str::to_owned)
         };
         let prompt = if let Some(dir) = dir.as_deref()
-            && (!title.is_empty() || verdict == "rework")
+            && (!title.is_empty() || resume)
         {
             shots::prompt(text, dir, !title.is_empty())
         } else {
@@ -558,16 +634,18 @@ impl PgWrite {
         let mut output = if !title.is_empty() {
             if !active.is_null() && active["status"] != "needs_user" {
                 return Err(conflict(format!(
-                    "该会话已有进行中的派活「{}」，同一会话同时只能有一单；补充说明请不带 title 发送",
+                    "该会话已有进行中的派活「{}」，补充说明请带 dispatchId 且不带 title",
                     s(&active, "title")
                 )));
             }
-            exec!(
-                self,
-                "UPDATE app.bot_cli_dispatches SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND status='needs_user'",
-                session,
-                now
-            );
+            if active["status"] == "needs_user" {
+                exec!(
+                    self,
+                    "UPDATE app.bot_cli_dispatches SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status='needs_user'",
+                    s(&active, "id"),
+                    now
+                );
+            }
             exec!(
                 self,
                 "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,done_when_json,checks_json,team_runs_json,status,after_turn,prompt_hash,sent_at,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,'[]','running',$8,$9,$10,$10,$10)",
@@ -600,49 +678,47 @@ impl PgWrite {
                 message
             );
             json!({"sent":true,"key":session,"dispatchId":dispatch})
-        } else if verdict.is_empty() {
-            if active["status"] == "reviewing" {
-                return Err(conflict("这一轮结果还没验收，请先用 cli.review"));
+        } else if verdict.is_empty() || verdict == "rework" {
+            if linked {
+                // Keep the old round in the timeline and leave its tool records
+                // and receipts intact. Only the new sent_at can settle this send.
+                exec!(
+                    self,
+                    "UPDATE app.bot_cli_dispatches SET status='running',after_turn=$2,prompt_hash=$3,
+                        sent_at=$4,updated_at=$4,next_check=0,send_uncertain=false,
+                        relay_json=CASE WHEN $5 THEN (coalesce(relay_json::jsonb,'[]') ||
+                            jsonb_build_array(jsonb_build_object('round',rework_count+1,'at',$4::bigint,
+                                'previous',result_at,'reason',result_reason,'followup',$6::boolean)))::text ELSE relay_json END,
+                        rework_count=rework_count+CASE WHEN $5 THEN 1 ELSE 0 END,
+                        pending_result_due=NULL,pending_result_turn=NULL,pending_result_sent=NULL,pending_result_end=NULL,
+                        result_turn=NULL,result_at=NULL,result_reason=NULL,result_text=NULL,result_error=NULL,
+                        checks_json=CASE WHEN status='running' THEN checks_json ELSE '[]' END,git_changes_json=NULL,
+                        delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0,
+                        question=NULL,question_id=NULL,options_json=NULL,
+                        answer_ref=NULL,answered_id=NULL,answer_at=NULL,answer_text=NULL
+                     WHERE wid=app.current_wid() AND id=$1",
+                    &dispatch,
+                    turn,
+                    &digest,
+                    now,
+                    resume,
+                    verdict.is_empty()
+                );
             }
-            exec!(
-                self,
-                "UPDATE app.bot_cli_dispatches SET status='running',after_turn=$2,prompt_hash=$3,sent_at=$4,updated_at=$4,question=NULL,answer_ref=NULL WHERE wid=app.current_wid() AND id=$1",
-                &dispatch,
-                turn,
-                &digest,
-                now
-            );
-            compact(json!({"sent":true,"key":session,"dispatchId":active["id"]}))
+            if verdict.is_empty() {
+                compact(json!({"sent":true,"key":session,"dispatchId":active["id"]}))
+            } else {
+                json!({"reviewed":true,"key":session,"dispatchId":dispatch,"status":"running",
+                    "reworks":active["rework_count"].as_i64().unwrap_or_default()+1})
+            }
         } else {
-            if dispatch.is_empty() {
-                return Err(conflict("该会话没有待验收的派活"));
-            }
-            if active["status"] != "reviewing" && verdict != "cancelled" {
-                return Err(conflict(if active["status"] == "running" {
-                    "这一单还在进行中，等这一轮结果回来后再验收"
-                } else {
-                    "这一单正等用户决定，用户答复后不带 title 用 cli.send 继续"
-                }));
-            }
             let status = match verdict {
-                "rework" => {
-                    if active["rework_count"].as_i64().unwrap_or(0) >= 2 {
-                        return Err(conflict("返工已达 2 次，请用 needs_user 交给用户"));
-                    }
-                    exec!(
-                        self,
-                        "UPDATE app.bot_cli_dispatches SET relay_json=(coalesce(relay_json::jsonb,'[]')||jsonb_build_array(jsonb_build_object('round',rework_count+1,'at',$2::bigint,'previous',result_at,'reason',result_reason)))::text,rework_count=rework_count+1,sent_at=$2,after_turn=$3,prompt_hash=$4 WHERE wid=app.current_wid() AND id=$1",
-                        &dispatch,
-                        now,
-                        turn,
-                        &digest
-                    );
-                    "running"
-                }
                 "needs_user" => {
                     exec!(
                         self,
-                        "UPDATE app.bot_cli_dispatches SET question=$2,question_id=$3,options_json=$4,answer_ref=NULL,answered_id=NULL WHERE wid=app.current_wid() AND id=$1",
+                        "UPDATE app.bot_cli_dispatches SET question=$2,question_id=$3,options_json=$4,
+                            answer_ref=NULL,answered_id=NULL,answer_text=NULL,answer_at=NULL
+                         WHERE wid=app.current_wid() AND id=$1",
                         &dispatch,
                         field(a, &["text"], 1000),
                         id(),
@@ -650,16 +726,21 @@ impl PgWrite {
                     );
                     "needs_user"
                 }
-                "cancelled" | "accepted" => verdict,
-                _ => return Err(invalid("无效的验收决定")),
+                "cancelled" => "cancelled",
+                "accepted" => dispatch_status(&active),
+                _ => return Err(invalid("无效的派活决定")),
             };
-            exec!(
-                self,
-                "UPDATE app.bot_cli_dispatches SET status=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
-                &dispatch,
-                status,
-                now
-            );
+            // Acknowledgement records a receipt without rewriting the outcome
+            // or moving a historical result to the top of the board.
+            if verdict != "accepted" {
+                exec!(
+                    self,
+                    "UPDATE app.bot_cli_dispatches SET status=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+                    &dispatch,
+                    status,
+                    now
+                );
+            }
             json!({"reviewed":true,"key":session,"dispatchId":dispatch,"status":status})
         };
         if call["group"].is_null() && (!title.is_empty() || verdict == "needs_user") {
@@ -684,14 +765,11 @@ impl PgWrite {
             )
             .await?;
         }
-        if verdict == "rework" {
-            output["reworks"] = (active["rework_count"].as_i64().unwrap_or_default() + 1).into();
-        }
         if verdict.is_empty() || verdict == "rework" {
             if !dispatch.is_empty() {
                 exec!(
                     self,
-                    "UPDATE app.bot_cli_dispatches SET base_turn=$2,base_ended_at=$3,delivered_at=NULL,delivery_task_id=NULL,shots_tasks_json=CASE WHEN shots_off=1 OR shots_dir IS NULL OR shots_tasks_json::jsonb ? $4 THEN shots_tasks_json ELSE (shots_tasks_json::jsonb || jsonb_build_array($4::text))::text END WHERE wid=app.current_wid() AND id=$1",
+                    "UPDATE app.bot_cli_dispatches SET base_turn=$2,base_ended_at=$3,shots_tasks_json=CASE WHEN shots_off=1 OR shots_dir IS NULL OR shots_tasks_json::jsonb ? $4 THEN shots_tasks_json ELSE (shots_tasks_json::jsonb || jsonb_build_array($4::text))::text END WHERE wid=app.current_wid() AND id=$1",
                     &dispatch,
                     scope.base_turn,
                     scope.base_ended_at,
@@ -770,10 +848,16 @@ impl PgWrite {
         captures: Option<shots::Batch>,
     ) -> Result<bool> {
         trusted(self.context())?;
-        let now = self.team_time().await?;
+        let now = self.team_time().await?.max(sent);
         let mut d = one!(
             self,
-            "UPDATE app.bot_cli_dispatches d SET status='reviewing',send_uncertain=false,pending_result_due=NULL,pending_result_turn=NULL,pending_result_sent=NULL,pending_result_end=NULL,result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0 WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2 AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
+            "UPDATE app.bot_cli_dispatches d SET status=$10,send_uncertain=false,
+                pending_result_due=NULL,pending_result_turn=NULL,pending_result_sent=NULL,pending_result_end=NULL,
+                result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,
+                result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),
+                delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0
+             WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2
+               AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
             session,
             turn,
             sent,
@@ -784,10 +868,25 @@ impl PgWrite {
             result["checks"]
                 .as_array()
                 .map_or_else(|| "[]".to_owned(), |v| json!(v).to_string()),
-            result["changes"].as_object().map(|v| json!(v).to_string())
+            result["changes"].as_object().map(|v| json!(v).to_string()),
+            result_status(s(result, "reason"))
         );
         if d.is_null() {
             return Ok(false);
+        }
+        if d["group_id"].is_string() && !self.queue_group_dispatch(port.groups(), &d).await? {
+            // The original group card may have been withdrawn during the
+            // device read. Settle the turn without retaining or forwarding
+            // the reply. Actual delivery errors still abort the transaction.
+            exec!(
+                self,
+                "UPDATE app.bot_cli_dispatches SET result_text=NULL,result_error=NULL,
+                    git_changes_json=NULL,checks_json='[]',shots_off=1,shots_json=NULL
+                 WHERE wid=app.current_wid() AND id=$1",
+                s(&d, "id")
+            );
+            self.team_changed(now).await?;
+            return Ok(true);
         }
         if let Some(dir) = d["shots_dir"].as_str() {
             let (clean, _) = shots::split(s(&d, "result_text"), dir);
@@ -805,9 +904,6 @@ impl PgWrite {
             );
         }
         if d["group_id"].is_string() {
-            if !self.queue_group_dispatch(port.groups(), &d).await? {
-                return Err(CoreError::Conflict);
-            }
             self.team_changed(now).await?;
             return Ok(true);
         }

@@ -217,7 +217,7 @@ describe("Agent attention snapshots", () => {
   };
   const recent = Date.now();
   const row = (title: string, order = 0) => session({ title, nativeId: "attention-" + order, lastActivityAt: recent - order });
-  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 };
+  const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, completed: 40, failed: 40, cancelled: 40, idle: 40 };
   function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
     return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
   }
@@ -236,7 +236,7 @@ describe("Agent attention snapshots", () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   it("keeps attention on the original rows with no duplicate section or owner marks", async () => {
-    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲", "返修", "验收"].map(row);
+    const rows = ["故障", "待处理", "决策", "完成", "运行", "执行", "空闲", "续派", "旧单"].map(row);
     rows[4].state = "running";
     rows[1].state = "waiting";
     await mount({ devices: [device()], sessions: rows }, undefined, { bots });
@@ -245,15 +245,15 @@ describe("Agent attention snapshots", () => {
       view(rows[0], "error"), view(rows[1], "needs_you"),
       view(rows[2], "decide", { dispatch: { ...dispatch, status: "needs_user", question: "继续吗？" } }),
       view(rows[3], "done"), view(rows[4], "working"), view(rows[5], "dispatched", { dispatch }),
-      view(rows[6], "idle"), view(rows[7], "dispatched", { dispatch: { ...dispatch, reworkCount: 1 } }),
-      view(rows[8], "reviewing", { dispatch }),
+      view(rows[6], "idle"), view(rows[7], "dispatched", { dispatch: { ...dispatch, reworkCount: 3 } }),
+      view(rows[8], "completed"),
     );
     expect(container.querySelector(".na-active")).toBeNull();
     expect(text()).not.toContain("进行中");
     const item = (title: string) => container.querySelector('.cli-device .cli-row-main[title="' + title + '"]')!;
     for (const [title, tone, label] of [
       ["故障", "failed", "出错"], ["待处理", "waiting", "等你处理"], ["决策", "waiting", "待你决定"],
-      ["执行", "bot", "派活中"], ["返修", "bot", "返工 1/2"], ["验收", "muted", "待验收"],
+      ["执行", "bot", "派活中"], ["续派", "bot", "续派 3 次"], ["旧单", "done", "已完成"],
     ]) expect(item(title).querySelector(`.cli-waiting-tag[data-tone="${tone}"]`)?.textContent).toBe(label);
     expect(item("运行").querySelector(".cli-waiting-tag")).toBeNull();
     expect(item("完成").querySelector('[aria-label="有新结果"]')).toBeTruthy();

@@ -740,7 +740,7 @@ impl Pair<'_> {
         .fetch_all(&db.admin)
         .await
         .unwrap();
-        assert_eq!(result, ["accepted", "cancelled"]);
+        assert_eq!(result, ["completed", "cancelled"]);
     }
 }
 

@@ -9,13 +9,11 @@ struct PhoneTaskList: View {
     let snoozed: [String: CliBoardWaitingSnooze.Entry]
     let busy: [String: String]
     let errors: [String: String]
-    let accepting: Set<String>
     let open: (CliSessionKey) -> Void
     let peek: ((CliSessionKey) -> Void)?
     let snooze: (CliBoardWaitingItem) -> Void
     let restore: (CliBoardWaitingItem) -> Void
     let answer: (CliBoardWaitingItem, CliDecision, [String: String]?, String) -> Void
-    let accept: (CliBoardDispatch) -> Void
     let cancel: (CliBoardDispatch) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -143,7 +141,7 @@ struct PhoneTaskList: View {
                         dispatchDetails(current)
                         ForEach(rows.linkedRuns[current.id] ?? []) { linkedRun($0) }
                         dispatchActions(current)
-                            .disabled(armedDecision != current || accepting.contains(current.id))
+                            .disabled(armedDecision != current)
                             .task(id: current) {
                                 armedDecision = nil
                                 try? await Task.sleep(for: .milliseconds(500))
@@ -311,7 +309,7 @@ struct PhoneTaskList: View {
             } else if let dispatch { dispatchActions(dispatch) }
             sessionActions(item.sessionKey, deferItem: item)
         }
-        .disabled(busy[item.id] != nil || dispatch.map { accepting.contains($0.id) } == true)
+        .disabled(busy[item.id] != nil)
         // Never reuse the expanded confirmation if the underlying permission changed.
         .id(RequestIdentity(item: item, detail: detail))
         .padding(.horizontal, 14)
@@ -325,7 +323,12 @@ struct PhoneTaskList: View {
 
     private func dispatchRow(_ dispatch: CliBoardDispatch, runs: [CliBoardRun]) -> some View {
         let key = dispatch.sessionKey
-        let tone = dispatch.status == .needsUser ? Theme.nexAgentWarn : dispatch.status == .accepted ? Theme.success : Theme.muted
+        let tone = switch dispatch.status {
+        case .needsUser: Theme.nexAgentWarn
+        case .completed, .accepted, .reviewing: Theme.success
+        case .failed: Theme.danger
+        case .running, .cancelled: Theme.muted
+        }
         let title = dispatch.title.isEmpty ? dispatch.botName : dispatch.title
         return PhoneTaskDisclosure {
             taskLabel(dispatch.status.label, "paperplane", tone, time: dispatch.updatedAt)
@@ -347,7 +350,6 @@ struct PhoneTaskList: View {
             dispatchActions(dispatch)
             sessionActions(key)
         }
-        .disabled(accepting.contains(dispatch.id))
         .contextMenu {
             sessionMenu(key)
             if dispatch.isOpen { Button("取消派活", role: .destructive) { cancel(dispatch) } }
@@ -356,7 +358,7 @@ struct PhoneTaskList: View {
 
     @ViewBuilder private func dispatchDetails(_ dispatch: CliBoardDispatch) -> some View {
         if dispatch.reworkCount > 0 {
-            Text("已返工 \(dispatch.reworkCount) 次").foregroundStyle(Theme.muted).font(.footnote)
+            Text("续派 \(dispatch.reworkCount) 次").foregroundStyle(Theme.muted).font(.footnote)
         }
         if !dispatch.doneWhen.isEmpty || !dispatch.checks.isEmpty {
             Text("完成标准").font(.subheadline.weight(.semibold))
@@ -374,12 +376,7 @@ struct PhoneTaskList: View {
 
     @ViewBuilder private func dispatchActions(_ dispatch: CliBoardDispatch) -> some View {
         if dispatch.isOpen && (!phone || model.waitingReady) {
-            HStack(spacing: 10) {
-                action("取消派活", destructive: true) { cancel(dispatch) }
-                if dispatch.status == .needsUser {
-                    action(accepting.contains(dispatch.id) ? "处理中…" : "算完成", primary: true) { accept(dispatch) }
-                }
-            }
+            action("取消派活", destructive: true) { cancel(dispatch) }
         }
     }
 

@@ -1397,9 +1397,9 @@ code { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; over
   background: var(--muted-foreground, var(--bt-fg-4));
 }
 .cli-dispatch-marker[data-tone="running"] .cli-dispatch-dot { background: var(--na-accent, var(--brand, #176643)); }
-.cli-dispatch-marker[data-tone="reviewing"] .cli-dispatch-dot { background: var(--brand, #3569e8); }
-.cli-dispatch-marker[data-tone="accepted"] .cli-dispatch-dot { background: #16a34a; }
-.cli-dispatch-marker[data-tone="error"] .cli-dispatch-dot { background: var(--destructive, #dc2626); }
+.cli-dispatch-marker[data-tone="approval"] .cli-dispatch-dot { background: var(--brand, #3569e8); }
+.cli-dispatch-marker[data-tone="completed"] .cli-dispatch-dot { background: #16a34a; }
+.cli-dispatch-marker[data-tone="failed"] .cli-dispatch-dot { background: var(--destructive, #dc2626); }
 .cli-dispatch-marker[data-tone="question"] .cli-dispatch-dot { background: #d97706; }
 .cli-dispatch-label { color: var(--muted-foreground, var(--bt-fg-3)); font-weight: 500; white-space: nowrap; }
 .cli-dispatch-link {

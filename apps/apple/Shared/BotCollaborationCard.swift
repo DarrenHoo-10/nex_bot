@@ -137,54 +137,6 @@ private struct CollaborationMarks: View {
     }
 }
 
-extension WorkspaceStore {
-    func collaborationLine(_ scope: BotCollaborationFeed.Scope) -> String? {
-        guard let item = collaborations.open(scope).first, item.state.tone == .waiting else { return nil }
-        return "等你定：" + item.currentStep
-    }
-}
-
-struct CollaborationJobs: View {
-    let workspace: WorkspaceStore
-    let scope: BotCollaborationFeed.Scope
-    let select: () -> Void
-    @State private var all = false
-    @ScaledMetric private var size: CGFloat = 13
-
-    var body: some View {
-        let jobs = workspace.collaborations.open(scope)
-        if !jobs.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(jobs.prefix(all ? jobs.count : 2)) { job in
-                    Button {
-                        workspace.collaborations.jump = job
-                        select()
-                    } label: {
-                        HStack(spacing: 7) {
-                            CollaborationMarks(members: job.members.prefix(2))
-                            Text(job.title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                            Text(job.state.label).fontWeight(.medium).lineLimit(1).layoutPriority(1)
-                                .foregroundStyle(job.state.tone.color)
-                        }
-                        .frame(minHeight: AgentSessionLayout.isPhone ? 40 : 32)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("\(job.title)，\(job.state.label)")
-                }
-                if !all && jobs.count > 2 {
-                    Button { all = true } label: {
-                        Text("还有 \(jobs.count - 2) 件").foregroundStyle(Theme.muted)
-                            .frame(maxWidth: .infinity, minHeight: AgentSessionLayout.isPhone ? 40 : 32, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                }
-            }
-            .buttonStyle(.plain).font(Theme.font(size)).foregroundStyle(Theme.foreground)
-            .padding(.leading, 52).padding(.trailing, 10)
-        }
-    }
-}
-
 struct BotCollaborationCard: View {
     let item: BotCollaboration
     let workspace: WorkspaceStore
@@ -282,7 +234,7 @@ struct BotCollaborationCard: View {
             Group {
                 if let end = item.endedAt {
                     Text(item.elapsed(now: end))
-                } else {
+                } else if item.open {
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         Text(item.elapsed(now: context.date.timeIntervalSince1970 * 1000))
                     }

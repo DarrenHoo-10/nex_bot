@@ -3195,6 +3195,7 @@ struct AgentSessionList: View {
             let color: Color = switch emphasis {
             case .danger: Theme.danger
             case .warn, .done: Theme.nexAgentWarn // A question still expects a reply.
+            case .success: Theme.success
             case .bot: Theme.ink
             case .muted: Theme.muted
             }
@@ -3782,6 +3783,7 @@ struct AgentSessionList: View {
                 case .danger: Theme.danger
                 case .warn: Theme.nexAgentWarn
                 case .done: Theme.attentionDone
+                case .success: Theme.success
                 case .bot: Theme.nexAgentInk
                 case .muted: Theme.nexAgentMuted
                 }

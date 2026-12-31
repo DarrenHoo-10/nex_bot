@@ -12,18 +12,36 @@ public enum CliAttentionPhase: String, Sendable, Hashable, Codable, CaseIterable
     case done
     case working
     case dispatched
+    case completed
+    case failed
+    case cancelled
+    /// Legacy wire value, resolved when constructing a session view.
     case reviewing
     case idle
 
     public var isUnreadResult: Bool { self == .asked || self == .done }
+
+    public var isDispatchResult: Bool { self == .completed || self == .failed || self == .cancelled || self == .reviewing }
+
+    fileprivate func resolved(dispatch: CliAttentionDispatch?, turnReason: String?) -> Self {
+        let result: CliBoardDispatchStatus
+        if let status = dispatch?.status, !status.isOpen, self == .dispatched || self == .decide || self == .reviewing {
+            result = status
+        } else if self == .reviewing {
+            result = .reviewing
+        } else {
+            return self
+        }
+        switch result.resolved(reason: dispatch?.resultReason ?? turnReason) {
+        case .failed: return .failed
+        case .cancelled: return .cancelled
+        default: return .completed
+        }
+    }
 }
 
-/// Active dispatch status carried on `CliAttentionView`.
-public enum CliAttentionDispatchStatus: String, Sendable, Hashable, Codable {
-    case running
-    case reviewing
-    case needsUser = "needs_user"
-}
+/// A mixed-version snapshot can still carry a just-ended dispatch.
+public typealias CliAttentionDispatchStatus = CliBoardDispatchStatus
 
 /// An active Bot dispatch attached to a CLI session.
 public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
@@ -31,6 +49,7 @@ public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
     public var botId: String
     public var title: String
     public var status: CliAttentionDispatchStatus
+    fileprivate var resultReason: String?
     public var reworkCount: Int
     public var question: String?
     public var questionId: String?
@@ -68,6 +87,7 @@ public struct CliAttentionDispatch: Sendable, Hashable, Decodable {
         self.botId = botId
         self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         self.status = try c.decode(CliAttentionDispatchStatus.self, forKey: .status)
+        if status == .reviewing { resultReason = CliBoardDispatchStatus.resultReason(from: decoder) }
         self.reworkCount = max(0, try c.decodeIfPresent(Int.self, forKey: .reworkCount) ?? 0)
         self.question = try c.decodeIfPresent(String.self, forKey: .question)
         questionId = try? c.decode(String.self, forKey: .questionId)
@@ -87,7 +107,7 @@ public enum CliSeenSource: String, Encodable, Sendable, Equatable {
 public struct CliAttentionView: Sendable, Hashable, Decodable {
     public var key: CliSessionKey
     public var phase: CliAttentionPhase
-    /// Smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40.
+    /// Smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, idle or ended dispatch 40.
     public var rank: Int
     /// Counted in the Agent badge: error, needs_you, decide.
     public var counted: Bool
@@ -113,7 +133,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     /// Collaboration progress while the lead's workers are still going.
     public var mobileTeam: Team?
     public var mobileSilent = false
-    /// Last turn's error text, only kept when `phase == .error`.
+    /// Last turn's error text, only kept for session errors and failed dispatches.
     public var error: String?
 
     public init(
@@ -125,21 +145,25 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         pendingResult: Bool = false,
         mobilePendingResult: Bool = false,
         dispatch: CliAttentionDispatch? = nil,
-        error: String? = nil
+        error: String? = nil,
+        turnReason: String? = nil
     ) {
+        // A Bot result belongs in board history. Keep independent session events
+        // (particularly permissions) even if their dispatch has already ended.
+        let resolved = phase.resolved(dispatch: dispatch, turnReason: turnReason)
         self.key = key
-        self.phase = phase
-        self.rank = rank
-        self.counted = counted
+        self.phase = resolved
+        self.rank = resolved.isDispatchResult ? 40 : rank
+        self.counted = !resolved.isDispatchResult && counted
         self.since = since
         self.pendingResult = pendingResult
         self.mobilePendingResult = mobilePendingResult
-        self.dispatch = dispatch
-        self.error = phase == .error ? error : nil
+        self.dispatch = !resolved.isDispatchResult && dispatch?.status.isOpen == true ? dispatch : nil
+        self.error = resolved == .error || resolved == .failed ? error : nil
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, mobileTitle, mobileSubtitle, mobilePreview, workerCards, mobileTeam, mobileSilent
+        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, turnReason, mobileTitle, mobileSubtitle, mobilePreview, workerCards, mobileTeam, mobileSilent
     }
 
     public init(from decoder: Decoder) throws {
@@ -148,29 +172,30 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         guard !key.isEmpty else {
             throw DecodingError.dataCorruptedError(forKey: .key, in: c, debugDescription: "empty session key")
         }
-        let phase = try c.decode(CliAttentionPhase.self, forKey: .phase)
+        let rawPhase = try c.decode(String.self, forKey: .phase)
+        guard let phase = CliAttentionPhase(rawValue: rawPhase == "accepted" ? "completed" : rawPhase) else {
+            throw DecodingError.dataCorruptedError(forKey: .phase, in: c, debugDescription: "unknown attention phase")
+        }
         let rank = try c.decode(Int.self, forKey: .rank)
         let counted = try c.decode(Bool.self, forKey: .counted)
         let since = try c.decode(Int.self, forKey: .since)
         guard rank >= 0, since >= 0 else {
             throw DecodingError.dataCorruptedError(forKey: .rank, in: c, debugDescription: "negative rank or since")
         }
-        self.key = key
-        self.phase = phase
-        self.rank = rank
-        self.counted = counted
-        self.since = since
-        self.pendingResult = (try? c.decode(Bool.self, forKey: .pendingResult)) ?? false
-        self.mobilePendingResult = (try? c.decode(Bool.self, forKey: .mobilePendingResult)) ?? false
-        self.dispatch = try? c.decodeIfPresent(CliAttentionDispatch.self, forKey: .dispatch)
+        self.init(
+            key: key, phase: phase, rank: rank, counted: counted, since: since,
+            pendingResult: (try? c.decode(Bool.self, forKey: .pendingResult)) ?? false,
+            mobilePendingResult: (try? c.decode(Bool.self, forKey: .mobilePendingResult)) ?? false,
+            dispatch: try? c.decodeIfPresent(CliAttentionDispatch.self, forKey: .dispatch),
+            error: try? c.decodeIfPresent(String.self, forKey: .error),
+            turnReason: try? c.decodeIfPresent(String.self, forKey: .turnReason)
+        )
         self.mobileTitle = try? c.decodeIfPresent(String.self, forKey: .mobileTitle)
         self.mobileSubtitle = try? c.decodeIfPresent(String.self, forKey: .mobileSubtitle)
         self.mobilePreview = try? c.decodeIfPresent(String.self, forKey: .mobilePreview)
         self.mobileSilent = (try? c.decode(Bool.self, forKey: .mobileSilent)) ?? false
         self.workerCards = (try? c.decode([WorkerCard].self, forKey: .workerCards)) ?? []
         self.mobileTeam = try? c.decodeIfPresent(Team.self, forKey: .mobileTeam)
-        let rawError = try? c.decodeIfPresent(String.self, forKey: .error)
-        self.error = phase == .error ? rawError : nil
     }
 }
 
@@ -221,6 +246,7 @@ public enum CliAttentionTone: String, Sendable, Equatable {
     case danger
     case warn
     case done
+    case success
     case bot
     case muted
 }
@@ -278,10 +304,10 @@ public enum CliAttention {
     /// Fallback rank for a live session missing from the snapshot (matches Web `left?.rank ?? 30`).
     public static let defaultRank = 30
 
-    /// True when the snapshot puts `key` in any non-idle phase.
+    /// Returned Bot turns are history, independent of unread session replies.
     public static func needsAttention(_ key: CliSessionKey, in attention: CliAttentionSnapshot?) -> Bool {
         guard let phase = attention?.byKey[key]?.phase else { return false }
-        return phase != .idle
+        return phase != .idle && !phase.isDispatchResult
     }
 
     /// Orders the 「需要关注」/「进行中」 section:
@@ -360,6 +386,9 @@ public enum CliAttention {
 
     /// Status pill or blue dot for a session's attention phase. Nil for `working` and `idle`.
     public static func badge(for view: CliAttentionView, asked: Int = 0) -> CliAttentionBadge? {
+        if view.phase.isDispatchResult && asked > 0 {
+            return .tag(text: asked > 1 ? "等你处理 \(asked)" : "等你处理", tone: .warn)
+        }
         switch view.phase {
         case .error:
             return .tag(text: "出错", tone: .danger)
@@ -371,9 +400,13 @@ public enum CliAttention {
             return .tag(text: "在问你", tone: .done)
         case .dispatched:
             let count = view.dispatch?.reworkCount ?? 0
-            return .tag(text: count > 0 ? "返工 \(count)/2" : "派活中", tone: .bot)
-        case .reviewing:
-            return .tag(text: "待验收", tone: .muted)
+            return .tag(text: count > 0 ? "续派 \(count) 次" : "派活中", tone: .bot)
+        case .completed, .reviewing:
+            return .tag(text: "已完成", tone: .success)
+        case .failed:
+            return .tag(text: "失败", tone: .danger)
+        case .cancelled:
+            return .tag(text: "已取消", tone: .muted)
         case .done:
             return .doneDot
         case .working, .idle:

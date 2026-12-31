@@ -784,6 +784,26 @@ fn complete_prompts_match_legacy_runtime() {
                 .collect();
             let mut expected = expected.to_owned();
             if idx == 0 {
+                // Pin only the dispatch wording that changed since the D08 fixture.
+                expected = expected.replacen(
+                    "cli.send(key,text,title?,attachmentIds?,team?,screens?)：派活附标题，",
+                    "cli.send(key,text,title?,dispatchId?,attachmentIds?,team?,screens?) 新派活带 title，续派带 dispatchId 且不带 title，",
+                    1,
+                );
+                if origin == Origin::Owner {
+                    expected = expected.replacen(
+                        "（cli.list / cli.start / cli.send / cli.review / cli.approve）",
+                        "（cli.list / cli.start / cli.send / cli.approve）",
+                        1,
+                    );
+                }
+                if matches!(origin, Origin::Owner | Origin::Job) {
+                    expected = expected.replacen(
+                        r#"明确属于进行中单子的补充或用户决定，用 cli.send 带 key 和 dispatchId、不带 title 继续，reviewing 先验收。派活需用户决定且有明确选项时用 cli.review(verdict="needs_user",options)。"#,
+                        r#"结果返回后自动结单并通知原 Bot，无需 cli.review。补充、转达用户答复或在完成、失败后续派，用 cli.send 带原 key 和 dispatchId、不带 title。无关联的普通消息不续派历史单。派活需要用户决定时用 cli.review(verdict="needs_user")，有明确选项时附 options。"#,
+                        1,
+                    );
+                }
                 let marker = "你实际获准的能力：";
                 let old = expected
                     .split_once(marker)

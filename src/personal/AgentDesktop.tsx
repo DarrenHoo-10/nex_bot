@@ -21,6 +21,7 @@ import {
   type OptimisticReadEntry,
 } from "./unread-responsiveness";
 import { userErrorText } from "../lib/http-errors";
+import { dispatchOutcome, parseDispatchStatus } from "../../shared/cli-dispatch";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
 import { ReminderReview } from "./KnowledgeReminders";
@@ -32,8 +33,7 @@ import { BotDispatchDefaults } from "./cli-agents/DispatchDefaultsSettings";
 import { BotTeamSettings } from "./cli-agents/BotTeamSettings";
 import { DictationButton } from "./dictation/DictationButton";
 import "./groups.css";
-import { activeMemberName, answerCollaboration, CollaborationContext, contactJobs, contactLines, decideCollaboration, isDecisionConflict, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
-import type { BotCollaboration } from "../../shared/bot-collaboration";
+import { activeMemberName, answerCollaboration, CollaborationContext, decideCollaboration, isDecisionConflict, openCollaborations, stopCollaboration, useBotCollaborations, useCollaborations, type CollaborationStore } from "./bot-collaborations";
 import { BotCollaborationCard, collaborationAnchor, CollaborationDock } from "./components/BotCollaborationCard";
 import { JobSplitCard, KeptBotCard } from "./components/JobSplitCard";
 import { freeLook, JobSplitContext, type JobSplitStore } from "./job-splits";
@@ -3513,38 +3513,11 @@ export function AgentDesktop() {
 
   const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
   const openHere = useMemo(() => openCollaborations(collaborations.list, botId), [collaborations.list, botId]);
-  const contactWork = useMemo(() => contactLines(collaborations.list), [collaborations.list]);
-  const contactJobsMap = useMemo(() => contactJobs(collaborations.list), [collaborations.list]);
   const [collabFocus, setCollabFocus] = useState<{ id: string; member: string; opener?: HTMLElement | null }>();
   const [keeping, setKeeping] = useState<Job>();
   const [splitFocus, setSplitFocus] = useState<{ split: JobSplit; jobId: string; opener?: HTMLElement | null }>();
-  const [pendingCollabJump, setPendingCollabJump] = useState<{ id: string; botId: string; member: string; nonce: number } | null>(null);
-  const [groupCollabJump, setGroupCollabJump] = useState<{ id: string; groupId: string; member: string; nonce: number } | null>(null);
   useEffect(() => { setCollabFocus(undefined); }, [botId, page]);
   useEffect(() => { setSplitFocus(undefined); }, [botId, page, conversation]);
-  useEffect(() => {
-    if (!pendingCollabJump) return;
-    if (page !== "agent" || botId !== pendingCollabJump.botId || conversation || jobView) return;
-    const frame = window.requestAnimationFrame(() => {
-      const card = document.getElementById(collaborationAnchor(pendingCollabJump.id));
-      if (card) {
-        transcriptScroll.detach();
-        card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
-        setPendingCollabJump(null);
-        return;
-      }
-      // Wait until the target Bot's transcript has actually committed and finished loading before falling back to the panel.
-      const ready = transcriptState.key === draftKey
-        && !transcriptState.loading
-        && loaded.current?.key === draftKey
-        && !loaded.current?.unverified;
-      if (ready) {
-        setCollabFocus({ id: pendingCollabJump.id, member: pendingCollabJump.member });
-        setPendingCollabJump(null);
-      }
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [pendingCollabJump, page, botId, conversation, jobView, draftKey, transcriptState.key, transcriptState.loading, messages.length, motion, transcriptScroll]);
   const collabItem = collabFocus ? collaborations.byId.get(collabFocus.id) : undefined;
   const jobSplitStore = useMemo<JobSplitStore>(() => ({
     focus: splitFocus && { splitId: splitFocus.split.id, jobId: splitFocus.jobId },
@@ -3740,32 +3713,6 @@ export function AgentDesktop() {
   const createMenu = useCallback(() => setDialog("create-menu"), []);
   const createBot = useCallback(() => setDialog("create-bot"), []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
-  const openContactCollaboration = useCallback((job: BotCollaboration) => {
-    const member = activeMemberName(job);
-    setSidebarOpen(false);
-    if (job.group) {
-      const groupId = job.group.id;
-      if (page !== "groups" || groupSelection.id !== groupId) {
-        openGroup(groupId);
-      }
-      setGroupCollabJump((prev) => ({ id: job.id, groupId, member, nonce: (prev?.nonce ?? 0) + 1 }));
-      return;
-    }
-    if (page === "agent" && botId === job.botId && !conversation && !jobView && !historyLoading && transcriptState.key === draftKey) {
-      const card = document.getElementById(collaborationAnchor(job.id));
-      if (card) {
-        transcriptScroll.detach();
-        card.scrollIntoView({ block: "center", behavior: motion ? "smooth" : "auto" });
-      } else {
-        setCollabFocus({ id: job.id, member });
-      }
-      return;
-    }
-    if (conversation) openTopic();
-    if (jobView) setJobView(undefined);
-    select(job.botId);
-    setPendingCollabJump((prev) => ({ id: job.id, botId: job.botId, member, nonce: (prev?.nonce ?? 0) + 1 }));
-  }, [page, groupSelection.id, openGroup, botId, conversation, jobView, historyLoading, transcriptState.key, draftKey, motion, transcriptScroll, openTopic, select]);
   const sidebarState = useMemo(() => state && ({
     bots: state.bots, tasks: state.tasks, jobs: state.jobs, approvals: [...waitingQueue.approvals], todoSummary: state.todoSummary,
     sync: { coreId: state.sync.coreId, privacyEpoch: state.sync.privacyEpoch, bootId: state.sync.bootId },
@@ -3818,7 +3765,7 @@ export function AgentDesktop() {
 
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar work={contactWork} jobsByOwner={contactJobsMap} onOpenCollaboration={openContactCollaboration} visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={online} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={online} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -3874,7 +3821,7 @@ export function AgentDesktop() {
     openSession={cliSessionTarget} overlay={dialogOverlay}/>;
 
   const main = showingAgentWorkspace ? null
-    : page === "groups" ? <GroupWorkspace key={viewCacheScope} collaborations={collaborations} openSession={openCliSession} id={groupSelection.id} focus={groupSelection.seq} jumpCollab={groupCollabJump} onConsumedJumpCollab={() => setGroupCollabJump(null)} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
+    : page === "groups" ? <GroupWorkspace key={viewCacheScope} collaborations={collaborations} openSession={openCliSession} id={groupSelection.id} focus={groupSelection.seq} state={state} initial={userDisplayName} sidebar={sidebarNode} overlay={dialogOverlay} menu={()=>setSidebarOpen(true)} open={openGroup} leave={()=>navigate("agent")} dark={dark} collapsed={railClosed} wide={wide}/>
     : page === "todo" ? <TodoWorkspace key={JSON.stringify([workspaceScope, todoTarget?.sequence])} cache={todoCache} initialItem={todoTarget?.scope === workspaceScope ? todoTarget : undefined} state={state} dark={dark} collapsed={railClosed} backRef={todoBackRef} sidebar={sidebarNode} onNavigation={()=>setSidebarOpen(true)} onOpenAgent={select} overlay={dialogOverlay}/>
     : <div className="workspace-stage" data-dark={dark ? "1" : "0"} data-shell={desktop?.mode === "client" ? "1" : "0"}>
     <WorkspaceFrame className={panelOpen ? "with-detail" : ""} data-file-open={preview && page === "agent" ? "1" : undefined}
@@ -4412,22 +4359,22 @@ function senderLabel(m: RecordRow, bot: RecordRow | undefined, bots: RecordRow[]
 function JobMarker({ message, job, open }: { message: RecordRow; job?: Job; open: (id: string) => void }) {
   return <div className="a2a-marker job-marker"><span>已交给后台</span><button type="button" className="a2a-contact" aria-label={`查看后台任务：${job?.title ?? str(message.job_title)}`} onClick={() => open(str(message.job_id))}><span>{job?.title ?? str(message.job_title)}</span></button><time title={message.created_at ? new Date(Number(message.created_at)).toLocaleString("zh-CN") : undefined}>{formatTime(message.created_at)}</time></div>;
 }
-function cliDispatchMeta(message: RecordRow): { label: string; tone: "running" | "reviewing" | "error" | "accepted" | "cancelled" | "question"; detail?: string } {
-  const event = str(message.cli_dispatch_event);
+function cliDispatchMeta(message: RecordRow): { label: string; tone: "running" | "approval" | "failed" | "completed" | "cancelled" | "question"; detail?: string } {
+  const event = str(message.cli_dispatch_event) || str(message.cli_dispatch_status);
   const reason = str(message.cli_dispatch_reason);
-  if (event === "start") return { label: "已派发到 NexAgent", tone: "running" };
-  if (event === "accepted") return { label: "NexAgent 已验收", tone: "accepted" };
-  if (event === "cancelled") return { label: "NexAgent 已取消", tone: "cancelled" };
-  if (event === "approval") return { label: "NexAgent 权限待审核", tone: "reviewing" };
-  if (event === "escalated" || event === "question" || event === "recovery") {
+  if (event === "start" || event === "running") return { label: "已派发到 NexAgent", tone: "running" };
+  if (event === "rework") return { label: "已续派到 NexAgent", tone: "running" };
+  if (event === "approval") return { label: "NexAgent 权限待审核", tone: "approval" };
+  if (event === "escalated" || event === "question" || event === "needs_user" || event === "recovery") {
     const raw = str(message.content);
     const sep = raw.indexOf("）：");
     const detail = sep >= 0 ? raw.slice(sep + 2).trim() : raw;
     return { label: event === "escalated" ? "NexAgent 高危操作待审批" : "NexAgent 需要决定", tone: "question", detail: detail || undefined };
   }
-  if (reason === "error") return { label: "NexAgent 出错 · 待验收", tone: "error" };
-  if (reason === "interrupted") return { label: "NexAgent 已中断 · 待验收", tone: "cancelled" };
-  return { label: "NexAgent 已结束 · 待验收", tone: "reviewing" };
+  const status = parseDispatchStatus(event, reason) ?? dispatchOutcome(reason || event);
+  if (status === "failed") return { label: "NexAgent 失败", tone: "failed" };
+  if (status === "cancelled") return { label: "NexAgent 已取消", tone: "cancelled" };
+  return { label: "NexAgent 已完成", tone: "completed" };
 }
 function CliDispatchMarker({ message, open }: { message: RecordRow; open?: (key: CliSessionKey) => void }) {
   const key = str(message.cli_session_key) as CliSessionKey;

@@ -1168,6 +1168,27 @@ describe("parseServerMessage", () => {
     for (const message of messages) expect(parseServerMessage(message), message.type).toEqual(message);
   });
 
+  it("closes legacy Bot dispatches without creating unread results or dropping session requests", () => {
+    const view = { key, phase: "reviewing", since: 123, rank: 32, counted: false };
+    const dispatch = { id: "d1", botId: "b1", title: "修复登录", status: "reviewing", reworkCount: 105, doneWhen: [] };
+    const parsed = parseServerMessage({ type: "attention", needsYou: 1, unread: 0, sessions: [
+      { ...view, dispatch },
+      { ...view, turnReason: "error" },
+      { ...view, dispatch: { ...dispatch, resultReason: "interrupted" } },
+      { ...view, phase: "dispatched", dispatch: { ...dispatch, status: "accepted" } },
+      { ...view, phase: "dispatched", dispatch: { ...dispatch, status: "failed" } },
+      { ...view, phase: "needs_you", rank: 10, counted: true, dispatch: { ...dispatch, status: "completed" } },
+      { ...view, phase: "dispatched", rank: 31, dispatch: { ...dispatch, status: "running" } },
+    ] });
+    expect(parsed?.type).toBe("attention");
+    if (parsed?.type !== "attention") return;
+    expect(parsed.sessions.map(s => s.phase)).toEqual(["completed", "failed", "cancelled", "completed", "failed", "needs_you", "dispatched"]);
+    expect(parsed.sessions.slice(0, 6).every(s => !s.dispatch)).toBe(true);
+    expect(parsed.sessions.slice(0, 5).every(s => !s.counted && s.rank === 40)).toBe(true);
+    expect(parsed.sessions[5].counted).toBe(true);
+    expect(parsed.sessions[6].dispatch?.reworkCount).toBe(105);
+  });
+
   it("keeps a valid session permission mode and drops an unknown one without dropping the row", () => {
     const valid = parseServerMessage({ type: "list", devices: [], sessions: [{ ...view(), permissions: "plan" }] });
     expect(valid).toEqual({ type: "list", devices: [], sessions: [{ ...view(), permissions: "plan" }] });

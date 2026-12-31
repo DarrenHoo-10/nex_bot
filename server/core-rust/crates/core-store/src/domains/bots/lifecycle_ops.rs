@@ -735,11 +735,11 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
 
-            // Unfinished dispatches stay with the replacement; waiting results are re-delivered.
+            // Only unfinished dispatches stay with the replacement.
             sqlx::query(
                 "UPDATE app.bot_cli_dispatches
                  SET bot_id=$3, conversation_id=NULL, session_id=NULL, delivered_at=NULL, updated_at=$4
-                 WHERE wid=$1 AND bot_id=$2 AND status IN ('running','reviewing','needs_user')",
+                 WHERE wid=$1 AND bot_id=$2 AND status IN ('running','needs_user')",
             )
             .bind(wid)
             .bind(bot)

@@ -150,14 +150,12 @@ function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>, close: () => vo
   else if (event.key === "Tab") { close(); }
 }
 
-export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, initial, menu, edit, work, reply }: {
+export function GroupChat({ id, focus, bots, initial, menu, edit, work, reply }: {
   id: string;
   /** The Agents this group put to work. */
   work: readonly BotCollaboration[];
   /** Set here so a card can bring the Bot's question to the composer. */
   reply: RefObject<(item: BotCollaboration) => void>;
-  jumpCollab?: { id: string; groupId: string; member: string; nonce: number } | null;
-  onConsumedJumpCollab?(): void;
   focus?: number;
   bots: RecordRow[];
   initial: string;
@@ -271,21 +269,6 @@ export function GroupChat({ id, focus, jumpCollab, onConsumedJumpCollab, bots, i
   useEffect(() => { if (!open.length) setThinkingExpanded(false); }, [open.length]);
   useLayoutEffect(() => { scroll.applyLayout(); }, [messages.length, last, open.length, thinkingExpanded, scroll.applyLayout]);
   useLayoutEffect(() => { if (sendPin) scroll.pinToBottom("auto"); }, [sendPin, scroll.pinToBottom]);
-  useEffect(() => {
-    if (!jumpCollab || !data || data.group.id !== jumpCollab.groupId) return;
-    const frame = window.requestAnimationFrame(() => {
-      const card = document.getElementById(collaborationAnchor(jumpCollab.id));
-      if (card) {
-        scroll.detach();
-        card.scrollIntoView({ block: "center", behavior: "smooth" });
-      } else {
-        store?.open(jumpCollab.id, jumpCollab.member);
-      }
-      onConsumedJumpCollab?.();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [jumpCollab, data, scroll, store, onConsumedJumpCollab]);
-
   const control = useCallback(async (action: string, fields: Input) => {
     const digest = JSON.stringify([action, fields]);
     if (controlOp.current?.digest !== digest) controlOp.current = { digest, key: crypto.randomUUID() };

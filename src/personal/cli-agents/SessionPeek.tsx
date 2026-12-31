@@ -17,7 +17,7 @@ import {
 } from "../../../shared/cli-agents";
 import { parseMessageMedia } from "../message-media";
 import { cliErrorText, fetchItems } from "./api";
-import type { CliAttentionView } from "./attention";
+import { attentionBadge, followUpLabel, type CliAttentionView } from "./attention";
 import type { CliBotChoice } from "./ForkDialog";
 import { requestBody } from "./notifications";
 import { cardState, type RequestRecord } from "./requests";
@@ -112,20 +112,10 @@ function peekStatus(
   asked: number,
 ): { tone: string; label: string } {
   if (attention) {
-    switch (attention.phase) {
-      case "error": return { tone: "failed", label: "出错" };
-      case "needs_you": return { tone: "waiting", label: asked > 1 ? `等你处理 ${asked}` : "等你处理" };
-      case "decide": return { tone: "waiting", label: "待你决定" };
-      case "asked": return { tone: "done", label: "在问你" };
-      case "done": return { tone: "done", label: "新结果" };
-      case "working": return { tone: "running", label: "运行中" };
-      case "dispatched": {
-        const count = attention.dispatch?.reworkCount ?? 0;
-        return { tone: "bot", label: count > 0 ? `返工 ${count}/2` : "派活中" };
-      }
-      case "reviewing": return { tone: "muted", label: "待验收" };
-      default: break;
-    }
+    const badge = attentionBadge(attention, asked);
+    if (badge) return badge;
+    if (attention.phase === "done") return { tone: "done", label: "新结果" };
+    if (attention.phase === "working") return { tone: "running", label: "运行中" };
   }
   const shown = askedSession(session, asked);
   const tone = sessionTone(shown);
@@ -417,8 +407,8 @@ export function SessionPeek({
             <div className="na-peek-dispatch">
               <div className="na-peek-dispatch-line">
                 <span className="na-peek-dispatch-title" title={dispatch.title}>{dispatch.title}</span>
-                {dispatch.reworkCount > 0 ? (
-                  <span className="na-peek-dispatch-rework">返工 {dispatch.reworkCount}/2</span>
+                {dispatch.reworkCount > 0 && attention?.phase !== "dispatched" ? (
+                  <span className="na-peek-dispatch-rework">{followUpLabel(dispatch.reworkCount)}</span>
                 ) : null}
               </div>
               {dispatch.status === "needs_user" && dispatch.question?.trim() ? (
@@ -427,7 +417,7 @@ export function SessionPeek({
             </div>
           ) : null}
 
-          {attention?.phase === "error" && attention.error?.trim() ? (
+          {(attention?.phase === "error" || attention?.phase === "failed") && attention.error?.trim() ? (
             <div className="na-peek-error" role="alert"><FailureNotice text={attention.error}/></div>
           ) : null}
 

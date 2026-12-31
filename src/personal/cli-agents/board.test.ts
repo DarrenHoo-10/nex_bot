@@ -163,8 +163,40 @@ describe("parseBoard", () => {
     expect([...dispatchByTeamRun(board.dispatches).keys()]).toEqual(["a", "b", "legacy"]);
   });
 
+  it("puts returned turns and legacy dispatches in history without inferring failure from checks", () => {
+    const base = makeDispatch({ reworkCount: 105, checks: [{ item: "git:clean", ok: false, detail: "有改动" }] });
+    const board = parseBoard({ dispatches: [
+      { ...base, id: "a", status: "accepted", resultReason: "error" },
+      { ...base, id: "b", status: "reviewing", resultReason: "end" },
+      { ...base, id: "c", status: "reviewing", result_reason: "error" },
+      { ...base, id: "d", status: "reviewing", reason: "interrupted" },
+      { ...base, id: "e", status: "reviewing" },
+      { ...base, id: "f", status: "completed" },
+      { ...base, id: "g", status: "failed" },
+    ] });
+    const split = splitBoard(board);
+    expect(split.activeCount).toBe(0);
+    expect(split.ended.dispatches.map(d => d.status)).toEqual([
+      "completed", "completed", "failed", "cancelled", "completed", "completed", "failed",
+    ]);
+    expect(split.ended.dispatches[0].reworkCount).toBe(105);
+  });
+
+  it("drops a stale decision only for a known ended dispatch and preserves session permissions", () => {
+    const parsed = parseBoard({
+      dispatches: [{ ...makeDispatch(), status: "reviewing" }, makeDispatch({ id: "d-2", status: "needs_user" })],
+      waiting: [
+        makeWaiting({ id: "decide:d-1", kind: "decide", dispatchId: "d-1" }),
+        makeWaiting({ id: "decide:d-2", kind: "decide", dispatchId: "d-2" }),
+        makeWaiting({ id: "decide:d-3", kind: "decide", dispatchId: "d-3" }),
+        makeWaiting(),
+      ],
+    });
+    expect(parsed.waiting?.map(item => item.id)).toEqual(["decide:d-2", "decide:d-3", "request:req-1"]);
+  });
+
   it("keeps explicit run and task IDs and never substitutes a different dispatch", () => {
-    const source = makeDispatch({ id: "source", status: "accepted" });
+    const source = makeDispatch({ id: "source", status: "completed" });
     const legacy = makeDispatch({ id: "legacy", teamRunId: "r1", teamRunIds: ["r2", "r1"] });
     const board = parseBoard({
       dispatches: [source, legacy],
@@ -340,9 +372,9 @@ describe("board pure helpers", () => {
       at: 5_000,
       dispatches: [
         makeDispatch({ id: "d-user", status: "needs_user" }),
-        makeDispatch({ id: "d-rev", status: "reviewing" }),
+        makeDispatch({ id: "d-fail", status: "failed" }),
         makeDispatch({ id: "d-run", status: "running" }),
-        makeDispatch({ id: "d-acc", status: "accepted" }),
+        makeDispatch({ id: "d-done", status: "completed" }),
         makeDispatch({ id: "d-can", status: "cancelled" }),
       ],
       runs: [
@@ -354,11 +386,11 @@ describe("board pure helpers", () => {
     };
 
     const split = splitBoard(board);
-    expect(split.active.dispatches.map((d) => d.id)).toEqual(["d-user", "d-rev", "d-run"]);
-    expect(split.ended.dispatches.map((d) => d.id)).toEqual(["d-acc", "d-can"]);
+    expect(split.active.dispatches.map((d) => d.id)).toEqual(["d-user", "d-run"]);
+    expect(split.ended.dispatches.map((d) => d.id)).toEqual(["d-fail", "d-done", "d-can"]);
     expect(split.active.runs.map((r) => r.id)).toEqual(["r-act", "r-pau"]);
     expect(split.ended.runs.map((r) => r.id)).toEqual(["r-fin", "r-can"]);
-    expect(split.activeCount).toBe(5);
+    expect(split.activeCount).toBe(4);
   });
 
   it("resolves task dependency titles and formats waiting copy", () => {
@@ -376,8 +408,8 @@ describe("board pure helpers", () => {
   });
 
   it("links dispatches and collaboration runs via teamRunId", () => {
-    const oldEnded = makeDispatch({ id: "d-old", status: "accepted", teamRunId: "run-1", updatedAt: 9_000 });
-    const live = makeDispatch({ id: "d-live", status: "reviewing", teamRunId: "run-1", updatedAt: 5_000 });
+    const oldEnded = makeDispatch({ id: "d-old", status: "completed", teamRunId: "run-1", updatedAt: 9_000 });
+    const live = makeDispatch({ id: "d-live", status: "running", teamRunId: "run-1", updatedAt: 5_000 });
     const standalone = makeDispatch({ id: "d-solo" });
     const run = makeRun({ id: "run-1" });
 

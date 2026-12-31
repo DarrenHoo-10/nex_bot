@@ -13,7 +13,7 @@ import { SessionList, type SessionListProps } from "./SessionList";
 const searchSessions = vi.hoisted(() => vi.fn(async (_query: string, _signal?: AbortSignal): Promise<{ key: CliSessionKey; snippet: string }[]> => []));
 vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), searchSessions }));
 
-const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, reviewing: 32, idle: 40 } as const;
+const ranks = { error: 0, needs_you: 10, decide: 11, asked: 15, done: 20, working: 30, dispatched: 31, completed: 40, failed: 40, cancelled: 40, idle: 40 } as const;
 function view(s: ReturnType<typeof session>, phase: CliAttentionView["phase"], extra: Partial<CliAttentionView> = {}): CliAttentionView {
   return { key: s.key, phase, rank: ranks[phase], since: 100, counted: ranks[phase] <= ranks.decide, ...extra };
 }
@@ -119,14 +119,15 @@ describe("the list with an attention snapshot", () => {
     expect(treeTitles()).toEqual(["测试完成", "确认输入", "架构方案"]);
   });
 
-  it("combines dispatched and reviewing in search and clears the filter on Escape", async () => {
-    const rows = [row("d", "派活中一"), row("r", "验收中二"), row("i", "日常对话")];
-    await mount(rows, { attention: snapshotOf(view(rows[0], "dispatched"), view(rows[1], "reviewing"), view(rows[2], "idle")) });
+  it("excludes returned dispatches from active search and clears the filter on Escape", async () => {
+    const rows = [row("d", "派活中一"), row("r", "历史任务"), row("i", "日常对话")];
+    await mount(rows, { attention: snapshotOf(view(rows[0], "dispatched"), view(rows[1], "completed"), view(rows[2], "idle")) });
     await click(container.querySelector('[aria-label="搜索会话"]'));
     const filters = container.querySelectorAll(".na-attention-filters button");
     expect(filters).toHaveLength(1);
-    expect(filters[0].textContent).toBe("派活中2");
+    expect(filters[0].textContent).toBe("派活中1");
     await click(filters[0]);
+    expect(treeTitles()).not.toContain("历史任务");
     expect(treeTitles()).not.toContain("日常对话");
     await act(async () => { filters[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
     expect(treeTitles()).toContain("日常对话");

@@ -1567,11 +1567,6 @@ public final class CliAgentsModel {
 
     // MARK: Dispatches
 
-    public func acceptDispatch(id: String) async throws {
-        try await clientProvider().acceptBotDispatch(id: id)
-        if boardVisible { await refreshBoard() }
-    }
-
     /// Cancels an open Bot dispatch (`POST /api/bots/dispatches/cancel`) and refreshes the board if visible.
     public func cancelDispatch(id: String? = nil, key: CliSessionKey? = nil) async throws {
         try await clientProvider().cancelBotDispatch(id: id, key: key)
@@ -4338,11 +4333,11 @@ public final class CliAgentsModel {
                     return "\(view.key)|\(view.phase.rawValue)|\(d.id)|\(d.status.rawValue)|\(d.reworkCount)|\(d.title)|\(d.question ?? "")|\(view.error ?? "")"
                 }
                 switch view.phase {
-                case .dispatched, .reviewing, .decide, .needsYou:
+                case .dispatched, .decide, .needsYou:
                     return "\(view.key)|\(view.phase.rawValue)"
                 case .error:
                     return "\(view.key)|\(view.phase.rawValue)|\(view.since)|\(view.error ?? "")"
-                case .asked, .done, .working, .idle:
+                case .asked, .done, .working, .reviewing, .completed, .failed, .cancelled, .idle:
                     return nil
                 }
             }

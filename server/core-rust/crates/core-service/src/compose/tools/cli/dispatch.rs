@@ -864,7 +864,12 @@ fn bot_outcome(id: &str, reply: &Value) -> Dispatch {
     {
         Dispatch::Unknown
     } else if reply["ok"] == true {
-        ok_dispatch(id, reply["data"].clone())
+        let mut data = reply["data"].clone();
+        // Keep the stored receipt intact when replaying an older confirmation.
+        if data["reviewed"] == true && data["status"] == "accepted" {
+            data["status"] = json!("completed");
+        }
+        ok_dispatch(id, data)
     } else {
         err_dispatch(
             id,
@@ -1145,6 +1150,8 @@ pub(super) async fn send_or_review(
         base_ended_at,
         git_base: None,
     };
+    // Preserve the ledger arguments. The store resolves the dispatch from the
+    // explicit ID or the callback binding in the same transaction as the send.
     let res = match tx
         .team_bot_tool_body(
             &services.cipher,

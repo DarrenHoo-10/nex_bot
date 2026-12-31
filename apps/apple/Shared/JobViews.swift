@@ -64,37 +64,24 @@ struct CliDispatchMarkerView: View {
 
     private var title: String { message.cliDispatchTitle.isEmpty ? "NexAgent 会话" : message.cliDispatchTitle }
 
-    private var label: String {
+    private var marker: (label: String, color: Color) {
         switch message.cliDispatchEvent {
-        case "start": return "已派发到 NexAgent"
-        case "accepted": return "NexAgent 已验收"
-        case "cancelled": return "NexAgent 已取消"
-        case "approval": return "NexAgent 权限待审核"
-        case "escalated": return "NexAgent 高危操作待审批"
-        case "question", "recovery": return "NexAgent 需要决定"
-        default:
-            if message.cliDispatchReason == "error" { return "NexAgent 出错 · 待验收" }
-            if message.cliDispatchReason == "interrupted" { return "NexAgent 已中断 · 待验收" }
-            return "NexAgent 已结束 · 待验收"
+        case "rework": return ("已续派到 NexAgent", Theme.nexAgentAccent)
+        case "approval": return ("NexAgent 权限待审核", Theme.brand)
+        case "escalated": return ("NexAgent 高危操作待审批", .orange)
+        default: break
         }
-    }
-
-    private var dotColor: Color {
-        switch message.cliDispatchEvent {
-        case "start": return Theme.nexAgentAccent
-        case "accepted": return Color.green
-        case "cancelled": return Theme.muted
-        case "approval": return Theme.brand
-        case "escalated", "question", "recovery": return Color.orange
-        default:
-            if message.cliDispatchReason == "error" { return Theme.danger }
-            if message.cliDispatchReason == "interrupted" { return Theme.muted }
-            return Theme.brand
+        switch message.cliDispatchState {
+        case .running: return ("已派发到 NexAgent", Theme.nexAgentAccent)
+        case .needsUser: return ("NexAgent 需要决定", .orange)
+        case .completed, .accepted, .reviewing: return ("NexAgent 已完成", Theme.success)
+        case .failed: return ("NexAgent 失败", Theme.danger)
+        case .cancelled: return ("NexAgent 已取消", Theme.muted)
         }
     }
 
     private var detail: String? {
-        guard message.cliDispatchEvent == "escalated" || message.cliDispatchEvent == "question" || message.cliDispatchEvent == "recovery" else { return nil }
+        guard message.cliDispatchState == .needsUser else { return nil }
         let raw = message.content
         if let range = raw.range(of: "）：") {
             let trimmed = String(raw[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -107,8 +94,8 @@ struct CliDispatchMarkerView: View {
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 7) {
-                Circle().fill(dotColor).frame(width: 6, height: 6)
-                Text(label).font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted).fixedSize()
+                Circle().fill(marker.color).frame(width: 6, height: 6)
+                Text(marker.label).font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.muted).fixedSize()
                 Button(action: open) {
                     HStack(spacing: 3) {
                         Text(title).font(Theme.font(11.5, weight: .medium)).foregroundStyle(Theme.foreground).lineLimit(1)

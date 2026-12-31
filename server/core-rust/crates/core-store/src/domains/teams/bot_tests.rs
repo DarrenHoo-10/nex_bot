@@ -49,6 +49,12 @@ impl BotInputs<PgWrite> for TestPorts {
         Box::pin(async move {
             assert!(d["group_id"].is_null());
             assert_eq!(d["result_text"], "done");
+            let expected = match s(d, "result_reason") {
+                "error" => "failed",
+                "interrupted" => "cancelled",
+                _ => "completed",
+            };
+            assert_eq!(d["status"], expected);
             Ok("review".into())
         })
     }
@@ -171,7 +177,7 @@ async fn group_reviews_revalidate_round_and_stay_in_group() {
             .await
             .unwrap()
         );
-        let probe = json!({"id":"d","botId":"b","rootId":"root","sentAt":10});
+        let probe = json!({"id":"d","botId":"b","rootId":"root","messageId":"m","sentAt":10});
         assert!(
             !tx.team_group_dispatch("g", "claim-review", &probe)
                 .await
@@ -193,15 +199,12 @@ async fn group_reviews_revalidate_round_and_stay_in_group() {
         let mut read = store.read(&ctx).await.unwrap();
         let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
         let view = read
-            .team_collaborations(
-                &cipher,
-                &Snapshot::default(),
-                &json!({"botId":"another"}),
-                50,
-            )
+            .team_collaborations(&cipher, &Snapshot::default(), &json!({"botId":"b"}), 50)
             .await
             .unwrap();
         let c = &view["collaborations"][0];
+        assert_eq!(c["status"], "completed");
+        assert!(c["endedAt"].is_number());
         assert_eq!(c["members"][0]["role"], "把关");
         assert_eq!(c["members"][1]["name"], "pi-1");
         assert_eq!(c["steps"][0]["label"], "写好了");
@@ -225,6 +228,271 @@ async fn group_reviews_revalidate_round_and_stay_in_group() {
     }
     isolated(scenario).await
 }
+#[tokio::test]
+async fn withdrawn_group_card_does_not_hold_or_publish_a_late_result() {
+    isolated(|db| async move {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, &format!("{SEED}{GROUP}
+            UPDATE app.group_messages SET deleted_at=2 WHERE id='m';")).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let result = json!({"reason":"error","error":"internal","text":"private"});
+        assert!(tx.team_bot_result(&LOCAL, "dev:pi:l", 1, 10, &result, None).await.unwrap());
+        let settled: bool = sqlx::query_scalar(
+            "SELECT status='failed' AND result_text IS NULL AND result_error IS NULL
+                AND delivered_at IS NULL AND NOT EXISTS(SELECT FROM app.group_deliveries WHERE dispatch_id='d')
+             FROM app.bot_cli_dispatches WHERE id='d'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(settled);
+        tx.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn private_results_close_once_and_legacy_results_are_history() {
+    isolated(|db| async move {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for (reason, status) in [
+            ("end", "completed"),
+            ("error", "failed"),
+            ("interrupted", "cancelled"),
+        ] {
+            let key = format!("dev:pi:{reason}");
+            sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at,result_reason)
+                VALUES(app.current_wid(),$1,'b',$2,'chat','Work','running',10,1,1,NULL),
+                      (app.current_wid(),'old-'||$1,'b','old-'||$2,'chat','Past','reviewing',10,1,11,$1)")
+                .bind(reason).bind(&key).execute(tx.connection()).await.unwrap();
+            let result = json!({"reason":reason,"text":"done"});
+            for first in [true, false] {
+                assert_eq!(
+                    tx.team_bot_result(&LOCAL, &key, 1, 10, &result, None)
+                        .await
+                        .unwrap(),
+                    first
+                );
+            }
+            let row: (String, String, i64) = sqlx::query_as(
+                "SELECT status,delivery_task_id,delivery_attempts FROM app.bot_cli_dispatches WHERE id=$1",
+            )
+            .bind(reason)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(row, (status.into(), "review".into(), 1));
+        }
+        tx.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        for board in [true, false] {
+            let list = read.team_dispatch_views(&V::Null, 20, board).await.unwrap();
+            assert_eq!(list.len(), 6);
+            for item in list {
+                let expected = match s(&item, "id").trim_start_matches("old-") {
+                    "end" => "completed",
+                    "error" => "failed",
+                    "interrupted" => "cancelled",
+                    _ => unreachable!(),
+                };
+                assert_eq!(item["status"], expected);
+                assert_eq!(item["endedAt"], item["updatedAt"]);
+            }
+            let filtered = read
+                .team_dispatch_views(&json!({"botId":"other"}), 20, board)
+                .await
+                .unwrap();
+            assert!(filtered.is_empty());
+        }
+    })
+    .await;
+}
+
+async fn private_call(
+    tx: &mut PgWrite,
+    cipher: &WorkspaceCipher,
+    request: &str,
+    args: &V,
+) -> Result<V> {
+    let scope = BotScope {
+        bot: "b",
+        session: "dev:pi:lead",
+        conversation: "chat",
+        request,
+        turn: 2,
+        base_turn: Some(2),
+        base_ended_at: None,
+        git_base: None,
+    };
+    let tool = if args.get("verdict").is_some() {
+        "cli.review"
+    } else {
+        "cli.send"
+    };
+    sqlx::query(
+        "INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
+            runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+            target_id,arguments_json,canonical_envelope,argument_hash,digest_version,status,created_at)
+         SELECT wid,$1,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+            assistant_entry_id,$1,$2,tool_version,target_kind,target_id,$3,canonical_envelope,argument_hash,
+            digest_version,status,created_at FROM app.tool_calls WHERE id='call' ON CONFLICT DO NOTHING",
+    )
+    .bind(request)
+    .bind(tool)
+    .bind(args.to_string())
+    .execute(tx.connection())
+    .await
+    .unwrap();
+    tx.team_bot_tool(cipher, &LOCAL, &scope, args).await
+}
+
+#[tokio::test]
+async fn private_callback_continues_once_and_old_round_cannot_touch_the_new_send() {
+    isolated(|db| async move {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, &format!("{SEED}
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at,
+                rework_count,result_reason,result_error,result_text,result_turn,result_at,delivery_task_id,delivered_at,delivery_attempts,
+                question,answer_text,checks_json,git_changes_json)
+            VALUES(app.current_wid(),'d','b','dev:pi:lead','chat','Work','failed',10,1,20,
+                2,'error','oops','old',2,20,'t',20,2,'question','answer','[1]','{{}}');
+            INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,
+                client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+            VALUES(app.current_wid(),'in','personal','local-owner','b','chat','t','s','cli-dispatch:d:10:r1',1,
+                'start','{{}}',repeat('a',64),'accepted',1);")).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let key = "dev:pi:lead";
+        let ack = json!({"key":key,"verdict":"accepted"});
+        let accepted = private_call(&mut tx, &cipher, "ack", &ack).await.unwrap();
+        assert_eq!(accepted["data"]["status"], "failed");
+        let args = json!({"key":key,"text":"continue"});
+        let response = private_call(&mut tx, &cipher, "retry", &args).await.unwrap();
+        assert_eq!(response["data"]["dispatchId"], "d");
+        assert_eq!(response["data"]["queued"], true);
+        assert_eq!(private_call(&mut tx, &cipher, "retry", &args).await.unwrap(), response);
+        let sent: i64 = sqlx::query_scalar(
+            "SELECT sent_at FROM app.bot_cli_dispatches WHERE id='d' AND status='running' AND rework_count=3
+             AND result_reason IS NULL AND result_turn IS NULL AND result_at IS NULL AND result_text IS NULL
+             AND result_error IS NULL AND delivery_task_id IS NULL AND delivered_at IS NULL AND delivery_attempts=0
+             AND question IS NULL AND answer_text IS NULL AND checks_json='[]' AND git_changes_json IS NULL
+             AND relay_json::jsonb->0->>'reason'='error' AND relay_json::jsonb->0->>'previous'='20'
+             AND relay_json::jsonb->0->>'followup'='true'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(sent > 10);
+        let result = json!({"text":"done"});
+        assert!(!tx.team_bot_result(&LOCAL, key, 3, 10, &result, None).await.unwrap());
+        for (request, late) in [
+            ("late", args.clone()),
+            ("late-explicit", json!({"key":key,"dispatchId":"d","text":"again"})),
+            ("late-cancel", json!({"key":key,"dispatchId":"d","verdict":"cancelled"})),
+        ] {
+            assert!(private_call(&mut tx, &cipher, request, &late).await.is_err());
+        }
+        assert!(tx.team_bot_result(&LOCAL, key, 3, sent, &result, None).await.unwrap());
+        assert!(private_call(&mut tx, &cipher, "old-result", &args).await.is_err());
+        assert_eq!(private_call(&mut tx, &cipher, "retry", &args).await.unwrap(), response);
+        assert_eq!(private_call(&mut tx, &cipher, "ack", &ack).await.unwrap(), accepted);
+        let records: i64 = sqlx::query_scalar("SELECT count(*) FROM app.bot_cli_tool_records")
+            .fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(records, 2);
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn private_plain_send_leaves_history_alone_and_a_new_dispatch_supersedes_it() {
+    isolated(|db| async move {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, &format!("{SEED}
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at,delivery_task_id)
+            VALUES(app.current_wid(),'old','b','dev:pi:lead','chat','Work','reviewing',10,1,20,'other');")).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let key = "dev:pi:lead";
+        let args = json!({"key":key,"text":"hello"});
+        let plain = private_call(&mut tx, &cipher, "plain", &args).await.unwrap();
+        assert!(plain["data"].get("dispatchId").is_none());
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT dispatch_id IS NULL FROM app.bot_cli_tool_records WHERE tool_call_id='plain'",
+        )
+        .fetch_one(tx.connection()).await.unwrap());
+        let unbound = json!({"key":key,"verdict":"rework","text":"no link"});
+        assert!(private_call(&mut tx, &cipher, "unbound", &unbound).await.is_err());
+        let fresh = json!({"key":key,"title":"New","text":"implement"});
+        let response = private_call(&mut tx, &cipher, "new", &fresh).await.unwrap();
+        let id = s(&response["data"], "dispatchId");
+        assert!(!id.is_empty() && id != "old");
+        let explicit = json!({"key":key,"dispatchId":"old","text":"too late"});
+        assert!(private_call(&mut tx, &cipher, "stale", &explicit).await.is_err());
+        sqlx::query("UPDATE app.bot_cli_dispatches SET delivery_task_id='t' WHERE id='old'")
+            .execute(tx.connection()).await.unwrap();
+        assert!(private_call(&mut tx, &cipher, "old-callback", &args).await.is_err());
+        sqlx::query("UPDATE app.bot_cli_dispatches SET delivery_task_id='other' WHERE id='old'")
+            .execute(tx.connection()).await.unwrap();
+        let sent: i64 = sqlx::query_scalar(
+            "SELECT sent_at FROM app.bot_cli_dispatches WHERE id=$1 AND status='running'",
+        )
+        .bind(id).fetch_one(tx.connection()).await.unwrap();
+        assert!(sent > 10);
+        assert!(tx.team_bot_result(
+            &LOCAL, key, 3, sent, &json!({"reason":"interrupted","text":"done"}), None,
+        ).await.unwrap());
+        assert!(private_call(&mut tx, &cipher, "superseded", &explicit).await.is_err());
+        let cancelled = json!({"key":key,"dispatchId":id,"text":"forbidden"});
+        assert!(private_call(&mut tx, &cipher, "cancelled", &cancelled).await.is_err());
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn private_followup_requires_the_same_bot_and_conversation() {
+    isolated(|db| async move {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, &format!("{SEED}
+            INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name)
+            VALUES(app.current_wid(),'other','personal','local-owner','active','Other');
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
+            VALUES(app.current_wid(),'d','b','dev:pi:lead','chat','Work','accepted',10,1,20);")).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let args = json!({"key":"dev:pi:lead","dispatchId":"d","text":"continue"});
+        {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            sqlx::query("UPDATE app.bot_cli_dispatches SET result_at=9 WHERE id='d'")
+                .execute(tx.connection()).await.unwrap();
+            assert!(private_call(&mut tx, &cipher, "expired", &args).await.is_err());
+        }
+        for (bot, chat) in [("other", "chat"), ("b", "other"), ("b", "chat")] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            sqlx::query("UPDATE app.bot_cli_dispatches SET bot_id=$1,conversation_id=$2 WHERE id='d'")
+                .bind(bot).bind(chat).execute(tx.connection()).await.unwrap();
+            let result = private_call(&mut tx, &cipher, "explicit", &args).await;
+            if bot == "b" && chat == "chat" {
+                assert_eq!(result.unwrap()["data"]["dispatchId"], "d");
+            } else {
+                assert_eq!(result, Err(CoreError::Forbidden));
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn tool_call_binds_arguments_and_pictures_are_revocable() {
     async fn scenario(db: Database) {
@@ -493,6 +761,7 @@ async fn ten_thousand_ended_dispatches_are_limited_in_postgres() {
             .await
             .unwrap();
         assert_eq!(history.len(), 20);
+        assert!(history.iter().all(|item| item["status"] == "completed"));
         assert_eq!(history[0]["id"], "9999");
         assert_eq!(history[19]["id"], "9980");
         for (filter, id) in [
