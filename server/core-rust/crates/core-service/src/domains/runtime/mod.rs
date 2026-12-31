@@ -219,6 +219,7 @@ struct Driver {
     memory: Option<Arc<crate::domains::memory::Config>>,
     sync: Option<Arc<crate::domains::sync_push::Sync>>,
     vault: Option<Arc<core_domain::domains::vault::VaultKey>>,
+    job_concurrency: Option<Arc<jobs::JobConcurrency>>,
     store: PgStore,
     ctx: WorkspaceContext,
     fence: WriteFence,
@@ -253,6 +254,7 @@ impl Driver {
                 job.state
                     .service::<core_domain::domains::vault::VaultKey>()?,
             ),
+            job_concurrency: job.state.optional_service::<jobs::JobConcurrency>(),
             store: job.state.store()?.clone(),
             ctx: job.context,
             fence: job.fence,
@@ -263,6 +265,17 @@ impl Driver {
             .await
             .ready
             .get_or_try_init(|| async {
+                let revoked = driver.store.revoked();
+                let _permit = if let Some(limit) = &driver.job_concurrency {
+                    limit
+                        .acquire_permit(DISPATCH, &revoked, &driver.stop)
+                        .await?
+                } else {
+                    None
+                };
+                if driver.stop.is_cancelled() {
+                    return Ok(());
+                }
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 tx.recover_runs(&*driver.engine.ports).await?;
                 tx.commit().await?;

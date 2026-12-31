@@ -69,9 +69,17 @@ async fn write(r: &Run) -> Result<PgWrite> {
 async fn send(r: Run) -> Next {
     let cfg = r.state.service::<Feishu>()?;
     let store = r.state.store()?;
-    let mut tx = write(&r).await?;
-    let more = tx.recover_feishu_parts().await?;
-    tx.commit().await?;
+    let revoked = store.revoked();
+    let more = {
+        let _permit = crate::http::jobs::acquire_db_permit(&r.state, SEND, &revoked).await?;
+        if r.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut tx = write(&r).await?;
+        let more = tx.recover_feishu_parts().await?;
+        tx.commit().await?;
+        more
+    };
     if more {
         return due(0);
     }
@@ -79,9 +87,16 @@ async fn send(r: Run) -> Next {
         if r.stop.is_cancelled() {
             return Ok(None);
         }
-        let mut tx = write(&r).await?;
-        let a = tx.claim_feishu_part().await?;
-        tx.commit().await?;
+        let a = {
+            let _permit = crate::http::jobs::acquire_db_permit(&r.state, SEND, &revoked).await?;
+            if r.stop.is_cancelled() {
+                return Ok(None);
+            }
+            let mut tx = write(&r).await?;
+            let a = tx.claim_feishu_part().await?;
+            tx.commit().await?;
+            a
+        };
         let Some(a) = a else { break };
         // Only preparation errors escape perform. A lost send response must
         // never be classified as a retryable preflight exception.
@@ -577,9 +592,28 @@ async fn private(r: Run) -> Next {
     }
     let cfg = r.state.service::<Feishu>()?;
     let store = r.state.store()?;
+    let revoked = store.revoked();
     let mut changed = store.subscribe();
     let mut active = std::collections::HashMap::<String, CancellationToken>::new();
     let mut sockets = FuturesUnordered::new();
+    let jitter = crate::http::jobs::startup_jitter(
+        r.context.wid(),
+        PRIVATE,
+        Duration::from_secs(5),
+    );
+    if !jitter.is_zero() {
+        tokio::select! {
+            biased;
+            _ = revoked.cancelled() => return Err(CoreError::StaleFence),
+            _ = r.stop.cancelled() => return Ok(None),
+            _ = tokio::time::sleep(jitter) => {}
+            notice = changed.recv() => {
+                if notice.is_ok_and(|n| n.topic != PRIVATE || n.wid != r.context.wid()) {
+                    // Ignore unrelated topics and finish remaining startup poll below.
+                }
+            }
+        }
+    }
     let mut refresh = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
@@ -592,7 +626,14 @@ async fn private(r: Run) -> Next {
             while sockets.next().await.is_some() {}
             return Ok(None);
         }
-        let ids = store.read(&r.context).await?.feishu_private_ids().await?;
+        let ids = {
+            let _permit = crate::http::jobs::acquire_db_permit(&r.state, PRIVATE, &revoked).await?;
+            if r.stop.is_cancelled() {
+                while sockets.next().await.is_some() {}
+                return Ok(None);
+            }
+            store.read(&r.context).await?.feishu_private_ids().await?
+        };
         for (app, cancel) in &active {
             if !ids.contains(app) {
                 cancel.cancel()

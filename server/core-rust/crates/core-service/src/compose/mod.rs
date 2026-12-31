@@ -380,7 +380,7 @@ async fn compose_checked(
         store,
         settings,
         shutdown,
-        http::jobs::JobConcurrency::for_pool_size(16),
+        http::jobs::JobConcurrency::for_pool_and_cpus(16),
     )
     .await
 }

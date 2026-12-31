@@ -33,17 +33,26 @@ pub const JOBS: &[jobs::Job] = &[
                 if run.stop.is_cancelled() {
                     return Ok(None);
                 }
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.recover_effects().await?;
-                if run.stop.is_cancelled() {
-                    return Ok(None);
-                }
-                let tasks = tx.claim_due(WORK, 4).await?;
-                let full = tasks.len() == 4;
-                if run.stop.is_cancelled() {
-                    return Ok(None);
-                }
-                tx.commit().await?;
+                let store = run.state.store()?;
+                let (tasks, full) = {
+                    let _permit =
+                        jobs::acquire_db_permit(&run.state, WORK, &store.revoked()).await?;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let mut tx = store.write(&run.context, &run.fence).await?;
+                    tx.recover_effects().await?;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let tasks = tx.claim_due(WORK, 4).await?;
+                    let full = tasks.len() == 4;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    tx.commit().await?;
+                    (tasks, full)
+                };
                 let results = stream::iter(tasks)
                     .map(|a| dispatch(&run, a))
                     .buffer_unordered(4)

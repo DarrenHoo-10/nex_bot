@@ -506,6 +506,19 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
         return Err(CoreError::StaleFence);
     }
     let recover = matches!(run.phase, jobs::Phase::Recover);
+    let jitter = jobs::startup_jitter(
+        run.context.wid(),
+        "wecom.channels",
+        Duration::from_secs(5),
+    );
+    if !jitter.is_zero() {
+        tokio::select! {
+            biased;
+            () = revoked.cancelled() => return Err(CoreError::StaleFence),
+            () = run.stop.cancelled() => return Ok(None),
+            () = sleep(jitter) => {}
+        }
+    }
     let mut active = Active::new();
     let slots = Arc::new(Semaphore::new(4));
     let mut prune = Instant::now();
@@ -517,47 +530,55 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             return Err(CoreError::StaleFence);
         }
         let pass = async {
-            if Instant::now() >= prune {
+            let desired = {
+                let _permit =
+                    jobs::acquire_db_permit(&run.state, "wecom.channels", &revoked).await?;
+                if run.stop.is_cancelled() {
+                    return Ok(false);
+                }
+                if Instant::now() >= prune {
+                    loop {
+                        let mut tx = db.write(&run.context, &run.fence).await?;
+                        let more = tx.wecom_maintain(recover).await?;
+                        tx.commit().await?;
+                        if !more {
+                            break;
+                        }
+                    }
+                    prune = Instant::now() + Duration::from_secs(60);
+                }
+                let mut cursor = String::new();
+                let mut desired = HashMap::new();
                 loop {
-                    let mut tx = db.write(&run.context, &run.fence).await?;
-                    let more = tx.wecom_maintain(recover).await?;
-                    tx.commit().await?;
-                    if !more {
+                    let page = db.read(&run.context).await?.wecom_page(&cursor).await?;
+                    let (run, api) = (&run, &api);
+                    collect_receivers(&page, &mut desired, recover, |r, disable| async move {
+                        let mut tx = db.write(&run.context, &run.fence).await?;
+                        if disable {
+                            tx.wecom_change(
+                                "toggle",
+                                &r.id,
+                                &json!({"id":r.id,"version":r.version,"enabled":false}),
+                                &api.key,
+                                api.chat.as_ref(),
+                            )
+                            .await?;
+                        } else {
+                            tx.wecom_status(&r, "idle", None).await?;
+                        }
+                        tx.commit().await?;
+                        Ok(())
+                    })
+                    .await?;
+                    if let Some(row) = page.last() {
+                        cursor = s(&row["connector_id"]).into();
+                    }
+                    if page.len() < 64 {
                         break;
                     }
                 }
-                prune = Instant::now() + Duration::from_secs(60);
-            }
-            let mut cursor = String::new();
-            let mut desired = HashMap::new();
-            loop {
-                let page = db.read(&run.context).await?.wecom_page(&cursor).await?;
-                let (run, api) = (&run, &api);
-                collect_receivers(&page, &mut desired, recover, |r, disable| async move {
-                    let mut tx = db.write(&run.context, &run.fence).await?;
-                    if disable {
-                        tx.wecom_change(
-                            "toggle",
-                            &r.id,
-                            &json!({"id":r.id,"version":r.version,"enabled":false}),
-                            &api.key,
-                            api.chat.as_ref(),
-                        )
-                        .await?;
-                    } else {
-                        tx.wecom_status(&r, "idle", None).await?;
-                    }
-                    tx.commit().await?;
-                    Ok(())
-                })
-                .await?;
-                if let Some(row) = page.last() {
-                    cursor = s(&row["connector_id"]).into();
-                }
-                if page.len() < 64 {
-                    break;
-                }
-            }
+                desired
+            };
             stop_obsolete(workers, &mut active, &desired).await?;
             if recover {
                 return Ok(false);
