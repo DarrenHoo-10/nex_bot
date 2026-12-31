@@ -285,9 +285,25 @@ impl Driver {
                     )),
                     Message::HandoverDiscard => ack(tx.discard_prepared(run).await?),
                     Message::Compact(c) => Some(tx.compact_run(run, &c, seq, ports).await?),
-                    Message::Finish { output, .. } => {
-                        ack(tx.finish_run(run, &output, ports).await?)
-                    }
+                    Message::Finish {
+                        output,
+                        maintenance_outcome,
+                        context_estimate,
+                        context_window,
+                        prepared_deferred_reason,
+                        ..
+                    } => ack(
+                        tx.finish_run_with_details(
+                            run,
+                            &output,
+                            maintenance_outcome.as_ref(),
+                            context_estimate,
+                            context_window,
+                            prepared_deferred_reason.as_deref(),
+                            ports,
+                        )
+                        .await?,
+                    ),
                     _ => return Err(CoreError::Invalid),
                 };
                 measure!(timing.commit, tx.commit())?;

@@ -53,6 +53,7 @@ struct MessageRow: View {
     var onOpenSecretVault: ((String?) -> Void)? = nil
     var onInlineInputFocusChange: ((Bool) -> Void)? = nil
     var onOpenDevices: (() -> Void)? = nil
+    @Environment(\.scenePhase) private var scenePhase
     @State private var folded = true
 
     private var peerID: String? { message.a2aPeerID ?? message.senderBotID }
@@ -266,6 +267,23 @@ struct MessageRow: View {
         let content = presentation.body
         let tail = groupEnd && message.role == "assistant"
         let shape = IOSToneBubble.assistant(tail: tail)
+        let isRenderableAssistantBody = message.role == "assistant" && message.kind != "error" && message.kind != "system" && !replied
+        let notifyRendered = {
+            guard isRenderableAssistantBody, let taskID = message.taskID, !content.isEmpty else { return }
+            let conv = workspace.conversation(for: message.botID)
+            let isForeground = scenePhase == .active
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conv.notifyAssistantBodyRendered(
+                        taskID: taskID,
+                        text: content,
+                        role: message.role,
+                        kind: message.kind,
+                        foreground: isForeground
+                    )
+                }
+            }
+        }
         if message.kind == "error" {
             FailureNotice(text: content)
         } else if replied {
@@ -276,9 +294,15 @@ struct MessageRow: View {
                     .background(Theme.assistantBubble, in: shape)
             }
         } else if message.role == "assistant", presentation.document {
-            DocumentCard(outline: presentation.outline, tail: tail) { ChatMarkdown(source: content) }
+            DocumentCard(outline: presentation.outline, tail: tail) {
+                ChatMarkdown(source: content)
+                    .onAppear(perform: notifyRendered)
+                    .onChange(of: content) { _, _ in notifyRendered() }
+            }
         } else {
             ChatMarkdown(source: content, hug: true)
+                .onAppear(perform: notifyRendered)
+                .onChange(of: content) { _, _ in notifyRendered() }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(Theme.assistantBubble, in: shape)
                 .overlay {
@@ -360,11 +384,30 @@ struct FoldedReply<Content: View>: View {
 /// An agent reply that is still streaming. A reply to a peer's task is folded as 正在回复给{peer}.
 struct StreamingRow: View {
     let text: String
+    var taskID: String? = nil
+    var conversation: ConversationStore? = nil
     var replyingTo: String?
     var workspace: WorkspaceStore?
     var bot: Bot?
     var showStatus = true
+    @Environment(\.scenePhase) private var scenePhase
     @State private var folded = true
+
+    private func notifyStreamingBodyRendered(_ renderedText: String) {
+        guard let taskID, let conv = conversation else { return }
+        let isForeground = scenePhase == .active
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                conv.notifyAssistantBodyRendered(
+                    taskID: taskID,
+                    text: renderedText,
+                    role: "assistant",
+                    kind: "message",
+                    foreground: isForeground
+                )
+            }
+        }
+    }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
@@ -380,6 +423,8 @@ struct StreamingRow: View {
                         .background(Theme.assistantBubble, in: IOSToneBubble.assistant(tail: true))
                 } else {
                     ChatMarkdown(source: text, pending: true, hug: true)
+                        .onAppear { notifyStreamingBodyRendered(text) }
+                        .onChange(of: text) { _, next in notifyStreamingBodyRendered(next) }
                         .padding(.horizontal, 16).padding(.vertical, 10)
                         .background(Theme.assistantBubble, in: IOSToneBubble.assistant(tail: true))
                 }

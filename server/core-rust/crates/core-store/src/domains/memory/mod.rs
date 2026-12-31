@@ -140,6 +140,7 @@ mod approval;
 mod editor;
 mod read;
 mod review;
+mod platform;
 mod stats;
 pub use stats::RetrievalUsage;
 mod tools;

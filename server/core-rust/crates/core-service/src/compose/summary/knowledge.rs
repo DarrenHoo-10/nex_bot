@@ -44,9 +44,14 @@ pub(in crate::compose) async fn prepare(
     })
 }
 impl Prepared {
-    pub(in crate::compose) async fn send(self) -> Answer {
+    pub(in crate::compose) async fn send(mut self, background_timeout: Option<Duration>) -> Answer {
+        // Only the platform background queue opts into its dedicated deadline.
+        // Keep the HTTP client and the whole-response deadline in agreement.
+        if let Some(limit) = background_timeout {
+            *self.request.timeout_mut() = Some(limit);
+        }
         let result = tokio::time::timeout(
-            REQUEST_TIMEOUT,
+            background_timeout.unwrap_or(REQUEST_TIMEOUT),
             send_once(self.http, self.request, self.anthropic),
         )
         .await;

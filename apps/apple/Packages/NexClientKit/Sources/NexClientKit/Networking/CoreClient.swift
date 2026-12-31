@@ -275,7 +275,34 @@ extension CoreClient {
     /// `POST /api/agents/input`. `attachments` are ids from ``uploadAttachment(botID:name:data:)``; text may be empty
     /// when at least one is given. The same `clientID` is idempotent.
     public func sendInput(bot: String, text: String, clientID: String, attachments: [String] = [], ask: TaskAskReply? = nil) async throws {
-        try await post("/api/agents/input", body: InputBody(botId: bot, text: ask?.text ?? text, clientId: clientID, attachments: ask == nil ? attachments : [], ask: ask))
+        _ = try await sendInputReturningTask(bot: bot, text: text, clientID: clientID, attachments: attachments, ask: ask)
+    }
+
+    struct SendInputReceipt: Decodable, Sendable {
+        let taskId: String?
+    }
+
+    /// Sends input and returns the server-assigned `taskId` when available (used for client latency correlation).
+    public func sendInputReturningTask(bot: String, text: String, clientID: String, attachments: [String] = [], ask: TaskAskReply? = nil) async throws -> String? {
+        let receipt: SendInputReceipt = try await post("/api/agents/input", body: InputBody(botId: bot, text: ask?.text ?? text, clientId: clientID, attachments: ask == nil ? attachments : [], ask: ask))
+        return receipt.taskId
+    }
+
+    struct ClientTimingBody: Encodable {
+        let botId: String
+        let taskId: String
+        let firstVisibleMs: Int
+        let platform: String
+    }
+
+    /// Best-effort fire-and-forget reporting of local monotonic foreground first-visible latency (`POST /api/agents/client-timing`).
+    public func reportClientTiming(_ sample: ClientLatencySample) async {
+        _ = try? await post("/api/agents/client-timing", body: ClientTimingBody(
+            botId: sample.botID,
+            taskId: sample.taskID,
+            firstVisibleMs: sample.firstVisibleMs,
+            platform: sample.platform.rawValue
+        ))
     }
     /// `POST /api/agents/messages/image/delete`: removes one image from a sent message. Text and other attachments stay;
     /// when the image was the whole message, Core removes the message too.

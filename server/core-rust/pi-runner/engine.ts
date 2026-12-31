@@ -7,35 +7,45 @@ import type { Bridge, ProjectedInput } from "./bridge.ts";
 import { convertToLlm, createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type FileEntry } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import type { HandoverContextReply, ModelPermit, PreparedHandoverBrief, WorkerEvent } from "./contracts.ts";
+import type { CacheTelemetry, MaintenanceOutcome, SummarySegment } from "./protocol.ts";
 import {
   CALIBRATION,
   COLLAPSE_TOKENS,
   CONTEXT_OVERHEAD,
-  HANDOVER_BACKGROUND_TIMEOUT_MS,
-  HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
-  HANDOVER_FOREGROUND_TIMEOUT_MS,
+  HANDOVER_BG_BATCH_TIMEOUT_MS,
+  HANDOVER_BG_FIRST_TEXT_TIMEOUT_MS,
+  HANDOVER_EMERGENCY_FIRST_TEXT_TIMEOUT_MS,
+  HANDOVER_EMERGENCY_TIMEOUT_MS,
   HANDOVER_IDLE_TIMEOUT_MS,
-  HANDOVER_PREPARE_NEW_TOKENS,
+  HANDOVER_INSTRUCTION,
   HANDOVER_SWAP_LONG_GAP_MS,
-  HANDOVER_SWAP_MIN_SAVING_TOKENS,
   HANDOVER_SWAP_SHORT_GAP_MS,
+  type CompactionBatchBudget,
+  type CompactionDecisionReason,
+  appendStableSegment,
   applyRequestPrompt,
   calibrationTrusted,
+  classifyRawStreamChunk,
   collapseCandidates,
   collapseToolResult,
+  collectAllowedHandoverCitationIds,
+  compactionBatchBudget,
   compactionFailureReason,
+  computeCompactionPayloadBudget,
   contextPressure,
+  decideCompactionActivation,
   dropStaleSystemEntries,
   editedTargets,
   effectiveTokens,
   entryPage,
   entryText,
   episodeStart as legacyEpisodeStart,
+  extractActiveStableSegments,
+  extractPreparedStableSegments,
+  fitCompactionPrefixToBudget,
   foldBlocked,
-  foldable,
   formatHandoverRequest,
   handoverKeepCut,
-  handoverMinOutputReserve,
   handoverReasoning,
   historySource,
   hygieneScope,
@@ -44,6 +54,8 @@ import {
   isContextOverflow,
   isImagePart,
   isTurnStart,
+  isValidBodyTextDelta,
+  isWarmCacheWithHeadroom,
   localContext,
   modelConnectionError,
   modelInputBudget,
@@ -51,11 +63,15 @@ import {
   protectedResults,
   rangeTarget,
   reductionLimits,
+  safeKeepCut,
+  selectIncrementalCompactionBatch,
   systemPromptText,
   tailCut,
   targetStart,
   tokens,
   unwrapCodeFence,
+  validateHandoverSummary,
+  validateSegmentChainCoverage,
 } from "./context.ts";
 import { assertPublicUrlSync, publicFetch, PublicNetGuardError } from "./net-guard.ts";
 
@@ -108,28 +124,50 @@ let retryLocalOnly = false;
 
 // Turn-start swap/new-topic check runs once at the first model boundary of a task.
 let turnStartChecked = false;
+// At most one small-scope emergency remote compaction per foreground run when local reduction still overflows.
+let emergencyCompactionAttempted = false;
 // Set while a background maintenance run is running; a stop request aborts it.
 let maintenance: AbortController | undefined;
 // Set by a stop request or a disconnect: pending Core replies are rejected, which must not read as a failed summary.
 let stopped = false;
+// Active compact timeout (15s emergency foreground or 90s background batch) and hard wire cap.
+let currentCompactTotalMs = HANDOVER_EMERGENCY_TIMEOUT_MS;
+let currentCompactMaxRequestTokens: number | undefined;
+// Monotonic timing state for staged observability (metadata-only).
+let lastContextPrepMs: number | undefined;
+let lastContextEstimate: number | undefined;
+let lastPreparedDeferredReason: CompactionDecisionReason | undefined;
+let liveCacheTelemetry: CacheTelemetry | undefined;
+let answerCallStartedAt: number | undefined;
+let answerFirstValidTextMs: number | undefined;
+let answerEmptyHeartbeats = 0;
+
 type ActivatedHandover = { summary: string; checkpoint: string; episode?: string };
 type WrittenHandover = {
   text: string;
+  segments: SummarySegment[];
   invokeId: string;
   notesSnapshot: Record<string, number>;
   gatheredAt: number;
   originalTokens: number;
+  savedTokens: number;
   durationMs: number;
   inputTokens: number;
   outputTokens: number;
   cacheRead: number;
   cacheWrite: number;
+  batchScalePct: number;
 };
 type StreamHandoverFn = (params: {
   coveredEntries: FileEntry[];
   firstEntry: string;
   lastEntry: string;
   maintain: boolean;
+  emergency?: boolean;
+  batchBudget: CompactionBatchBudget;
+  spanOriginalTokens?: number;
+  priorHandoverBody?: string;
+  priorSegments?: SummarySegment[];
   signal?: AbortSignal;
   collapseBeforeRetry?: () => Promise<void>;
 }) => Promise<WrittenHandover>;
@@ -139,11 +177,35 @@ let retryable = new Set<string>();
 // Remember failed targets across tool continuations, including the safe reason for the user.
 const failedHere = new Map<string, string>();
 let compressionOffline = false;
-function recordFailure(target: string, error: unknown) {
-  const reason = compactionFailureReason(error);
-  failedHere.set(target, reason);
+function recordFailure(target: string, error: unknown, errClass?: string) {
+  const detail = compactionFailureReason(error);
+  failedHere.set(target, detail);
   // After a hard provider outage, don't spend the turn repeating the same outage per tool.
-  if (/HTTP (?:429|5\d\d)|连接异常|服务超时/.test(reason)) compressionOffline = true;
+  if (/HTTP (?:429|5\d\d)|连接异常|服务超时/.test(detail)) compressionOffline = true;
+  // Reflect cooldown locally so repeated attempts in the same worker shrink batch / respect backoff immediately.
+  const prev = config.compactionState?.cooldown;
+  const attempts = (prev?.attempts ?? 0) + 1;
+  const maxAttempts = prev?.maxAttempts ?? 4;
+  const delay = attempts <= 1 ? 60_000 : attempts === 2 ? 300_000 : attempts === 3 ? 900_000 : 3_600_000;
+  const batchScalePct = attempts <= 1 ? 75 : attempts === 2 ? 50 : 25;
+  config.compactionState = {
+    ...config.compactionState,
+    cooldown: {
+      checkpointId: config.compactionState?.lastCheckpointId ?? "none",
+      strategy: "incremental",
+      attempts,
+      maxAttempts,
+      nextAt: Date.now() + delay,
+      batchScalePct,
+      exhausted: attempts >= maxAttempts,
+      lastErrorClass: errClass ?? prev?.lastErrorClass,
+    },
+  };
+}
+function isSharedCooldownActive(): boolean {
+  const cool = config.compactionState?.cooldown;
+  if (!cool) return false;
+  return cool.exhausted || Date.now() < cool.nextAt;
 }
 function snapshot(): FileEntry[] {
   const header = manager.getHeader();
@@ -240,11 +302,13 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     const limit = Math.max(1, Math.min(12000, Math.floor(hard * .1)));
     manager.appendContextEdit(entry.id, { content: [{ type: 'text', text: JSON.stringify({ notice: '工具原文超过本次输入容量，以下为分页内容，并非完整结果。用 memory.source(ref,offset,limit) 继续读取。', ref: `entry:${entry.id}`, query: `entry:${entry.id}`, ...entryPage(entry.id, entryText(entry), 0, limit) }) }] });
   };
-  const pageOversized = async () => {
+  const pageOversized = async (minEntryIndex = 0) => {
     const fixed = overhead + promptTokens + extraToolTokens;
     const resultBudget = hard - effectiveTokens(fixed, limits) - 4096;
     let paged = false;
-    for (const { sourceEntry, messages: projectedMessages } of manager.buildSessionProjection().entries) {
+    const projectedItems = manager.buildSessionProjection().entries;
+    for (let idx = Math.max(0, minEntryIndex); idx < projectedItems.length; idx++) {
+      const { sourceEntry, messages: projectedMessages } = projectedItems[idx];
       const message = projectedMessages[0];
       if (sourceEntry.type !== 'message' || message?.role !== 'toolResult' || effectiveTokens(tokens(message.content), limits) <= resultBudget) continue;
       page(sourceEntry); paged = true;
@@ -333,6 +397,16 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
   const validatePrepared = async (currentEntries: FileEntry[], current: number): Promise<PreparedHandoverBrief | undefined> => {
     const prepared = config.preparedHandover;
     if (!prepared) return undefined;
+    // Invalidate prepared handover immediately if user corrected/revoked rules since preparation.
+    const liveRuleRev = config.compactionState?.ruleRevision;
+    if (
+      liveRuleRev !== undefined
+      && prepared.ruleRevision !== undefined
+      && prepared.ruleRevision !== liveRuleRev
+    ) {
+      await discardPrepared();
+      return undefined;
+    }
     const branch = manager.getBranch();
     const firstBranchIdx = branch.findIndex((entry) => entry.id === prepared.firstEntry);
     const lastBranchIdx = branch.findIndex((entry) => entry.id === prepared.lastEntry);
@@ -341,11 +415,80 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
       await discardPrepared();
       return undefined;
     }
+    // Validate segment coverage continuity (no missing/fabricated IDs, no overlaps, no gaps) when segmented metadata is present.
+    if (prepared.segments && prepared.segments.length > 0) {
+      const chainCheck = validateSegmentChainCoverage(prepared.segments, branch, {
+        resolveAnchor: (id) => bridge.boundary(id),
+      });
+      if (!chainCheck.valid || prepared.segments.at(-1)?.lastEntry !== prepared.lastEntry) {
+        await discardPrepared();
+        return undefined;
+      }
+    }
+    // Validate integrity & citations strictly against covered entries + historical boundaries <= lastEntry.
+    const coveredIds = new Set(currentEntries.slice(0, lastContextIdx + 1).map((entry) => entry.id));
+    const allowedIds = collectAllowedHandoverCitationIds({
+      branch,
+      coveredIds,
+      lastEntryId: prepared.lastEntry,
+      anchorFirstId: bridge.boundary(prepared.firstEntry) ? prepared.firstEntry : undefined,
+    });
+    const isSegmented = Boolean(prepared.segments && prepared.segments.length > 0);
+    if (isSegmented) {
+      const proj = projectionOf();
+      const coveredRaw = tokens(
+        currentEntries.slice(0, lastContextIdx + 1).flatMap((entry) => proj.get(entry.id) ?? []).filter((m) => m.role !== "system"),
+      );
+      const spanBaseline = Math.max(
+        coveredRaw,
+        prepared.segments?.reduce((sum, seg) => sum + seg.originalTokens, 0) ?? 0,
+      );
+      const check = validateHandoverSummary({
+        text: prepared.body,
+        coveredIds,
+        allowedPriorIds: allowedIds,
+        originalTokens: coveredRaw,
+        spanOriginalTokens: spanBaseline,
+        requireCitation: true,
+      });
+      if (!check.valid) {
+        await discardPrepared();
+        return undefined;
+      }
+    } else {
+      // Legacy pre-upgrade prepared row without `segments`: require non-empty body and reject any
+      // fabricated or uncovered-tail `entry:<id>` citations while preserving historical plain-text bodies.
+      if (!prepared.body.trim()) {
+        await discardPrepared();
+        return undefined;
+      }
+      for (const match of prepared.body.matchAll(/\bentry:([A-Za-z0-9_.:-]{2,128})/g)) {
+        const refId = match[1];
+        if (!coveredIds.has(refId) && !allowedIds.has(refId)) {
+          await discardPrepared();
+          return undefined;
+        }
+      }
+    }
     return prepared;
   };
-  const activatePrepared = async (prepared: PreparedHandoverBrief, currentEntries: FileEntry[], keepIndex: number, isEpisodeBoundary: boolean): Promise<boolean> => {
-    const keepEntry = currentEntries[keepIndex];
+  const activatePrepared = async (
+    prepared: PreparedHandoverBrief,
+    currentEntries: FileEntry[],
+    candidateKeepIndex: number,
+    isEpisodeBoundary: boolean,
+    decisionReason: CompactionDecisionReason,
+  ): Promise<boolean> => {
+    const proj = projectionOf();
+    const keepIndex = safeKeepCut(currentEntries, prepared.lastEntry, candidateKeepIndex, proj);
+    const keepEntry = keepIndex >= 0 ? currentEntries[keepIndex] : undefined;
     if (!keepEntry) return false;
+    // Require real space savings before swapping in a prepared handover (except explicit topic swap).
+    const beforeCal = count() * calibration;
+    const afterCal = estimateAfterSwap(prepared.body, currentEntries, keepIndex) * calibration;
+    if (!isEpisodeBoundary && afterCal >= beforeCal) return false;
+    const savedTokens = Math.max(0, Math.round((beforeCal - afterCal) / calibration));
+    const preparedSegments = extractPreparedStableSegments(prepared);
     try {
       const result = await rpc({
         type: 'compact',
@@ -356,6 +499,12 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         endedAt: prepared.endedAt,
         isEpisodeBoundary,
         contextTokens: count(),
+        savedTokens,
+        segments: preparedSegments,
+        ruleRevision: prepared.ruleRevision ?? config.compactionState?.ruleRevision,
+        decisionReason,
+        checkpointId: config.compactionState?.lastCheckpointId,
+        strategy: 'incremental',
         entries: snapshot(),
         inputs: [...projected],
       }) as ActivatedHandover;
@@ -364,6 +513,7 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         checkpoint: result.checkpoint,
         sourceFirst: prepared.firstEntry,
         sourceLast: prepared.lastEntry,
+        segments: preparedSegments,
         ...(result.episode ? { episode: result.episode } : {}),
       });
       config.preparedHandover = undefined;
@@ -376,46 +526,72 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     }
   };
 
-  let folded = false;
-  const writeAndActivateHandover = async (
-    currentEntries: FileEntry[],
-    coveredEnd: number,
-    keepIndex: number,
-    isEpisodeBoundary: boolean,
-    respectBackoff: boolean,
-  ): Promise<boolean> => {
-    if (!streamHandover || compressionOffline) return false;
-    const covered = currentEntries.slice(0, coveredEnd);
-    const keepEntry = currentEntries[keepIndex];
+  let maintenanceOutcome: MaintenanceOutcome = { status: "not_needed" };
+  // Modern Core provides unified `compactionState` cooldown; only legacy callers without
+  // `compactionState` fall back to `blockedRanges` so shrunken retries from the same `firstEntry` are never blocked.
+  const useLegacyBlocked = !config.compactionState;
+  const compactFixedOverhead = tokens([systemMessage(withExtensionPrompt(config.systemPrompt))]) + extraToolTokens + overhead;
+  const baseInstructionTokens = tokens(HANDOVER_INSTRUCTION) + 256;
+  const selectionPayloadBudget = (budget: CompactionBatchBudget, priorBody?: string) =>
+    computeCompactionPayloadBudget({
+      contextWindow: config.contextWindow,
+      maxOutputTokens: config.maxOutputTokens,
+      limits,
+      batchBudget: budget,
+      fixedOverheadTokens: compactFixedOverhead,
+      instructionTokens: baseInstructionTokens + (priorBody ? tokens(priorBody) : 0),
+      priorSummaryTokens: priorBody ? tokens(priorBody) : 0,
+    });
+  const writeAndActivateBatch = async (params: {
+    currentEntries: FileEntry[];
+    coveredEntries: FileEntry[];
+    firstEntry: string;
+    lastEntry: string;
+    candidateKeepIndex: number;
+    isEpisodeBoundary: boolean;
+    respectBackoff: boolean;
+    emergency?: boolean;
+    batchBudget: CompactionBatchBudget;
+    spanOriginalTokens?: number;
+    priorHandoverBody?: string;
+    priorSegments?: SummarySegment[];
+    decisionReason?: CompactionDecisionReason;
+    hasMore?: boolean;
+  }): Promise<{ ok: boolean; written?: WrittenHandover; errorClass?: string }> => {
+    if (!streamHandover || compressionOffline) return { ok: false, errorClass: "compaction_failed" };
+    const { currentEntries, coveredEntries, firstEntry: rawFirst, lastEntry, candidateKeepIndex, isEpisodeBoundary, respectBackoff, emergency, batchBudget, spanOriginalTokens, priorHandoverBody, priorSegments, decisionReason } = params;
     const proj = projectionOf();
-    if (!keepEntry || !covered.length || !foldable(covered, proj)) return false;
-    if (!maintain) {
-      const foldingEntries = currentEntries.slice(0, keepIndex).filter(
-        (entry) => entry.type !== 'compaction' && !(entry.type === 'message' && entry.message.role === 'system'),
-      );
-      const foldingCalibrated = tokens(foldingEntries.flatMap((entry) => proj.get(entry.id) ?? [])) * calibration;
-      if (foldingCalibrated < HANDOVER_PREPARE_NEW_TOKENS) return false;
-    }
+    const keepIndex = safeKeepCut(currentEntries, lastEntry, candidateKeepIndex, proj);
+    const keepEntry = keepIndex >= 0 ? currentEntries[keepIndex] : undefined;
+    if (!keepEntry || !coveredEntries.length) return { ok: false, errorClass: "invalid_summary" };
     const all = snapshot();
-    const lastEntry = covered.at(-1)!.id;
-    const firstEntry = episodeStart(all, covered[0], lastEntry);
+    const activeSegments = priorSegments ?? extractActiveStableSegments(currentEntries);
+    const firstEntry = activeSegments[0]?.firstEntry || episodeStart(all, coveredEntries[0], lastEntry) || rawFirst;
     const target = rangeTarget(firstEntry, lastEntry);
-    const blockedSet = respectBackoff ? new Set([...retryable, ...failedHere.keys()]) : new Set(failedHere.keys());
-    const source = historySource(covered, proj);
-    if (blockedSet.has(target) || foldBlocked(source, blockedSet)) return false;
+    const blockedSet = respectBackoff && useLegacyBlocked
+      ? new Set([...retryable, ...failedHere.keys()])
+      : new Set(failedHere.keys());
+    const source = historySource(coveredEntries, proj);
+    if (blockedSet.has(target) || (useLegacyBlocked && foldBlocked(source, blockedSet))) {
+      return { ok: false, errorClass: "compaction_failed" };
+    }
     const startedAt = entryTimestamp(all, firstEntry);
     const endedAt = entryTimestamp(all, lastEntry);
     try {
       const written = await streamHandover({
-        coveredEntries: covered,
+        coveredEntries,
         firstEntry,
         lastEntry,
         maintain,
+        emergency,
+        batchBudget,
+        spanOriginalTokens,
+        priorHandoverBody,
+        priorSegments: activeSegments,
         signal,
-        collapseBeforeRetry: async () => {
+        collapseBeforeRetry: emergency ? undefined : async () => {
           await pageOversized();
           await collapseOlder();
-          if (!maintain) await trimCurrentTurn();
         },
       });
       if (cancelled()) throw new Error('压缩已取消');
@@ -430,6 +606,13 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         isEpisodeBoundary,
         contextTokens: count(),
         originalTokens: written.originalTokens,
+        savedTokens: written.savedTokens,
+        batchScalePct: written.batchScalePct,
+        segments: written.segments,
+        ruleRevision: config.compactionState?.ruleRevision,
+        decisionReason: decisionReason ?? (emergency ? "hard_limit" : "headroom_low"),
+        checkpointId: config.compactionState?.lastCheckpointId,
+        strategy: 'incremental',
         text: written.text,
         invokeId: written.invokeId,
         notesSnapshot: written.notesSnapshot,
@@ -446,52 +629,112 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         checkpoint: result.checkpoint,
         sourceFirst: firstEntry,
         sourceLast: lastEntry,
+        segments: written.segments,
         ...(result.episode ? { episode: result.episode } : {}),
       });
       config.preparedHandover = undefined;
       failedHere.delete(target);
-      folded = true;
       await save();
-      return true;
+      return { ok: true, written };
     } catch (error) {
       if (cancelled()) throw error;
-      recordFailure(target, error);
-      return false;
+      const errClass = reason(error instanceof Error ? error : new Error(String(error)));
+      recordFailure(target, error, errClass);
+      return { ok: false, errorClass: errClass };
     }
   };
 
-  const prepareHandoverBackground = async () => {
-    if (!streamHandover) return;
+  const prepareHandoverBackground = async (): Promise<MaintenanceOutcome> => {
+    if (cancelled()) return { status: "interrupted" };
+    if (!streamHandover) return { status: "not_needed" };
+    const cool = config.compactionState?.cooldown;
+    if (isSharedCooldownActive()) {
+      return cool?.exhausted
+        ? { status: "failed", errorClass: cool.lastErrorClass ?? "compaction_failed" }
+        : { status: "retryable_failure", retryAt: cool?.nextAt, errorClass: cool?.lastErrorClass ?? "compaction_failed" };
+    }
     const currentEntries = contextEntries();
     const proj = projectionOf();
-    if (!currentEntries.length || !foldable(currentEntries, proj)) return;
+    const batchBudget = compactionBatchBudget({
+      contextWindow: config.contextWindow,
+      maxOutputTokens: config.maxOutputTokens,
+      batchScalePct: cool?.batchScalePct,
+      failureAttempts: cool?.attempts,
+      emergency: false,
+    });
+    const hasTopicBoundary = Boolean(config.compactionState?.explicitTopicBoundaryEntry);
+    const selBudget = selectionPayloadBudget(batchBudget, config.compactionState?.preparedBody);
+    const batch = selectIncrementalCompactionBatch(currentEntries, proj, {
+      budget: batchBudget,
+      maintain: true,
+      preparedFirstEntry: config.compactionState?.preparedFirstEntry,
+      preparedLastEntry: config.compactionState?.preparedLastEntry,
+      preparedBody: config.compactionState?.preparedBody,
+      explicitTopicBoundaryEntry: config.compactionState?.explicitTopicBoundaryEntry,
+      retainTurns: hasTopicBoundary ? 0 : undefined,
+      historyMaxTokens: selBudget.historyMaxTokens,
+      historyTargetTokens: selBudget.historyTargetTokens,
+    });
+    if (!batch || batch.rawCoveredTokens < 1_000) {
+      return { status: "not_needed" };
+    }
+    // Resolve immutable prior segments (either already-prepared chain or currently active compaction segments).
+    let priorSegments: SummarySegment[] = [];
+    if (batch.priorHandoverBody) {
+      if (config.compactionState?.preparedSegments && config.compactionState.preparedSegments.length > 0) {
+        priorSegments = config.compactionState.preparedSegments;
+      } else if (config.compactionState?.preparedFirstEntry && config.compactionState?.preparedLastEntry) {
+        priorSegments = extractPreparedStableSegments({
+          firstEntry: config.compactionState.preparedFirstEntry,
+          lastEntry: config.compactionState.preparedLastEntry,
+          startedAt: entryTimestamp(snapshot(), config.compactionState.preparedFirstEntry),
+          endedAt: entryTimestamp(snapshot(), config.compactionState.preparedLastEntry),
+          body: batch.priorHandoverBody,
+        });
+      }
+    } else {
+      priorSegments = extractActiveStableSegments(currentEntries);
+    }
     const all = snapshot();
-    const lastEntry = currentEntries.at(-1)!.id;
-    const firstEntry = episodeStart(all, currentEntries[0], lastEntry);
-    const target = rangeTarget(firstEntry, lastEntry);
-    const blockedSet = new Set([...retryable, ...failedHere.keys()]);
-    const source = historySource(currentEntries, proj);
-    if (blockedSet.has(target) || foldBlocked(source, blockedSet)) return;
+    const firstEntry = priorSegments[0]?.firstEntry
+      || (batch.priorHandoverBody ? batch.firstEntry : (episodeStart(all, batch.coveredEntries[0], batch.lastEntry) || batch.firstEntry));
+    const target = rangeTarget(firstEntry, batch.lastEntry);
+    const blockedSet = useLegacyBlocked ? new Set([...retryable, ...failedHere.keys()]) : new Set(failedHere.keys());
+    const source = historySource(batch.coveredEntries, proj);
+    if (blockedSet.has(target) || (useLegacyBlocked && foldBlocked(source, blockedSet))) {
+      return { status: "not_needed" };
+    }
     const startedAt = entryTimestamp(all, firstEntry);
-    const endedAt = entryTimestamp(all, lastEntry);
+    const endedAt = entryTimestamp(all, batch.lastEntry);
     try {
       const written = await streamHandover({
-        coveredEntries: currentEntries,
+        coveredEntries: batch.coveredEntries,
         firstEntry,
-        lastEntry,
+        lastEntry: batch.lastEntry,
         maintain: true,
+        emergency: false,
+        batchBudget,
+        spanOriginalTokens: batch.spanOriginalTokens,
+        priorHandoverBody: batch.priorHandoverBody,
+        priorSegments,
         signal,
       });
-      if (cancelled()) throw new Error('压缩已取消');
+      if (cancelled()) return { status: "interrupted" };
       await rpc({
         type: 'compact',
         compactMode: 'prepare',
         firstEntry,
-        lastEntry,
+        lastEntry: batch.lastEntry,
         startedAt,
         endedAt,
         gatheredAt: written.gatheredAt,
         originalTokens: written.originalTokens,
+        savedTokens: written.savedTokens,
+        batchScalePct: written.batchScalePct,
+        segments: written.segments,
+        ruleRevision: config.compactionState?.ruleRevision,
+        checkpointId: config.compactionState?.lastCheckpointId,
+        strategy: 'incremental',
         text: written.text,
         invokeId: written.invokeId,
         notesSnapshot: written.notesSnapshot,
@@ -504,13 +747,26 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
         inputs: [],
       });
       failedHere.delete(target);
+      return {
+        status: "succeeded",
+        hasMore: batch.hasMore,
+        batchInputTokens: written.inputTokens,
+        batchOutputTokens: written.outputTokens,
+        savedTokens: written.savedTokens,
+      };
     } catch (error) {
-      if (cancelled()) throw error;
-      recordFailure(target, error);
+      if (cancelled()) return { status: "interrupted" };
+      const errClass = reason(error instanceof Error ? error : new Error(String(error)));
+      recordFailure(target, error, errClass);
+      const updated = config.compactionState?.cooldown;
+      return updated?.exhausted
+        ? { status: "failed", errorClass: errClass }
+        : { status: "retryable_failure", retryAt: updated?.nextAt, errorClass: errClass };
     }
   };
 
   // Turn-start swap / explicit new topic (before the first model request of the task).
+  // Never blocks foreground waiting for a remote compaction; uses validated prepared handover only.
   if (!turnStartChecked && !maintain && !localOnly) {
     turnStartChecked = true;
     if (config.openingGap) {
@@ -524,19 +780,19 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
           const tailBudget = tailBudgetFor(limits, promptTokens, extraToolTokens);
           if (config.openingGap.topic) {
             const prepared = await validatePrepared(entries, current);
-            let swapped = false;
             if (prepared) {
               const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs, topicOnly: true });
-              swapped = await activatePrepared(prepared, entries, keepIndex, true);
+              // Only consume the explicit topic boundary when prepared handover covers right up to `current`.
+              const coversToBoundary = keepIndex >= current;
+              await activatePrepared(prepared, entries, keepIndex, coversToBoundary, "explicit_topic");
             }
-            if (!swapped) {
-              await guard(async () => { await writeAndActivateHandover(entries, current, current, true, false); });
-            }
+            // If no valid prepared handover covers up to `current`, preserve the explicit topic boundary
+            // for background preparation rather than blocking foreground on remote compaction.
           } else if (config.openingGap.gapMs >= HANDOVER_SWAP_LONG_GAP_MS) {
             const prepared = await validatePrepared(entries, current);
             if (prepared) {
               const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs });
-              await activatePrepared(prepared, entries, keepIndex, true);
+              await activatePrepared(prepared, entries, keepIndex, true, "cold_session");
             }
           } else if (config.openingGap.gapMs >= HANDOVER_SWAP_SHORT_GAP_MS) {
             const prepared = await validatePrepared(entries, current);
@@ -544,9 +800,20 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
               const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs });
               const beforeCal = count() * calibration;
               const afterCal = estimateAfterSwap(prepared.body, entries, keepIndex) * calibration;
-              const savedCal = beforeCal - afterCal;
-              if (savedCal > beforeCal * 0.5 && savedCal >= HANDOVER_SWAP_MIN_SAVING_TOKENS) {
-                await activatePrepared(prepared, entries, keepIndex, true);
+              const decision = decideCompactionActivation({
+                unfit: unfit(),
+                currentTokens: beforeCal,
+                postSwapTokens: afterCal,
+                contextWindow: config.contextWindow,
+                hardLimit: Math.min(hard, ceiling),
+                explicitTopic: false,
+                openingGapMs: config.openingGap.gapMs,
+                telemetry: liveCacheTelemetry,
+              });
+              if (decision.decision === "activate") {
+                await activatePrepared(prepared, entries, keepIndex, true, decision.reason);
+              } else if (decision.decision === "defer_hot_cache") {
+                lastPreparedDeferredReason = decision.reason;
               }
             }
           }
@@ -569,68 +836,217 @@ async function reduceContext(signal: AbortSignal | undefined, maintain: boolean,
     await guard(markOldImages);
     await guard(trimCurrentTurn);
   } else if (maintain) {
-    if (config.maintainReason === 'prepare') {
-      await guard(prepareHandoverBackground);
-    } else if (aboveSoft()) {
-      const entries = contextEntries();
-      const proj = projectionOf();
-      const keepIndex = handoverKeepCut(entries, { tailBudget: tailBudgetFor(limits, promptTokens, extraToolTokens), projection: proj, maintain: true });
-      if (keepIndex > 0 && foldable(entries.slice(0, keepIndex), proj)) {
-        await guard(async () => { await writeAndActivateHandover(entries, entries.length, keepIndex, false, true); });
-      }
-      if (!folded) {
-        if (aboveTarget()) await guard(pageOversized);
-        if (aboveTarget()) await guard(() => collapseOlder());
-      }
-      await guard(markOldImages);
-    }
-  } else if (pressure === 'tidy') {
-    const plan = olderCollapsePlan();
-    if (plan.edits.length && plan.saving * calibration >= config.contextWindow * .05) {
-      await guard(() => collapseOlder(plan));
-      if (aboveTarget()) await guard(markOldImages);
-    }
-  } else if (pressure !== 'none') {
-    const plan = olderCollapsePlan();
-    const collapseEnough = plan.edits.length > 0 && contextPressure(count() - plan.saving, config.contextWindow, limits) === 'none';
-    if (collapseEnough) {
-      await guard(() => collapseOlder(plan));
+    if (cancelled()) {
+      maintenanceOutcome = { status: "interrupted" };
+    } else if (config.maintainReason === 'prepare') {
+      maintenanceOutcome = await prepareHandoverBackground();
+    } else if (!aboveSoft()) {
+      // Priority 75%-79% zone: stage a prepared handover without churning the active chat's warm cache prefix.
+      maintenanceOutcome = await prepareHandoverBackground();
     } else {
-      const entries = contextEntries();
-      const current = liveTurnStart(entries, liveInputs);
-      const tailBudget = tailBudgetFor(limits, promptTokens, extraToolTokens);
-      let swapped = false;
-      const prepared = await validatePrepared(entries, current);
-      if (prepared) {
-        const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs });
-        const afterCal = estimateAfterSwap(prepared.body, entries, keepIndex) * calibration;
-        if (afterCal < config.contextWindow * 0.60) {
-          swapped = await activatePrepared(prepared, entries, keepIndex, false);
-        }
-      }
-      if (!swapped && !folded && aboveTarget()) {
-        const latestEntries = contextEntries();
-        const latestCurrent = liveTurnStart(latestEntries, liveInputs);
-        const proj = projectionOf();
-        const keepIndex = handoverKeepCut(latestEntries, { tailBudget, projection: proj, protectedInputs: liveInputs });
-        if (keepIndex > 0 && foldable(latestEntries.slice(0, keepIndex), proj)) {
-          await guard(async () => { await writeAndActivateHandover(latestEntries, latestCurrent, keepIndex, false, false); });
-        }
-      }
+      const startTokens = count();
+      // Try cheap local hygiene first; if that already brings pressure below soft budget, record local_only.
       if (aboveTarget()) await guard(pageOversized);
       if (aboveTarget()) await guard(() => collapseOlder());
       await guard(markOldImages);
-      if (urgent && aboveTarget()) await guard(trimCurrentTurn);
+      refresh();
+      const localSaved = Math.max(0, startTokens - count());
+      if (!aboveSoft() && !unfit()) {
+        maintenanceOutcome = localSaved > 0
+          ? { status: "local_only", savedTokens: localSaved }
+          : { status: "not_needed" };
+      } else if (!unfit() && level() < config.contextWindow * 0.85) {
+        // Above soft (80%-84%) but below urgent (85%): stage prepared handover rather than mutating the hot prefix early.
+        maintenanceOutcome = await prepareHandoverBackground();
+      } else if (isSharedCooldownActive()) {
+        const cool = config.compactionState?.cooldown;
+        maintenanceOutcome = cool?.exhausted
+          ? { status: "failed", errorClass: cool.lastErrorClass ?? "compaction_failed" }
+          : { status: "retryable_failure", retryAt: cool?.nextAt, errorClass: cool?.lastErrorClass ?? "compaction_failed" };
+      } else {
+        const entries = contextEntries();
+        const proj = projectionOf();
+        const cool = config.compactionState?.cooldown;
+        const batchBudget = compactionBatchBudget({
+          contextWindow: config.contextWindow,
+          maxOutputTokens: config.maxOutputTokens,
+          batchScalePct: cool?.batchScalePct,
+          failureAttempts: cool?.attempts,
+          emergency: false,
+        });
+        const selBudget = selectionPayloadBudget(batchBudget);
+        const batch = selectIncrementalCompactionBatch(entries, proj, {
+          budget: batchBudget,
+          maintain: true,
+          explicitTopicBoundaryEntry: config.compactionState?.explicitTopicBoundaryEntry,
+          historyMaxTokens: selBudget.historyMaxTokens,
+          historyTargetTokens: selBudget.historyTargetTokens,
+        });
+        if (!batch) {
+          maintenanceOutcome = localSaved > 0
+            ? { status: "local_only", savedTokens: localSaved }
+            : { status: "not_needed" };
+        } else {
+          const outcome = await writeAndActivateBatch({
+            currentEntries: entries,
+            coveredEntries: batch.coveredEntries,
+            firstEntry: batch.firstEntry,
+            lastEntry: batch.lastEntry,
+            candidateKeepIndex: batch.keepIndex,
+            isEpisodeBoundary: false,
+            respectBackoff: true,
+            emergency: false,
+            batchBudget,
+            spanOriginalTokens: batch.spanOriginalTokens,
+            hasMore: batch.hasMore,
+          });
+          if (cancelled()) {
+            maintenanceOutcome = { status: "interrupted" };
+          } else if (outcome.ok && outcome.written) {
+            maintenanceOutcome = {
+              status: "succeeded",
+              hasMore: batch.hasMore,
+              batchInputTokens: outcome.written.inputTokens,
+              batchOutputTokens: outcome.written.outputTokens,
+              savedTokens: outcome.written.savedTokens + localSaved,
+            };
+          } else {
+            const updated = config.compactionState?.cooldown;
+            maintenanceOutcome = updated?.exhausted
+              ? { status: "failed", errorClass: outcome.errorClass ?? "compaction_failed" }
+              : {
+                  status: "retryable_failure",
+                  retryAt: updated?.nextAt,
+                  errorClass: outcome.errorClass ?? "compaction_failed",
+                };
+          }
+        }
+      }
+    }
+  } else {
+    // Normal foreground path: NEVER wait for remote compaction before answering.
+    // Cache-aware activation: hot sessions with safe headroom keep prepared handover staged;
+    // cold sessions, invalidated prefixes (model/route change), low headroom, hard limits,
+    // explicit topic boundaries, and worthwhile net savings activate immediately.
+    if (config.preparedHandover) {
+      const entries = contextEntries();
+      const current = liveTurnStart(entries, liveInputs);
+      const tailBudget = tailBudgetFor(limits, promptTokens, extraToolTokens);
+      const prepared = await validatePrepared(entries, current);
+      if (prepared) {
+        const keepIndex = handoverKeepCut(entries, { lastEntryId: prepared.lastEntry, tailBudget, projection: projectionOf(), protectedInputs: liveInputs });
+        const beforeCal = count() * calibration;
+        const afterCal = estimateAfterSwap(prepared.body, entries, keepIndex) * calibration;
+        const decision = decideCompactionActivation({
+          unfit: unfit(),
+          currentTokens: beforeCal,
+          postSwapTokens: afterCal,
+          contextWindow: config.contextWindow,
+          hardLimit: Math.min(hard, ceiling),
+          explicitTopic: false,
+          openingGapMs: config.openingGap?.gapMs,
+          telemetry: liveCacheTelemetry,
+        });
+        if (decision.decision === "activate") {
+          await activatePrepared(prepared, entries, keepIndex, false, decision.reason);
+        } else if (decision.decision === "defer_hot_cache") {
+          lastPreparedDeferredReason = decision.reason;
+        }
+      }
+    }
+    refresh();
+    // 2) Local paging & folding only (fast, zero remote wait).
+    // When prompt cache is warm with safe headroom, page only newly arrived oversized tool outputs
+    // instead of piecemeal-rewriting already-warm older tool outputs in the cached prefix.
+    const postPreparedPressure = contextPressure(count(), config.contextWindow, limits);
+    const protectWarmPrefix = isWarmCacheWithHeadroom({
+      telemetry: liveCacheTelemetry,
+      currentTokens: level(),
+      contextWindow: config.contextWindow,
+      hardLimit: Math.min(hard, ceiling),
+      unfit: unfit(),
+    });
+    if (protectWarmPrefix) {
+      const currentStart = tailCut(manager.buildSessionProjection().entries.map((item) => item.sourceEntry), 0, undefined, liveInputs);
+      await guard(() => pageOversized(currentStart));
+    } else if (postPreparedPressure === 'tidy') {
+      const plan = olderCollapsePlan();
+      if (plan.edits.length && plan.saving * calibration >= config.contextWindow * .05) {
+        await guard(() => collapseOlder(plan));
+        if (aboveTarget()) await guard(markOldImages);
+      }
+    } else if (postPreparedPressure !== 'none') {
+      if (aboveTarget()) await guard(() => pageOversized(0));
+      if (aboveTarget()) await guard(() => collapseOlder());
+      await guard(markOldImages);
+      if ((urgent || postPreparedPressure === 'urgent' || postPreparedPressure === 'overflow') && aboveTarget()) {
+        await guard(trimCurrentTurn);
+      }
     }
   }
   refresh();
-  if (!maintain && urgent && (unfit() || level() >= config.contextWindow * .85 || (localOnly && count() >= beforeCount))) {
+  // 3) In-memory local folding (preserves recent complete turns, paired tool calls, constraints & citations).
+  if (!maintain && (unfit() || level() >= config.contextWindow * .85 || (localOnly && count() >= beforeCount))) {
     const items = manager.buildSessionProjection().entries;
     const start = tailCut(items.map(item => item.sourceEntry), 0, undefined, liveInputs);
     const goal = trusted ? target / calibration : Math.min(target / calibration, ceiling * .8);
     refresh(localContext(items, start, Math.max(1, count() - goal)));
   }
-  return { messages, count, level, unfit, calibration, trusted, hard: Math.min(hard, ceiling), ceiling, window: config.contextWindow };
+  // 4) Emergency small-scope remote compaction: ONLY when STILL over hard limit after all local reduction.
+  // Hard 15s total limit, respects shared cooldown, at most one attempt per run; on failure originals stay intact.
+  if (!maintain && !localOnly && unfit() && !emergencyCompactionAttempted && !isSharedCooldownActive() && !compressionOffline) {
+    emergencyCompactionAttempted = true;
+    const entries = contextEntries();
+    const proj = projectionOf();
+    const cool = config.compactionState?.cooldown;
+    const emergencyBudget = compactionBatchBudget({
+      contextWindow: config.contextWindow,
+      maxOutputTokens: config.maxOutputTokens,
+      batchScalePct: cool?.batchScalePct,
+      failureAttempts: cool?.attempts,
+      emergency: true,
+    });
+    const emergencySel = selectionPayloadBudget(emergencyBudget);
+    const batch = selectIncrementalCompactionBatch(entries, proj, {
+      budget: emergencyBudget,
+      maintain: false,
+      protectedInputs: liveInputs,
+      explicitTopicBoundaryEntry: config.compactionState?.explicitTopicBoundaryEntry,
+      historyMaxTokens: emergencySel.historyMaxTokens,
+      historyTargetTokens: emergencySel.historyTargetTokens,
+    });
+    if (batch) {
+      await guard(async () => {
+        await writeAndActivateBatch({
+          currentEntries: entries,
+          coveredEntries: batch.coveredEntries,
+          firstEntry: batch.firstEntry,
+          lastEntry: batch.lastEntry,
+          candidateKeepIndex: batch.keepIndex,
+          isEpisodeBoundary: false,
+          respectBackoff: true,
+          emergency: true,
+          batchBudget: emergencyBudget,
+          spanOriginalTokens: batch.spanOriginalTokens,
+        });
+      });
+      refresh();
+      if (unfit() || level() >= config.contextWindow * .85) {
+        await guard(pageOversized);
+        await guard(() => collapseOlder());
+        await guard(markOldImages);
+        await guard(trimCurrentTurn);
+        refresh();
+        if (unfit() || level() >= config.contextWindow * .85) {
+          const items = manager.buildSessionProjection().entries;
+          const start = tailCut(items.map(item => item.sourceEntry), 0, undefined, liveInputs);
+          const goal = trusted ? target / calibration : Math.min(target / calibration, ceiling * .8);
+          refresh(localContext(items, start, Math.max(1, count() - goal)));
+        }
+      }
+    }
+  }
+  return { messages, count, level, unfit, calibration, trusted, hard: Math.min(hard, ceiling), ceiling, window: config.contextWindow, maintenanceOutcome };
 }
 
 export async function run(value: Bridge) {
@@ -639,6 +1055,16 @@ export async function run(value: Bridge) {
   taskCalibration = reductionLimits(config).calibration;
   retryLocalOnly = false;
   turnStartChecked = false;
+  emergencyCompactionAttempted = false;
+  lastContextPrepMs = undefined;
+  lastContextEstimate = undefined;
+  lastPreparedDeferredReason = undefined;
+  liveCacheTelemetry = config.compactionState?.cacheTelemetry
+    ? { ...config.compactionState.cacheTelemetry }
+    : undefined;
+  answerCallStartedAt = undefined;
+  answerFirstValidTextMs = undefined;
+  answerEmptyHeartbeats = 0;
   retryable = new Set(config.blockedRanges.map(range => rangeTarget(range.firstEntry, range.lastEntry)));
   const isMaintain = config.mode === "maintain";
   mkdirSync(config.dir, { recursive: true });
@@ -731,7 +1157,7 @@ export async function run(value: Bridge) {
   const originalFetch = globalThis.fetch, endpoint = new URL(config.endpoint);
   let httpFailure: { status: number } | undefined;
   let requestFailure: Error | undefined;
-  let onCompactActivity: (() => void) | undefined;
+  let onCompactRawFrame: ((frameText: string) => void) | undefined;
   globalThis.fetch = async (input, init) => {
     activeInvoke = undefined;
     requestEstimate = undefined;
@@ -747,6 +1173,9 @@ export async function run(value: Bridge) {
       if (typeof init?.body !== "string") throw new Error("Unsupported model request body");
       const payload = JSON.parse(init.body);
       refreshExtensionState();
+      // Preserve the live session's exact stable system prompt and tool declaration order so compaction
+      // reuses the conversation's warm prompt cache (~88%+ cache hits). Never inject volatile/ephemeral
+      // prompts or private runtime state into compaction requests; tool execution stays disabled.
       config.systemPrompt = permit.systemPrompt;
       if (purpose === 'answer') config.volatilePrompt = permit.volatilePrompt;
       applyRequestPrompt(anthropic ? "anthropic" : "openai", payload, {
@@ -760,20 +1189,26 @@ export async function run(value: Bridge) {
       const available = Math.floor(config.contextWindow - used - 256);
       const outputKey = !anthropic && payload.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
       const requested = Number(payload[outputKey] ?? config.maxOutputTokens);
-      if (available < 256 || (purpose === 'compact' && used >= limits.ceiling)) {
-        throw new Error('当前请求超出上下文窗口，原文已保留');
+      if (
+        available < 256
+        || (purpose === 'compact' && (
+          used >= limits.ceiling
+          || (currentCompactMaxRequestTokens !== undefined && used > currentCompactMaxRequestTokens)
+        ))
+      ) {
+        throw new Error('当前请求超出上下文窗口或批次预算，原文已保留');
       }
       payload[outputKey] = Math.min(requested, available);
       const body = JSON.stringify(payload);
       sending = true;
-      const compactTotalMs = isMaintain
-        ? (config.handoverTotalTimeoutMs ?? HANDOVER_BACKGROUND_TIMEOUT_MS)
-        : Math.max(
-            config.handoverTotalTimeoutMs ?? HANDOVER_FOREGROUND_TIMEOUT_MS,
-            config.handoverExtendedTimeoutMs ?? HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
-          );
+      if (purpose === 'answer') {
+        answerCallStartedAt = performance.now();
+        answerFirstValidTextMs = undefined;
+        answerEmptyHeartbeats = 0;
+      }
+      const compactTotalMs = currentCompactTotalMs;
       const fetchSignal = purpose === 'compact'
-        ? (init?.signal ?? AbortSignal.timeout(compactTotalMs))
+        ? (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(compactTotalMs)]) : AbortSignal.timeout(compactTotalMs))
         : (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(180_000)]) : AbortSignal.timeout(180_000));
       if (!permit.credential || Date.now() >= permit.expiresAt) throw new Error("Expired permit");
       const headers = new Headers(init.headers);
@@ -794,19 +1229,33 @@ export async function run(value: Bridge) {
               }))
         : await originalFetch(input, requestInit);
       if (!response.ok) httpFailure = { status: response.status };
-      if (purpose === 'compact' && response.ok && response.body && onCompactActivity) {
-        const notify = onCompactActivity;
-        notify();
+      if (purpose === 'compact' && response.ok && response.body && onCompactRawFrame) {
+        const onFrame = onCompactRawFrame;
         const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let pendingText = "";
+        const flushFrames = (final = false) => {
+          const parts = pendingText.split(/\r?\n\r?\n/);
+          pendingText = final ? "" : (parts.pop() ?? "");
+          for (const frame of parts) {
+            if (frame.length > 0) onFrame(frame);
+          }
+          if (final && parts.length === 0 && pendingText.trim()) onFrame(pendingText);
+        };
         const passthrough = new ReadableStream<Uint8Array>({
           async pull(controller) {
             try {
               const { done, value } = await reader.read();
               if (done) {
+                pendingText += decoder.decode();
+                flushFrames(true);
                 controller.close();
                 return;
               }
-              if (value && value.byteLength > 0) notify();
+              if (value && value.byteLength > 0) {
+                pendingText += decoder.decode(value, { stream: true });
+                flushFrames(false);
+              }
               controller.enqueue(value);
             } catch (err) {
               controller.error(err);
@@ -829,9 +1278,13 @@ export async function run(value: Bridge) {
     }
   };
 
-  // Streaming handover generation via the conversation's own chat model (same serializer, system prompt,
-  // tool declarations, and reasoning effort as chat so prompt cache hits whenever warm).
-  streamHandover = async ({ coveredEntries, firstEntry, lastEntry, maintain, signal, collapseBeforeRetry }) => {
+  // Prompt-cache-preserving incremental segmented compaction (APEC-style):
+  // - Reuses the conversation's exact model, auth, serializer, stable system prompt, tool declaration
+  //   order, and unmodified history prefix ONLY when raw fits inside the batch + window budget.
+  // - When immutable prior segments [S1..Sk] exist, the model writes ONLY the new segment S_new;
+  //   the program preserves S1..Sk byte-for-byte and appends S_new (archiving oldest only over cap).
+  // - Tool execution is disabled and any toolCall in the response is rejected.
+  streamHandover = async ({ coveredEntries, firstEntry, lastEntry, maintain, emergency, batchBudget, spanOriginalTokens, priorHandoverBody, priorSegments, signal, collapseBeforeRetry }) => {
     const cancelled = () => stopped || !!signal?.aborted;
     const coveredIdList = coveredEntries.map((entry) => entry.id);
     const ctx = await rpc({
@@ -841,119 +1294,181 @@ export async function run(value: Bridge) {
       inputs: [...projected],
     }) as HandoverContextReply;
     const coveredIds = new Set(coveredIdList);
+    const activePriorSegments = priorSegments ?? [];
+    const priorBodiesForCitations = activePriorSegments.length > 0
+      ? activePriorSegments.map((s) => s.body).join("\n")
+      : priorHandoverBody;
+    // Strictly bound allowed citations to covered entries + genuine historical boundaries <= lastEntry;
+    // never allow uncovered tail entries or fabricated entry IDs.
+    const allowedPriorIds = collectAllowedHandoverCitationIds({
+      branch: manager.getBranch(),
+      coveredIds,
+      lastEntryId: lastEntry,
+      priorHandoverBody: priorBodiesForCitations,
+      anchorFirstId: bridge.boundary(firstEntry) ? firstEntry : undefined,
+    });
+    // When prior segments come from the currently active `compaction` entry (`entries[0]`), keep
+    // that exact compactionSummary in `messages[0]` before `coveredItems` so the compaction call
+    // itself shares the live conversation's warm prompt-cache prefix byte-for-byte without
+    // duplicating the prior summary text inside the trailing instruction.
+    const projectionEntries = manager.buildSessionProjection().entries;
+    const leadingCompactionProjection = projectionEntries[0]?.sourceEntry.type === "compaction"
+      ? projectionEntries[0]
+      : undefined;
+    const activePriorInPrefix = Boolean(
+      activePriorSegments.length > 0
+      && leadingCompactionProjection
+      && !priorHandoverBody,
+    );
+    const activePrefixMessages = activePriorInPrefix
+      ? leadingCompactionProjection!.messages.filter((m) => m.role !== "system")
+      : [];
     const userInstruction = formatHandoverRequest({
       workingNote: ctx.workingNote,
       jobReports: ctx.jobReports,
       entryIndex: ctx.entryIndex,
+      priorHandoverBody: activePriorSegments.length > 0 ? undefined : priorHandoverBody,
+      priorSegments: activePriorSegments,
+      priorSegmentsInPrefix: activePriorInPrefix,
     });
     const limits = reductionLimits({ ...config, calibration: taskCalibration });
-    const minReserve = handoverMinOutputReserve(config.contextWindow, config.maxOutputTokens);
-    const getCoveredItems = () => manager.buildSessionProjection().entries.filter((item) => coveredIds.has(item.sourceEntry.id));
+    const fixedOverheadTokens = tokens([systemMessage(withExtensionPrompt(config.systemPrompt))])
+      + tokens(activeTools)
+      + CONTEXT_OVERHEAD
+      + tokens(activePrefixMessages);
+    const priorSummaryTokens = activePriorSegments.length > 0
+      ? activePriorSegments.reduce((sum, seg) => sum + seg.summaryTokens, 0)
+      : (priorHandoverBody ? tokens(priorHandoverBody) : 0);
+    const payloadBudget = computeCompactionPayloadBudget({
+      contextWindow: config.contextWindow,
+      maxOutputTokens: config.maxOutputTokens,
+      limits,
+      batchBudget,
+      fixedOverheadTokens,
+      instructionTokens: tokens(userInstruction),
+      priorSummaryTokens: activePriorSegments.length > 0 ? 0 : priorSummaryTokens,
+    });
+    const getCoveredItems = () => manager.buildSessionProjection().entries.filter(
+      (item) => item.sourceEntry.type !== "compaction" && coveredIds.has(item.sourceEntry.id),
+    );
     const buildLlmMessages = (prefixMessages: readonly { role: string }[]) =>
       convertToLlm([
+        ...activePrefixMessages,
         ...prefixMessages.filter((message) => message.role !== "system"),
         { role: "user", content: userInstruction, timestamp: Date.now() },
       ] as never);
-    const fitOf = (llmMessages: ReturnType<typeof convertToLlm>) => {
-      const raw = tokens([systemMessage(withExtensionPrompt(config.systemPrompt)), ...llmMessages]) + CONTEXT_OVERHEAD;
-      const used = Math.ceil(effectiveTokens(raw, limits));
-      const available = Math.floor(config.contextWindow - used - 256);
-      return {
-        used,
-        available,
-        fitsFull: used < limits.ceiling && available >= minReserve,
-        fitsAny: used < limits.ceiling && available >= 256,
-      };
-    };
 
     let coveredItems = getCoveredItems();
-    const originalTokens = tokens(coveredItems.flatMap((item) => item.messages).filter((message) => message.role !== "system"));
-    let llmMessages = buildLlmMessages(coveredItems.flatMap((item) => item.messages));
-    let fit = fitOf(llmMessages);
+    const deltaOriginalTokens = tokens(coveredItems.flatMap((item) => item.messages).filter((message) => message.role !== "system"));
+    const priorOriginalTokens = activePriorSegments.reduce((sum, seg) => sum + seg.originalTokens, 0);
+    // Unified original_tokens across TS and Rust: cumulative raw tokens of `[firstEntry .. lastEntry]`.
+    const effectiveSpanOriginalTokens = Math.max(
+      spanOriginalTokens ?? deltaOriginalTokens,
+      priorOriginalTokens + deltaOriginalTokens,
+      deltaOriginalTokens + priorSummaryTokens,
+    );
 
-    // Overflow Step 1: collapse tool results locally (in-place when allowed, otherwise in memory only).
-    if (!fit.fitsFull) {
-      if (collapseBeforeRetry) {
-        await collapseBeforeRetry();
-        coveredItems = getCoveredItems();
-        llmMessages = buildLlmMessages(coveredItems.flatMap((item) => item.messages));
-        fit = fitOf(llmMessages);
-      }
-      if (!fit.fitsFull) {
-        const marker = imageMarkers(coveredItems);
-        const collapsedMessages = coveredItems.flatMap((item) => {
-          const message = item.messages[0];
-          if (item.sourceEntry.type === "message" && message?.role === "toolResult") {
-            const replacement = collapseToolResult(item.sourceEntry.id, message, marker(message.toolCallId));
-            if (replacement) return [{ ...message, content: replacement }];
-          }
-          return item.messages;
-        });
-        llmMessages = buildLlmMessages(collapsedMessages);
-        fit = fitOf(llmMessages);
-      }
+    let fitted = fitCompactionPrefixToBudget({
+      coveredItems,
+      payloadBudget,
+      limits,
+      contextWindow: config.contextWindow,
+    });
+    if ((!fitted.fitsBatch || !fitted.fitsWindow) && collapseBeforeRetry) {
+      await collapseBeforeRetry();
+      coveredItems = getCoveredItems();
+      fitted = fitCompactionPrefixToBudget({
+        coveredItems,
+        payloadBudget,
+        limits,
+        contextWindow: config.contextWindow,
+      });
     }
+    const llmMessages = buildLlmMessages(fitted.messages);
+    const actualRaw = fixedOverheadTokens + tokens(llmMessages);
+    const actualUsed = Math.ceil(effectiveTokens(actualRaw, limits));
+    const actualAvailable = Math.floor(config.contextWindow - actualUsed - 256);
+    const fitsAny = actualUsed < limits.ceiling && actualAvailable >= 256;
 
-    // Overflow Step 2: drop earlier tool contents / responses with localContext in memory only (no batching).
-    if (!fit.fitsFull) {
-      const excessForOutput = Math.ceil((fit.used + minReserve + 256 - config.contextWindow) / limits.calibration);
-      const excessForCeiling = Math.ceil((fit.used - limits.ceiling + 512) / limits.calibration);
-      const toFree = Math.max(1, excessForOutput, excessForCeiling);
-      const reduced = localContext(coveredItems, coveredItems.length, toFree);
-      llmMessages = buildLlmMessages(reduced);
-      fit = fitOf(llmMessages);
-    }
-
-    if (!fit.fitsAny) {
-      const err = new Error("待整理对话超出模型窗口，无法生成交接说明");
+    if (!fitsAny) {
+      const err = new Error("待整理对话超出模型窗口或批次预算，无法生成交接说明");
       if (!cancelled()) {
-        try { await rpc({ type: "compact", compactMode: "record_failure", firstEntry, lastEntry, text: "context_overflow" }); } catch { /* best-effort */ }
+        try {
+          await rpc({
+            type: "compact",
+            compactMode: "record_failure",
+            firstEntry,
+            lastEntry,
+            checkpointId: config.compactionState?.lastCheckpointId,
+            strategy: "incremental",
+            batchScalePct: batchBudget.scalePct,
+            text: "context_overflow",
+          });
+        } catch { /* best-effort */ }
       }
       throw err;
     }
 
-    const maxTokens = Math.min(config.maxOutputTokens, fit.available);
-    const idleTimeoutMs = config.handoverIdleTimeoutMs ?? HANDOVER_IDLE_TIMEOUT_MS;
-    const totalTimeoutMs = config.handoverTotalTimeoutMs ?? (maintain ? HANDOVER_BACKGROUND_TIMEOUT_MS : HANDOVER_FOREGROUND_TIMEOUT_MS);
-    const extendedTimeoutMs = maintain
-      ? totalTimeoutMs
-      : Math.max(totalTimeoutMs, config.handoverExtendedTimeoutMs ?? HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS);
+    const maxTokens = Math.max(256, Math.min(config.maxOutputTokens, batchBudget.outputMax, actualAvailable));
+    const totalTimeoutMs = emergency
+      ? Math.min(HANDOVER_EMERGENCY_TIMEOUT_MS, config.handoverTotalTimeoutMs ?? HANDOVER_EMERGENCY_TIMEOUT_MS)
+      : (config.handoverTotalTimeoutMs ?? HANDOVER_BG_BATCH_TIMEOUT_MS);
+    const firstTextTimeoutMs = emergency
+      ? Math.min(HANDOVER_EMERGENCY_FIRST_TEXT_TIMEOUT_MS, totalTimeoutMs)
+      : Math.min(HANDOVER_BG_FIRST_TEXT_TIMEOUT_MS, totalTimeoutMs);
+    const idleTimeoutMs = Math.min(config.handoverIdleTimeoutMs ?? HANDOVER_IDLE_TIMEOUT_MS, totalTimeoutMs);
+    currentCompactTotalMs = totalTimeoutMs;
+    // Allow modest JSON envelope overhead above pre-serialized estimate while still enforcing batch cap.
+    currentCompactMaxRequestTokens = Math.min(
+      limits.ceiling - 1,
+      Math.max(payloadBudget.maxRequestTokens, actualUsed) + 1024,
+    );
+
     const timeoutController = new AbortController();
+    let firstTextTimer: NodeJS.Timeout | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
     let totalTimer: NodeJS.Timeout | undefined;
     let timeoutReason: string | undefined;
     let hasBodyText = false;
+    let compactFirstValidTextMs: number | undefined;
+    let emptyHeartbeatCount = 0;
+
+    // Semantic idle timer: reset ONLY by actual semantic text/thinking progress, never empty HTTP heartbeats.
     const armIdle = () => {
       if (timeoutController.signal.aborted) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
-        timeoutReason = `交接说明超过 ${Math.max(1, Math.round(idleTimeoutMs / 1000))} 秒无新内容`;
+        timeoutReason = `交接说明超过 ${Math.max(1, Math.round(idleTimeoutMs / 1000))} 秒无有效输出`;
         timeoutController.abort(new Error(timeoutReason));
       }, idleTimeoutMs);
       idleTimer.unref?.();
     };
+    firstTextTimer = setTimeout(() => {
+      if (hasBodyText || timeoutController.signal.aborted) return;
+      timeoutReason = `交接说明超过 ${Math.max(1, Math.round(firstTextTimeoutMs / 1000))} 秒未输出首个有效正文`;
+      timeoutController.abort(new Error(timeoutReason));
+    }, firstTextTimeoutMs);
+    firstTextTimer.unref?.();
     totalTimer = setTimeout(() => {
-      if (!maintain && hasBodyText && extendedTimeoutMs > totalTimeoutMs) {
-        totalTimer = setTimeout(() => {
-          timeoutReason = `交接说明超过总时限（${Math.max(1, Math.round(extendedTimeoutMs / 1000))} 秒）`;
-          timeoutController.abort(new Error(timeoutReason));
-        }, extendedTimeoutMs - totalTimeoutMs);
-        totalTimer.unref?.();
-        return;
-      }
       timeoutReason = `交接说明超过总时限（${Math.max(1, Math.round(totalTimeoutMs / 1000))} 秒）`;
       timeoutController.abort(new Error(timeoutReason));
     }, totalTimeoutMs);
     totalTimer.unref?.();
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal;
 
-    const reasoning = handoverReasoning(anthropic ? "anthropic" : "openai", config.reasoning, maintain);
+    const reasoning = handoverReasoning(anthropic ? "anthropic" : "openai", config.reasoning, maintain, emergency);
+    const preserveAnthropicThinking = anthropic && !emergency;
     purpose = "compact";
     activeInvoke = undefined;
     const startedMs = Date.now();
+    const monoStart = performance.now();
     let receipt: WorkerEvent = { type: "snapshot", purpose: "compact", modelStatus: "failed", inputTokens: 0, outputTokens: 0 };
     try {
-      onCompactActivity = armIdle;
+      onCompactRawFrame = (frameText: string) => {
+        if (classifyRawStreamChunk(frameText) === "empty_heartbeat") {
+          emptyHeartbeatCount++;
+        }
+      };
       armIdle();
       const stream = runtime.streamSimple(
         model,
@@ -970,14 +1485,25 @@ export async function run(value: Bridge) {
           reasoning,
           ...(anthropic && {
             cacheRetention: "long" as const,
-            ...(extendedBudget && { thinkingBudgets: { high: extendedBudget } }),
+            ...(preserveAnthropicThinking && extendedBudget ? { thinkingBudgets: { high: extendedBudget } } : {}),
           }),
         },
       );
       for await (const ev of stream) {
-        // Idle timeout is reset on every raw HTTP chunk in fetch; track body text arrival for foreground 3m -> 5m extension.
-        if (ev.type === "text_delta" && ev.delta.trim().length > 0) {
-          hasBodyText = true;
+        if (ev.type === "text_delta") {
+          if (isValidBodyTextDelta(ev.delta)) {
+            if (!hasBodyText) {
+              hasBodyText = true;
+              compactFirstValidTextMs = Math.max(0, Math.round(performance.now() - monoStart));
+              clearTimeout(firstTextTimer);
+              firstTextTimer = undefined;
+            }
+            armIdle();
+          } else {
+            emptyHeartbeatCount++;
+          }
+        } else if (ev.type === "thinking_delta" && isValidBodyTextDelta(ev.delta)) {
+          armIdle();
         }
       }
       const result = await stream.result();
@@ -994,6 +1520,8 @@ export async function run(value: Bridge) {
         cacheRead,
         cacheWrite,
         estimatedTokens: requestEstimate,
+        firstValidTextMs: compactFirstValidTextMs,
+        emptyHeartbeatCount,
       };
       if (cancelled()) {
         receipt.modelStatus = "cancelled";
@@ -1004,22 +1532,56 @@ export async function run(value: Bridge) {
       if (result.stopReason === "length") throw new Error("交接说明输出被截断");
       if (result.stopReason !== "stop") throw new Error(result.errorMessage ?? "交接说明生成未完整结束");
       if (result.content.some((part) => part.type === "toolCall")) throw new Error("交接说明包含工具调用");
-      const rawText = unwrapCodeFence(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(""));
-      if (!rawText) throw new Error("交接说明为空");
-      if (!/^##\s+\S/m.test(rawText)) throw new Error("交接说明缺少分节标题");
-      if (originalTokens > 0 && tokens(rawText) >= originalTokens) throw new Error("交接说明比原文更长");
+      const rawSegmentText = unwrapCodeFence(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(""));
+      // Validate ONLY the newly generated segment body against the new covered turns.
+      const segmentValidation = validateHandoverSummary({
+        text: rawSegmentText,
+        coveredIds,
+        allowedPriorIds,
+        originalTokens: deltaOriginalTokens,
+        spanOriginalTokens: activePriorSegments.length > 0 ? deltaOriginalTokens : effectiveSpanOriginalTokens,
+        priorSummaryTokens: activePriorSegments.length > 0 ? 0 : priorSummaryTokens,
+      });
+      if (!segmentValidation.valid) throw new Error(segmentValidation.reason ?? "段落档案无效");
+      // Programmatically append S_new onto immutable [S1..Sk] without touching earlier segments.
+      const allBranch = snapshot();
+      const firstNonCompaction = coveredEntries.find((entry) => entry.type !== "compaction");
+      const segFirstEntry = firstNonCompaction?.id ?? firstEntry;
+      const assembled = appendStableSegment(
+        activePriorSegments,
+        {
+          firstEntry: segFirstEntry,
+          lastEntry,
+          startedAt: entryTimestamp(allBranch, segFirstEntry),
+          endedAt: entryTimestamp(allBranch, lastEntry),
+          originalTokens: deltaOriginalTokens,
+          body: rawSegmentText,
+        },
+        { contextWindow: config.contextWindow },
+      );
+      const chainCheck = validateSegmentChainCoverage(assembled.segments, manager.getBranch(), {
+        resolveAnchor: (id) => bridge.boundary(id),
+      });
+      if (!chainCheck.valid) throw new Error(chainCheck.reason ?? "分段范围校验失败");
+      const combinedTokens = tokens(assembled.summary);
+      if (effectiveSpanOriginalTokens > 0 && combinedTokens >= effectiveSpanOriginalTokens) {
+        throw new Error("摘要未缩小");
+      }
       receipt.modelStatus = "succeeded";
       return {
-        text: rawText,
+        text: assembled.summary,
+        segments: assembled.segments,
         invokeId: activeInvoke,
         notesSnapshot: ctx.notesSnapshot,
         gatheredAt: ctx.gatheredAt,
-        originalTokens,
+        originalTokens: effectiveSpanOriginalTokens,
+        savedTokens: Math.max(0, effectiveSpanOriginalTokens - combinedTokens),
         durationMs,
         inputTokens,
         outputTokens,
         cacheRead,
         cacheWrite,
+        batchScalePct: batchBudget.scalePct,
       };
     } catch (error) {
       if (cancelled()) {
@@ -1033,12 +1595,17 @@ export async function run(value: Bridge) {
           compactMode: "record_failure",
           firstEntry,
           lastEntry,
+          checkpointId: config.compactionState?.lastCheckpointId,
+          strategy: "incremental",
+          batchScalePct: batchBudget.scalePct,
           text: reason(failure, httpFailure?.status),
         });
       } catch { /* best-effort failure recording */ }
       throw failure;
     } finally {
-      onCompactActivity = undefined;
+      onCompactRawFrame = undefined;
+      currentCompactMaxRequestTokens = undefined;
+      clearTimeout(firstTextTimer);
       clearTimeout(idleTimer);
       clearTimeout(totalTimer);
       const invokeId = activeInvoke;
@@ -1056,12 +1623,13 @@ export async function run(value: Bridge) {
   if (isMaintain) {
     maintenance = new AbortController();
     try {
-      await reduceContext(maintenance.signal, true);
+      const state = await reduceContext(maintenance.signal, true);
       await rpc({
         type: "done",
         entries: config.maintainReason === "prepare" ? undefined : snapshot(),
         inputs: [],
         text: "",
+        maintenanceOutcome: state.maintenanceOutcome,
       });
     } finally {
       globalThis.fetch = originalFetch;
@@ -1075,15 +1643,18 @@ export async function run(value: Bridge) {
     refreshExtensionState();
     const localOnly = retryLocalOnly;
     retryLocalOnly = false;
+    const prepStart = performance.now();
     const state = await reduceContext(signal, false, localOnly);
+    lastContextPrepMs = Math.max(0, Math.round(performance.now() - prepStart));
+    lastContextEstimate = Math.max(0, Math.round(state.level()));
     if (state.unfit()) {
       const wan = (value: number) => `${(value / 10_000).toFixed(1)} 万`;
       const detail = state.trusted || state.level() >= state.hard ? `约 ${wan(state.level())} Token，上限 ${wan(state.hard)}` : `约 ${wan(state.count())} Token，已到模型窗口 ${wan(state.window)}的九成`;
       const live = new Set(contextEntries().map(entry => entry.id));
       const failure = [...failedHere].findLast(([target]) => live.has(targetStart(target)));
       if (failure) {
-        const reason = failure[1] ? `（${failure[1]}）` : '';
-        throw new Error(`上下文自动压缩失败${reason}，预估输入仍超限（${detail}）。原文已保留，请稍后重试。`);
+        const detailReason = failure[1] ? `（${failure[1]}）` : '';
+        throw new Error(`上下文应急压缩失败${detailReason}，预估输入仍超限（${detail}）。原文已保留，请稍后重试或新开话题。`);
       }
       throw new Error(`资料太多，超过了模型一次能读的量（${detail}）。原文已保留，可分段读取或换用窗口更大的模型。`);
     }
@@ -1104,10 +1675,19 @@ export async function run(value: Bridge) {
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       const delta = event.assistantMessageEvent.delta;
       if (delta) {
+        if (isValidBodyTextDelta(delta)) {
+          if (answerFirstValidTextMs === undefined && answerCallStartedAt !== undefined) {
+            answerFirstValidTextMs = Math.max(0, Math.round(performance.now() - answerCallStartedAt));
+          }
+        } else {
+          answerEmptyHeartbeats++;
+        }
         const text = startsParagraph ? "\n\n" + delta : delta;
         send({ type: "delta", text });
         streamedLength += text.length;
         startsParagraph = false;
+      } else {
+        answerEmptyHeartbeats++;
       }
     }
     if (event.type === "message_end" && event.message.role === "assistant") {
@@ -1120,8 +1700,39 @@ export async function run(value: Bridge) {
         if (requestEstimate !== undefined && requestEstimate >= CALIBRATION.minEstimate && Number.isFinite(inputTokens) && inputTokens > 0) {
           taskCalibration = Math.max(taskCalibration, Math.min(CALIBRATION.max, inputTokens / requestEstimate));
         }
+        // Update live in-process cache telemetry ONLY from verified succeeded answers with known input > 0.
+        if (Number.isFinite(inputTokens) && inputTokens > 0) {
+          const readRatio = Math.max(0, Math.min(1, event.message.usage.cacheRead / inputTokens));
+          const prev = liveCacheTelemetry;
+          const prevCount = prev && !prev.modelOrRouteChanged ? Math.min(4, prev.knownSamples) : 0;
+          const prevAvg = prevCount > 0 && typeof prev?.avgCacheReadRatio === "number" ? prev.avgCacheReadRatio : 0;
+          const knownSamples = prevCount + 1;
+          liveCacheTelemetry = {
+            model: config.model,
+            connectionId: prev?.connectionId,
+            knownSamples,
+            cacheHitSamples: (prev && !prev.modelOrRouteChanged ? Math.min(4, prev.cacheHitSamples) : 0) + (event.message.usage.cacheRead > 0 ? 1 : 0),
+            avgCacheReadRatio: (prevAvg * prevCount + readRatio) / knownSamples,
+            lastCacheReadTokens: event.message.usage.cacheRead,
+            lastInputTokens: inputTokens,
+            lastAnswerAt: Date.now(),
+            modelOrRouteChanged: false,
+          };
+        }
       }
-      send({ type: "snapshot", invokeId: activeInvoke, inputTokens, estimatedTokens: requestEstimate, cacheRead: event.message.usage.cacheRead, cacheWrite: event.message.usage.cacheWrite, outputTokens: event.message.usage.output, modelStatus: event.message.stopReason === "error" || overflow ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded" });
+      send({
+        type: "snapshot",
+        invokeId: activeInvoke,
+        inputTokens,
+        estimatedTokens: requestEstimate,
+        cacheRead: event.message.usage.cacheRead,
+        cacheWrite: event.message.usage.cacheWrite,
+        outputTokens: event.message.usage.output,
+        firstValidTextMs: answerFirstValidTextMs,
+        contextPrepMs: lastContextPrepMs,
+        emptyHeartbeatCount: answerEmptyHeartbeats,
+        modelStatus: event.message.stopReason === "error" || overflow ? "failed" : event.message.stopReason === "aborted" ? "cancelled" : "succeeded",
+      });
       activeInvoke = undefined;
     }
   });
@@ -1135,7 +1746,16 @@ export async function run(value: Bridge) {
         const result = last.content.filter((p) => p.type === "text").map((p) => p.text).join("\n");
         const inputs = manager.getBranch().filter((e) => e.type === "custom_message" && e.customType === "nex.input").map((e) => (e as { details?: { inputId?: string } }).details?.inputId).filter((x): x is string => typeof x === "string");
 
-        await rpc({ type: "done", entries: snapshot(), inputs, text: result, progressLength: finalStart });
+        await rpc({
+          type: "done",
+          entries: snapshot(),
+          inputs,
+          text: result,
+          progressLength: finalStart,
+          contextEstimate: lastContextEstimate,
+          contextWindow: config.contextWindow,
+          ...(lastPreparedDeferredReason ? { preparedDeferredReason: lastPreparedDeferredReason } : {}),
+        });
         break;
       }
       const overflow = !requestFailure && last?.role === "assistant" && isContextOverflow(last, config.contextWindow, httpFailure?.status);

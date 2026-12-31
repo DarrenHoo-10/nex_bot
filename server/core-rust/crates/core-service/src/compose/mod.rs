@@ -7,6 +7,7 @@ mod connectors;
 #[cfg(test)]
 mod legacy_approval_tests;
 mod multi;
+pub(crate) use multi::memory_admin;
 pub use channels::{ChannelKeys, Shared};
 #[cfg(feature = "compose-fixtures")]
 pub use multi::fixture_routers;

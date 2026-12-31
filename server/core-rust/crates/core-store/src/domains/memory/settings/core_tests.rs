@@ -174,3 +174,61 @@ async fn exact_headers_and_core_drop_pending_and_withdrawn_sources() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn platform_selection_preserves_custom_choices_and_legacy_toggles() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let old = tx.memory_settings("fixture").await.unwrap();
+        assert_eq!(old["memoryModelSource"], "custom");
+        tx.save_memory_settings(
+            "fixture",
+            &json!({
+                "version":old["version"],"enabled":true,"memoryModelSource":"platform",
+                "model":"ignored","modelConnectionId":"ignored"
+            }),
+        )
+        .await
+        .unwrap();
+        let selected = tx.memory_settings("fixture").await.unwrap();
+        assert_eq!(selected["memoryModelSource"], "platform");
+        assert_eq!(selected["model"], old["model"]);
+        assert_eq!(selected["modelConnectionId"], old["modelConnectionId"]);
+        tx.save_memory_settings(
+            "fixture",
+            &json!({"version":selected["version"],"enabled":false}),
+        )
+        .await
+        .unwrap();
+        let updated = tx.memory_settings("fixture").await.unwrap();
+        assert_eq!(updated["memoryModelSource"], "platform");
+        assert!(
+            tx.save_memory_settings(
+                "fixture",
+                &json!({
+                    "version":updated["version"],"enabled":true,"memoryModelSource":"other"
+                })
+            )
+            .await
+            .is_err()
+        );
+        tx.save_memory_settings(
+            "fixture",
+            &json!({
+                "version":updated["version"],"enabled":true,"memoryModelSource":"custom"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.memory_settings("fixture").await.unwrap()["memoryModelSource"],
+            "custom"
+        );
+        tx.commit().await.unwrap();
+    })
+    .await;
+}

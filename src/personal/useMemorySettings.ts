@@ -2,7 +2,10 @@ import { userErrorText } from "../lib/http-errors";
 import { useEffect, useRef, useState } from 'react';
 import { api, type State } from './api';
 
+type MemoryModelSource = "custom" | "platform";
 type Summary = {
+  memoryModelSource?: MemoryModelSource;
+  platformMemory?: { available: boolean; label?: string; model?: string };
   enabled: number; model: string; modelConnectionId?: string | null;
   fallbackModel?: string; fallbackConnectionId?: string | null;
   /** The external bot that does the background work, and those that could. */
@@ -33,7 +36,7 @@ export function useMemorySettings(state: State, active: boolean) {
     void load(); const timer = setInterval(() => void load(), 5000);
     return () => { generation.current++; clearInterval(timer); };
   }, [active, state.sync.coreId]);
-  async function save(change: { enabled?: boolean } | { model: string; modelConnectionId: string | null } | { fallbackModel: string; fallbackConnectionId: string | null } | { organizerBotId: string | null }) {
+  async function save(change: { enabled?: boolean } | { memoryModelSource: MemoryModelSource } | { model: string; modelConnectionId: string | null } | { fallbackModel: string; fallbackConnectionId: string | null } | { organizerBotId: string | null }) {
     if (!summary || saving.current) return;
     const current = generation.current;
     saving.current = true; setBusy(true); setError('');

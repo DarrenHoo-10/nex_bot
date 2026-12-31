@@ -95,12 +95,30 @@ struct MemorySettingsSection: View {
             }
             .toggleStyle(.switch).tint(Theme.brand).disabled(summary == nil || saving)
             .accessibilityIdentifier("memory-switch")
+            if let summary, summary.platformMemory?.available == true || summary.memoryModelSource == "platform" {
+                ToneSelectField(label: "记忆模型来源",
+                    selection: Binding(get: { summary.memoryModelSource }, set: { save(memoryModelSource: $0) }),
+                    options: [ToneSelectOption(value: "custom", title: "自行配置"),
+                              ToneSelectOption(value: "platform", title: "平台提供")],
+                    disabled: saving, identifier: "memory-model-source")
+                if summary.memoryModelSource == "platform" {
+                    HStack {
+                        Text("记忆模型")
+                        Spacer()
+                        if let profile = summary.platformMemory, profile.available {
+                            Text(profile.label ?? profile.model ?? "平台提供").foregroundStyle(Theme.muted)
+                        } else {
+                            Text("平台模型暂不可用").foregroundStyle(Theme.danger)
+                        }
+                    }.font(.subheadline)
+                }
+            }
             if let summary, summary.enabled {
                 if active, let scope = LibraryScope(workspace) {
                     RecentMemories(workspace: workspace, scope: scope)
                         .id(scope)
                 }
-                modelField(backup: false)
+                if summary.memoryModelSource != "platform" { modelField(backup: false) }
                 HStack {
                     Text("已用 Token")
                     Spacer()
@@ -116,7 +134,7 @@ struct MemorySettingsSection: View {
         VStack(alignment: .leading, spacing: 18) {
             if summary?.enabled == true {
                 organizer
-                modelField(backup: true)
+                if summary?.memoryModelSource != "platform" { modelField(backup: true) }
                 LibraryCompositionSetting(workspace: workspace, active: active && advanced)
             }
             RetrievalSection(workspace: workspace, active: active && advanced)
@@ -182,7 +200,7 @@ struct MemorySettingsSection: View {
     }
 
     private func save(enabled: Bool? = nil, model: String? = nil, modelConnectionId: String? = nil,
-                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil) {
+                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, memoryModelSource: String? = nil) {
         guard active, let current = summary, !saving else { return }
         let mine = generation
         saving = true
@@ -193,7 +211,7 @@ struct MemorySettingsSection: View {
                 let value = try await workspace.saveMemorySettings(enabled: enabled ?? current.enabled, model: model,
                                                                   modelConnectionId: modelConnectionId, fallbackModel: fallbackModel,
                                                                   fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId,
-                                                                  version: current.version)
+                                                                  memoryModelSource: memoryModelSource, version: current.version)
                 if generation == mine { summary = value }
             } catch {
                 guard generation == mine else { return }

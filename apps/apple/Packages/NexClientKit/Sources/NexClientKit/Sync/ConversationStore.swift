@@ -76,10 +76,12 @@ public final class ConversationStore {
     public var isActive = false {
         didSet {
             if isActive && !oldValue { triggerMarkReadIfNeeded() }
+            if !isActive && oldValue { latencyTracker.invalidateAll() }
         }
     }
 
     @ObservationIgnored let workspace: WorkspaceStore
+    @ObservationIgnored let latencyTracker = BotLatencyTracker()
     @ObservationIgnored var loadedSync: SyncIdentity?
     @ObservationIgnored private(set) var refreshFrom: Int?
 
@@ -271,6 +273,10 @@ public final class ConversationStore {
         }
         let nextStreaming = remainingReplies(streaming, history: effectiveHistory)
         if self.streaming != nextStreaming { self.streaming = nextStreaming }
+        // Snapshot streaming text is a replay/resync, never a fresh client first-visible delta.
+        for item in nextStreaming {
+            latencyTracker.invalidateTask(item.taskId)
+        }
         deltaLengths = Dictionary(uniqueKeysWithValues: nextStreaming.map { ($0.taskId, $0.text.utf16.count) })
         if !optimisticMessages.isEmpty {
             let committedKeys = Set(effectiveHistory.compactMap { $0.row.string("source_key") })
@@ -357,6 +363,40 @@ public final class ConversationStore {
         if streaming != next { streaming = next }
     }
 
+    /// Invoked strictly by the foreground SwiftUI assistant body view after it mounts/updates
+    /// with actual rendered body text (never on data mutation, placeholders, thinking/tool rows,
+    /// snapshot replays, or background/inactive scenes).
+    public func notifyAssistantBodyRendered(
+        taskID: String?,
+        text: String,
+        role: String = "assistant",
+        kind: String = "message",
+        foreground: Bool = true,
+        isPlaceholder: Bool = false,
+        isThinking: Bool = false,
+        isToolOnly: Bool = false
+    ) {
+        guard isActive, foreground, focusedMessageID == nil, latencyTracker.pendingCount > 0 else { return }
+        if let sample = latencyTracker.observeVisible(
+            taskID: taskID,
+            text: text,
+            role: role,
+            kind: kind,
+            foreground: true,
+            isReplay: false,
+            isPlaceholder: isPlaceholder,
+            isThinking: isThinking,
+            isToolOnly: isToolOnly
+        ) {
+            Task { [client = workspace.client] in await client.reportClientTiming(sample) }
+        }
+    }
+
+    /// Invalidates all pending client latency timers (e.g. when app leaves foreground scene).
+    public func invalidatePendingLatency() {
+        latencyTracker.invalidateAll()
+    }
+
     func syncExternalReplyWait() {
         guard let bot = workspace.bot(botID),
               bot.isExternalBot,
@@ -418,6 +458,7 @@ public final class ConversationStore {
 
     func reset(keepAcceptedOptimistic: Bool = false) {
         generation += 1
+        latencyTracker.invalidateAll()
         deltaFlushTask?.cancel()
         deltaFlushTask = nil
         clearExternalReplyWait()
@@ -574,7 +615,9 @@ public final class ConversationStore {
             optimisticMessages.append(OptimisticMessage(id: clientID, text: text, createdAt: sentAt, replyJobTitle: nil, sourceKey: "agent-input:\(botID):\(clientID)"))
         }
         do {
-            try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids, ask: ask)
+            latencyTracker.beginSubmit(clientID: clientID, botID: botID, foreground: isActive)
+            let taskID = try await workspace.client.sendInputReturningTask(bot: botID, text: text, clientID: clientID, attachments: ids, ask: ask)
+            latencyTracker.bindTask(clientID: clientID, taskID: taskID)
             if workspace.bot(botID)?.isExternalBot == true {
                 lastExternalSend = (sourceKey: "agent-input:\(botID):\(clientID)", sentAt: Date())
             }
@@ -597,6 +640,7 @@ public final class ConversationStore {
             }
             return true
         } catch {
+            latencyTracker.cancel(clientID: clientID)
             optimisticMessages.removeAll { $0.id == clientID }
             if let previousPreview {
                 workspace.revertOptimisticLastMessage(botID: botID, expectedContent: previewText, expectedCreatedAtMs: sentAtMs, previous: previousPreview)
@@ -638,6 +682,7 @@ public final class ConversationStore {
             }
             return true
         } catch {
+            latencyTracker.cancel(clientID: clientID)
             optimisticMessages.removeAll { $0.id == clientID }
             finishSending()
             let reported = workspace.report(error)
