@@ -1125,6 +1125,8 @@ fn alert_masks_before_truncation_and_obeys_cooldown() {
                     subtitle: Some("~~~code~~~"),
                     body,
                     look: None,
+                    stage: None,
+                    request: None,
                     quiet: false,
                     target: apns::Target::Bot {
                         id: "bot",

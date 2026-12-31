@@ -111,49 +111,71 @@ impl Apns {
         *cache = Some((now, token.clone()));
         Ok(token)
     }
-    pub async fn send(&self, d: Delivery) -> core_domain::Result<ProviderResult> {
-        let live = d.reference.channel == Channel::Activity;
-        if !live && d.reference.channel != Channel::Apns {
-            return Err(CoreError::Invalid);
-        }
-        let Some(token) = d.token else {
-            return Ok(ProviderResult::NotExecuted);
-        };
-        if !(32..=512).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(ProviderResult::NotExecuted);
+    pub(crate) fn build_request(
+        &self,
+        d: &Delivery,
+        token: &str,
+        jwt: &str,
+    ) -> core_domain::Result<ApnsRequest> {
+        if d.payload.body.len() > 4096 {
+            return Err(CoreError::TooLarge);
         }
         let host = if d.sandbox {
             "api.sandbox.push.apple.com"
         } else {
             "api.push.apple.com"
         };
+        let (apns_topic, apns_push_type) = match d.payload.push_type {
+            ApnsPushType::LiveActivity => (
+                format!("{}.push-type.liveactivity", self.topic),
+                "liveactivity",
+            ),
+            ApnsPushType::Background => (self.topic.clone(), "background"),
+            ApnsPushType::Alert => (self.topic.clone(), "alert"),
+        };
+        Ok(ApnsRequest {
+            url: format!("https://{host}/3/device/{token}"),
+            authorization: format!("Bearer {jwt}"),
+            apns_topic,
+            apns_push_type,
+            apns_priority: d.payload.priority,
+            apns_collapse_id: d.payload.collapse_id.clone(),
+            apns_expiration: d.reference.expires_ms / 1000,
+            body: d.payload.body.clone(),
+        })
+    }
+
+    pub async fn send(&self, d: Delivery) -> core_domain::Result<ProviderResult> {
+        let live = d.reference.channel == Channel::Activity;
+        if !live && d.reference.channel != Channel::Apns {
+            return Err(CoreError::Invalid);
+        }
+        let Some(token) = d.token.as_ref() else {
+            return Ok(ProviderResult::NotExecuted);
+        };
+        if !(32..=512).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(ProviderResult::NotExecuted);
+        }
         let now = now_ms() / 1000;
         let Ok(jwt) = self.jwt(now) else {
             return Ok(ProviderResult::NotExecuted);
         };
-        let response = self
+        let built = self.build_request(&d, token.as_str(), jwt.as_str())?;
+        let mut req = self
             .client
-            .post(format!("https://{host}/3/device/{}", token.as_str()))
-            .bearer_auth(jwt.as_str())
-            .header(
-                "apns-topic",
-                if live {
-                    format!("{}.push-type.liveactivity", self.topic)
-                } else {
-                    self.topic.clone()
-                },
-            )
-            .header(
-                "apns-push-type",
-                if live { "liveactivity" } else { "alert" },
-            )
-            .header("apns-priority", if live { "5" } else { "10" })
-            .header("apns-collapse-id", d.payload.collapse_id)
-            .header("apns-expiration", d.reference.expires_ms / 1000)
-            .header("content-type", "application/json")
-            .body(d.payload.body)
-            .send()
-            .await;
+            .post(&built.url)
+            .header("authorization", &built.authorization)
+            .header("apns-topic", &built.apns_topic)
+            .header("apns-push-type", built.apns_push_type)
+            .header("apns-priority", built.apns_priority.to_string())
+            .header("apns-expiration", built.apns_expiration)
+            .header("content-type", "application/json");
+        if let Some(collapse_id) = built.apns_collapse_id.as_deref()
+            && !collapse_id.is_empty()
+        {
+            req = req.header("apns-collapse-id", collapse_id);
+        }
+        let response = req.body(built.body).send().await;
         let mut response = match response {
             Ok(response) => response,
             Err(e) if e.is_builder() || e.is_connect() => return Ok(ProviderResult::NotExecuted),
@@ -185,7 +207,30 @@ impl Apns {
         )
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApnsRequest {
+    pub url: String,
+    pub authorization: String,
+    pub apns_topic: String,
+    pub apns_push_type: &'static str,
+    pub apns_priority: u8,
+    pub apns_collapse_id: Option<String>,
+    pub apns_expiration: i64,
+    pub body: String,
+}
+
 pub fn activity(state: Value, at: i64, end: bool, digest: &str) -> core_domain::Result<Payload> {
+    activity_with_priority(state, at, end, digest, 5)
+}
+
+pub fn activity_with_priority(
+    state: Value,
+    at: i64,
+    end: bool,
+    digest: &str,
+    priority: u8,
+) -> core_domain::Result<Payload> {
     let mut aps = json!({"timestamp":at,"event":if end{"end"}else{"update"},"content-state":state});
     if end {
         aps["dismissal-date"] = json!(at - 1)
@@ -210,8 +255,10 @@ pub fn activity(state: Value, at: i64, end: bool, digest: &str) -> core_domain::
         let body = json!({"aps":aps}).to_string();
         if body.len() <= 4000 {
             return Ok(Payload {
-                collapse_id: hash(&format!("activity:{digest}")),
+                collapse_id: Some(hash(&format!("activity:{digest}"))),
                 body,
+                push_type: ApnsPushType::LiveActivity,
+                priority,
             });
         }
     }
@@ -221,8 +268,10 @@ pub fn activity(state: Value, at: i64, end: bool, digest: &str) -> core_domain::
         return Err(CoreError::TooLarge);
     }
     Ok(Payload {
-        collapse_id: hash(&format!("activity:{digest}")),
+        collapse_id: Some(hash(&format!("activity:{digest}"))),
         body,
+        push_type: ApnsPushType::LiveActivity,
+        priority,
     })
 }
 
@@ -241,14 +290,63 @@ pub enum Target<'a> {
         report: bool,
     },
 }
+
+#[derive(Clone, Copy)]
+pub struct AlertRequest<'a> {
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub quick: bool,
+    pub command: bool,
+    pub hash: Option<&'a str>,
+}
+
 pub struct Alert<'a> {
     pub title: &'a str,
     pub subtitle: Option<&'a str>,
     pub body: &'a str,
     pub look: Option<&'a str>,
+    pub stage: Option<&'a str>,
+    pub request: Option<AlertRequest<'a>>,
     pub quiet: bool,
     pub target: Target<'a>,
 }
+
+pub fn status_label(stage: Option<&str>, request_kind: Option<&str>) -> Option<&'static str> {
+    if let Some(kind) = request_kind {
+        match kind {
+            "permission" => return Some("等你批准"),
+            "question" => return Some("等你回答"),
+            "secret" | "secret-fill" | "secret-reveal" => return Some("等你填密钥"),
+            _ => {}
+        }
+    }
+    match stage? {
+        "needs_you" => Some("等你批准"),
+        "decide" => Some("等你定"),
+        "asked" => Some("等你回答"),
+        "error" => Some("出错了"),
+        "done" => Some("有结果了"),
+        _ => None,
+    }
+}
+
+pub fn format_subtitle(
+    stage: Option<&str>,
+    request_kind: Option<&str>,
+    device_subtitle: Option<&str>,
+) -> Option<String> {
+    let status = status_label(stage, request_kind);
+    let device = device_subtitle
+        .map(|v| push_line(v, ""))
+        .filter(|s| !s.is_empty());
+    match (status, device) {
+        (Some(st), Some(dev)) => Some(format!("{st} · {dev}")),
+        (Some(st), None) => Some(st.to_owned()),
+        (None, Some(dev)) => Some(dev),
+        (None, None) => None,
+    }
+}
+
 #[derive(Default)]
 pub struct Sounds(Mutex<std::collections::HashMap<String, i64>>);
 impl Sounds {
@@ -259,6 +357,16 @@ impl Sounds {
         event: &str,
         now: i64,
     ) -> core_domain::Result<Payload> {
+        let is_bot_ordinary_reply = matches!(
+            alert.target,
+            Target::Bot {
+                approval: false,
+                reminder: false,
+                report: false,
+                ..
+            }
+        ) && alert.stage.is_none()
+            && alert.request.is_none();
         let (thread, mut out, completion, passive, collapse) = match alert.target {
             Target::Cli { session, completed } => (
                 hash(&format!("cli:{session}")),
@@ -281,16 +389,44 @@ impl Sounds {
                 !approval && !report,
             ),
         };
-        let mut message = json!({"title":push_line(alert.title,"NexBot"),"body":push_line(alert.body,"有新消息")});
-        if let Some(sub) = alert
-            .subtitle
-            .map(|v| push_line(v, ""))
-            .filter(|s| !s.is_empty())
+        let request_kind = alert.request.map(|r| r.kind);
+        let can_quick_approve = alert.stage == Some("needs_you")
+            && alert
+                .request
+                .is_some_and(|r| !r.id.is_empty() && r.kind == "permission" && r.quick);
+        let category = if can_quick_approve {
+            "nexbot.approval"
+        } else if alert.request.is_none()
+            && (matches!(alert.stage, Some("asked" | "done")) || is_bot_ordinary_reply)
         {
-            message["subtitle"] = json!(sub)
-        }
+            "nexbot.reply"
+        } else {
+            "nexbot.message"
+        };
+        let is_permission = request_kind == Some("permission");
         let passive = passive || alert.quiet;
-        let mut aps = json!({"alert":message,"thread-id":thread,"mutable-content":1,"category":"nexbot.message","interruption-level":if passive{"passive"}else{"active"}});
+        let interruption_level = if passive {
+            "passive"
+        } else if is_permission {
+            "time-sensitive"
+        } else {
+            "active"
+        };
+
+        let mut message = json!({
+            "title": push_line(alert.title, "NexBot"),
+            "body": push_line(alert.body, "有新消息")
+        });
+        if let Some(sub) = format_subtitle(alert.stage, request_kind, alert.subtitle) {
+            message["subtitle"] = json!(sub);
+        }
+        let mut aps = json!({
+            "alert": message,
+            "thread-id": thread,
+            "mutable-content": 1,
+            "category": category,
+            "interruption-level": interruption_level,
+        });
         if !completion && !passive {
             let mut last = self.0.lock().map_err(|_| CoreError::Internal)?;
             last.retain(|_, t| now.saturating_sub(*t) < 30000);
@@ -303,12 +439,37 @@ impl Sounds {
         }
         out["aps"] = aps;
         out["pushSession"] = json!(session);
+        if let Some(stage) = alert.stage.filter(|s| !s.is_empty()) {
+            out["stage"] = json!(stage);
+        }
+        if let Some(req) = alert.request {
+            let mut req_json = json!({
+                "id": req.id,
+                "kind": req.kind,
+                "quick": req.quick,
+                "command": req.command,
+            });
+            if let Some(h) = req.hash.filter(|s| !s.is_empty()) {
+                req_json["hash"] = json!(h);
+            }
+            out["request"] = req_json;
+        }
         if let Some(look) = alert.look.filter(|s| !s.is_empty()) {
             out["look"] = json!(look)
         }
+        let mut body = out.to_string();
+        if body.len() > 4096 {
+            out["aps"]["alert"]["body"] = json!("有新消息");
+            body = out.to_string();
+            if body.len() > 4096 {
+                return Err(CoreError::TooLarge);
+            }
+        }
         Ok(Payload {
-            collapse_id: if collapse { thread } else { hash(event) },
-            body: out.to_string(),
+            collapse_id: Some(if collapse { thread } else { hash(event) }),
+            body,
+            push_type: ApnsPushType::Alert,
+            priority: if passive { 5 } else { 10 },
         })
     }
 }
@@ -409,5 +570,325 @@ mod tests {
         assert_eq!(first.as_str(), cached.as_str());
         let rotated = apns.jwt(1_700_003_000).unwrap();
         assert_ne!(first.as_str(), rotated.as_str());
+    }
+
+    fn test_apns() -> Apns {
+        Apns::from_pem(
+            "cn.nexorai.nexbot.ios".into(),
+            "KEY1234567".into(),
+            "TEAM123456".into(),
+            &test_pem(),
+        )
+        .expect("test apns")
+    }
+
+    #[test]
+    fn apns_alert_and_activity_snapshots_pin_headers_and_body_under_4kb() {
+        use core_wire::domains::sync_push::PushRef;
+        use uuid::Uuid;
+
+        let apns = test_apns();
+        let token = "ab".repeat(32);
+        let version = Uuid::nil();
+        let exp_ms = 1_700_003_600_000_i64;
+        let now_ms = 1_700_000_000_000_i64;
+
+        let build = |channel: Channel, event: &str, payload: Payload| {
+            let d = Delivery {
+                reference: PushRef {
+                    channel,
+                    version,
+                    digest: hash(&token),
+                    event: event.into(),
+                    expires_ms: exp_ms,
+                },
+                payload,
+                token: Some(Zeroizing::new(token.clone())),
+                sandbox: true,
+            };
+            let req = apns.build_request(&d, &token, "jwt-fixture").unwrap();
+            assert!(
+                req.body.len() <= 4096,
+                "APNs payload exceeds 4KB for {event}: {} bytes",
+                req.body.len()
+            );
+            req
+        };
+
+        // 1. CLI quick permission command -> nexbot.approval + time-sensitive + subtitle 「等你批准 · 开发机」
+        let sounds = Sounds::default();
+        let p = sounds
+            .payload(
+                Alert {
+                    title: "修复登录页",
+                    subtitle: Some("开发机"),
+                    body: "cargo test --lib",
+                    look: None,
+                    stage: Some("needs_you"),
+                    request: Some(AlertRequest {
+                        id: "card-1",
+                        kind: "permission",
+                        quick: true,
+                        command: true,
+                        hash: None,
+                    }),
+                    quiet: false,
+                    target: Target::Cli {
+                        session: "dev1:pi:s1",
+                        completed: false,
+                    },
+                },
+                "sess-1",
+                "card:card-1",
+                now_ms,
+            )
+            .unwrap();
+        let req = build(Channel::Apns, "card:card-1", p);
+        assert_eq!(req.apns_push_type, "alert");
+        assert_eq!(req.apns_topic, "cn.nexorai.nexbot.ios");
+        assert_eq!(req.apns_priority, 10);
+        assert_eq!(req.apns_expiration, 1_700_003_600);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["stage"], "needs_you");
+        assert_eq!(
+            body["request"],
+            json!({"id": "card-1", "kind": "permission", "quick": true, "command": true})
+        );
+        assert_eq!(body["aps"]["category"], "nexbot.approval");
+        assert_eq!(body["aps"]["interruption-level"], "time-sensitive");
+        assert_eq!(body["aps"]["sound"], "default");
+        assert_eq!(body["aps"]["alert"]["subtitle"], "等你批准 · 开发机");
+        assert_eq!(body["aps"]["alert"]["body"], "cargo test --lib");
+
+        // 2. Non-quick Bot approval with hash -> nexbot.message + time-sensitive + subtitle 「等你批准」
+        let sounds = Sounds::default();
+        let p = sounds
+            .payload(
+                Alert {
+                    title: "运维助手",
+                    subtitle: None,
+                    body: "需要执行终端命令，允许吗？",
+                    look: Some("iris"),
+                    stage: Some("needs_you"),
+                    request: Some(AlertRequest {
+                        id: "apr-1",
+                        kind: "permission",
+                        quick: false,
+                        command: false,
+                        hash: Some("deadbeef"),
+                    }),
+                    quiet: false,
+                    target: Target::Bot {
+                        id: "b1",
+                        approval: true,
+                        urgent: false,
+                        reminder: false,
+                        report: false,
+                    },
+                },
+                "sess-1",
+                "approval:apr-1",
+                now_ms,
+            )
+            .unwrap();
+        let req = build(Channel::Apns, "approval:apr-1", p);
+        assert_eq!(req.apns_push_type, "alert");
+        assert_eq!(req.apns_topic, "cn.nexorai.nexbot.ios");
+        assert_eq!(req.apns_priority, 10);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["stage"], "needs_you");
+        assert_eq!(
+            body["request"],
+            json!({"id": "apr-1", "kind": "permission", "quick": false, "command": false, "hash": "deadbeef"})
+        );
+        assert_eq!(body["aps"]["category"], "nexbot.message");
+        assert_eq!(body["aps"]["interruption-level"], "time-sensitive");
+        assert_eq!(body["aps"]["alert"]["subtitle"], "等你批准");
+
+        // 3. Quiet-hours permission approval -> passive + no sound + priority 5
+        let sounds = Sounds::default();
+        let p = sounds
+            .payload(
+                Alert {
+                    title: "修复登录页",
+                    subtitle: Some("开发机"),
+                    body: "npm test",
+                    look: None,
+                    stage: Some("needs_you"),
+                    request: Some(AlertRequest {
+                        id: "card-2",
+                        kind: "permission",
+                        quick: true,
+                        command: true,
+                        hash: None,
+                    }),
+                    quiet: true,
+                    target: Target::Cli {
+                        session: "dev1:pi:s1",
+                        completed: false,
+                    },
+                },
+                "sess-1",
+                "card:card-2",
+                now_ms,
+            )
+            .unwrap();
+        let req = build(Channel::Apns, "card:card-2", p);
+        assert_eq!(req.apns_priority, 5);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["aps"]["interruption-level"], "passive");
+        assert!(body["aps"].get("sound").is_none());
+
+        // 4. Bot ordinary reply -> no stage, no request, no subtitle, nexbot.reply
+        let sounds = Sounds::default();
+        let p = sounds
+            .payload(
+                Alert {
+                    title: "小助手",
+                    subtitle: None,
+                    body: "你好，这是普通回复",
+                    look: Some("blue"),
+                    stage: None,
+                    request: None,
+                    quiet: false,
+                    target: Target::Bot {
+                        id: "b1",
+                        approval: false,
+                        urgent: false,
+                        reminder: false,
+                        report: false,
+                    },
+                },
+                "sess-1",
+                "reply:m1",
+                now_ms,
+            )
+            .unwrap();
+        let req = build(Channel::Apns, "reply:m1", p);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert!(body.get("stage").is_none());
+        assert!(body.get("request").is_none());
+        assert!(body["aps"]["alert"].get("subtitle").is_none());
+        assert_eq!(body["aps"]["category"], "nexbot.reply");
+        assert_eq!(body["aps"]["interruption-level"], "active");
+        assert!(body["aps"].get("sound").is_none());
+
+        // 5. Bot report (done) -> stage=done, subtitle=「有结果了」, nexbot.reply
+        let p = sounds
+            .payload(
+                Alert {
+                    title: "小助手 · 每日简报",
+                    subtitle: None,
+                    body: "今天有 3 项进展",
+                    look: Some("blue"),
+                    stage: Some("done"),
+                    request: None,
+                    quiet: false,
+                    target: Target::Bot {
+                        id: "b1",
+                        approval: false,
+                        urgent: false,
+                        reminder: false,
+                        report: true,
+                    },
+                },
+                "sess-1",
+                "reply:m2",
+                now_ms,
+            )
+            .unwrap();
+        let req = build(Channel::Apns, "reply:m2", p);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["stage"], "done");
+        assert!(body.get("request").is_none());
+        assert_eq!(body["aps"]["alert"]["subtitle"], "有结果了");
+        assert_eq!(body["aps"]["category"], "nexbot.reply");
+
+        // 6. CLI question / secret / decide / asked / error subtitles & categories
+        for (stage, req_opt, expect_sub, expect_cat) in [
+            (
+                "needs_you",
+                Some(AlertRequest {
+                    id: "q1",
+                    kind: "question",
+                    quick: false,
+                    command: false,
+                    hash: None,
+                }),
+                "等你回答 · 开发机",
+                "nexbot.message",
+            ),
+            (
+                "needs_you",
+                Some(AlertRequest {
+                    id: "s1",
+                    kind: "secret",
+                    quick: false,
+                    command: false,
+                    hash: None,
+                }),
+                "等你填密钥 · 开发机",
+                "nexbot.message",
+            ),
+            ("decide", None, "等你定 · 开发机", "nexbot.message"),
+            ("asked", None, "等你回答 · 开发机", "nexbot.reply"),
+            ("error", None, "出错了 · 开发机", "nexbot.message"),
+            ("done", None, "有结果了 · 开发机", "nexbot.reply"),
+        ] {
+            let p = sounds
+                .payload(
+                    Alert {
+                        title: "任务",
+                        subtitle: Some("开发机"),
+                        body: "详情",
+                        look: None,
+                        stage: Some(stage),
+                        request: req_opt,
+                        quiet: false,
+                        target: Target::Cli {
+                            session: "dev1:pi:s1",
+                            completed: stage == "done",
+                        },
+                    },
+                    "sess-1",
+                    &format!("ev:{stage}"),
+                    now_ms,
+                )
+                .unwrap();
+            let req = build(Channel::Apns, &format!("ev:{stage}"), p);
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["stage"], stage);
+            assert_eq!(body["aps"]["alert"]["subtitle"], expect_sub);
+            assert_eq!(body["aps"]["category"], expect_cat);
+        }
+
+        // 7. Live Activity update (priority 10 vs 5) and end snapshots
+        let act_state = json!({
+            "working": 0, "unread": 0, "waiting": 1, "phase": "needs_you", "key": "dev1:pi:s1",
+            "source": "agent",
+            "items": [{
+                "key": "dev1:pi:s1", "phase": "needs_you", "title": "修复登录页",
+                "preview": "npm test", "since": now_ms, "source": "agent",
+                "request": {"id": "card-1", "kind": "permission", "quick": true, "command": true}
+            }]
+        });
+        let p_urgent = activity_with_priority(act_state.clone(), 1_700_000_000, false, "dig", 10).unwrap();
+        let req_urgent = build(Channel::Activity, "live:urgent:1", p_urgent);
+        assert_eq!(req_urgent.apns_push_type, "liveactivity");
+        assert_eq!(req_urgent.apns_topic, "cn.nexorai.nexbot.ios.push-type.liveactivity");
+        assert_eq!(req_urgent.apns_priority, 10);
+        assert_eq!(req_urgent.apns_expiration, 1_700_003_600);
+        let body: Value = serde_json::from_str(&req_urgent.body).unwrap();
+        assert_eq!(body["aps"]["event"], "update");
+        assert_eq!(body["aps"]["stale-date"], 1_700_001_800);
+        assert_eq!(body["aps"]["content-state"]["items"][0]["request"]["quick"], true);
+
+        let p_end = activity_with_priority(json!({"working":0,"unread":0,"waiting":0,"phase":"idle","key":"","items":[]}), 1_700_000_000, true, "dig", 5).unwrap();
+        let req_end = build(Channel::Activity, "live:end:2", p_end);
+        assert_eq!(req_end.apns_push_type, "liveactivity");
+        assert_eq!(req_end.apns_priority, 5);
+        let end_body: Value = serde_json::from_str(&req_end.body).unwrap();
+        assert_eq!(end_body["aps"]["event"], "end");
+        assert_eq!(end_body["aps"]["dismissal-date"], 1_699_999_999);
     }
 }

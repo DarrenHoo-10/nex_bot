@@ -4,7 +4,7 @@
 //! `notification-preview.ts`: every queued `PushRef` is re-verified against the
 //! current database state and redacted with the workspace vault before render.
 use super::push::Payloads;
-use crate::domains::sync_push::apns::{self, Alert, Sounds, Target};
+use crate::domains::sync_push::apns::{self, Alert, AlertRequest, Sounds, Target};
 use core_domain::{
     CoreError, Result,
     access::{WorkspaceContext, WriteFence},
@@ -233,6 +233,14 @@ impl Authoritative {
                 subtitle: None,
                 body: &body,
                 look: look.as_deref(),
+                stage: Some("needs_you"),
+                request: Some(AlertRequest {
+                    id: &row.id,
+                    kind: assessed.kind,
+                    quick: assessed.quick,
+                    command: assessed.command,
+                    hash: (!row.argument_hash.is_empty()).then_some(row.argument_hash.as_str()),
+                }),
                 quiet,
                 target: Target::Bot {
                     id: &row.bot_id,
@@ -304,8 +312,8 @@ impl Authoritative {
         };
         let title = format_bot_title(masks, &bot_name, subject);
 
-        let (urgent, body) = if reminder {
-            (false, "有新的主动提醒，打开 NexBot 查看".to_owned())
+        let (urgent, stage, body) = if reminder {
+            (false, None, "有新的主动提醒，打开 NexBot 查看".to_owned())
         } else {
             let summary = if report {
                 job_summary
@@ -330,7 +338,7 @@ impl Authoritative {
                     std::borrow::Cow::Borrowed(summary)
                 };
                 let cleaned = notification_text(masks, &reason, false, false);
-                (true, format_error_line(&cleaned, fallback))
+                (true, Some("error"), format_error_line(&cleaned, fallback))
             } else if job && job_state.as_deref() == Some("question") {
                 let raw = job_question
                     .as_deref()
@@ -339,6 +347,7 @@ impl Authoritative {
                 let cleaned = notification_text(masks, raw, true, false);
                 (
                     true,
+                    Some("asked"),
                     if cleaned.is_empty() {
                         "有个问题等你确认".to_owned()
                     } else {
@@ -354,6 +363,7 @@ impl Authoritative {
                 };
                 (
                     false,
+                    report.then_some("done"),
                     if cleaned.is_empty() {
                         fallback.to_owned()
                     } else {
@@ -383,6 +393,8 @@ impl Authoritative {
                 subtitle: None,
                 body: &body,
                 look: look.as_deref(),
+                stage,
+                request: None,
                 quiet,
                 target: Target::Bot {
                     id: &bot_id,
@@ -476,6 +488,14 @@ impl Authoritative {
                 subtitle: subtitle.as_deref(),
                 body: &body,
                 look: None,
+                stage: Some("needs_you"),
+                request: Some(AlertRequest {
+                    id: card_id,
+                    kind: assessed.kind,
+                    quick: assessed.quick,
+                    command: assessed.command,
+                    hash: None,
+                }),
                 quiet,
                 target: Target::Cli {
                     session: &row.session_key,
@@ -607,6 +627,8 @@ impl Authoritative {
                 subtitle: subtitle.as_deref(),
                 body: &body,
                 look: None,
+                stage: Some(phase.as_str()),
+                request: None,
                 quiet,
                 target: Target::Cli {
                     session: &key,
@@ -1310,7 +1332,11 @@ mod tests {
             let card_json: Value = serde_json::from_str(&card_payload.body).unwrap();
             assert_eq!(card_json["cliSessionKey"], "dev1:pi:s1");
             assert_eq!(card_json["aps"]["alert"]["title"], "修复登录页");
-            assert_eq!(card_json["aps"]["alert"]["subtitle"], "开发机");
+            assert_eq!(card_json["aps"]["alert"]["subtitle"], "等你批准 · 开发机");
+            assert_eq!(card_json["stage"], "needs_you");
+            assert_eq!(card_json["request"]["id"], "card1");
+            assert_eq!(card_json["request"]["kind"], "permission");
+            assert_eq!(card_json["aps"]["interruption-level"], "time-sensitive");
             assert_eq!(card_json["aps"]["alert"]["body"], "允许读取文件：读取配置");
 
             // 4. Live Activity aggregates bot approval + CLI session, applies theme, and skips stale end while waiting > 0.
@@ -2473,7 +2499,7 @@ mod tests {
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev-on:pi:has-card:needs_you:1000".into(),
+                            event: format!("dev-on:pi:has-card:needs_you:{now}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -2490,7 +2516,7 @@ mod tests {
                 .current(
                     &job,
                     &PushRef {
-                        event: "dev-on:pi:bare-wait:needs_you:1000".into(),
+                        event: format!("dev-on:pi:bare-wait:needs_you:{now}"),
                         ..base.clone()
                     },
                     "sess-1",
@@ -2505,15 +2531,15 @@ mod tests {
 
             // 3. Offline device (missing cli_links) suppresses both card and needs_you.
             for event in [
-                "card:card-off",
-                "dev-off:pi:offline-wait:needs_you:1000",
+                "card:card-off".to_owned(),
+                format!("dev-off:pi:offline-wait:needs_you:{now}"),
             ] {
                 assert!(
                     reader
                         .current(
                             &job,
                             &PushRef {
-                                event: event.into(),
+                                event: event.clone(),
                                 ..base.clone()
                             },
                             "sess-1",
@@ -3060,8 +3086,8 @@ mod tests {
                      INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,seen_at,asked,reply)
                        VALUES(app.current_wid(),'dev1:pi:s1','personal','local-owner','done',{now},{now},{now},'end',NULL,0,0,false,'{reply_enc}'),
                              (app.current_wid(),'dev1:pi:err','personal','local-owner','error',{now},{now},{now},'error','构建失败',0,0,false,NULL);
-                     INSERT INTO app.cli_agent_spans(wid,id,session_key,state,started_at,ended_at)
-                       VALUES(app.current_wid(),1,'dev1:pi:s1','running',{short_start},{now});",
+                     INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','t1',{short_start},{now},'end','{{}}',{now});",
                     short_start = now - 60_000,
                 ),
             )
@@ -3156,7 +3182,7 @@ mod tests {
                 &job,
                 &fence,
                 &format!(
-                    "UPDATE app.cli_agent_spans SET started_at={} WHERE wid=app.current_wid() AND id=1",
+                    "UPDATE app.cli_agent_turns SET started_at={} WHERE wid=app.current_wid() AND session_key='dev1:pi:s1' AND turn_id='t1'",
                     now - 305_000
                 ),
             )

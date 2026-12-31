@@ -279,7 +279,11 @@ impl Registration {
         } else {
             ids(&v["mutedBotIds"])?
         };
-        let reply_raw = ids(&v["replyBotIds"])?;
+        let reply_raw = if v["replyBotIds"].is_null() && v["replyMode"] == "all" {
+            vec![]
+        } else {
+            ids(&v["replyBotIds"])?
+        };
         // When `rules` is sent with `replies=false`, iOS sends `replyMode="selected"`
         // and `replyBotIds=[]` for backwards compatibility with older Cores while still
         // expecting Bot completion reports & urgent replies for all non-muted bots.

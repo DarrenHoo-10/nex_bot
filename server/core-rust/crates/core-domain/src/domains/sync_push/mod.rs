@@ -300,9 +300,18 @@ pub trait Notifications: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApnsPushType {
+    Alert,
+    Background,
+    LiveActivity,
+}
+
 pub struct Payload {
-    pub collapse_id: String,
+    pub collapse_id: Option<String>,
     pub body: String,
+    pub push_type: ApnsPushType,
+    pub priority: u8,
 }
 pub struct Delivery {
     pub reference: PushRef,
