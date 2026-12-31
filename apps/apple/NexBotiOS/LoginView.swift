@@ -22,9 +22,14 @@ struct LoginView: View {
     }
 
     var body: some View {
-        ZStack {
-            Theme.canvas.ignoresSafeArea()
-            form
+        AuthSheet {
+            LoginForm(model: model, originError: originError)
+        }
+        .overlay(alignment: .topTrailing) {
+            if model.emailLoginAddress == nil, model.registration == nil,
+               model.accountChoice == nil, !model.isWaitingForBrowser {
+                serverButton
+            }
         }
         .foregroundStyle(Theme.foreground)
         .alert("服务器地址", isPresented: $editingOrigin) {
@@ -54,34 +59,22 @@ struct LoginView: View {
         }
     }
 
-    private var form: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                LoginForm(model: model, originError: originError)
-                    .padding(24)
-                    .cardStyle(radius: IOSToneRadius.xl)
-                    .frame(maxWidth: 420)
-
-                Button {
-                    originDraft = originLabel
-                    editingOrigin = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("服务器：\(originLabel)")
-                        Image(systemName: "pencil").font(.caption2)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(serverEditDisabled)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 20).padding(.vertical, 40)
+    private var serverButton: some View {
+        Button {
+            originDraft = originLabel
+            editingOrigin = true
+        } label: {
+            Label("服务器", systemImage: "globe")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.foreground)
+                .padding(.horizontal, 11).padding(.vertical, 6)
+                .background(Theme.canvas.opacity(0.72), in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
-        .scrollDismissesKeyboard(.interactively)
-        .defaultScrollAnchor(.center)
+        .accessibilityLabel("服务器：\(originLabel)")
+        .buttonStyle(.plain)
+        .disabled(serverEditDisabled)
+        .padding(.trailing, 16)
     }
 }

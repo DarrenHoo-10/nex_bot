@@ -223,12 +223,6 @@ export interface ComposerStarter {
 /** Biggest attachment the computer accepts. */
 export const ATTACH_MAX = 8 * 1024 * 1024;
 
-export interface ComposerSuggestion {
-  text: string;
-  id?: string;
-  turnId?: string;
-}
-
 export interface ComposerProps {
   /** Supplied by connected session panes (main and pinned). */
   draftStream?: CliStream;
@@ -279,13 +273,9 @@ export interface ComposerProps {
   onManageAccounts?(): void;
   /** Optional integrated top cap rendered inside the top of the composer card (used by desktop New Session). */
   header?: ReactNode;
-  /** Auto-suggested next-step prompt shown as ghost text when the draft is empty. */
-  suggestion?: ComposerSuggestion;
-  /** Called when the user adopts or dismisses the current suggestion. */
-  onDismissSuggestion?(): void;
 }
 
-export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, handingOver, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, header, suggestion, onDismissSuggestion }: ComposerProps) {
+export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, onCompact, compactOutstanding, queueBusy, handingOver, onUploadPreview, onInterrupt, notes=NO_NOTES, onNotes, draft, starter, features, launch, appliedEffort, onLaunch, steerQuestionId, interruptWaiting, permissions, telemetry, hideCompanions, companionsActive = true, autoFocus, celebrateNonce, onInspectPaste, accounts, activeAccountId, onSwitchAccount, onManageAccounts, header }: ComposerProps) {
   const mode = draft || starter ? {kind:"send",running:false,outside:false} as const : composerMode(session);
   const review=useReview(), details=draft?undefined:review?.records[session.key];
   const model=draft?.model || details?.model || review?.models[session.engine]?.[0] || session.model?.trim() || "";
@@ -396,7 +386,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [composing, setComposing] = useState(false);
-  const [dismissedSuggestionToken, setDismissedSuggestionToken] = useState("");
   const imeEndedAt = useRef(0);
   const mounted = useRef(true);
   // outside the review fixture: the CLI's own models and effort levels
@@ -495,7 +484,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     setError("");
     setNote("");
     setComposing(false);
-    setDismissedSuggestionToken("");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
@@ -659,46 +647,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
     if (syncedKeyRef.current !== originKey) return;
     onInspectPasteRef.current?.(card, () => expandPasteCard(card, originKey), () => removePasteCard(card, originKey));
   }, [expandPasteCard, removePasteCard]);
-  const normalizedSuggestion = suggestion?.text.trim() ?? "";
-  const suggestionToken = normalizedSuggestion
-    ? `${key}\0${suggestion?.id ?? suggestion?.turnId ?? ""}\0${normalizedSuggestion}`
-    : "";
-  const showSuggestion = Boolean(
-    normalizedSuggestion &&
-    dismissedSuggestionToken !== suggestionToken &&
-    text === "" &&
-    !composing &&
-    !starter &&
-    !draft &&
-    !dictating &&
-    session.online &&
-    session.state !== "running" &&
-    mode.kind !== "blocked" &&
-    !sending &&
-    !busy &&
-    !fieldReadOnly &&
-    !failedDraft &&
-    !hasPastes &&
-    !hasAttachments &&
-    !skill &&
-    notes.length === 0 &&
-    extra.goal === null,
-  );
-  const dismissSuggestion = useCallback(() => {
-    if (!suggestionToken) return;
-    setDismissedSuggestionToken(suggestionToken);
-    onDismissSuggestion?.();
-  }, [suggestionToken, onDismissSuggestion]);
-  const acceptSuggestion = useCallback(() => {
-    if (!showSuggestion || !normalizedSuggestion) return;
-    const activeKey = keyRef.current;
-    if (syncedKeyRef.current !== activeKey) return;
-    if (textStateRef.current !== "" || drafts.get(activeKey)?.text) return;
-    pendingSelectionRef.current = { caret: normalizedSuggestion.length, scrollEnd: true };
-    change(normalizedSuggestion);
-    dismissSuggestion();
-    draftRef.current?.focus({ preventScroll: true });
-  }, [showSuggestion, normalizedSuggestion, change, dismissSuggestion, draftRef]);
   // a new session may start without a message: it only opens the CLI in that folder
   const canSubmit = compactCommand ? !compactOutstanding : (starter ? starter.ready : (hasBody || hasAttachments)) && (extra.goal===null || !!goal);
   const stopOnly = mode.kind==="send" && mode.running && !handingOver && !sending && !(hasBody || hasAttachments || compactCommand);
@@ -942,10 +890,10 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           ) : null}
         </div>
       )}
-      <div className="na-input-wrap" data-has-suggestion={showSuggestion ? "1" : undefined}>
+      <div className="na-input-wrap">
         <textarea ref={draftRef} autoFocus={!!draft || !!starter || !!autoFocus} readOnly={fieldReadOnly}
           aria-label="发送给 Agent 的消息"
-          placeholder={showSuggestion ? "" : onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
+          placeholder={onFloatSent ? "发消息…" : starter ? "要做什么？" : draft ? "发消息" : "发消息，或输入 / 选择命令和技能"}
           rows={1}
           value={text}
           onFocus={() => setPhotoTrayOpen(false)}
@@ -976,24 +924,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
           }}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || composing || Date.now() - imeEndedAt.current < 150) return;
-            if (
-              event.key === "Tab" &&
-              !event.shiftKey &&
-              !event.ctrlKey &&
-              !event.altKey &&
-              !event.metaKey &&
-              showSuggestion &&
-              panel !== "skill"
-            ) {
-              event.preventDefault();
-              if (!event.repeat) acceptSuggestion();
-              return;
-            }
-            if (event.key === "Escape" && showSuggestion && !panel) {
-              event.preventDefault();
-              dismissSuggestion();
-              return;
-            }
             if ((event.key === "ArrowDown" || event.key === "ArrowUp") && panel === "skill" && slashSearch) {
               const rows = formRef.current?.querySelectorAll<HTMLButtonElement>("button[data-skill-result]:not(:disabled)");
               const target = rows?.[event.key === "ArrowDown" ? 0 : rows.length - 1];
@@ -1005,23 +935,6 @@ export function Composer({ session, draftStream, inputRef, onSend, onFloatSent, 
             }
           }}
         />
-        {showSuggestion ? (
-          <div className="na-suggestion-layer">
-            <span className="na-suggestion-text">{normalizedSuggestion}</span>
-            <button
-              type="button"
-              className="na-suggestion-tab"
-              tabIndex={-1}
-              aria-label="填入下一步建议"
-              title="按 Tab 填入建议"
-              onMouseDown={(event) => event.preventDefault()}
-              onPointerDown={(event) => event.stopPropagation()}
-              onClick={acceptSuggestion}
-            >
-              Tab
-            </button>
-          </div>
-        ) : null}
       </div>
       {panel === "context" && <div ref={contextPanel} className="na-compose-pop" data-panel="context"
         popover="manual" role="dialog" aria-label="上下文窗口" tabIndex={-1}>

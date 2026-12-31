@@ -30,9 +30,23 @@ export function accountDefaultLabel(acc: CliAccountView): string | null {
   return acc.name.trim() === "默认" ? "当前默认" : "默认";
 }
 
-export function accountStatusMeta({ status, statusDetail, api }: CliAccountView): { label: string; tone?: "warn" | "danger" } | null {
+export function accountStatusMeta({ status, statusDetail, api, agyPool }: CliAccountView): { label: string; tone?: "warn" | "danger" } | null {
   // An API account has nothing to sign in to: its check only says what went wrong.
   if (api && status !== "ok" && statusDetail) return { label: statusDetail, tone: status === "conflict" ? "danger" : "warn" };
+  if (agyPool) {
+    if (status === "ok" && !statusDetail) return null;
+    const detail = statusDetail ?? "";
+    if (/令牌已失效|身份不匹配/.test(detail)) return { label: "令牌失效", tone: "danger" };
+    if (/额度已用尽/.test(detail)) return { label: "额度用尽", tone: "warn" };
+    if (/本机 Antigravity/.test(detail)) return { label: "需登录本机", tone: "warn" };
+    if (/未安装/.test(detail)) return { label: "未安装 AGY", tone: "warn" };
+    if (/未接入/.test(detail)) return { label: "未接入", tone: "danger" };
+    if (/无法连接|心跳/.test(detail)) return { label: "不可达", tone: "warn" };
+    if (status === "unauth") return { label: "令牌失效", tone: "danger" };
+    if (status === "conflict") return { label: "未接入", tone: "danger" };
+    if (status === "missing") return { label: "未安装 AGY", tone: "warn" };
+    return { label: detail || "不可达", tone: "warn" };
+  }
   switch (status) {
     case "ok":
       return null;
@@ -72,6 +86,15 @@ export function accountHost(baseUrl: string): string {
 
 /** The line under an account's name: the endpoint and model it uses, or what is left of its weekly quota. */
 export function AccountUsage({ account, compact = false }: { account: CliAccountView; compact?: boolean }) {
+  if (account.agyPool) {
+    const host = accountHost(account.agyPool.gatewayUrl);
+    const detail = !compact && account.statusDetail ? account.statusDetail : undefined;
+    return (
+      <span className="na-acc-card-sub" title={detail ? `${account.agyPool.gatewayUrl} · ${detail}` : account.agyPool.gatewayUrl}>
+        {[host, detail].filter(Boolean).join(" · ")}
+      </span>
+    );
+  }
   if (!account.api) return <AccountWeeklyQuota weekly={account.weekly} compact={compact}/>;
   const { baseUrl, model, keyHint } = account.api;
   return <span className="na-acc-card-sub" title={baseUrl}>

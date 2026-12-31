@@ -95,6 +95,7 @@ POST	/api/cancel	W	N
 GET	/api/cli-agents	W	N
 GET	/api/cli-agents/accounts	W	N
 POST	/api/cli-agents/accounts/default	W	N
+POST	/api/cli-agents/accounts/pool-scan	W	N
 POST	/api/cli-agents/accounts/probe	W	N
 POST	/api/cli-agents/accounts/remove	W	N
 POST	/api/cli-agents/accounts/shell-import	W	N

@@ -107,6 +107,7 @@ impl PgWrite {
                 if input["expectedStartOpId"] != op {
                     return Err(device_busy());
                 }
+                self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
                 let n=sqlx::query("INSERT INTO app.cli_agent_abandoned_starts(wid,op_id,workbench_id,device_id,created_at)
                 SELECT wid,id,$2,device_id,$3 FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1 AND op='start' AND status='unknown' AND finished_at IS NOT NULL FOR UPDATE")
                 .bind(op).bind(id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;

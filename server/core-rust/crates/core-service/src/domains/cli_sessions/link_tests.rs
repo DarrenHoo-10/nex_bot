@@ -242,9 +242,6 @@ async fn linked(db: &Database) -> (Hub, Uuid) {
         VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
     let mut tx = store.write(job, &f).await.unwrap();
     tx.cli_link("d", socket).await.unwrap();
-    tx.cli_set("next-step/settings", &json!({"enabled":true}))
-        .await
-        .unwrap();
     tx.commit().await.unwrap();
     let cap=CliAgentsCapability::parse(&json!({"version":1,"engines":["pi"],"terminal":{"name":"herdr-core","version":"1","ready":true}})).unwrap();
     let mut link = Link {
@@ -644,7 +641,7 @@ async fn turn_events_reject_clock_outliers_and_duplicate_digests_preserve_time()
 }
 
 #[tokio::test]
-async fn native_suggestion_is_persisted_before_watchers_see_it() {
+async fn legacy_suggestions_are_ignored_without_persisting_or_forwarding() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
         let key = "d:pi:test";
@@ -657,9 +654,7 @@ async fn native_suggestion_is_persisted_before_watchers_see_it() {
             json!({"type":"cli.suggestion","sourceTurnId":"t:ended","text":"next"}),
         )
         .await;
-        let v = events.try_recv().unwrap();
-        assert_eq!(v["source"], "native");
-        assert_eq!(v["sourceTurnId"], "t");
+        assert!(events.try_recv().is_err());
         for text in ["next", "conflicting"] {
             history(
                 &h,
@@ -670,7 +665,7 @@ async fn native_suggestion_is_persisted_before_watchers_see_it() {
         }
         assert!(events.try_recv().is_err());
         assert!(
-            h.0.store
+            !h.0.store
                 .read(&h.0.job)
                 .await
                 .unwrap()

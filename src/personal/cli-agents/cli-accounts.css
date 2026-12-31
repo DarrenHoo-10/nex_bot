@@ -91,7 +91,8 @@
 .na-acc-row-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px 6px;
   min-width: 0;
 }
 
@@ -455,6 +456,118 @@
 .na-acc-shell-row[data-added] {
   cursor: default;
   opacity: 0.6;
+}
+
+.na-acc-pool-import {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--primary, var(--na-accent, #176643)) 30%, var(--border, #d1d5db));
+  border-radius: 10px;
+  background: var(--na-soft, color-mix(in srgb, var(--primary, #176643) 8%, transparent));
+}
+
+.na-acc-pool-import-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.na-acc-pool-import-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground, var(--na-ink, #111827));
+}
+
+.na-acc-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, var(--na-line, #e5e7eb));
+  border-radius: 10px;
+  background: var(--background, var(--na-paper, #fff));
+}
+
+.na-acc-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--muted-foreground, var(--na-muted, #6b7280));
+}
+
+.na-acc-step[data-state="running"] {
+  color: var(--foreground, var(--na-ink, #111827));
+  font-weight: 500;
+}
+
+.na-acc-step[data-state="done"] {
+  color: var(--success-ink, #15803d);
+}
+
+.na-acc-step[data-state="error"] {
+  color: var(--destructive, #dc2626);
+}
+
+.na-acc-step-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+}
+
+.na-acc-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.4;
+}
+
+.na-acc-step-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.na-acc-step-detail {
+  font-size: 12px;
+  color: var(--muted-foreground, var(--na-muted, #6b7280));
+  word-break: break-word;
+}
+
+.na-acc-step[data-state="error"] .na-acc-step-detail {
+  color: var(--destructive, #dc2626);
+}
+
+.na-acc-pool-connected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--success, #16a34a) 12%, transparent);
+  color: var(--success-ink, #15803d);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+@media (max-width: 480px) {
+  .na-acc-pool-import {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 
 .na-acc-toggle {

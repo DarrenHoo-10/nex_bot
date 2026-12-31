@@ -1,4 +1,4 @@
-//! CLI Hub Assistance adapter for translation, next-step suggestions,
+//! CLI Hub Assistance adapter for translation,
 //! topic fork (D07) and supervision triage model calls, usage accounting
 //! and receipt reconciliation.
 //!
@@ -408,161 +408,6 @@ impl CliAssistance {
         Ok(json!({"botId": bot, "conversationId": conversation_id}))
     }
 
-    async fn cancel_unsent_next_step(&self, ctx: &WorkspaceContext, call: &Call, request_id: &str) {
-        if let Ok(fence) = ctx.claim(&self.store, call).await
-            && let Ok(mut tx) = self.store.write(ctx, &fence).await
-            && tx.cli_cancel_unsent_next_step(request_id).await.is_ok()
-        {
-            let _ = tx.commit().await;
-        }
-    }
-
-    async fn next_step_turn(
-        &self,
-        ctx: &WorkspaceContext,
-        task: &Task,
-        call: &Call,
-    ) -> Result<Value> {
-        if task.input["purpose"].as_str() != Some("cli-next-step") {
-            return Err(CoreError::Invalid);
-        }
-        let instruction = task.input["instruction"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(CoreError::Invalid)?;
-        let content = task.input["content"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(CoreError::Invalid)?;
-        let requested_max = task.input["maxOutput"]
-            .as_i64()
-            .filter(|n| (1..=256).contains(n))
-            .unwrap_or(256);
-        let selection = &task.input["selection"];
-
-        let mut read = self.store.read(ctx).await?;
-        let Some(config) =
-            resolve_selection(&mut read, &self.cipher, &self.network, selection).await?
-        else {
-            drop(read);
-            self.cancel_unsent_next_step(ctx, call, &task.source).await;
-            return Err(CoreError::Invalid);
-        };
-        drop(read);
-
-        let maximum = requested_max
-            .min(config.max_output_tokens)
-            .min(config.context_window / 4);
-        let input_est = estimate_text(instruction) + estimate_text(content) + 128;
-        if maximum <= 0 || input_est + maximum > config.context_window - 256 {
-            self.cancel_unsent_next_step(ctx, call, &task.source).await;
-            return Err(CoreError::Invalid);
-        }
-
-        let anthropic = match config.selection.provider.as_str() {
-            "anthropic" => true,
-            "openai" => false,
-            _ => {
-                self.cancel_unsent_next_step(ctx, call, &task.source).await;
-                return Err(CoreError::Invalid);
-            }
-        };
-        let url = match completion_url(
-            &config.selection.provider,
-            &config.selection.endpoint,
-            &self.network,
-        ) {
-            Ok(url) => url,
-            Err(err) => {
-                self.cancel_unsent_next_step(ctx, call, &task.source).await;
-                return Err(pre_send_error(err));
-            }
-        };
-        let mut payload = build_payload(
-            anthropic,
-            &config.selection.model,
-            instruction,
-            content,
-            maximum,
-        );
-        apply_low_reasoning_effort(anthropic, &config.selection.model, &mut payload);
-
-        let http = match provider::client(&self.network, &url, Purpose::List).await {
-            Ok(client) => client,
-            Err(err) => {
-                self.cancel_unsent_next_step(ctx, call, &task.source).await;
-                return Err(pre_send_error(err));
-            }
-        };
-        let prepared = match build_request(&http, url, anthropic, &config.api_key, &payload) {
-            Ok(req) => req,
-            Err(err) => {
-                self.cancel_unsent_next_step(ctx, call, &task.source).await;
-                return Err(pre_send_error(err));
-            }
-        };
-        drop(config);
-
-        let revoked = self.store.revoked();
-        if revoked.is_cancelled() {
-            return Err(CoreError::StaleFence);
-        }
-        if call.check().is_err() {
-            self.cancel_unsent_next_step(ctx, call, &task.source).await;
-            return Err(CoreError::Invalid);
-        }
-        let fence = ctx.claim(&self.store, call).await?;
-        if let Err(err) = self.store.validate(ctx, &fence).await {
-            if err != CoreError::StaleFence
-                && let Ok(mut tx) = self.store.write(ctx, &fence).await
-                && tx.cli_cancel_unsent_next_step(&task.source).await.is_ok()
-            {
-                let _ = tx.commit().await;
-            }
-            return Err(if err == CoreError::StaleFence {
-                err
-            } else {
-                CoreError::Invalid
-            });
-        }
-
-        let outcome = tokio::select! {
-            biased;
-            () = revoked.cancelled() => return Err(CoreError::StaleFence),
-            () = call.cancel.cancelled() => SendOutcome::Unknown,
-            () = tokio::time::sleep_until(call.deadline) => SendOutcome::Unknown,
-            outcome = send_once(http, prepared, anthropic) => outcome,
-        };
-
-        match outcome {
-            SendOutcome::NotSent(_) => {
-                if let Ok(mut tx) = self.store.write(ctx, &fence).await
-                    && tx.cli_cancel_unsent_next_step(&task.source).await.is_ok()
-                {
-                    let _ = tx.commit().await;
-                }
-                Err(CoreError::Invalid)
-            }
-            SendOutcome::Failed(_) => Err(CoreError::Invalid),
-            SendOutcome::Invalid(usage) => Ok(json!({
-                "invalid": true,
-                "usage": triage::usage_json(&usage),
-            })),
-            SendOutcome::Unknown => {
-                if let Ok(mut tx) = self.store.write(ctx, &fence).await
-                    && tx.cli_mark_next_step_unknown(&task.source).await.is_ok()
-                {
-                    let _ = tx.commit().await;
-                }
-                Err(CoreError::UnknownEffect)
-            }
-            SendOutcome::Succeeded(text, usage) => Ok(json!({
-                "text": text,
-                "usage": triage::usage_json(&usage),
-            })),
-        }
-    }
-
     async fn triage_turn(&self, ctx: &WorkspaceContext, task: &Task, call: &Call) -> Result<Value> {
         let content = triage::build_triage_content(&task.input)?;
         let requested_max = task.input["maxOutput"]
@@ -675,39 +520,6 @@ impl CliAssistance {
                     }))
                 }
             }
-        }
-    }
-}
-
-fn apply_low_reasoning_effort(anthropic: bool, model: &str, payload: &mut Value) {
-    let name = model
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let low = name == "minimax-m3.1-flash"
-        || if anthropic {
-            [
-                "claude-3-7",
-                "claude-sonnet-4",
-                "claude-opus-4",
-                "claude-haiku-4",
-                "claude-4",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        } else {
-            prefers_max_completion_tokens(&name)
-                || ["gpt-5", "gpt-6"].iter().any(|prefix| {
-                    name.strip_prefix(prefix)
-                        .is_some_and(|tail| tail.is_empty() || tail.starts_with(['-', '.']))
-                })
-        };
-    if low {
-        if anthropic {
-            payload["output_config"] = json!({"effort": "low"});
-        } else {
-            payload["reasoning_effort"] = json!("low");
         }
     }
 }
@@ -952,7 +764,6 @@ impl Assistance for CliAssistance {
                     Some("translate") => self.translate_part(ctx, task, call).await,
                     _ => Err(CoreError::Invalid),
                 },
-                "next_step" => self.next_step_turn(ctx, task, call).await,
                 "fork" => self.fork_topic(ctx, task, call).await,
                 "triage" => self.triage_turn(ctx, task, call).await,
                 _ => Err(CoreError::MissingService),
@@ -987,19 +798,6 @@ impl Assistance for CliAssistance {
                     // Uncertain or text-less rows must never fabricate a reply or authorize a resend.
                     Some(_) => Err(CoreError::UnknownEffect),
                     // Missing evidence maps to UnknownEffect in translation::receipt_result.
-                    None => Err(CoreError::NotFound),
-                },
-                "next_step" => match self
-                    .store
-                    .read(ctx)
-                    .await?
-                    .cli_next_step_usage_status(source)
-                    .await?
-                    .as_deref()
-                {
-                    Some("failed" | "invalid") => Err(CoreError::Invalid),
-                    // Never fabricate a suggestion or authorize a duplicate model call/charge.
-                    Some(_) => Err(CoreError::UnknownEffect),
                     None => Err(CoreError::NotFound),
                 },
                 "fork" => match self.store.read(ctx).await?.cli_fork_receipt(source).await? {
@@ -1566,40 +1364,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn next_step_model_call_usage_low_reasoning_and_fail_closed_receipt() {
+    async fn supervision_lease_fails_closed_after_revocation() {
         isolated(|db| async move {
             let store = db.store().await;
             let job = ctx_for(db.wid, Principal::Job("workspace".into()), None).await;
             let cipher = Arc::new(WorkspaceCipher::from_root(&[31; 32], None).unwrap());
-            let mode = Arc::new(AtomicUsize::new(0));
-            let server_mode = mode.clone();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let app = Router::new().route(
-                    "/v1/chat/completions",
-                    post(move |Json(body): Json<Value>| {
-                        let server_mode = server_mode.clone();
-                        async move {
-                            assert_eq!(body["reasoning_effort"], "low");
-                            assert_eq!(body["stream"], false);
-                            match server_mode.load(Ordering::SeqCst) {
-                                1 => (StatusCode::BAD_GATEWAY, Json(json!({}))),
-                                _ => (
-                                    StatusCode::OK,
-                                    Json(json!({
-                                        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "{\"suggestion\":\"运行单元测试\"}"}}],
-                                        "usage": {"prompt_tokens": 80, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 10}}
-                                    })),
-                                ),
-                            }
-                        }
-                    }),
-                );
-                axum::serve(listener, app).await.unwrap();
-            });
-
-            seed_model(&db, &store, &job, &cipher, "openai", &endpoint, "gpt-5-mini").await;
             let chat: Arc<ChatServices> =
                 Arc::new(core_store::domains::conversations::fixture::Local);
             let port = CliAssistance::new(
@@ -1610,91 +1379,12 @@ mod tests {
                 chat,
                 "",
             );
-            let fence = job.claim(&store, &call()).await.unwrap();
-
-            let make_task = |source: &str, selection: Value| Task {
-                attempt: 1,
-                kind: "next_step".into(),
-                source: source.into(),
-                key: "dev1:pi:s1".into(),
-                input: json!({
-                    "selection": selection,
-                    "purpose": "cli-next-step",
-                    "instruction": "Predict next user prompt as JSON.",
-                    "content": "<session_context><recent_messages><assistant>Fixed bug.</assistant></recent_messages></session_context>",
-                    "maxOutput": 256,
-                    "timeoutMs": 15000,
-                    "reserved": true
-                }),
-                reconcile: false,
-            };
-
-            // Successful next_step invocation uses low reasoning effort and returns text + usage.
-            let ok_task = make_task(
-                "ns-ok",
-                json!({"connectionId": "default", "model": "gpt-5-mini"}),
-            );
-            let reply = port.perform(&job, &ok_task, &call()).await.unwrap();
-            assert_eq!(reply["text"], "{\"suggestion\":\"运行单元测试\"}");
-            assert_eq!(reply["usage"]["inputTokens"], 80);
-            assert_eq!(reply["usage"]["outputTokens"], 12);
-            assert_eq!(reply["usage"]["cacheRead"], 10);
-
-            // Pre-send unavailable model cancels unsent reservation (0 reserved tokens) with definite failure receipt.
-            let bad_task = make_task(
-                "ns-unsent",
-                json!({"connectionId": "missing", "model": "gpt-5-mini"}),
-            );
-            let mut tx = store.write(&job, &fence).await.unwrap();
-            tx.cli_book(&bad_task, "gpt-5-mini", 500).await.unwrap();
-            tx.commit().await.unwrap();
-            assert_eq!(
-                port.perform(&job, &bad_task, &call()).await,
-                Err(CoreError::Invalid)
-            );
-            let unsent: (String, i64) = sqlx::query_as(
-                "SELECT status, reserved_tokens FROM app.cli_next_step_usage WHERE wid=$1 AND id='ns-unsent'",
-            )
-            .bind(db.wid)
-            .fetch_one(&db.admin)
-            .await
-            .unwrap();
-            assert_eq!(unsent, ("failed".into(), 0));
-            assert_eq!(
-                port.receipt(&job, "next_step", "ns-unsent", &call()).await,
-                Err(CoreError::Invalid)
-            );
-
-            // 502 uncertain outcome marks reserved row unknown and fails closed on receipt lookup.
-            let unk_task = make_task(
-                "ns-unk",
-                json!({"connectionId": "default", "model": "gpt-5-mini"}),
-            );
-            let mut tx = store.write(&job, &fence).await.unwrap();
-            tx.cli_book(&unk_task, "gpt-5-mini", 500).await.unwrap();
-            tx.commit().await.unwrap();
-            mode.store(1, Ordering::SeqCst);
-            assert_eq!(
-                port.perform(&job, &unk_task, &call()).await,
-                Err(CoreError::UnknownEffect)
-            );
-            assert_eq!(
-                port.receipt(&job, "next_step", "ns-unk", &call()).await,
-                Err(CoreError::UnknownEffect)
-            );
-            assert_eq!(
-                port.receipt(&job, "next_step", "ns-missing", &call()).await,
-                Err(CoreError::NotFound)
-            );
-
             // Revoking the workspace lease causes supervision automation_lease to fail closed.
             store.revoke();
             assert_eq!(
                 port.automation_lease(&job, &call()).await.err(),
                 Some(CoreError::StaleFence)
             );
-
-            server.abort();
         })
         .await;
     }

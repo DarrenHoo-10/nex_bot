@@ -145,6 +145,15 @@ pub(super) const LIST_ALL_QUERY: &str = concat!(
     "ORDER BY s.last_activity_at DESC, s.key"
 );
 
+// Fetch only sessions whose persisted fields or successful settings changed.
+// Visibility of this projection is exactly the same as LIST_ALL_QUERY.
+const LIST_CHANGED_QUERY: &str = concat!(
+    session_columns!(),
+    " FROM app.cli_agent_sessions s",
+    settings_joins!(),
+    "WHERE s.wid=app.current_wid() AND s.key=ANY($1)"
+);
+
 pub(super) const VISIBLE_UPSERTS_QUERY: &str = concat!(
     "SELECT s.key,
   jsonb_strip_nulls(jsonb_build_object(
@@ -268,6 +277,64 @@ impl<M> PgTx<M> {
                 .await
                 .map_err(db_error),
         }
+    }
+}
+
+impl crate::postgres::PgRead {
+    /// Only for the list displayed by the HTTP and WebSocket clients. A send,
+    /// handoff or permission decision still reads its own authoritative rows.
+    pub async fn cli_display_sessions(&mut self) -> Result<Vec<Value>> {
+        use std::{collections::HashMap, sync::Arc};
+        let Some(view) = self.cli_cache_generation() else {
+            return self.cli_list(None).await;
+        };
+        let rows = view
+            .data
+            .get_or_try_init(|| async {
+                let Some(previous) = &view.previous else {
+                    let all = self.cli_list(None).await?;
+                    return Ok::<_, CoreError>(Arc::new(all.into_iter().map(Arc::new).collect()));
+                };
+                // Preserve PostgreSQL collation, exact LIMIT and replacement of
+                // entries which fall off the last page after an update or deletion.
+                let ordered: Vec<String> = sqlx::query_scalar(
+                    "SELECT key FROM app.cli_agent_sessions WHERE wid=app.current_wid()
+                 ORDER BY last_activity_at DESC,key LIMIT 5000",
+                )
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+                let mut by_key = HashMap::with_capacity(previous.len());
+                for row in previous.iter() {
+                    let key = row["key"].as_str().ok_or(CoreError::Internal)?;
+                    if !view.dirty.contains(key) {
+                        by_key.insert(key.to_owned(), row.clone());
+                    }
+                }
+                let missing: Vec<_> = ordered
+                    .iter()
+                    .filter(|key| !by_key.contains_key(key.as_str()))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    let changed: Vec<Value> = sqlx::query_scalar(LIST_CHANGED_QUERY)
+                        .bind(missing)
+                        .fetch_all(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                    for row in changed {
+                        let key = row["key"].as_str().ok_or(CoreError::Internal)?.to_owned();
+                        by_key.insert(key, Arc::new(row));
+                    }
+                }
+                let rows: Result<Vec<_>> = ordered
+                    .iter()
+                    .map(|key| by_key.remove(key).ok_or(CoreError::Internal))
+                    .collect();
+                Ok(Arc::new(rows?))
+            })
+            .await?;
+        Ok(rows.iter().map(|row| (**row).clone()).collect())
     }
 }
 

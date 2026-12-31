@@ -11,6 +11,7 @@ use std::{
 
 const RESULT_WINDOW: Duration = Duration::from_secs(60);
 const MASK_RETRIES: usize = 3;
+const HEARTBEAT_TRANSIENT_LIMIT: u32 = 3;
 
 #[derive(serde::Deserialize)]
 struct FrameHeader<'a> {
@@ -50,6 +51,37 @@ impl Heartbeat {
     fn begin(&self) -> Processing<'_> {
         self.processing.store(true, Ordering::Relaxed);
         Processing(self)
+    }
+}
+
+struct HeartbeatCheckBudget {
+    consecutive_transient: u32,
+    limit: u32,
+}
+
+impl HeartbeatCheckBudget {
+    fn new(limit: u32) -> Self {
+        Self {
+            consecutive_transient: 0,
+            limit,
+        }
+    }
+
+    /// Tolerate bounded transient DB/timeout errors during periodic connection
+    /// checks while failing immediately on definitive revocation, expiry, or
+    /// replacement errors (`Forbidden`, `Unauthorized`, `StaleFence`).
+    fn record(&mut self, result: Result<()>) -> Result<Option<u32>> {
+        match result {
+            Ok(()) => {
+                self.consecutive_transient = 0;
+                Ok(None)
+            }
+            Err(CoreError::Busy | CoreError::Timeout) if self.consecutive_transient < self.limit => {
+                self.consecutive_transient += 1;
+                Ok(Some(self.consecutive_transient))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -448,19 +480,39 @@ impl Socket {
             let period = Duration::from_secs(15);
             let mut tick = tokio::time::interval_at(Instant::now() + period, period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut check_budget = HeartbeatCheckBudget::new(HEARTBEAT_TRANSIENT_LIMIT);
             loop {
                 tick.tick().await;
                 self.g.prune_injections();
                 if !liveness.tick() {
                     break;
                 }
-                self.check_phone().await?;
-                self.app
-                    .store()?
-                    .read(&self.ctx)
-                    .await?
-                    .check_device_connection(&self.c.link)
-                    .await?;
+                let check = async {
+                    self.check_phone().await?;
+                    self.app
+                        .store()?
+                        .read(&self.ctx)
+                        .await?
+                        .check_device_connection(&self.c.link)
+                        .await
+                }
+                .await;
+                match check_budget.record(check) {
+                    Ok(None) => {}
+                    Ok(Some(count)) => {
+                        eprintln!(
+                            "WARN: device heartbeat check transiently busy ({count}/{HEARTBEAT_TRANSIENT_LIMIT}), keeping connection alive"
+                        );
+                    }
+                    Err(error) => {
+                        if matches!(error, CoreError::Busy | CoreError::Timeout) {
+                            eprintln!(
+                                "WARN: device heartbeat check exhausted transient retry budget ({HEARTBEAT_TRANSIENT_LIMIT}), closing connection"
+                            );
+                        }
+                        return Err(error);
+                    }
+                }
                 self.c.ping.notify_one();
             }
             Ok(())
@@ -1468,5 +1520,30 @@ mod tests {
             bootstrap_response(Ok(Value::Null))["error"],
             "not_configured"
         );
+    }
+
+    #[test]
+    fn heartbeat_check_budget_tolerates_bounded_transient_errors_only() {
+        let mut budget = HeartbeatCheckBudget::new(HEARTBEAT_TRANSIENT_LIMIT);
+        assert_eq!(budget.record(Ok(())), Ok(None));
+        assert_eq!(budget.record(Err(CoreError::Busy)), Ok(Some(1)));
+        assert_eq!(budget.record(Err(CoreError::Timeout)), Ok(Some(2)));
+        assert_eq!(budget.record(Err(CoreError::Busy)), Ok(Some(3)));
+        assert_eq!(budget.record(Err(CoreError::Busy)), Err(CoreError::Busy));
+
+        // A healthy check resets the consecutive counter.
+        assert_eq!(budget.record(Ok(())), Ok(None));
+        assert_eq!(budget.record(Err(CoreError::Timeout)), Ok(Some(1)));
+
+        // Definitive invalidation or revocation errors fail immediately.
+        for fatal in [
+            CoreError::Forbidden,
+            CoreError::Unauthorized,
+            CoreError::StaleFence,
+            CoreError::Internal,
+        ] {
+            let mut fresh = HeartbeatCheckBudget::new(HEARTBEAT_TRANSIENT_LIMIT);
+            assert_eq!(fresh.record(Err(fatal.clone())), Err(fatal));
+        }
     }
 }

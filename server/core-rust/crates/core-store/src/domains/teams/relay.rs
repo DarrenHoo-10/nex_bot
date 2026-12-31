@@ -435,7 +435,7 @@ impl History {
             } else if waiting {
                 "waiting"
             } else {
-                views::projected(&w, current)
+                views::projected(&w, current, live)
             };
             let round = n(&w, "rounds").max(1);
             let active = matches!(state, "running" | "starting" | "waiting");

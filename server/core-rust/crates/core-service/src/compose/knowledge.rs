@@ -33,7 +33,7 @@ const OWNER: &str = "local-owner";
 pub(super) const JOBS: &[Job] = &[Job {
     name: "knowledge.model",
     owner: Owner::Workspace,
-    schedule: Schedule::Due,
+    schedule: Schedule::LongDue,
     stop: Stop::Drain(http::DRAIN_TIMEOUT),
     wake_topics: &[],
     run: |r| Box::pin(dispatch::pump(r)),

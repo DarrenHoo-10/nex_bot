@@ -633,6 +633,7 @@ fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values()
     assert!(legacy_cfg.shared_database_url.is_none());
     assert!(legacy_cfg.shared_pool_max_connections.is_none());
     assert!(legacy_cfg.shared_pool_idle_timeout_secs.is_none());
+    assert!(legacy_cfg.max_background_job_concurrency.is_none());
     assert!(legacy_cfg.state_file.is_none());
 
     // Valid shared pool + state_file merges higher epoch from state_file.
@@ -640,6 +641,7 @@ fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values()
     full["shared_database_url"] = serde_json::json!(shared_url);
     full["shared_pool_max_connections"] = serde_json::json!(16);
     full["shared_pool_idle_timeout_secs"] = serde_json::json!(120);
+    full["max_background_job_concurrency"] = serde_json::json!(4);
     full["state_file"] = serde_json::json!(state_file);
     write_private_file(&cfg_path, full.to_string().as_bytes());
     let (parsed, _) = config::load(&cfg_path).unwrap();
@@ -649,6 +651,7 @@ fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values()
     );
     assert_eq!(parsed.shared_pool_max_connections, Some(16));
     assert_eq!(parsed.shared_pool_idle_timeout_secs, Some(120));
+    assert_eq!(parsed.max_background_job_concurrency, Some(4));
     assert_eq!(parsed.state_file.as_deref(), Some(state_file.as_path()));
     assert_eq!(
         parsed.workspaces,
@@ -664,6 +667,8 @@ fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values()
         ("shared_pool_max_connections", serde_json::json!(65)),
         ("shared_pool_idle_timeout_secs", serde_json::json!(0)),
         ("shared_pool_idle_timeout_secs", serde_json::json!(3601)),
+        ("max_background_job_concurrency", serde_json::json!(0)),
+        ("max_background_job_concurrency", serde_json::json!(65)),
         ("unexpected_field", serde_json::json!(true)),
     ] {
         let mut invalid = full.clone();

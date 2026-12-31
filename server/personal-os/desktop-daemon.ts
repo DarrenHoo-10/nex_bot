@@ -3588,6 +3588,26 @@ export class NexBotDesktopDaemon {
 
   // -- DeviceNode lifecycle & pairing with `credentialId` -----------------------------------
 
+  // A cached binding can prove a cleanup target, never a live authorization.
+  private verifiedCleanupScope(session: AuthoritativeSessionRecord, folder: string, expected?: DeviceBindingRecord): string | null {
+    try {
+      assertWorkspaceDbPathsSafe(this.profileDir, folder);
+      const binding = this.decryptRead<DeviceBindingRecord>(path.join(folder, "binding.bin"));
+      if (!binding?.workspaceCoreId || !binding.deviceId || !binding.scopeKey ||
+          binding.origin !== session.origin || binding.sessionId !== session.sessionId ||
+          folder !== path.join(this.devicesDir, workspaceFolderHash(session.origin, session.coreId, binding.workspaceCoreId)) ||
+          (expected && (binding.deviceId !== expected.deviceId || binding.credentialId !== expected.credentialId ||
+            binding.token !== expected.token || binding.scopeKey !== expected.scopeKey))) return null;
+      const scope = deriveScopeKey({
+        osUser: currentOsUser(), profileDir: path.join(folder, "node"), origin: session.origin,
+        workspaceCoreId: binding.workspaceCoreId, deviceId: binding.deviceId,
+      }, this.platform).scopeKey;
+      return scope === binding.scopeKey ? scope : null;
+    } catch {
+      return null;
+    }
+  }
+
   private enqueueConnect(): void {
     const work = this.connectQueue.then(() => this.connectDeviceIfActive());
     this.connectQueue = work.catch(() => {});
@@ -3719,6 +3739,31 @@ export class NexBotDesktopDaemon {
       }
 
       if (record) {
+        const localBinding = record;
+        const revokeBeforeConnect = async (kind: "device_revoked" | "credential_superseded", message: string) => {
+          if (this.platform !== "win32" || this.runtime) return this.freezeOnDeviceRevocation(kind, message);
+          // Serialize with set_session. The lock check guards the write, not the stop itself:
+          // once committed, revocation is unconditional and cannot be undone by a token refresh.
+          await this.runSerializedSessionMutation(async () => {
+            const result = await this.executeStopIntent("revoked", {
+              reason: kind,
+              beforeCommit: (current) => isStale() || !this.sessionRecord ||
+                !NexBotDesktopDaemon.sameSessionRecord(this.sessionRecord, session) ||
+                current.desiredState !== "active" || current.commandSeq !== ledgerRes.ledger.commandSeq ||
+                current.loginGeneration !== sessionGen || current.tokenVersion !== sessionVer
+                ? "session_mismatch" : null,
+              resolveScopeKey: (current) => {
+                const scope = workspaceId && workspaceId === localBinding.workspaceCoreId
+                  ? this.verifiedCleanupScope(session, folder, localBinding) : null;
+                return current.scopeKey && current.scopeKey !== scope ? null : scope;
+              },
+            });
+            if (result.skipped || this.closed) return;
+            this.deviceError = this.deviceStatus = message;
+            this.ipc?.broadcast("deviceRevoked", { kind, message, deviceId: localBinding.deviceId }, (c) => c.tier === "gui_trusted");
+            this.publishState();
+          });
+        };
         const remote = devices.find((d) => String(d.id ?? "") === record!.deviceId);
         let remoteStatus: KnownBindingStatus = "not_found";
         if (remote) {
@@ -3734,7 +3779,7 @@ export class NexBotDesktopDaemon {
         const credMismatch = Boolean(record.credentialId && remoteCredId && record.credentialId !== remoteCredId);
         if (!remoteBound || credMismatch) {
           if (!record.sessionId || record.sessionId === session.sessionId) {
-            await this.freezeOnDeviceRevocation(
+            await revokeBeforeConnect(
               credMismatch ? "credential_superseded" : "device_revoked",
               credMismatch ? "此电脑已在其他登录重新配对，当前连接已停止" : "此电脑已被撤销，请重新登录后连接",
             );
@@ -3774,11 +3819,11 @@ export class NexBotDesktopDaemon {
             return;
           }
           if (proofStatus !== "bound") {
-            await this.freezeOnDeviceRevocation("device_revoked", "此电脑已被撤销，请重新登录后连接");
+            await revokeBeforeConnect("device_revoked", "此电脑已被撤销，请重新登录后连接");
             return;
           }
           if (proof?.tokenMatchesActive === false) {
-            await this.freezeOnDeviceRevocation("credential_superseded", "此电脑已在其他登录重新配对，当前连接已停止");
+            await revokeBeforeConnect("credential_superseded", "此电脑已在其他登录重新配对，当前连接已停止");
             return;
           }
           if (proof?.tokenMatchesActive === true && typeof proof.credentialId === "string" && proof.credentialId) {
@@ -4386,6 +4431,8 @@ export class NexBotDesktopDaemon {
       reason?: string;
       revoke?: boolean;
       expectedIdentity?: ExpectedSessionIdentity;
+      beforeCommit?: (current: DesiredStateLedger) => string | null;
+      resolveScopeKey?: (current: DesiredStateLedger) => string | null;
       clearSessionTarget?: ClearSessionTarget | null;
     } = {},
   ): Promise<StopExecutionResult> {
@@ -4465,7 +4512,8 @@ export class NexBotDesktopDaemon {
         : {}),
       ...(options.clearSessionTarget !== undefined ? { clearSessionTarget: options.clearSessionTarget } : {}),
       stopCondition,
-      ...(beforeCommitCheck ? { beforeCommit: beforeCommitCheck } : {}),
+      beforeCommit: beforeCommitCheck ?? options.beforeCommit,
+      resolveScopeKey: options.resolveScopeKey,
       reason: options.reason ?? targetState,
     });
     if (submitted.skipped) {
@@ -4479,6 +4527,11 @@ export class NexBotDesktopDaemon {
         ledger: submitted.ledger,
         session: this.getSessionSnapshot(),
       };
+    }
+    if (options.resolveScopeKey && !this.runtime) {
+      // The locked decision (including null) must win over any detached in-memory binding.
+      this.activeScopeKey = null;
+      this.bindingRecord = null;
     }
     // Only record `pendingLogoutRevokeTarget` AFTER the stop intent atomically committed inside `control.lock` (S2.19)!
     if (wantsRevoke && scopedRevokeTarget) {
@@ -5749,6 +5802,18 @@ export class NexBotDesktopDaemon {
             loginGeneration: nextGen,
             tokenVersion: nextVer,
             scopeKey: sameSession ? this.activeScopeKey : null,
+            // A same-login attach can arrive before connect has populated activeScopeKey.
+            resolveScopeKey: this.platform === "win32" && sameSession && beforeRecord && !this.activeScopeKey
+              ? (current) => {
+                  if (!current.scopeKey || current.desiredState !== "active" ||
+                      current.commandSeq !== currentLedger.commandSeq || current.loginGeneration !== beforeRecord.loginGeneration ||
+                      current.tokenVersion !== beforeRecord.tokenVersion) return null;
+                  const entry = this.discoverNodeDirectories().find((item) => !item.symlinkRejected &&
+                    item.scopeKeyHint === current.scopeKey && item.sessionId === beforeRecord.sessionId);
+                  return entry && this.verifiedCleanupScope(beforeRecord, path.dirname(entry.nodeDir)) === current.scopeKey
+                    ? current.scopeKey : null;
+                }
+              : undefined,
             interactiveUserAction: interactive,
             autoRelaunch,
             ...(expectedCommandSeq !== undefined ? { expectedCommandSeq } : {}),

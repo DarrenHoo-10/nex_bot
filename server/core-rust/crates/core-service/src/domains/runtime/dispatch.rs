@@ -169,8 +169,22 @@ impl Queue {
         let mut watch = RuntimeWatch::new(driver.ctx.wid());
         let scan = Instant::now();
         let excluded = self.excluded(scan);
-        let mut read = driver.store.read(&driver.ctx).await?;
-        let candidate = read.due_run(maintenance, &excluded).await?;
+        let (read, candidate) = {
+            let job_name = if maintenance { MAINTAIN } else { DISPATCH };
+            let _permit = if let Some(limit) = &driver.job_concurrency {
+                limit
+                    .acquire_permit(job_name, &revoked, &driver.stop)
+                    .await?
+            } else {
+                None
+            };
+            if driver.stop.is_cancelled() {
+                return Ok(Step::Empty);
+            }
+            let mut read = driver.store.read(&driver.ctx).await?;
+            let candidate = read.due_run(maintenance, &excluded).await?;
+            (read, candidate)
+        };
         let Some(candidate) = candidate else {
             // Expired entries which disappeared (including reaped leases)
             // need no retry. Keep the delay history of in-flight attempts.

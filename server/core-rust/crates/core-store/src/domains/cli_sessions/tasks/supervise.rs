@@ -230,6 +230,8 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<()> {
         let now = now_ms();
+        // Mobile delivery may have deferred a grace reminder for this action.
+        self.wake_cli_task("attention");
         if let Ok(v) = result {
             if let Some(due) = v["reschedule"].as_i64() {
                 let mut event = t.input.clone();
@@ -237,6 +239,7 @@ impl PgWrite {
                 let updated=sqlx::query("UPDATE app.cli_agent_supervision_actions SET due_at=$2,reason=$3,attempt=$4 WHERE wid=app.current_wid() AND id=$1 AND status='pending'")
                     .bind(&t.source).bind(due).bind(v["reason"].as_str()).bind(v["attempt"].as_i64().unwrap_or(1)).execute(self.connection()).await.map_err(db_error)?;
                 if updated.rows_affected() == 1 {
+                    self.wake_cli_task("supervision");
                     sqlx::query("UPDATE app.cli_tasks SET input=$2,state='pending',due_at=$3,result=NULL WHERE wid=app.current_wid() AND kind='supervision' AND source_key=$1")
                         .bind(&t.source).bind(c.encrypt_json(&event)?).bind(due).execute(self.connection()).await.map_err(db_error)?;
                 }
@@ -292,6 +295,10 @@ impl PgWrite {
     pub async fn cli_recheck_receipt(&mut self, kind: &str, source: &str) -> Result<bool> {
         let n=sqlx::query("UPDATE app.cli_tasks SET due_at=0 WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='unknown'")
             .bind(kind).bind(source).execute(self.connection()).await.map_err(db_error)?;
-        Ok(n.rows_affected() == 1)
+        if n.rows_affected() == 1 {
+            self.wake_cli_task(kind);
+            return Ok(true);
+        }
+        Ok(false)
     }
 }

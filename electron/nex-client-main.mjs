@@ -21,6 +21,7 @@ import {
   createWindowsQuitCoordinator,
   createWorkspaceFloatReadinessGate,
   hasAnyActiveProfileForInstall,
+  listInstallProfilesStrict,
   repairDefaultInstallProfile,
   resolveClientInstallEntry,
   resolveRequireCodeSignature,
@@ -33,6 +34,8 @@ import {
   ClientUpdater,
   buildUpdateRelaunchArgs,
   finalizeWindowsUpdateHandoffAfterBoot,
+  handoffIssue,
+  publicUpdateState,
   prepareWindowsUpdateHandoff,
   runInstallerAfterExit,
 } from "./nex-client-update.mjs";
@@ -75,7 +78,7 @@ app.setPath("userData", effectiveUserData);
 if (process.platform === "win32") app.setAppUserModelId(activeAppUserModelId);
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
 let device, daemon, daemonModule, dpapiCodec, updater, tray, quitting = false, shuttingDown = false, stopAllInFlight = false, installing = false;
-let waitingForUpdateIdle = false, quitRequest;
+let waitingForUpdateIdle = false, quitRequest, cancelUpdateWait, completedVersion;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false, needsCleanStorageOnResume = false;
 let daemonResumePending = false, daemonResumeHint;
 // The phone-code and browser sign-ins opened by client:login-start; their binding tokens never leave this process.
@@ -139,6 +142,7 @@ const quitApp = () => {
   app.quit();
 };
 const hideUiImmediatelyForQuit = (choice) => {
+  cancelUpdateWait?.();
   clearSensitiveClipboard();
   if (choice === "stop_all") {
     shuttingDown = true;
@@ -757,12 +761,14 @@ else {
   app.on("window-all-closed", () => { if (!stopAllInFlight && (quitting || !tray)) app.quit(); });
   // Windows WM_QUERYENDSESSION: non-interactive GUI-only graceful detach without prompting (§4.1).
   app.on("session-end", () => {
+    cancelUpdateWait?.();
     clearSensitiveClipboard();
     daemon?.detach();
     quitting = true;
     app.quit();
   });
   app.on("before-quit", (event) => {
+    cancelUpdateWait?.();
     clearSensitiveClipboard();
     quitting = true;
     resetFloat();
@@ -851,6 +857,9 @@ else {
         requireCodeSignature: bootRequireCodeSignature,
         fixtureMode: false,
       }).catch(() => null);
+      if (handoff?.ok && handoff.status === "committed" && handoff.journal?.targetVersion === app.getVersion()) {
+        completedVersion = app.getVersion();
+      }
       // IPC authenticates the exact node.exe path, including a verified rollback for this profile.
       if (handoff?.rollbackRuntime) resolvedDaemonRuntime = handoff.rollbackRuntime;
     }
@@ -1092,7 +1101,9 @@ else {
     } catch {
       tray = undefined;
     }
+    window.on("query-session-end", () => cancelUpdateWait?.());
     window.on("close", (event) => {
+      cancelUpdateWait?.();
       if (quitting || shuttingDown || (installing && !waitingForUpdateIdle) || !tray) return;
       event.preventDefault();
       tray.hide(window);
@@ -1105,7 +1116,7 @@ else {
         version: app.getVersion(),
         directory: path.join(app.getPath("userData"), "updates"),
         changed: (state) => {
-          if (!window?.isDestroyed()) window.webContents.send("nex:update-state", state);
+          if (!window?.isDestroyed()) window.webContents.send("nex:update-state", publicUpdateState(state));
           if (activeRemoteUpgrade && daemon) {
             if (state.status === "downloading") {
               const progress = typeof state.progress === "number" ? state.progress : 0;
@@ -1143,6 +1154,12 @@ else {
       const epoch = loginEpoch;
       const login = daemon?.sessionSnapshot();
       let lastReport = Date.now();
+      let cancelledWait = false;
+      const endWait = () => {
+        cancelUpdateWait = undefined;
+        waitingForUpdateIdle = false;
+        if (updater.status === "installing" && updater.waiting) updater.set("installing", { error: undefined });
+      };
       return prepareWindowsUpdateHandoff({
         daemonModule,
         installDir,
@@ -1165,28 +1182,33 @@ else {
         idleWait: {
           stillCurrent: () => {
             const current = daemon?.sessionSnapshot();
-            return !quitting && !shuttingDown && installing && loginEpoch === epoch &&
+            return !cancelledWait && !quitting && !shuttingDown && installing && loginEpoch === epoch &&
               current?.state === login?.state && current?.loginGeneration === login?.loginGeneration &&
               current?.origin === login?.origin && updater.readyFile === prepared.file &&
               !!updater.readyOffer && updater.sameOffer(updater.readyOffer, prepared.offer);
           },
           verifyInstaller: async () => {
-            // A quit prompt opened while waiting owns the next decision, including stop-all.
-            waitingForUpdateIdle = false;
-            if (updater?.status === "installing") {
-              updater.set("installing", { waiting: false, error: undefined });
-            }
+            // Keep a local wait cancellable through verification and draining.
+            if (report) endWait();
             if (quitRequest) await quitRequest;
             if (await updater.matchesFile(prepared.file, prepared.offer)) return true;
             updater.clearReady();
-            updater.set("error", { error: "更新文件已丢失或损坏，请重新检查更新", progress: undefined });
+            updater.set("error", { issue: "package", error: "更新文件已丢失或损坏，请重新检查更新", progress: undefined });
             return false;
           },
+          beforeCommit: async () => { if (quitRequest) await quitRequest; },
+          onCommitting: endWait,
           onWaiting: async () => {
             const firstWait = !waitingForUpdateIdle;
             waitingForUpdateIdle = true;
             if (firstWait && updater) {
-              updater.set("installing", { waiting: true, error: undefined });
+              if (!report) cancelUpdateWait = () => {
+                // Keep installing locked until prepareWindowsUpdateHandoff releases every drain gate.
+                cancelledWait = true;
+                cancelUpdateWait = undefined;
+                if (!updater.restoreReady()) updater.set("error", { issue: "package" });
+              };
+              updater.set("installing", { waiting: true, canCancel: !report, error: undefined });
             }
             // Core expires silent remote upgrades. Refresh only the original request.
             if (!report || Date.now() - lastReport < 60_000) return;
@@ -1194,7 +1216,8 @@ else {
             await report({ phase: "installing", targetVersion: prepared.offer.version, progress: 1 });
           },
         },
-      }).finally(() => { waitingForUpdateIdle = false; });
+      }).then((result) => cancelledWait && result.status === "deferred"
+        ? { ...result, cancelled: true } : result).finally(endWait);
     };
     remoteUpgradeRunner = async (req) => {
       const requestId = req.requestId;
@@ -1281,7 +1304,7 @@ else {
             const missing = handoff.error === "registry_missing_on_used_install";
             const repairable = missing && defaultInstall && canRepairDefaultInstallProfile(installProfile);
             const message = missing ? "安装登记不完整，请在本机确认数据目录后更新" : handoff.error || "更新已延后";
-            updater.restoreReady(message);
+            updater.restoreReady(message, handoffIssue(handoff.reason));
             await report({
               phase: "failed", error: repairable ? handoff.error : message,
               ...(repairable ? { canRepairDefaultProfile: true, targetVersion: prepared.offer.version } : {}),
@@ -1430,6 +1453,7 @@ else {
     });
     ipcMain.handle("client:device-stop", async (event) => {
       validate(event);
+      cancelUpdateWait?.();
       return logoutCoordinator.handleDeviceStop();
     });
     ipcMain.handle("client:cancel-resume", (event) => { validate(event, true); loginEpoch++; resetFloat(); clearPendingRegistrationResume({ clearError: true }); resuming = false; if (!daemon) void device?.stop(); });
@@ -1526,6 +1550,7 @@ else {
       if (fields.password !== fields.passwordConfirm) {
         throw new Error("两次输入的密码不一致");
       }
+      cancelUpdateWait?.();
       const epoch = ++loginEpoch;
       resetFloat();
       clearPendingRegistrationResume();
@@ -1699,6 +1724,7 @@ else {
     ipcMain.handle("client:remember-login", async (event, loginSession) => {
       validate(event);
       if (!saved || !loginSession || loginSession.coreId !== saved.coreId || !/^[A-Za-z0-9_-]{43}$/.test(loginSession.token)) throw new Error("Invalid login session");
+      cancelUpdateWait?.();
       const epoch = ++loginEpoch;
       logoutCoordinator.clearVerifiedLogout();
       const capturedCommandSeq = daemon ? daemon.readCurrentCommandSeq() : undefined;
@@ -1750,10 +1776,12 @@ else {
       // Completes cleanly after a verified explicit `client:device-stop` for THIS exact login, while still
       // guarding against concurrent Account B takeover or 401 token-rotation races!
       validate(event);
+      cancelUpdateWait?.();
       return logoutCoordinator.handleForgetLogin();
     });
     ipcMain.handle("client:disconnect", async (event) => {
       validate(event);
+      cancelUpdateWait?.();
       return logoutCoordinator.handleDisconnect();
     });
     ipcMain.handle("client:external", async (event, value) => { validate(event); const url = webUrl(value); if (!url) throw new Error("Invalid URL"); await shell.openExternal(url); });
@@ -1823,16 +1851,36 @@ else {
       if (typeof on !== "boolean") throw new Error("无效的保护状态");
       BrowserWindow.fromWebContents(event.sender)?.setContentProtection(on);
     });
-    ipcMain.handle("client:quit", (event) => { validate(event); setTimeout(() => quitApp(), 50); });
+    ipcMain.handle("client:quit", (event) => { validate(event); cancelUpdateWait?.(); setTimeout(() => quitApp(), 50); });
     const unsupportedUpdate = () => ({ status: "unsupported", current: app.isPackaged ? app.getVersion() : "开发版" });
-    ipcMain.handle("client:update-state", (event) => { validate(event); return updater?.state() ?? unsupportedUpdate(); });
+    ipcMain.handle("client:update-state", (event) => {
+      validate(event);
+      return updater ? { ...publicUpdateState(updater.state()), completedVersion } : unsupportedUpdate();
+    });
+    ipcMain.handle("client:update-cancel-wait", (event) => { validate(event); cancelUpdateWait?.(); });
+    ipcMain.handle("client:update-recheck", async (event) => {
+      validate(event);
+      if (!updater || !daemonModule || installing || activeRemoteUpgrade || updater.busy || !updater.issue) return;
+      // Read-only. Never launch a daemon or repair another profile on a recheck.
+      const offer = updater.readyOffer;
+      const issue = updater.issue;
+      const inspection = await daemonModule.inspectInstallProfilesForHandoff({
+        listProfilesStrict: () => listInstallProfilesStrict({ installDir, fallbackProfileDir: effectiveUserData }),
+        platform: process.platform,
+      }).catch(() => ({ canProceed: false, reason: "profile_lock_unverified" }));
+      if (!installing && !activeRemoteUpgrade && !updater.busy && updater.readyOffer === offer && updater.issue === issue) {
+        if (!updater.restoreReady(undefined, inspection.canProceed ? undefined : handoffIssue(inspection.reason))) {
+          updater.set("error", { issue: "package", progress: undefined });
+        }
+      }
+    });
     ipcMain.handle("client:update-check", (event) => {
       validate(event);
       if (!updater) return unsupportedUpdate();
-      if (installing || activeRemoteUpgrade) return updater.state();
+      if (installing || activeRemoteUpgrade) return publicUpdateState(updater.state());
       const target = origin ?? saved?.origin;
       if (!target) throw new Error("请先连接服务");
-      return updater.check(target, { background: false });
+      return updater.check(target, { background: false }).then(publicUpdateState);
     });
     ipcMain.handle("client:update-install", async (event) => {
       validate(event);
@@ -1843,9 +1891,10 @@ else {
       let prepared;
       try {
         prepared = await updater.prepareInstall(target);
-      } catch (error) {
+      } catch {
         installing = false;
-        throw error;
+        if (updater.status !== "error") updater.set("error", { issue: "handoff" });
+        return;
       }
       if (prepared.action !== "install") {
         installing = false;
@@ -1888,8 +1937,10 @@ else {
           const handoff = await prepareClientHandoff(prepared);
           if (!handoff.ok) {
             installing = false;
-            updater.restoreReady(handoff.error || "更新已延后");
-            throw new Error(handoff.error || "更新已延后");
+            if (!handoff.cancelled && updater.status !== "error") {
+              if (!updater.restoreReady(undefined, handoffIssue(handoff.reason))) updater.set("error", { issue: "package" });
+            }
+            return;
           }
         } else {
           if (
@@ -1906,16 +1957,12 @@ else {
           const launchArgs = buildUpdateRelaunchArgs(process.argv);
           await runInstallerAfterExit({ downloaded: prepared.file, currentExe: process.execPath, pid: process.pid, args: launchArgs });
         }
-      } catch (error) {
+      } catch {
         installing = false;
-        const message = error instanceof Error ? error.message : "无法启动安装程序";
-        if (!existsSync(prepared.file) || !updater.hasReadyFile()) {
+        if (!updater.restoreReady(undefined, "handoff")) {
           updater.clearReady();
-          updater.set("error", { error: message, progress: undefined });
-        } else {
-          updater.restoreReady(message);
+          updater.set("error", { issue: "package", progress: undefined });
         }
-        throw error;
       }
       setTimeout(() => quitApp(), 50);
     });

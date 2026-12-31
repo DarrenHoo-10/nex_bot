@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { CliEngine, CliHarnessUpgradeResult } from "../../../shared/cli-agents.ts";
-import { newerVersion } from "../client-updates.ts";
+import { newerVersion } from "../node-utils.ts";
 import { defaultRunner, type CommandRunner } from "./liveness.ts";
 
 const release = /^\d{1,8}\.\d{1,8}\.\d{1,8}$/;

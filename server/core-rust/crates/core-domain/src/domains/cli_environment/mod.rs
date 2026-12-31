@@ -185,7 +185,9 @@ impl<'a> Operation<'a> {
                 let a = accounts::upsert(v)?;
                 (
                     "account_upsert",
-                    if a.get("api").is_some() || a.get("team").is_some() {
+                    if a.get("agyPool").is_some() {
+                        "agyPool"
+                    } else if a.get("api").is_some() || a.get("team").is_some() {
                         "accountApi"
                     } else {
                         "accounts"
@@ -194,6 +196,7 @@ impl<'a> Operation<'a> {
                     20,
                 )
             }
+            "accounts/pool-scan" => ("account_pool_scan", "agyPool", json!({}), 10),
             "accounts/shell-scan" => ("account_shell_scan", "accountShell", json!({}), 20),
             "accounts/shell-import" => (
                 "account_shell_import",
@@ -290,7 +293,7 @@ impl<'a> Operation<'a> {
     pub fn read_only(&self) -> bool {
         matches!(
             self.name,
-            "branches" | "dirs" | "models" | "skills" | "harness_status" | "account_shell_scan"
+            "branches" | "dirs" | "models" | "skills" | "harness_status" | "account_shell_scan" | "account_pool_scan"
         ) || self.name == "git" && self.args["action"] == "info"
     }
     pub fn negotiate(&mut self, features: &[String]) -> Result<()> {

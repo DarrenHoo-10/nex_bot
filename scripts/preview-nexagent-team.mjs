@@ -58,7 +58,7 @@ const devices = [
       version: 1,
       engines: ["claude", "codex", "agy"],
       forkEngines: ["claude", "codex"],
-      features: ["search", "launchOptions", "attach", "models", "dirs", "permissions", "permissionModes", "skills", "gitBranch", "sessionManage", "accounts", "accountApi", "accountShell"],
+      features: ["search", "launchOptions", "attach", "models", "dirs", "permissions", "permissionModes", "skills", "gitBranch", "sessionManage", "accounts", "harnesses", "harnessInstall", "accountApi", "accountShell", "agyPool"],
       terminal: { name: "herdr-core", version: "0.1.21", ready: true },
     },
   },
@@ -74,7 +74,10 @@ let accounts = [
   account("claude", "默认", { builtIn: true, isDefault: true, dirLabel: "~/.claude", weekly: [{ usedPercent: 38, observedAt: NOW }] }),
   account("claude", "GLM", { api: { baseUrl: "https://open.example.com/api/anthropic", keyHint: "7f2c", model: "glm-5" }, team: true }),
   account("codex", "默认", { builtIn: true, isDefault: true, dirLabel: "~/.codex", weekly: [{ usedPercent: 64, observedAt: NOW }] }),
-  account("agy", "默认", { builtIn: true, isDefault: true, dirLabel: "~/.gemini/antigravity-cli" }),
+  account("agy", "默认", { id: "default:agy", builtIn: true, isDefault: true, dirLabel: "~/.gemini/antigravity-cli", weekly: [{ provider: "Gemini", usedPercent: 42, observedAt: NOW }] }),
+  account("agy", "团队账号池", { agyPool: { gatewayUrl: "https://pool.example.test" }, team: true, status: "ok" }),
+  account("agy", "备用账号池", { agyPool: { gatewayUrl: "https://expired-pool.example.test" }, status: "unauth", statusDetail: "账号池令牌已失效，请重新接入" }),
+  account("agy", "实验室账号池", { agyPool: { gatewayUrl: "https://offline-pool.example.test" }, status: "unknown", statusDetail: "账号池无法连接" }),
 ];
 devices[0].accounts = accounts;
 const setAccounts = (next) => { accounts = devices[0].accounts = next; };
@@ -94,6 +97,10 @@ alias cx='OPENAI_API_KEY=sk-synthetic-111111111111b9Qk codex -c openai_base_url=
 
 function handleAccounts(p, body) {
   if (p === "/api/cli-agents/accounts/probe") return { accounts };
+  if (p === "/api/cli-agents/accounts/pool-scan") {
+    const gatewayUrl = "https://local-pool.example.test";
+    return { available: true, gatewayUrl, added: accounts.some((entry) => entry.agyPool?.gatewayUrl === gatewayUrl) };
+  }
   if (p === "/api/cli-agents/accounts/shell-scan") return { imports: shellLaunches.map(({ id, name, engine, baseUrl, key, model }) => ({
     id, name, engine, baseUrl, keyHint: key.slice(-4), ...(model ? { model } : {}),
     added: accounts.some((entry) => entry.api?.baseUrl === baseUrl && entry.api.keyHint === key.slice(-4)),
@@ -113,8 +120,11 @@ function handleAccounts(p, body) {
   if (!input) return null;
   const old = accounts.find((entry) => entry.id === input.id);
   const saved = {
-    ...(old ?? account(input.engine, input.name, input.api ? {} : { status: "unauth" })), name: input.name, team: input.team === true,
+    ...(old ?? account(input.engine, input.name, input.api || input.agyPool ? {} : { status: "unauth" })),
+    name: input.name,
+    team: input.team === true,
     ...(input.api ? { api: { baseUrl: input.api.baseUrl, keyHint: input.api.key?.slice(-4) ?? old?.api?.keyHint ?? "", ...(input.api.model ? { model: input.api.model } : {}) } } : {}),
+    ...(input.agyPool ? { agyPool: { gatewayUrl: input.agyPool.gatewayUrl }, status: "ok", statusDetail: undefined } : {}),
   };
   setAccounts(old ? accounts.map((entry) => entry.id === old.id ? saved : entry) : [...accounts, saved]);
   return { account: saved };
@@ -1400,12 +1410,28 @@ async function handleApi(req, res) {
     json(res, 200, { devices, sessions, requests: pendingRequests, workbench, queues: [] });
     return true;
   }
-  if (p === "/api/cli-agents/accounts") { json(res, 200, { accounts, api: true, shell: true }); return true; }
+  if (p === "/api/cli-agents/accounts") { json(res, 200, { accounts, api: true, shell: true, pool: true }); return true; }
   if (p.startsWith("/api/cli-agents/accounts/") && req.method === "POST") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const answer = handleAccounts(p, JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    if (p === "/api/cli-agents/accounts/upsert" && body?.agyPool) {
+      await new Promise((r) => setTimeout(r, 650));
+    } else if (p === "/api/cli-agents/accounts/probe" && body?.id && accounts.some((a) => a.id === body.id && a.agyPool)) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    const answer = handleAccounts(p, body);
     json(res, answer ? 200 : 400, answer ?? { error: "输入无效" });
+    return true;
+  }
+  if (p === "/api/cli-agents/harnesses/status" && req.method === "POST") {
+    json(res, 200, {
+      harnesses: [
+        { engine: "claude", installed: true, version: "2.1.0", canUpgrade: false, running: 2 },
+        { engine: "codex", installed: true, version: "0.42.0", canUpgrade: false, running: 1 },
+        { engine: "agy", installed: true, version: "1.6.6", canUpgrade: false, running: 1 },
+      ],
+    });
     return true;
   }
   if (p === "/api/cli-agents/teams" && req.method === "GET") {
@@ -1677,10 +1703,20 @@ async function handleApi(req, res) {
   }
   if (p === "/api/cli-agents/models") {
     const engine = url.searchParams.get("engine") ?? "claude";
+    const accountId = url.searchParams.get("accountId");
+    if (engine === "agy" && accountId) await new Promise((r) => setTimeout(r, 500));
     const catalogs = {
       claude: { current: "opus", currentEffort: "high", models: [{ id: "opus", label: "Opus" }, { id: "sonnet", label: "Sonnet" }] },
       codex: { current: "gpt-6.2-sol", currentEffort: "high", models: [{ id: "gpt-6.2-sol", label: "gpt-6.2-sol" }, { id: "gpt-6.2-astra", label: "gpt-6.2-astra" }] },
-      agy: { current: "gemini-4-neon", currentEffort: "high", models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }] },
+      agy: {
+        current: "gemini-4-neon",
+        currentEffort: "high",
+        models: [
+          { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+          { id: "gemini-3-pro", label: "Gemini 3 Pro" },
+          { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+        ],
+      },
     };
     json(res, 200, catalogs[engine] ?? { models: [] });
     return true;

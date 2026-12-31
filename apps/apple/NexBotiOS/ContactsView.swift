@@ -543,8 +543,8 @@ struct ContactsView: View {
                 if !isSplit && groups.pinned.isEmpty && groups.rest.isEmpty {
                     welcome.plainRow()
                 }
-                if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true) }
-                if !groups.rest.isEmpty { section("我的助手", groups.rest, showHeader: false) }
+                if !groups.pinned.isEmpty { section("置顶", groups.pinned, showHeader: true, first: true) }
+                if !groups.rest.isEmpty { section("我的助手", groups.rest, showHeader: false, first: groups.pinned.isEmpty) }
             }
         }
         .listStyle(.plain)
@@ -554,7 +554,7 @@ struct ContactsView: View {
         .refreshable { await workspace.refresh() }
     }
 
-    @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool) -> some View {
+    @ViewBuilder private func section(_ title: String, _ bots: [Bot], showHeader: Bool, first: Bool) -> some View {
         let selectedID = effectiveSelectedBotID
         if showHeader {
             Text(title).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
@@ -573,7 +573,7 @@ struct ContactsView: View {
                 if isSplit { nav.path = [] } else { nav.push(.chat(bot.id)) }
             }
             Button(action: select) {
-                ContactRow(bot: bot, workspace: workspace)
+                ContactRow(bot: bot, workspace: workspace, firstInDirectory: first && bot.id == bots.first?.id)
                     .background {
                         if UIDevice.current.userInterfaceIdiom != .phone && selectedID == bot.id {
                             let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -833,6 +833,7 @@ struct ContactRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let bot: Bot
     let workspace: WorkspaceStore
+    var firstInDirectory = false
 
     var body: some View {
         let work = workspace.collaborationLine(.bot(bot.id))
@@ -840,6 +841,7 @@ struct ContactRow: View {
         let phrase = pending ?? work ?? (workspace.collaborations.open(.bot(bot.id)).isEmpty ? workspace.state?.workingPhrase(botID: bot.id) ?? "" : "")
         HStack(spacing: 12) {
             workspace.avatar(of: bot, size: AgentSessionLayout.isPhone ? 40 : 46)
+                .authTarget(firstInDirectory ? .assistant : nil)
             if AgentSessionLayout.isPhone {
                 PhoneSessionSummary(title: bot.name, time: bot.lastMessageAt.map { TimeFormat.formatShortTime($0) } ?? "",
                                     line: phrase.isEmpty ? Self.preview(bot) : phrase,

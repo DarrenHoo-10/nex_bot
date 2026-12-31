@@ -13,6 +13,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -37,6 +39,7 @@ import com.nexorai.nexbot.data.StoredConnection
 import com.nexorai.nexbot.sync.Repository
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -145,8 +148,8 @@ class ScreenRenderTest {
         connected = true,
     )
 
-    private fun dropdownOption(label: String) =
-        hasText(label).and(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+    private fun methodButton(label: String) =
+        hasText(label).and(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
 
     private fun headingText(label: String) =
         hasText(label).and(isHeading())
@@ -176,11 +179,16 @@ class ScreenRenderTest {
         }
         compose.onNode(headingText("登录或注册 NexBot")).assertExists()
         compose.onNodeWithContentDescription("登录方式").assertDoesNotExist()
+        compose.onNodeWithText("或使用其他方式").assertDoesNotExist()
+        compose.onNode(methodButton("手机号")).assertDoesNotExist()
+        compose.onNode(methodButton("Google")).assertDoesNotExist()
+        compose.onNode(methodButton("Apple")).assertDoesNotExist()
         save("connect")
     }
 
     @Test
-    fun `unified method dropdown switches methods, preserves drafts, and opens legal links`() {
+    fun `direct methods preserve drafts, start browser auth, and open legal links`() {
+        val providers = mutableListOf<Pair<String, String>>()
         val opened = mutableListOf<String>()
         val handler = object : UriHandler {
             override fun openUri(uri: String) {
@@ -196,6 +204,7 @@ class ScreenRenderTest {
                             loginMethods = listOf("sms", "password", "browser:apple", "browser:google", "apple"),
                             loginMethodsFor = DefaultOrigin,
                         ),
+                        onBrowserLogin = { origin, provider -> providers += origin to provider },
                         onLogin = { _, _, _ -> },
                     )
                 }
@@ -215,25 +224,81 @@ class ScreenRenderTest {
         }
         save("connect-email")
 
-        compose.onNodeWithContentDescription("登录方式").performClick()
-        compose.onNode(dropdownOption("手机号")).performClick()
+        compose.onNodeWithContentDescription("登录方式").assertDoesNotExist()
+        compose.onNode(methodButton("手机号")).performClick()
+        compose.onNode(headingText("手机号登录")).assertExists()
         compose.onNodeWithText("+86").assertExists()
         compose.onNodeWithText("短信验证码").assertExists()
         compose.onNodeWithText("获取验证码").assertExists()
         compose.onNodeWithText("继续").assertExists()
         save("connect-phone")
 
-        compose.onNodeWithContentDescription("登录方式").performClick()
-        compose.onNode(dropdownOption("Google")).performClick()
-        compose.onNodeWithText("使用 Google 继续").assertExists()
-
-        compose.onNodeWithContentDescription("登录方式").performClick()
-        compose.onNode(dropdownOption("Apple")).performClick()
-        compose.onNodeWithText("使用 Apple 继续").assertExists()
-
-        compose.onNodeWithContentDescription("登录方式").performClick()
-        compose.onNode(dropdownOption("邮箱")).performClick()
+        compose.onNode(methodButton("Google")).assertDoesNotExist()
+        compose.onNodeWithText("返回").performClick()
+        compose.onNode(headingText("登录或注册 NexBot")).assertExists()
+        compose.onNode(methodButton("Google")).performClick()
+        compose.onNode(methodButton("Apple")).performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(DefaultOrigin to "google", DefaultOrigin to "apple"), providers)
+        }
         compose.onNodeWithText("draft@example.test").assertExists()
+    }
+
+    @Test
+    fun `busy email stays focused and ignores edits before focusing a fresh password field`() {
+        val continuation = CompletableDeferred<EmailContinueResult>()
+        val sent = mutableListOf<String>()
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(phase = Repository.Phase.Login),
+                    onLogin = { _, _, _ -> },
+                    onContinueEmail = { _, email ->
+                        sent += email
+                        continuation.await()
+                    },
+                )
+            }
+        }
+        val editor = compose.onNode(hasSetTextAction())
+        editor.assertIsNotFocused().performClick().performTextInput("old@example.test")
+        compose.onNodeWithText("继续").performClick()
+        compose.onNodeWithText("正在继续…").assertIsNotEnabled()
+        editor.assertIsFocused().performTextInput("ignored")
+        compose.onNodeWithText("old@example.test").assertExists()
+        compose.onAllNodesWithText("ignored", substring = true).assertCountEquals(0)
+        compose.runOnIdle {
+            assertEquals(listOf("old@example.test"), sent)
+            continuation.complete(EmailContinueResult.Login(sent.single()))
+        }
+        compose.onNode(headingText("输入密码")).assertExists()
+        editor.assertIsFocused()
+        compose.onNodeWithText("登录").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("显示密码").assertExists()
+        compose.onAllNodesWithText("ignored", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun `browser pair works without an email or SMS entry`() {
+        val providers = mutableListOf<String>()
+        compose.setContent {
+            NexTheme {
+                ConnectScreen(
+                    Repository.UiState(
+                        phase = Repository.Phase.Login,
+                        loginMethods = listOf("browser:apple", "browser:google"),
+                        loginMethodsFor = DefaultOrigin,
+                    ),
+                    onLogin = { _, _, _ -> },
+                    onBrowserLogin = { _, provider -> providers += provider },
+                )
+            }
+        }
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.onNode(methodButton("手机号")).assertDoesNotExist()
+        compose.onNode(methodButton("使用 Google 继续")).performClick()
+        compose.onNode(methodButton("Apple")).performClick()
+        compose.runOnIdle { assertEquals(listOf("google", "apple"), providers) }
     }
 
     @Test
@@ -549,8 +614,9 @@ class ScreenRenderTest {
             }
         }
         compose.onNodeWithText("输入邮箱地址").assertExists()
-        compose.onNodeWithContentDescription("登录方式").performClick()
-        compose.onNode(dropdownOption("手机号")).performClick()
+        compose.onNodeWithContentDescription("登录方式").assertDoesNotExist()
+        compose.onNode(methodButton("手机号")).performClick()
+        compose.onNode(headingText("手机号登录")).assertExists()
         compose.onNodeWithText("+86").assertExists()
         compose.onNodeWithText("13800000000").assertExists()
         compose.onNodeWithText("获取验证码").assertExists()

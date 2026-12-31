@@ -455,6 +455,26 @@ impl Reminders {
                 && (c["high"] == true || mark["requested"] == true)
         }))
     }
+    /// Keep the configured local hour across daylight-saving changes. A
+    /// 20-hour cooldown may end partway through the eligible hour.
+    pub fn next_check_ms(&self, at: i64) -> Result<i64> {
+        let opts = &self.state["options"];
+        if opts["enabled"] != true {
+            return Ok(900_000);
+        }
+        let hour = opts["hour"]
+            .as_i64()
+            .filter(|h| (0..24).contains(h))
+            .ok_or_else(|| error(400, "提醒时间无效"))?;
+        let next = self.zone.next(&format!("{hour:02}:00"), at)?;
+        let mut delay = next.saturating_sub(at).clamp(1, 900_000);
+        let eligible = number(&self.state["lastAt"]).saturating_add(72_000_000);
+        if eligible > at && self.due(eligible)? {
+            delay = delay.min(eligible.saturating_sub(at));
+        }
+        Ok(delay)
+    }
+
     pub fn due(&self, at: i64) -> Result<bool> {
         Ok(self.due_day(at)?.is_some())
     }

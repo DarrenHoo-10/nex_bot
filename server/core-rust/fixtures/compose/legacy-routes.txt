@@ -60,6 +60,7 @@
 /api/cli-agents GET
 /api/cli-agents/accounts GET
 /api/cli-agents/accounts/default POST
+/api/cli-agents/accounts/pool-scan POST
 /api/cli-agents/accounts/probe POST
 /api/cli-agents/accounts/remove POST
 /api/cli-agents/accounts/shell-import POST
