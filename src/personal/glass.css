@@ -104,6 +104,9 @@
   max-width: 100%; margin: 0 0 8px; padding: 6px 8px 6px 16px; border: 1px solid var(--glass-edge); border-radius: 999px;
   background: var(--glass-strong); box-shadow: var(--shadow-card); font-size: 12px;
 }
+.rk-workspace .update-issue { flex-wrap: wrap; max-width: min(100%, 520px); border-radius: 18px; }
+.rk-workspace .update-issue strong { color: var(--destructive); }
+.rk-workspace .update-issue span { flex-basis: 100%; text-align: center; overflow-wrap: anywhere; }
 .rk-workspace .error-banner { color: var(--destructive); }
 .rk-workspace .error-banner button { padding: 2px; border: 0; background: transparent; }
 .rk-workspace .notice.model-chooser-notice { flex: none; width: min(640px, 100%); align-self: center; margin: 0 0 8px; padding: 12px 16px; border: 1px solid var(--glass-edge); border-radius: 18px; background: var(--glass-strong); box-shadow: var(--shadow-card); }

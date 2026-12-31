@@ -3,6 +3,9 @@ export interface ClientUpdateSnapshot {
   current: string;
   version?: string;
   progress?: number;
+  waiting?: boolean;
+  canCancel?: boolean;
+  issue?: string;
   error?: string;
   notes?: string;
 }
@@ -42,13 +45,15 @@ export class ClientUpdater {
   clearReady(): void;
   hasReadyFile(): boolean;
   matchesFile(file: string, offer: ClientUpdateOffer): Promise<boolean>;
-  restoreReady(error?: string): boolean;
+  restoreReady(error?: string, issue?: string): boolean;
   pruneDownloads(): string[];
   check(origin: string, options?: { background?: boolean; prefetchedOffer?: ClientUpdateOffer }): Promise<ClientUpdateSnapshot>;
   checkIfStale(origin: string, options?: { minIntervalMs?: number; background?: boolean }): Promise<ClientUpdateSnapshot>;
   prepareInstall(origin?: string, options?: { freshnessTimeoutMs?: number }): Promise<PrepareInstallResult>;
 }
 
+export function publicUpdateState(state: Partial<ClientUpdateSnapshot>): Partial<ClientUpdateSnapshot>;
+export function handoffIssue(reason?: string): string;
 export function compareVersions(a: string, b: string): -1 | 0 | 1;
 
 export interface InstallerLauncherProcess {
