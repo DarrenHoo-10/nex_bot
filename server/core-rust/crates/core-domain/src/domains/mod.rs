@@ -1,5 +1,6 @@
 pub mod approvals;
 pub mod attachments;
+pub mod board;
 pub mod bots;
 pub mod cli_environment;
 pub mod cli_sessions;

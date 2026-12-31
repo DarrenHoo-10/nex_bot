@@ -7,9 +7,13 @@ use axum::{
 use core_domain::{
     access::{WorkspaceContext, WriteFence},
     domains::{
-        groups::{DRAIN, Reader, Runtime},
+        groups::{
+            DRAIN, Reader, Runtime,
+            work::{WorkDecision, WorkInput},
+        },
         vault::VaultKey,
     },
+    ports::Call,
 };
 use core_store::{
     Store, WriteTx,
@@ -17,13 +21,26 @@ use core_store::{
     postgres::{PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::time::Duration;
+
+pub(crate) trait WorkJudge: Send + Sync {
+    fn available(&self) -> bool;
+    fn decide<'a>(
+        &'a self,
+        input: &'a WorkInput,
+        call: &'a Call,
+    ) -> BoxFuture<'a, Option<WorkDecision>>;
+}
+pub(crate) struct WorkRouting(pub Box<dyn WorkJudge>);
 
 /// Readers can retain a per-request directory, never shared between workspaces.
 pub struct Directory(pub fn() -> Box<dyn Reader<PgRead>>);
 pub struct Groups(pub Box<dyn Runtime<PgWrite>>, pub Box<dyn Reader<PgRead>>);
 pub const ROUTES: &[Route] = &[
+    Route::new("/api/groups/board/list", Timeout::Normal, || post(read)).authenticate_only(),
+    Route::new("/api/groups/board/write", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/create", Timeout::Normal, || post(handle)),
     Route::new("/api/groups/defaults", Timeout::Normal, || post(read)).authenticate_only(),
     Route::new("/api/groups/delete", Timeout::Normal, || post(handle)),
@@ -47,6 +64,7 @@ pub const ROUTES: &[Route] = &[
         post(handle)
     }),
     Route::new("/api/groups/upload", Timeout::Upload, || post(handle)).body_limit(36_000_000),
+    Route::new("/api/groups/work", Timeout::Normal, || post(handle)),
 ];
 
 pub(crate) async fn download_object(
@@ -124,10 +142,41 @@ async fn read(
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
 
+async fn plan_work(
+    state: &AppState,
+    ctx: &WorkspaceContext,
+    key: &VaultKey,
+    input: &Value,
+    call: &Call,
+) -> Option<(WorkInput, WorkDecision)> {
+    let routing = state.optional_service::<WorkRouting>()?;
+    if !routing.0.available() || call.check().is_err() {
+        return None;
+    }
+    // Leave time for the real send even if the optional classifier stalls.
+    // Release the snapshot and its connection before any outbound request.
+    if call
+        .deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        < Duration::from_secs(2)
+    {
+        return None;
+    }
+    let prepared = tokio::time::timeout(Duration::from_millis(350), async {
+        let mut tx = state.store().ok()?.read(ctx).await.ok()?;
+        tx.prepare_group_work(key, input).await.ok()?
+    })
+    .await
+    .ok()??;
+    let decision = routing.0.decide(&prepared, call).await?;
+    Some((prepared, decision))
+}
+
 async fn handle(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     Required(fence): Required<WriteFence>,
+    Required(call): Required<Call>,
     path: MatchedPath,
     input: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
@@ -162,8 +211,28 @@ async fn handle(
         tx.commit().await?;
         return Ok(legacy(LegacyResponse { status: 200, body }));
     };
+    let plan = if op == "send"
+        && input.value["discuss"].is_null()
+        && input.value["workId"].is_null()
+        && input.value["quoteId"].is_null()
+        && input.value["assign"] != true
+        && input.value["content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        plan_work(&state, &ctx, &key, &input.value, &call).await
+    } else {
+        None
+    };
     let mut tx = state.store()?.write(&ctx, &fence).await?;
-    let body = tx.group_command(&svc, op, &input.value).await?;
+    let body = tx
+        .group_command_planned(
+            &svc,
+            op,
+            &input.value,
+            plan.as_ref().map(|(input, decision)| (input, decision)),
+        )
+        .await?;
     tx.commit().await?;
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
@@ -186,8 +255,12 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let more = tx
                 .drain_groups(&svc, matches!(run.phase, jobs::Phase::Recover))
                 .await?;
+            let delay = Duration::from_millis(if more {
+                1
+            } else {
+                tx.group_drain_delay_ms().await?
+            });
             let batch = tx.commit_workflow_batch(DRAIN).await?;
-            let delay = Duration::from_millis(if more { 1 } else { 60000 });
             Ok(crate::domains::routines::next_batch(batch, delay).await)
         })
     },

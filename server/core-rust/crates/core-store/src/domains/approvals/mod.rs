@@ -162,6 +162,7 @@ impl PgWrite {
         sqlx::query("INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
             VALUES($1,$2,$3,'personal','local-owner',$4,$5,'pending',$6,$7)")
             .bind(wid).bind(&id).bind(call).bind(hash).bind(policy).bind(now).bind(now+86400000).execute(self.connection()).await.map_err(db_error)?;
+        self.track_group_approval(call, now).await?;
         self.notify_on_commit("approvals.expire");
         self.notify_on_commit("feishu.approvals");
         self.queue_wecom_approval(&id, call).await?;

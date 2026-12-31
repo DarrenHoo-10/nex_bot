@@ -91,23 +91,35 @@ impl<M: Send> PgTx<M> {
         external: bool,
     ) -> Result<Option<(LibraryAttempt, Flight)>> {
         let wid = self.context().wid();
-        let row:Option<(String,Value,Value,String)>=sqlx::query_as(
-            "WITH attempts AS (
+        const ATTEMPTS: &str = "WITH attempts AS (
              SELECT 'matters' AS kind,inflight,jsonb_build_array(project_key,covered_until,covered_turn,failures) AS keys
                 FROM app.matter_state WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=$2
              UNION ALL SELECT 'chapter',inflight,jsonb_build_array(chapter_id,ticket,failures,review_cipher<>'')
                 FROM app.library_drafts WHERE wid=$1 AND inflight<>'{}' AND inflight->>'key'=$2 AND ciphertext IS NULL
              UNION ALL SELECT 'group',inflight,NULL FROM app.matter_sorting WHERE wid=$1 AND inflight->>'key'=$2
-             UNION ALL SELECT 'group',inflight,NULL FROM app.library_sort_wait WHERE wid=$1 AND inflight->>'key'=$2)
-             SELECT a.kind,a.inflight,coalesce(a.keys,'[]'),r.material_hash
+             UNION ALL SELECT 'group',inflight,NULL FROM app.library_sort_wait WHERE wid=$1 AND inflight->>'key'=$2)";
+        // PostgreSQL resolves both sides of a UNION before applying a flag.
+        // The external organizer also runs without the local model tables.
+        let lookup = if external {
+            "SELECT a.kind,a.inflight,coalesce(a.keys,'[]'),r.material_hash
              FROM attempts a JOIN app.organizer_requests r ON r.wid=$1 AND r.domain='library' AND r.source_id=$2
-             WHERE $5 AND r.version=$3 AND r.bot_id=$4 AND r.status IN ('open','waiting') AND (a.inflight->>'started')::bigint=$3
-             UNION ALL SELECT a.kind,a.inflight,coalesce(a.keys,'[]'),a.inflight->'binding'->>'digest'
+             WHERE r.version=$3 AND r.bot_id=$4 AND r.status IN ('open','waiting') AND (a.inflight->>'started')::bigint=$3"
+        } else {
+            "SELECT a.kind,a.inflight,coalesce(a.keys,'[]'),a.inflight->'binding'->>'digest'
              FROM attempts a JOIN app.memory_model_results q ON q.wid=$1 AND q.request=$2 AND q.attempt=$3 AND q.author=$4
              JOIN app.workspace_memory_settings s ON s.wid=q.wid AND s.id=1 AND s.enabled=1 AND s.version=q.config
-             WHERE NOT $5 AND q.status IN ('queued','sending') AND (a.inflight->>'started')::bigint=$3
-               AND a.inflight->'binding'->>'author'=$4")
-             .bind(wid).bind(key).bind(version).bind(bot).bind(external).fetch_optional(self.connection()).await.map_err(db_error)?;
+             WHERE q.status IN ('queued','sending') AND (a.inflight->>'started')::bigint=$3
+               AND a.inflight->'binding'->>'author'=$4"
+        };
+        let sql = format!("{ATTEMPTS} {lookup}");
+        let row: Option<(String, Value, Value, String)> = sqlx::query_as(&sql)
+            .bind(wid)
+            .bind(key)
+            .bind(version)
+            .bind(bot)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
         let Some((kind, raw, keys, hash)) = row else {
             return Ok(None);
         };

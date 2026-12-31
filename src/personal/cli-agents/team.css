@@ -73,26 +73,9 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.na-team-history-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px 2px 22px;
-  color: var(--na-muted);
-  font-size: 12px;
-}
-.na-team-history-head span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.na-team-history-head small {
-  flex: none;
-  font-size: 12px;
-  color: var(--na-muted);
-  opacity: 1;
+.cli-list .na-team-history-runs {
+  margin: 2px 10px 6px 22px;
+  color: var(--na-ink);
 }
 
 /* --- Reusable quiet status dot + text --- */
@@ -584,17 +567,22 @@
   gap: 4px;
   padding-top: 6px;
 }
+.na-team-worker-item.na-team-report {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+}
+.na-team-report .na-team-worker-top strong {
+  white-space: normal;
+}
 .na-team-history-summary {
   margin: 0;
   min-width: 0;
   font-size: 12px;
   line-height: 1.55;
   color: var(--na-muted);
-  white-space: pre-line;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
 }

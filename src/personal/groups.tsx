@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Check, Shield } from "lucide-react";
 import type { BotCollaboration } from "../../shared/bot-collaboration";
 import type { CliSessionKey } from "../../shared/cli-agents";
@@ -8,6 +8,9 @@ import { answerCollaboration, CollaborationContext, decideCollaboration, isDecis
 import { AgentAvatar } from "./components/AgentAvatar";
 import { BotCollaborationPanel } from "./components/BotCollaborationPanel";
 import { WorkspaceFrame } from "./components/WorkspaceFrame";
+import { GroupBoardPanel } from "./GroupBoardPanel";
+import type { GroupBoardWork } from "./group-board";
+import { boardText } from "./group-board-i18n";
 import { GroupChat } from "./GroupChat";
 import { GroupAvatar, groupApi, refreshGroups, type Input } from "./GroupContacts";
 
@@ -197,14 +200,47 @@ export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, st
 }) {
   const [editing, setEditing] = useState<PersonalGroup>();
   const [watching, setWatching] = useState<{ id: string; member: string; opener?: HTMLElement | null }>();
-  useEffect(() => { setWatching(undefined); }, [id]);
+  const [boardOpen, setBoardOpen] = useState(false);
+  const [boardOpener, setBoardOpener] = useState<HTMLElement | null>(null);
+  const [groupInfo, setGroupInfo] = useState<{ id: string; name: string; archived: boolean; revision: string; active: boolean }>();
+  useEffect(() => {
+    setWatching(undefined);
+    setBoardOpen(false);
+    setBoardOpener(null);
+    setGroupInfo(undefined);
+  }, [id]);
   const { byId, reload, list } = collaborations;
   const work = useMemo(() => list.filter((item) => item.group?.id === id), [list, id]);
   const watched = watching && !editing ? byId.get(watching.id) : undefined;
+  const showingBoard = Boolean(id && boardOpen && !editing && !watched);
+  const rightOpen = Boolean(watched || showingBoard);
   const reply = useRef<(item: BotCollaboration) => void>(() => {});
+  const jumpMessage = useRef<(messageId: string) => void>(() => {});
+  const continueWork = useRef<(item: GroupBoardWork) => void>(() => {});
+  const handleGroupState = useCallback((info: { id: string; name: string; archived: boolean; revision: string; active: boolean }) => {
+    setGroupInfo((current) =>
+      current &&
+      current.id === info.id &&
+      current.name === info.name &&
+      current.archived === info.archived &&
+      current.revision === info.revision &&
+      current.active === info.active
+        ? current
+        : info,
+    );
+  }, []);
+  const toggleBoard = useCallback((opener?: HTMLElement | null) => {
+    setWatching(undefined);
+    setBoardOpener(opener ?? null);
+    setBoardOpen((open) => !open);
+  }, []);
+  const closeBoard = useCallback(() => setBoardOpen(false), []);
   const store = useMemo<CollaborationStore>(() => ({
     byId, placed: new Set(),
-    open: (item, member, opener) => setWatching({ id: item, member, opener }),
+    open: (item, member, opener) => {
+      setBoardOpen(false);
+      setWatching({ id: item, member, opener });
+    },
     answer: async (request, decision, answers) => { await answerCollaboration(request, decision, answers); reload(); },
     decide: async (decision) => {
       try {
@@ -220,6 +256,16 @@ export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, st
     reply: (item) => reply.current(item),
     openSession: (key) => openSession(key as CliSessionKey),
   }), [byId, reload, openSession]);
+  const currentGroupInfo = groupInfo?.id === id ? groupInfo : undefined;
+  const workSignature = useMemo(
+    () => work.map((item) => `${item.id}:${item.status}:${item.endedAt ?? ""}`).join("|"),
+    [work],
+  );
+  const boardRevision = `${state.sync.revision ?? 0}|${currentGroupInfo?.revision ?? ""}|${workSignature}`;
+  const boardActive = Boolean(currentGroupInfo?.active || work.some((item) => item.endedAt === null));
+  const boardAria = currentGroupInfo?.name
+    ? boardText("groupBoard.panelAria", { name: currentGroupInfo.name })
+    : boardText("groupBoard.groupScope");
   const panelNode = watched ? (
     <CollaborationContext.Provider value={store}>
       <BotCollaborationPanel
@@ -232,10 +278,27 @@ export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, st
       />
     </CollaborationContext.Provider>
   ) : null;
+  const boardNode = showingBoard && id ? (
+    <GroupBoardPanel
+      key={JSON.stringify([id, state.sync.bootId, state.sync.privacyEpoch])}
+      groupId={id}
+      groupName={currentGroupInfo?.name}
+      archived={currentGroupInfo?.archived ?? false}
+      bots={state.bots}
+      initial={initial}
+      revision={boardRevision}
+      conversationRevision={currentGroupInfo?.revision}
+      active={boardActive}
+      opener={boardOpener}
+      onJumpMessage={(messageId) => jumpMessage.current(messageId)}
+      onContinueWork={(item) => continueWork.current(item)}
+      close={closeBoard}
+    />
+  ) : null;
   return (
     <div className="workspace-stage" data-shell={desktop?.mode === "client" ? "1" : "0"} data-dark={dark ? "1" : "0"}>
       <WorkspaceFrame className="group-workspace" sidebar={sidebar} collapsed={collapsed} resizable={wide}
-        data-page="groups" data-theme="studio" data-right={watched && wide ? "open" : "closed"} data-dark={dark ? "1" : "0"}>
+        data-page="groups" data-theme="studio" data-right={rightOpen && wide ? "open" : "closed"} data-dark={dark ? "1" : "0"}>
         <main>
           {id && editing?.id !== id ? (
             <CollaborationContext.Provider value={store}>
@@ -251,6 +314,11 @@ export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, st
                 bots={state.bots}
                 menu={menu}
                 edit={setEditing}
+                boardOpen={showingBoard}
+                onToggleBoard={toggleBoard}
+                jumpMessage={jumpMessage}
+                continueWork={continueWork}
+                onGroupState={handleGroupState}
               />
             </CollaborationContext.Provider>
           ) : (
@@ -259,7 +327,11 @@ export function GroupWorkspace({ id, focus, jumpCollab, onConsumedJumpCollab, st
               saved={(saved) => { setEditing(undefined); if (!saved) leave(); else if (saved !== id) open(saved); }}/>
           )}
         </main>
-        {watched ? (wide ? <aside className="inspector ds-drawer glass collab-panel" aria-label={`协作：${watched.title}`}>{panelNode}</aside> : panelNode) : null}
+        {watched
+          ? (wide ? <aside className="inspector ds-drawer glass collab-panel" aria-label={`协作：${watched.title}`}>{panelNode}</aside> : panelNode)
+          : showingBoard
+            ? (wide ? <aside id="group-board-panel" className="inspector ds-drawer glass group-board-panel" aria-label={boardAria}>{boardNode}</aside> : boardNode)
+            : null}
         {overlay}
       </WorkspaceFrame>
     </div>

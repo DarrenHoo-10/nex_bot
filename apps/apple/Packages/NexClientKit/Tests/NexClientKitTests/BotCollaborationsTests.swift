@@ -25,6 +25,24 @@ final class BotCollaborationsTests: XCTestCase {
         XCTAssertEqual(item.requests.first?.inlineChoices?.first?.answers, ["429 还是排队？": "429"])
     }
 
+    func testClosedCollaborationAndReplacedWorkersDoNotResolveToLiveSessions() throws {
+        func item(_ endedAt: String, replaced: Bool = false, status: String = "reported") throws -> BotCollaboration {
+            let json = #"""
+            {"id":"d","botId":"b","title":"检查","status":"running","createdAt":1,"endedAt":\#(endedAt),
+             "members":[{"name":"codex-1","lead":false,"role":"审查","sessionKey":"dev:codex:w","status":"\#(status)",
+                         "activity":"原始报告","round":1,"replaced":\#(replaced)}]}
+            """#
+            return try JSONDecoder().decode(BotCollaboration.self, from: Data(json.utf8))
+        }
+        let current = try item("null")
+        XCTAssertEqual(current.liveSessionKey(for: try XCTUnwrap(current.members.first)), "dev:codex:w")
+        for closed in try [item("2"), item("null", replaced: true), item("null", status: "stopped")] {
+            let member = try XCTUnwrap(closed.members.first)
+            XCTAssertEqual(member.activity, "原始报告")
+            XCTAssertNil(closed.liveSessionKey(for: member))
+        }
+    }
+
     func testOneAgentHasNoTeamWords() throws {
         let json = #"""
         {"id":"d2","botId":"b1","title":"查日志","status":"running","members":[

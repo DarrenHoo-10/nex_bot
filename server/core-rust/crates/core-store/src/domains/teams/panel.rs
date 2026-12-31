@@ -345,6 +345,9 @@ impl PgWrite {
                 );
             }
             "stop" => {
+                if !matches!(s(&r, "status"), "active" | "paused") {
+                    return Err(conflict("协作已结束，无法操作历史工人"));
+                }
                 self.team_apply_run(&r, now, false).await?;
                 let result = self
                     .team_stop(cipher, run, name, "用户停止", true, now)

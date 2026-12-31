@@ -21,22 +21,35 @@ impl PgWrite {
         if !self.team_session_available(key).await? {
             return Ok(());
         }
-        self.team_queue_bot_result(key, turn, end, now).await?;
+        // Device time, turn numbers and the connection can all survive a
+        // rebind. A turn for a resumed seat must prove its own launch.
+        let binding = event.get("teamBindingId");
+        if binding.is_none() {
+            self.team_queue_bot_result(key, turn, end, now).await?;
+        } else if !binding.is_some_and(V::is_string) {
+            return Ok(());
+        }
         let candidates=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('run_status',r.status,'assignment',d.id)
             FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
             JOIN app.cli_turn_end e ON (e.wid,e.session_key)=(w.wid,w.session_key)
             JOIN LATERAL (SELECT * FROM app.cli_team_dispatches x WHERE (x.wid,x.worker_id)=(w.wid,w.id)
                 ORDER BY x.created_at DESC,x.legacy_seq DESC LIMIT 1) d ON true
             WHERE w.wid=app.current_wid() AND w.session_key=$1 AND e.turn=$2 AND e.ended_at=$3
-              AND r.status IN ('active','paused') AND w.status='active' AND d.status='running'
+              AND r.status IN ('active','paused') AND w.status='active' AND NOT w.parked AND d.status='running'
+              AND w.binding_id IS NOT DISTINCT FROM $5::text
+              AND (w.binding_id IS NULL OR EXISTS(SELECT FROM app.cli_team_worker_pool p
+                WHERE (p.wid,p.reserved_worker_id)=(w.wid,w.id) AND p.checkpoint_at<e.ended_at))
               AND (d.last_action_turn IS NULL OR d.last_action_turn<$2)
               AND d.created_at <= coalesce((SELECT a.turn_ended_at FROM app.cli_session_attention a
                 WHERE (a.wid,a.session_key)=(e.wid,e.session_key) AND a.turn_device_ended_at=e.ended_at),$4)
-              LIMIT 2",key,turn,end,now);
+              LIMIT 2",key,turn,end,now,binding.and_then(V::as_str));
         let [w] = candidates.as_slice() else {
             return Ok(());
         };
         let run = s(w, "run_id");
+        if !self.team_seat_owns_key(run, s(w, "id"), key).await? {
+            return Ok(());
+        }
 
         let error = s(event, "error");
         if event["reason"] == "error" && supervision::backoff(error, 1).is_none() {
@@ -84,6 +97,7 @@ impl PgWrite {
         if session["state"] != "idle"
             || session["online"] != true
             || session["synced"] != true
+            || session["teamBindingId"] != w["binding_id"]
             || session["hidden"] == true
             || session["archived"] == true
             || !session["pendingRequest"].is_null()
@@ -103,7 +117,13 @@ impl PgWrite {
               AND NOT EXISTS(SELECT FROM app.cli_team_dispatches x WHERE (x.wid,x.worker_id)=(d.wid,d.worker_id)
                  AND (x.created_at,x.legacy_seq)>(d.created_at,d.legacy_seq))
               FOR UPDATE OF d",worker,key,now,turn);
-        if d.is_null() {
+        if d.is_null()
+            || !self.team_seat_owns_key(run, worker, key).await?
+            || (w["binding_id"].is_string()
+                && !self
+                    .cli_current_team_launch(key, s(w, "binding_id"), d["pending_end_at"].as_i64())
+                    .await?)
+        {
             return Ok(false);
         }
         let gate = self.team_gate(worker).await?;

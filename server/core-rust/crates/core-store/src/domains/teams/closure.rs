@@ -23,6 +23,14 @@ impl PgWrite {
         };
         // Legacy imports may have no operation number or encrypted effect yet.
         if let Some(run) = run {
+            if worker.is_none() {
+                // Parked workers are already stopped and aren't visited by
+                // the normal retirement loop when their run is cancelled.
+                exec!(self,"UPDATE app.cli_team_worker_pool p SET state='disabled',removed=true,updated_at=$2
+                    FROM app.cli_team_workers w WHERE (w.wid,w.id)=(p.wid,p.source_worker_id)
+                      AND p.wid=app.current_wid() AND w.run_id=$1 AND w.parked AND p.state='available'",
+                    run,now);
+            }
             exec!(self,"INSERT INTO app.cli_team_closures(wid,kind,object_id,actor,prior_state,reason,closed_at)
  SELECT d.wid,'assignment',d.id,$3,d.status,'结果不明，已关闭',$4 FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (d.wid,d.worker_id)=(w.wid,w.id)
  WHERE w.wid=app.current_wid() AND w.run_id=$1 AND ($2::text IS NULL OR w.id=$2) AND d.status='unknown' ON CONFLICT DO NOTHING",run,worker,&actor,now);
@@ -56,6 +64,18 @@ impl PgWrite {
                 now
             );
             if pending {
+                // Only an unissued envelope proves there is no launch to
+                // reconcile. Explicit cancellation revokes its reservation.
+                if matches!(s(&e, "operation"), "start" | "wake-start") {
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_worker_pool SET state='disabled',
+                        removed=true,reserved_worker_id=NULL,updated_at=$2
+                        WHERE wid=app.current_wid() AND reserved_worker_id=$1 AND state='reserved'",
+                        e["worker_id"].as_str(),
+                        now
+                    );
+                }
                 exec!(
                     self,
                     "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND effect_key=$1 AND state IN ('ready','claimed')",

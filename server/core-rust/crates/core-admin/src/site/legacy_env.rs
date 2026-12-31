@@ -148,7 +148,8 @@ const ALLOWLIST: &[(&str, RoleMask)] = &[
     ("TOKENDANCE_PUBLIC_BASE_URL", RoleMask::WORK_LEGACY),
     ("NEX_TOKENDANCE_INTERNAL_SECRET", RoleMask::WORK_LEGACY),
     ("TOKENDANCE_NEX_INTERNAL_SECRET", RoleMask::WORK_LEGACY),
-    // Jev decision / CLI translation
+    // Jev decision / CLI translation / optional native group routing
+    ("NEX_GROUP_WORK_JEV_CORE_ID", RoleMask::WORK_LEGACY),
     ("NEX_TRANSLATION_JEV_CORE_ID", RoleMask::WORK_LEGACY),
     ("NEX_TRANSLATION_JEV_PROXY", RoleMask::WORK_LEGACY),
     ("NEX_JEV_ALLOWED_CORE_IDS", RoleMask::WORK_LEGACY),

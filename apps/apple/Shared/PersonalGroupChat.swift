@@ -100,6 +100,25 @@ private struct GroupDocument: FileDocument {
 
 struct NativeGroupPanel: View {
     let workspace: WorkspaceStore
+    let target: NativeGroupTarget
+
+    private struct Identity: Hashable {
+        let workspace: ObjectIdentifier
+        let generation: Int
+        let groupID: String
+    }
+
+    var body: some View {
+        // The same group ID can occur in two workspaces. Recreate the composer,
+        // outgoing queue and board together when the sheet changes context.
+        NativeGroupConversation(workspace: workspace, target: target)
+            .id(Identity(workspace: ObjectIdentifier(workspace), generation: workspace.workspaceGeneration, groupID: target.id))
+    }
+}
+
+private struct NativeGroupConversation: View {
+    let workspace: WorkspaceStore
+    let generation: Int
     @Environment(\.dismiss) private var dismiss
     #if os(macOS)
     @Environment(MacGroupPresentation.self) private var groupPresentation
@@ -110,6 +129,10 @@ struct NativeGroupPanel: View {
     @State private var messageSelection: Set<String>?
     @State private var actionMessageID: String?
     @State private var editing: NativeGroup?
+    @State private var boardOpen = false
+    @State private var workSelection = GroupWorkSelection()
+    private var nextWork: GroupBoardWork? { workSelection.next(in: groupID) }
+    @State private var pendingJumpMessageID: String?
     @State private var draft = ""
     @State private var composerFocused = false
     @State private var caret = 0
@@ -147,12 +170,14 @@ struct NativeGroupPanel: View {
         let id: String
         let message: NativeGroupMessage
         let fields: GroupFields
+        let workTitle: String?
         var sentID: String?
         var error: String?
     }
 
     init(workspace: WorkspaceStore, target: NativeGroupTarget) {
         self.workspace = workspace
+        self.generation = workspace.workspaceGeneration
         _groupID = State(initialValue: target.id)
         _before = State(initialValue: target.seq.map { $0 + 1 })
     }
@@ -160,20 +185,51 @@ struct NativeGroupPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button(editing == nil ? "关闭" : "返回") { if editing == nil { dismiss() } else { editing = nil } }
+                Button(editing == nil && !boardOpen ? "关闭" : "返回") {
+                    if editing != nil { editing = nil }
+                    else if boardOpen { boardOpen = false }
+                    else { dismiss() }
+                }
                 Spacer()
                 if let group = history?.group {
                     NativeGroupAvatar(workspace: workspace, members: group.memberIds, size: 30)
-                    Button { editing = group } label: {
+                    Button {
+                        boardOpen = false
+                        editing = group
+                    } label: {
                         VStack(alignment: .leading) {
                             Text(group.name).font(.headline).lineLimit(1)
-                            Text("\(group.memberIds.count + 1) 位成员").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                            Text(boardOpen ? GroupBoardLabels.zh.title : "\(group.memberIds.count + 1) 位成员")
+                                .font(Theme.font(12)).foregroundStyle(Theme.muted)
                         }
                     }.buttonStyle(.plain)
                 } else if groupID.isEmpty { Text("新建群组").font(.headline) }
                 Spacer()
                 if let group = history?.group, editing == nil {
-                    Button { editing = group } label: { Image(systemName: "ellipsis.circle") }.accessibilityLabel("群资料")
+                    HStack(spacing: 10) {
+                        Button {
+                            boardOpen.toggle()
+                        } label: {
+                            Image(systemName: "list.bullet.clipboard")
+                                .foregroundStyle(boardOpen ? Theme.brandInk : Theme.foreground)
+                                .padding(6)
+                                .background(boardOpen ? Theme.brandSoft : Color.clear, in: Circle())
+                                .chatHitTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(boardOpen ? GroupBoardLabels.zh.closeBoard : GroupBoardLabels.zh.openBoard)
+                        .help(GroupBoardLabels.zh.title)
+                        Button {
+                            boardOpen = false
+                            editing = group
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .chatHitTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("群资料")
+                        .help("群资料")
+                    }
                 }
             }.padding()
             Divider()
@@ -181,8 +237,24 @@ struct NativeGroupPanel: View {
                 NativeGroupEditor(workspace: workspace, group: editing) { id in
                     guard let id else { dismiss(); return }
                     editing = nil
+                    boardOpen = false
+                    if id != groupID {
+                        history = nil
+                        workSelection = GroupWorkSelection()
+                    }
                     groupID = id
                     revision += 1
+                }
+            } else if boardOpen, let history {
+                NativeGroupBoardView(
+                    workspace: workspace,
+                    group: history.group,
+                    revision: boardRevision(history),
+                    active: history.deliveries.contains(where: \.working)
+                        || !workspace.collaborations.open(.group(groupID)).isEmpty,
+                    onContinueWork: { continueWork($0, in: history.group.id) }
+                ) { messageID in
+                    jumpFromBoard(to: messageID)
                 }
             } else if let history {
                 messages(history)
@@ -197,7 +269,7 @@ struct NativeGroupPanel: View {
             } else if loadError.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if !errorText.isEmpty || !loadError.isEmpty {
+            if !boardOpen && (!errorText.isEmpty || !loadError.isEmpty) {
                 Text(errorText.isEmpty ? loadError : errorText).font(.footnote).foregroundStyle(Theme.danger).padding(8)
             }
         }
@@ -226,6 +298,7 @@ struct NativeGroupPanel: View {
                     try Task.checkCancellation()
                     if history != page {
                         history = page
+                        if page.group.archived { workSelection = GroupWorkSelection() }
                         answer = answer.resolved(canDiscuss: page.canDiscuss)
                         expandedRounds.formIntersection(page.activeRounds().map(\.id))
                     }
@@ -239,7 +312,10 @@ struct NativeGroupPanel: View {
                     }
                 } catch {
                     if Task.isCancelled { return }
-                    if [401, 403, 404].contains((error as? CoreError)?.status ?? 0) { history = nil; editing = nil }
+                    if [401, 403, 404].contains((error as? CoreError)?.status ?? 0) {
+                        history = nil; editing = nil; boardOpen = false
+                        workSelection = GroupWorkSelection()
+                    }
                     loadError = error.localizedDescription
                 }
                 let live = history?.deliveries.contains(where: \.working) == true
@@ -344,6 +420,18 @@ struct NativeGroupPanel: View {
                 following = false
                 proxy.scrollTo(target, anchor: .center)
             })
+            .onAppear {
+                guard let target = pendingJumpMessageID else { return }
+                pendingJumpMessageID = nil
+                following = false
+                proxy.scrollTo(target, anchor: .center)
+            }
+            .onChange(of: pendingJumpMessageID) { _, target in
+                guard let target else { return }
+                pendingJumpMessageID = nil
+                following = false
+                proxy.scrollTo(target, anchor: .center)
+            }
             .onChange(of: scrollToBottomTick) { _, _ in
                 following = true
                 proxy.scrollTo("group-bottom", anchor: .bottom)
@@ -397,6 +485,10 @@ struct NativeGroupPanel: View {
             .foregroundStyle(mine ? Theme.onUserBubble : Theme.foreground)
             .padding(.horizontal, 14).padding(.vertical, 9)
             .background(mine ? Theme.userBubble : Theme.assistantBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous)) }
+            if let pending, pending.sentID == nil, let title = pending.workTitle {
+                Label(title, systemImage: "list.bullet.clipboard")
+                    .lineLimit(1).font(Theme.font(12)).foregroundStyle(Theme.muted)
+            }
             if let pending, let error = pending.error {
                 HStack(spacing: 10) {
                     Text(error).foregroundStyle(Theme.danger)
@@ -646,6 +738,30 @@ struct NativeGroupPanel: View {
         })
     }
 
+    private func continueWork(_ work: GroupBoardWork, in sourceGroupID: String) {
+        guard workspace.workspaceGeneration == generation, sourceGroupID == groupID,
+              history?.group.id == groupID, history?.group.archived == false, work.status != nil else { return }
+        workSelection.select(work, groupID: groupID)
+        answer = answer.resolved(canDiscuss: false)
+        messageSelection = nil
+        boardOpen = false
+        composerFocused = true
+    }
+
+    private func workBanner(_ work: GroupBoardWork) -> some View {
+        HStack(spacing: 8) {
+            Label("下一条消息继续", systemImage: "list.bullet.clipboard").fixedSize()
+            Text(work.displayTitle()).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            Button { workSelection = GroupWorkSelection() } label: {
+                Image(systemName: "xmark").chatHitTarget()
+            }
+            .buttonStyle(.plain).accessibilityLabel("取消续接，恢复自动识别")
+        }
+        .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.brandInk)
+        .padding(.horizontal, 10).frame(minHeight: 34)
+        .background(Theme.brandSoft, in: RoundedRectangle(cornerRadius: ToneRadius.md))
+    }
+
     private func composer(_ page: NativeGroupHistory) -> some View {
         let roster = members(page.group)
         let query = mentionQuery(roster)
@@ -655,6 +771,7 @@ struct NativeGroupPanel: View {
         let canSend = !empty && !dictating && !busy && !composing
         return VStack(alignment: .leading, spacing: 8) {
             if let query, !matches.isEmpty { mentionMenu(matches, query: query, lead: page.group.leadId) }
+            if let nextWork { workBanner(nextWork) }
             if let reply {
                 HStack(spacing: 8) {
                     Text("引用 \(reply.senderId == nil ? "我" : reply.author)：\(reply.content)").lineLimit(1).foregroundStyle(Theme.muted)
@@ -704,7 +821,7 @@ struct NativeGroupPanel: View {
                                 .buttonStyle(.plain).accessibilityLabel("提及成员")
                         }
                         Spacer(minLength: 0)
-                        if !roster.isEmpty { answerMenu(roster, page: page).id(page.canDiscuss) }
+                        if !roster.isEmpty { answerMenu(roster, page: page).id(page.canDiscuss && nextWork == nil) }
                         DictationButton(controller: dictation, client: workspace.client, draft: dictationDraft, disabled: busy, onSend: send) { errorText = $0 }.id(groupID)
                         ComposerSendButton(mode: empty && !open.isEmpty ? .stop : canSend ? .ready : .disabled) {
                             if empty { stopAll(open) } else { send() }
@@ -811,7 +928,7 @@ struct NativeGroupPanel: View {
         let label = all ? "大家都说说" : ids.isEmpty ? "谁来答" :
             (ids.count > 2 ? "\(ids.count) 位成员" : ids.map(name).joined(separator: "、")) + (everyone ? "各说一条" : "来答")
         return Menu {
-            if page.canDiscuss {
+            if page.canDiscuss && nextWork == nil {
                 Toggle(isOn: choice(.everyone, selected: everyone)) {
                     Text("大家都说说")
                     Text("各说一条，\(bot(page.group.leadId)?.name ?? "负责 Bot")收尾")
@@ -845,7 +962,7 @@ struct NativeGroupPanel: View {
     private func choice(_ value: GroupAnswer, selected: Bool) -> Binding<Bool> {
         Binding(get: { selected }, set: { _ in
             // An open native menu can deliver a selection from an older snapshot.
-            answer = value.resolved(canDiscuss: history?.canDiscuss == true)
+            answer = value.resolved(canDiscuss: history?.canDiscuss == true && nextWork == nil)
             composerFocused = true
         })
     }
@@ -881,6 +998,23 @@ struct NativeGroupPanel: View {
         .frame(maxWidth: .infinity).padding(.vertical, 56)
     }
 
+    private func boardRevision(_ page: NativeGroupHistory) -> String {
+        let deliveries = page.deliveries.map { "\($0.id):\($0.status)" }.joined(separator: ",")
+        let collabs = workspace.collaborations.open(.group(groupID)).map { "\($0.id):\($0.status)" }.joined(separator: ",")
+        let sync = workspace.pendingGeneration ?? workspace.sync
+        let syncKey = "\(sync?.coreId ?? ""):\(sync?.privacyEpoch ?? 0)"
+        return "\(page.group.version):\(page.group.archived ? 1 : 0):\(page.messages.count):\(page.messages.last?.seq ?? 0):\(deliveries):\(collabs):\(syncKey)"
+    }
+
+    private func jumpFromBoard(to id: String) {
+        boardOpen = false
+        if history?.messages.contains(where: { $0.id == id }) == true {
+            pendingJumpMessageID = id
+        } else {
+            jump(to: id)
+        }
+    }
+
     private func jump(to id: String) {
         Task {
             do {
@@ -891,12 +1025,13 @@ struct NativeGroupPanel: View {
     }
 
     private func send() {
-        guard !dictating, !busy, !composing, let group = history?.group, !group.archived else { return }
+        guard !dictating, !busy, !composing, !boardOpen, workspace.workspaceGeneration == generation,
+              let group = history?.group, group.id == groupID, !group.archived else { return }
         let roster = members(group)
         let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty || !attachments.isEmpty else { return }
         let plan = plan(roster, group: group)
-        if plan.discuss != nil && history?.canDiscuss != true {
+        if plan.discuss != nil && (history?.canDiscuss != true || nextWork != nil) {
             errorText = "当前群无法讨论，请重新选择谁来答"
             return
         }
@@ -912,9 +1047,10 @@ struct NativeGroupPanel: View {
         ]
         if let reply { fields["quoteId"] = .string(reply.id) }
         if let discuss = plan.discuss { fields["discuss"] = .string(discuss.rawValue) }
+        let work = workSelection.reserve(in: &fields)
         let message = NativeGroupMessage(sending: clientID, content: content, quoteId: reply?.id,
                                          mentions: mentions, files: attachments, discuss: plan.discuss)
-        let item = Outgoing(id: clientID, message: message, fields: fields)
+        let item = Outgoing(id: clientID, message: message, fields: fields, workTitle: work?.displayTitle())
         outgoing.append(item)
         answer = .automatic
         caret = 0; dismissedMention = nil
@@ -928,6 +1064,7 @@ struct NativeGroupPanel: View {
         let previous = delivering
         delivering = Task {
             await previous?.value
+            guard workspace.workspaceGeneration == generation, item.fields["groupId"] == .string(groupID) else { return }
             if item.message.discuss != nil && history?.canDiscuss != true {
                 if let index = outgoing.firstIndex(where: { $0.id == item.id }) {
                     outgoing[index].error = "当前群无法讨论"
@@ -936,9 +1073,12 @@ struct NativeGroupPanel: View {
             }
             do {
                 let ack = try await groupRequest(workspace, "send", item.fields, as: NativeGroupAck.self)
+                workSelection.acknowledge(clientID: item.id)
                 if let index = outgoing.firstIndex(where: { $0.id == item.id }) { outgoing[index].sentID = ack.id }
                 revision += 1
             } catch {
+                workSelection.setSending(false, clientID: item.id)
+                if nextWork != nil { answer = answer.resolved(canDiscuss: false) }
                 if let index = outgoing.firstIndex(where: { $0.id == item.id }) { outgoing[index].error = CoreError.wrap(error).message }
             }
         }
@@ -946,6 +1086,7 @@ struct NativeGroupPanel: View {
 
     private func retry(_ item: Outgoing) {
         guard let index = outgoing.firstIndex(where: { $0.id == item.id }) else { return }
+        workSelection.setSending(true, clientID: item.id)
         outgoing[index].error = nil
         deliver(outgoing[index])
     }

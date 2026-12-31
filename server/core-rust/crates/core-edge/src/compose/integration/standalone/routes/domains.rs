@@ -264,6 +264,33 @@ impl Pair<'_> {
             )
             .await;
         }
+        // Board routes exist only in Rust. Exercise both signed templates on
+        // the isolated room seeded by Peer, including the post-commit view.
+        let (write_status, post) = request(
+            &self.client,
+            self.rust,
+            user.1,
+            "POST",
+            "/api/groups/board/write",
+            &json!({"groupId":"room","clientId":"fixture-post","action":"post",
+                "kind":"finding","summary":"fixture","authorId":"team"}),
+        )
+        .await;
+        assert_eq!(write_status, 200);
+        assert_eq!(post["entry"]["authorId"], "owner");
+        let (read_status, board) = request(
+            &self.client,
+            self.rust,
+            user.1,
+            "POST",
+            "/api/groups/board/list",
+            &json!({"groupId":"room"}),
+        )
+        .await;
+        assert_eq!(read_status, 200);
+        assert_eq!(board["boardSeq"], post["boardSeq"]);
+        assert_eq!(board["entries"][0], post["entry"]);
+        assert!(board["works"].is_array());
         self.fields(
             user,
             "POST",

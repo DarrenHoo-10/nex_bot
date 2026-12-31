@@ -3,9 +3,13 @@
 //! No new transaction, snapshot refresh or side effect is allowed here.
 use super::*;
 use core_domain::domains::{
-    cli_sessions::{session_key, session_ref},
+    cli_sessions::{TeamResume, session_key, session_ref, team_resume},
     routines::trusted,
 };
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "binding_tests.rs"]
+mod tests;
 
 fn require(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(CoreError::Forbidden)
@@ -23,6 +27,120 @@ fn device<'a>(live: &'a V, id: &str) -> Result<(&'a V, Uuid)> {
 }
 
 impl PgWrite {
+    /// Revalidate a reservation at the last point before D25 can dispatch.
+    /// The destination worker normally has no session_key until settlement.
+    async fn team_authorize_resume(
+        &mut self,
+        op: &V,
+        launch: &V,
+        proof: &TeamResume<'_>,
+    ) -> Result<()> {
+        let args = &op["args"];
+        let dev = s(op, "deviceId");
+        let key = format!("{dev}:{}", proof.reference);
+        let settings = self.team_settings().await?;
+        let selector = s(launch, "reuse");
+        require(
+            settings["dispatchMode"] != "off"
+                && reuse::policy(&settings, selector) == Some(selector)
+                && settings["enabledEngines"]
+                    .as_array()
+                    .is_some_and(|engines| engines.contains(&args["engine"]))
+                && launch["inTarget"] == "here"
+                && launch["teamResumeV1"] == true
+                && launch["deviceId"] == dev
+                && launch["role"] == args["team"]["role"]
+                && ["engine", "model", "effort", "permissions", "cwd"]
+                    .iter()
+                    .all(|k| launch[*k] == args[*k]),
+        )?;
+        // The source view also fences revoked group/board access, private
+        // history changes, unconfirmed operations and unresolved approvals.
+        let now = self.team_time().await?;
+        require(one!(self,"SELECT to_jsonb(true)
+            FROM app.cli_team_workers w
+            JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+            JOIN app.cli_team_worker_pool p ON (p.wid,p.id,p.reserved_worker_id,p.lead_key)=
+              (w.wid,w.pool_worker_id,w.id,r.lead_key)
+            JOIN app.cli_team_pool_sources v ON (v.wid,v.worker_id,v.session_key,v.lead_key,v.checkpoint_at,v.privacy_epoch)=
+              (p.wid,p.source_worker_id,p.session_key,p.lead_key,p.checkpoint_at,p.privacy_epoch)
+            JOIN app.cli_team_workers src ON (src.wid,src.id,src.device_id,src.engine,src.permissions,src.cwd,src.role)=
+              (w.wid,w.source_worker_id,w.device_id,w.engine,w.permissions,w.cwd,w.role)
+            WHERE w.wid=app.current_wid() AND w.id=$1 AND r.id=$2 AND w.binding_id=$3 AND src.id=p.source_worker_id
+              AND p.state='reserved' AND NOT p.removed AND p.session_key=$4 AND p.checkpoint_at=$5 AND p.expires_at>$6
+              AND v.run_id=$7 AND v.run_id<>r.id AND v.run_status='finished' AND w.session_key IS NULL
+              AND NOT EXISTS(SELECT FROM app.cli_team_workers other
+                WHERE (other.wid,other.run_id,other.session_key)=(w.wid,w.run_id,p.session_key))
+              AND v.account_id IS NOT DISTINCT FROM $8::text AND (v.launch_json::jsonb->>'accountId') IS NOT DISTINCT FROM $8
+              AND w.cwd=$9 AND w.permissions=$10 AND w.name=$11 AND w.role=$12 AND $13::text IN ('auto',p.id)
+              AND (CASE WHEN r.device_id=w.device_id THEN substr(r.lead_key,length(r.device_id)+2) END)
+                    IS NOT DISTINCT FROM $14::text
+              AND src.model IS NOT DISTINCT FROM w.model AND src.effort IS NOT DISTINCT FROM w.effort
+            FOR SHARE OF p,w,src",s(op,"workerId"),s(op,"runId"),proof.binding_id,&key,
+            proof.checkpoint_at,now,proof.source_run_id,args["accountId"].as_str(),s(args,"cwd"),
+            s(args,"permissions"),s(&args["team"],"workerName"),s(launch,"role"),selector,args["team"]["leadRef"].as_str())==true)
+    }
+
+    /// A stop can withdraw all pending team mail on the key. An old receipt
+    /// proves that a launch happened, not that it still owns that key.
+    async fn team_authorize_stop(&mut self, op: &V) -> Result<()> {
+        let key = s(op, "sessionKey");
+        let id = s(op, "id");
+        require(one!(self,"SELECT to_jsonb(
+            NOT EXISTS(SELECT FROM app.cli_team_runs WHERE wid=app.current_wid()
+              AND lead_key=$1 AND status IN ('active','paused'))
+            AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid()
+              AND session_key=$1 AND status IN ('running','reviewing','needs_user'))
+            AND NOT EXISTS(SELECT FROM app.cli_team_workers w JOIN app.cli_team_runs r
+              ON (r.wid,r.id)=(w.wid,w.run_id) WHERE w.wid=app.current_wid() AND w.session_key=$1
+              AND r.status IN ('active','paused') AND w.status IN ('starting','active') AND NOT w.parked))",
+            key)==true)?;
+        if id.starts_with("bot-stop:") {
+            return require(one!(self,"SELECT to_jsonb(true) FROM app.bot_cli_dispatches b
+                WHERE b.wid=app.current_wid() AND b.session_key=$1 AND 'bot-stop:'||b.id=$2 AND b.status='cancelled'
+                  AND NOT EXISTS(SELECT FROM app.cli_team_workers w WHERE (w.wid,w.session_key)=(b.wid,b.session_key))
+                  AND NOT EXISTS(SELECT FROM app.cli_team_worker_pool p WHERE (p.wid,p.session_key)=(b.wid,b.session_key))",
+                key,id)==true);
+        }
+        // A finished run may still have a deferred retirement. Match the
+        // exact attempt and session, including retries after a busy refusal.
+        let worker = retirement::worker_stop(op).then(|| s(op, "workerId"));
+        let late = retirement::late_start(op);
+        require(worker.is_some() || late.is_some())?;
+        require(one!(self,"SELECT to_jsonb(true) FROM app.cli_team_workers w
+            JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+            LEFT JOIN app.cli_team_worker_pool p ON (p.wid,p.session_key)=(w.wid,$1)
+            WHERE w.wid=app.current_wid() AND w.run_id=$2 AND w.status IN ('stopped','failed')
+              AND NOT w.parked AND r.lead_key<>$1 AND (r.status<>'finished' OR $5::bigint IS NOT NULL)
+              AND NOT EXISTS(SELECT FROM app.cli_agent_ops o WHERE o.wid=w.wid AND o.session_key=$1
+                AND o.created_at>=$5 AND o.op IN ('start','continue','send','steer')
+                AND o.status IN ('sent','succeeded','unknown'))
+              AND NOT EXISTS(SELECT FROM app.cli_agent_outbox q WHERE q.wid=w.wid AND q.session_key=$1
+                AND q.created_at>=$5 AND q.status IN ('pending','claimed'))
+              AND ((w.id=$3 AND w.session_key=$1
+                AND EXISTS(SELECT FROM app.cli_agent_sessions x WHERE x.wid=w.wid AND x.key=$1
+                  AND x.device_id=w.device_id AND x.engine=w.engine
+                  AND ($6::jsonb IS NULL OR jsonb_build_array(x.first_seen_at,x.account_id)=$6)))
+                OR EXISTS(SELECT FROM app.cli_team_dispatches d
+                  JOIN app.cli_op_receipts proof ON proof.wid=d.wid AND proof.source_key='team:start:'||d.start_op_id
+                  JOIN app.cli_agent_ops o ON (o.wid,o.id)=(proof.wid,proof.op_id)
+                  WHERE (d.wid,d.worker_id)=(w.wid,w.id) AND d.id=$4 AND d.status IN ('stopped','failed')
+                    AND w.reuse_mode IS DISTINCT FROM 'resume' AND p.id IS NULL
+                    AND o.session_key=$1 AND o.status='succeeded' AND o.op='start'
+                    AND (w.session_key IS NULL OR w.session_key=$1)
+                    AND NOT EXISTS(SELECT FROM app.cli_agent_ops later
+                      WHERE (later.wid,later.session_key)=(o.wid,o.session_key)
+                        AND later.op IN ('start','continue') AND later.status<>'failed' AND later.legacy_seq>o.legacy_seq)))
+              AND NOT EXISTS(SELECT FROM app.cli_team_workers newer
+                WHERE (newer.wid,newer.session_key)=(w.wid,$1) AND newer.id<>w.id
+                  AND (newer.run_id=w.run_id OR newer.legacy_seq>w.legacy_seq))
+              AND ((p.id IS NULL AND w.reuse_mode IS DISTINCT FROM 'resume')
+                OR (p.id=w.pool_worker_id AND p.lead_key=r.lead_key
+                  AND (p.state='disabled' OR p.state='bound' AND p.reserved_worker_id=w.id
+                    AND p.pending_assignment_id IS NULL AND r.status<>'finished')))",
+            key,s(op,"runId"),worker,late,op["retireAt"].as_i64(),op.get("retireSession"))==true)
+    }
+
     async fn team_live(&mut self, live: &V, key: &str) -> Result<()> {
         let (dev, r) = session_key(key).ok_or(CoreError::Forbidden)?;
         let (engine, native) = session_ref(r).ok_or(CoreError::Forbidden)?;
@@ -42,7 +160,8 @@ impl PgWrite {
                 && (l["managed"] != true || Uuid::parse_str(s(l, "sessionGeneration")).is_ok()),
         )?;
         self.cli_connected(dev, socket).await?;
-        let row=one!(self,"SELECT jsonb_build_object('account',x.account_id,'turn',e.turn)
+        let row=one!(self,"SELECT jsonb_build_object('account',x.account_id,'turn',e.turn,
+          'pooled',EXISTS(SELECT FROM app.cli_team_worker_pool p WHERE (p.wid,p.session_key)=(x.wid,x.key)))
           FROM app.cli_agent_sessions x LEFT JOIN app.cli_turn_end e ON (e.wid,e.session_key)=(x.wid,x.key)
           WHERE x.wid=app.current_wid() AND x.key=$1 AND x.device_id=$2 AND x.engine=$3 AND x.native_id=$4
             AND x.hidden=0 AND x.state<>'stopped' AND NOT EXISTS(
@@ -56,6 +175,7 @@ impl PgWrite {
         require(
             !row.is_null()
                 && row["account"] == l["accountId"]
+                && (row["pooled"] != true || l["managed"] == true)
                 && l["turn"]
                     .as_i64()
                     .is_some_and(|t| t == row["turn"].as_i64().unwrap_or(0)),
@@ -103,24 +223,34 @@ impl PgWrite {
             }
             self.team_can_assign(run).await?;
             let args = &op["args"];
+            let resume = team_resume(args).map_err(|_| CoreError::Forbidden)?;
             let launch=one!(self,"SELECT t.launch_json::jsonb FROM app.cli_team_dispatches d
               JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id)
               JOIN app.cli_team_tasks t ON (t.wid,t.id,t.worker_id,t.run_id)=(d.wid,d.task_id,w.id,w.run_id)
               JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
               WHERE d.wid=app.current_wid() AND d.id=$1 AND d.start_op_id=$2 AND t.id=$3 AND w.id=$4
                 AND r.id=$5 AND w.device_id=$6 AND w.engine=$7 AND w.status='starting' AND d.status='starting'
-                AND r.status='active' AND t.status='running'",s(op,"assignmentId"),id,s(op,"taskId"),worker,run,dev,s(args,"engine"));
+                AND r.status='active' AND t.status='running' AND NOT w.parked
+                AND CASE WHEN $8 THEN w.reuse_mode='resume'
+                  ELSE w.reuse_mode IS DISTINCT FROM 'resume' AND w.binding_id IS NULL
+                    AND NOT EXISTS(SELECT FROM app.cli_team_worker_pool p
+                      WHERE p.wid=w.wid AND p.reserved_worker_id=w.id AND p.state IN ('reserved','bound'))
+                END",s(op,"assignmentId"),id,s(op,"taskId"),worker,run,dev,s(args,"engine"),resume.is_some());
             require(
                 !launch.is_null()
                     && launch["accountId"] == args["accountId"]
                     && args["team"]["runId"] == run
                     && args["team"]["taskId"] == op["taskId"],
             )?;
+            if let Some(proof) = &resume {
+                self.team_authorize_resume(op, &launch, proof).await?;
+            }
             if kind == "wake-start" {
                 return Ok(());
             }
             let (d, socket) = device(live, dev)?;
             self.cli_connected(dev, socket).await?;
+            require(resume.is_none() || d["teamResumeV1"] == true)?;
             require(
                 d["engines"]
                     .as_array()
@@ -159,13 +289,31 @@ impl PgWrite {
                          (q.version=$6 AND q.status='uncertain' OR EXISTS(SELECT FROM app.cli_team_deliveries b
                           WHERE b.wid=m.wid AND b.operation=$5 AND b.source=$1 AND b.outbox_id=q.id AND b.done))))
                   AND ((m.recipient='lead' AND r.lead_key=$4) OR EXISTS(SELECT FROM app.cli_team_workers w
-                     WHERE (w.wid,w.run_id,w.session_key)=(r.wid,r.id,$4) AND m.recipient='worker:'||w.id)) FOR SHARE OF m,q",
+                     WHERE (w.wid,w.run_id,w.session_key)=(r.wid,r.id,$4) AND m.recipient='worker:'||w.id
+                       AND NOT EXISTS(SELECT FROM app.cli_team_workers newer
+                          WHERE (newer.wid,newer.session_key)=(w.wid,w.session_key) AND newer.id<>w.id
+                            AND (newer.run_id=w.run_id OR newer.legacy_seq>w.legacy_seq))
+                       AND NOT EXISTS(SELECT FROM app.cli_team_worker_pool p
+                          WHERE (p.wid,p.session_key)=(w.wid,w.session_key) AND p.state IN ('reserved','bound')
+                            AND p.reserved_worker_id IS DISTINCT FROM w.id))) FOR SHARE OF m,q",
                      id,s(op,"outboxId"),req,key,kind,op["expectedVersion"].as_i64())==true);
         }
         if kind != "publish-requests" {
             self.team_live(live, key).await?;
         }
         let session = &live["sessions"][key];
+        if matches!(kind, "send" | "approve" | "bot-send") && worker.is_empty() {
+            require(
+                one!(
+                    self,
+                    "SELECT to_jsonb(true) FROM app.cli_team_worker_pool
+                WHERE wid=app.current_wid() AND session_key=$1",
+                    key
+                ) != true,
+            )?;
+        } else if matches!(kind, "send" | "approve") {
+            require(self.team_seat_owns_key(run, worker, key).await?)?;
+        }
         if kind == "bot-send" || kind == "approve" && op["botId"].is_string() {
             self.team_authorize_bot(op, session).await?;
             if kind == "bot-send" {
@@ -212,8 +360,19 @@ impl PgWrite {
                 );
                 require(!row.is_null() && !s(&row, "tool").starts_with("nexbot:"))?;
                 if kind == "publish-requests" {
-                    return require(one!(self,"SELECT to_jsonb(EXISTS(SELECT FROM app.cli_team_approvals WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND state='visible')
-                      OR EXISTS(SELECT FROM app.bot_cli_approvals WHERE wid=app.current_wid() AND session_key=$1 AND request_id=$2 AND state='visible'))",key,req)==true);
+                    return require(one!(self,"SELECT to_jsonb(EXISTS(SELECT FROM app.cli_team_approvals a
+                      JOIN app.cli_team_workers w ON (w.wid,w.id,w.run_id,w.session_key)=(a.wid,a.worker_id,a.run_id,a.session_key)
+                      WHERE a.wid=app.current_wid() AND a.session_key=$1 AND a.request_id=$2 AND a.state='visible'
+                        AND 'release:'||w.id||':'||a.request_id=$3
+                        AND NOT EXISTS(SELECT FROM app.cli_team_workers newer
+                          WHERE (newer.wid,newer.session_key)=(w.wid,w.session_key) AND newer.id<>w.id
+                            AND (newer.run_id=w.run_id OR newer.legacy_seq>w.legacy_seq))
+                        AND NOT EXISTS(SELECT FROM app.cli_team_worker_pool p
+                          WHERE (p.wid,p.session_key)=(w.wid,w.session_key) AND p.state='reserved'))
+                      OR EXISTS(SELECT FROM app.bot_cli_approvals b WHERE b.wid=app.current_wid() AND b.session_key=$1
+                        AND b.request_id=$2 AND b.state='visible' AND $3 LIKE 'bot-release:%'
+                        AND NOT EXISTS(SELECT FROM app.cli_team_worker_pool p
+                          WHERE (p.wid,p.session_key)=(b.wid,b.session_key))))",key,req,id)==true);
                 }
                 require(
                     row["tool"] == op["tool"]
@@ -240,33 +399,10 @@ impl PgWrite {
                     AND x.state='deciding' AND r.status='active' AND w.status='active'",key,req,run,worker)==true)
             }
             "stop" => {
-                let late = retirement::late_start(op);
-                let worker_stop = retirement::worker_stop(op);
-                if late.is_some() || worker_stop {
+                if !id.starts_with("bot-stop:") {
                     require(session["managed"] == true)?;
                 }
-                require(one!(self,"SELECT to_jsonb(
-               NOT EXISTS(SELECT FROM app.cli_team_workers WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('starting','active'))
-               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('running','reviewing','needs_user'))
-               AND (NOT ($5::boolean OR $8::text IS NOT NULL) OR (
-                   NOT EXISTS(SELECT FROM app.cli_team_runs WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused'))
-                   AND NOT EXISTS(SELECT FROM app.cli_agent_ops o WHERE o.wid=app.current_wid() AND o.session_key=$1
-                        AND o.created_at>=$6::bigint AND o.op IN ('start','continue','send','steer')
-                        AND o.status IN ('sent','succeeded','unknown'))
-                   AND NOT EXISTS(SELECT FROM app.cli_agent_outbox q WHERE q.wid=app.current_wid() AND q.session_key=$1
-                        AND q.created_at>=$6::bigint AND q.status IN ('pending','claimed'))))
-               AND (EXISTS(SELECT FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
-                   WHERE w.wid=app.current_wid() AND w.session_key=$1 AND w.id=$2 AND w.run_id=$3
-                   AND w.status IN ('stopped','failed') AND $5::boolean AND r.lead_key<>$1
-                   AND EXISTS(SELECT FROM app.cli_agent_sessions x WHERE x.wid=w.wid AND x.key=$1
-                        AND x.device_id=w.device_id AND x.engine=w.engine
-                        AND ($7::jsonb IS NULL OR jsonb_build_array(x.first_seen_at,x.account_id)=$7)))
-               OR EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND 'bot-stop:'||id=$4 AND status='cancelled')
-               OR EXISTS(SELECT FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id)
-                  JOIN app.cli_agent_ops o ON o.wid=w.wid AND o.session_key=$1 AND o.status='succeeded' AND o.op='start'
-                  JOIN app.cli_op_receipts p ON (p.wid,p.op_id)=(o.wid,o.id) WHERE d.wid=app.current_wid() AND d.id=$8 AND w.run_id=$3 AND p.source_key='team:start:'||d.start_op_id)))",
-                  key,worker,run,id,worker_stop,op["retireAt"].as_i64(),
-                  op.get("retireSession"),late)==true)
+                self.team_authorize_stop(op).await
             }
             _ => Err(CoreError::Forbidden),
         }

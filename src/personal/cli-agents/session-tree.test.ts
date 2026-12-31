@@ -62,6 +62,12 @@ async function mount(sessions: Row[], options: {
 }
 
 const click = (element: Element | null) => act(async () => { (element as HTMLElement).click(); });
+async function expandChildren(scope: ParentNode = container) {
+  const toggle = scope.querySelector<HTMLButtonElement>('button.na-child-count[aria-expanded="false"]');
+  expect(toggle).not.toBeNull();
+  await click(toggle);
+  expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+}
 const folders = () => [...container.querySelectorAll(".na-folder strong")].map((entry) => entry.textContent);
 /** titles in the project tree (the pinned 进行中 rows repeat live sessions) */
 const titles = (scope: ParentNode = container) => [...scope.querySelectorAll(".cli-row-title")].filter((entry) => !entry.closest(".na-active")).map((entry) => entry.textContent);
@@ -262,8 +268,11 @@ describe("fork nesting", () => {
     ]);
     const tops = [...project("alpha").querySelectorAll(":scope > .na-branch > .na-node")];
     expect(tops).toHaveLength(1);
+    expect(titles()).toEqual(["根"]);
+    await expandChildren(tops[0]);
     const children = [...tops[0].querySelectorAll(":scope > .na-branch > .na-node")];
     expect(children.map((node) => node.querySelector(".cli-row-title")?.textContent)).toEqual(["分支新", "分支旧"]);
+    await expandChildren(children[0]);
     expect(titles(children[0].querySelector(":scope > .na-branch")!)).toEqual(["孙分支"]);
   });
 
@@ -285,6 +294,7 @@ describe("fork nesting", () => {
     ], { workbench });
     const tops = [...project("alpha").querySelectorAll(":scope > .na-branch > .na-node")];
     expect(tops.map((node) => node.querySelector(".cli-row-title")?.textContent)).toEqual(["丁", "丙", "甲"]);
+    await expandChildren(tops[1]);
     expect(titles(tops[1].querySelector(":scope > .na-branch")!)).toEqual(["B"]);
   });
 
@@ -293,6 +303,8 @@ describe("fork nesting", () => {
       forked("b", { nativeId: "a", title: "环甲", lastActivityAt: recent(2) }),
       forked("a", { nativeId: "b", title: "环乙", lastActivityAt: recent(1) }),
     ]);
+    expect(titles()).toHaveLength(1);
+    await expandChildren();
     expect(titles().sort()).toEqual(["环乙", "环甲"].sort());
   });
 });
@@ -328,6 +340,7 @@ describe("earlier history", () => {
       session({ nativeId: "x1", title: "沉底一", state: "stopped", lastActivityAt: old(44) }),
       session({ nativeId: "x2", title: "沉底二", state: "stopped", lastActivityAt: old(45) }),
     ], { selectedKey: "dev1:claude:sel" });
+    await expandChildren();
     expect(titles().sort()).toEqual(["今天", "老任务在跑", "老任务等你", "正打开的", "老父", "新子"].sort());
     expect(older()?.textContent).toBe("更早 2");
   });
@@ -521,6 +534,10 @@ describe("time view", () => {
       await mount([lead, worker, review, solo]);
       const modeButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".na-mode-seg button")];
       expect(modeButtons().map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["最近", "true"], ["目录", "false"]]);
+      expect(titles()).toEqual(["主任务", "独立会话"]);
+      await expandChildren();
+      expect(titles()).toEqual(["主任务", "实现", "独立会话"]);
+      await expandChildren();
       expect(titles()).toEqual(["主任务", "实现", "检查对比度", "独立会话"]);
       expect(container.querySelector('[data-level="2"] .cli-row-title')?.textContent).toBe("检查对比度");
       await click(container.querySelector(".na-child-count"));
@@ -532,6 +549,7 @@ describe("time view", () => {
       expect(onSelect).toHaveBeenCalledWith(review.key);
       await search("");
       expect(titles()).toEqual(["主任务", "独立会话"]);
+      await click(container.querySelector(".phone-inline-search-cancel"));
       await click(modeButtons()[1]);
       expect(localStorage.getItem("nexagent.mobileTimeSort")).toBe("0");
       expect(folders().length).toBeGreaterThan(0);
@@ -584,6 +602,8 @@ describe("time view", () => {
     ]);
     await mount([lead, worker, child], { workbench });
     expect(folders()).toEqual(["main"]);
+    await expandChildren(project("main"));
+    await expandChildren(project("main"));
     expect(titles(project("main"))).toEqual(["主任务", "实现", "联调"]);
   });
 
@@ -598,7 +618,9 @@ describe("time view", () => {
     expect(modeButtons().map((b) => [b.textContent, b.getAttribute("aria-pressed")])).toEqual([["最近", "true"], ["目录", "false"]]);
     expect(folders()).toEqual([]);
     expect(container.querySelector(".cli-device")).toBeNull();
-    // The newest child lifts its parent branch to the top and nests under it.
+    // The newest child lifts its parent branch to the top even before expansion.
+    expect(titles()).toEqual(["甲", "乙"]);
+    await expandChildren();
     expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
     const rows = [...container.querySelectorAll<HTMLElement>(".na-flat .cli-row")];
     expect(rows.map((r) => r.getAttribute("data-level"))).toEqual(["0", "1", "0"]);
@@ -618,6 +640,7 @@ describe("time view", () => {
     expect(titles()).toEqual(["甲", "甲的分支"]);
     await search("");
     expect(titles()).toEqual(["甲", "乙"]);
+    await click(container.querySelector(".phone-inline-search-cancel"));
     await click(container.querySelector(".na-flat .cli-row button.na-child-count"));
     expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
     await click(modeButtons()[1]);
@@ -628,13 +651,16 @@ describe("time view", () => {
     expect(titles()).toEqual(["甲", "甲的分支", "乙"]);
   });
 
-  it("splits live branches into 进行中 and 最近 on desktop and keeps collapsed parents with waiting children live", async () => {
+  it("splits live branches into 进行中 and 已读 on desktop and keeps collapsed parents with waiting children live", async () => {
     localStorage.removeItem("nexagent.timeSort");
     const parent = session({ nativeId: "p", title: "父任务", cwd: String.raw`D:\work\alpha`, state: "idle", lastActivityAt: recent(10) });
     const child = forked("p", { nativeId: "c", title: "子任务等你", cwd: String.raw`D:\work\alpha`, state: "waiting", lastActivityAt: recent(2) });
     const idle = session({ nativeId: "i", title: "普通会话", cwd: String.raw`D:\work\beta`, state: "idle", lastActivityAt: recent(1) });
     await mount([parent, child, idle]);
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
+    expect(titles()).toEqual(["父任务", "普通会话"]);
+    expect(container.querySelector('.cli-row[data-parent="1"]')?.getAttribute("data-child-waiting")).toBe("1");
+    await expandChildren();
     expect(titles()).toEqual(["父任务", "子任务等你", "普通会话"]);
     const parentRow = () => container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
     expect(parentRow()?.getAttribute("data-child-waiting")).toBe("1");
@@ -728,14 +754,16 @@ describe("time view", () => {
     ];
     await mount([lead, worker, startingLead, oldLead, oldWorker], { teams: indexTeams(runs) });
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
-    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务", "历史工人"]);
-    // A historical run's stale waiting status does not leak live waiting UI onto an idle worker row.
-    const oldWorkerRow = container.querySelector<HTMLElement>('.na-flat .cli-row-main[title="历史工人"]')?.closest<HTMLElement>(".cli-row");
-    expect(oldWorkerRow?.getAttribute("data-waiting")).toBeNull();
-    expect(oldWorkerRow?.querySelector(".na-worker-line")?.textContent).not.toContain("等你处理");
-    expect(oldWorkerRow?.querySelector(".na-worker-line")?.textContent).toContain("空闲");
-    // Collapsing the active lead keeps it in 进行中.
+    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "历史主任务"]);
+    await click(container.querySelector(".na-team-history-toggle"));
+    const report = container.querySelector(".na-team-history-run");
+    expect(report?.textContent).toContain("历史工人");
+    expect(report?.textContent).not.toContain("等你处理");
+    expect(report?.querySelector("[data-session-key]")).toBeNull();
     const activeLeadRow = container.querySelector<HTMLElement>('.na-flat .cli-row[data-parent="1"]');
+    await click(activeLeadRow!.querySelector("button.na-child-count"));
+    expect(titles()).toEqual(["刚派活主任务", "协作主任务", "工人一", "历史主任务"]);
+    // Collapsing the active lead keeps it in 进行中.
     await click(activeLeadRow!.querySelector("button.na-child-count"));
     expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 1"]);
   });
@@ -893,7 +921,7 @@ describe("time view", () => {
       [pausedIdleLead, pausedDoneWorker, pausedWaitingLead, pausedWaitingWorker, pausedWorkingLead, normalIdle],
       { teams },
     );
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 2"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 2"]);
     expect(titles()).toEqual(["已暂停待处理主任务", "已暂停仍运行主任务", "已暂停空闲主任务", "普通空闲会话"]);
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停空闲主任务"] .na-row-sub')?.textContent).toContain("协作已暂停");
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待处理主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
@@ -906,7 +934,7 @@ describe("time view", () => {
 
     // If the lead session itself is running while collaboration is paused, it stays in 进行中.
     await mount([{ ...pausedIdleLead, state: "running" }, pausedDoneWorker, normalIdle], { teams: indexTeams([pausedIdleRun]) });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["已暂停空闲主任务", "普通空闲会话"]);
 
     // Covers activeWorkingWorkers's pending map branch: an idle lead with only a reported, unlisted worker
@@ -945,7 +973,7 @@ describe("time view", () => {
       teams: pendingTeams,
       pending: new Map([[unlistedPendingWorkerKey, 1]]),
     });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["已暂停待审批主任务", "普通空闲会话"]);
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待审批主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
   });
@@ -1051,6 +1079,7 @@ describe("time view", () => {
       attention,
       pending: new Map([[worker.key, 1]]),
     });
+    await click(container.querySelector(".na-child-count"));
     const workerLine = container.querySelector('.cli-row[data-worker="1"] .na-worker-line')?.textContent ?? "";
     expect(workerLine.match(/等你处理/g)).toHaveLength(1);
   });
@@ -1091,7 +1120,79 @@ describe("time view", () => {
     await mount([lead, currentW, histW1, histW2], { teams: indexTeams(runs) });
     const pill = container.querySelector<HTMLButtonElement>('.na-project .cli-row[data-parent="1"] button.na-child-count');
     expect(pill?.textContent).toBe("1");
+    await click(pill);
+    expect(container.querySelector(".na-team-history-toggle")?.textContent).toBe("历史协作 1");
+    await click(container.querySelector(".na-team-history-toggle"));
+    expect(container.querySelector(".na-team-history-run-count")?.textContent).toBe("2 人");
+    expect(titles()).toEqual(["混合主任务", "当前工人"]);
+  });
+
+  it.each(["0", "1"])("keeps the current task and historical deliveries separate in list mode %s", async mode => {
+    localStorage.setItem("nexagent.timeSort", mode);
+    const lead = session({ nativeId: "lead", title: "主任务", lastActivityAt: recent(2) });
+    const worker = session({ nativeId: "work", engine: "codex", title: "原生标题", lastActivityAt: recent(1) });
+    const oldRun: CliTeamRunView = {
+      id: "old", leadKey: lead.key, status: "finished", limit: 5, title: "旧协作", summary: "旧交付",
+      createdAt: recent(12), updatedAt: recent(10), finishedAt: recent(10),
+      workers: [{
+        id: "member", runId: "old", name: "codex-1", engine: "codex", role: "审查", title: "旧审查任务",
+        sessionKey: worker.key, cwd: worker.cwd, status: "reported", permissions: "readonly", summary: "旧审查报告",
+        createdAt: recent(12), updatedAt: recent(10),
+      }],
+    };
+    const activeRun: CliTeamRunView = {
+      id: "new", leadKey: lead.key, status: "active", limit: 5, title: "本场协作",
+      createdAt: recent(4), updatedAt: recent(1),
+      workers: [{ ...oldRun.workers[0]!, runId: "new", role: "实现", title: "本场任务", summary: "本场进度", status: "running" }],
+    };
+    const onVisibleOrder = vi.fn();
+    const workbench = new Map<CliSessionKey, WorkbenchMeta>([[worker.key, { title: "旧审查任务", kind: "worker" }]]);
+    await mount([lead, worker], { teams: indexTeams([activeRun, oldRun]), workbench, onVisibleOrder });
+    const pill = container.querySelector(".na-child-count");
+    expect(pill?.textContent).toBe("1");
+    await click(pill);
+    expect(titles()).toEqual(["主任务", "本场任务"]);
+    expect(container.querySelector(".na-worker-line")?.textContent).toContain("实现");
+    expect(container.querySelector(".na-team-history-toggle")?.getAttribute("aria-expanded")).toBe("false");
+    await click(container.querySelector(".na-team-history-toggle"));
+    const details = container.querySelector<HTMLDetailsElement>(".na-team-history-run")!;
+    expect(details.open).toBe(false);
+    await click(details.querySelector("summary"));
+    expect(details.textContent).toContain("旧交付");
+    expect(details.textContent).toContain("旧审查报告");
+    expect(details.querySelector('.na-team-report .na-team-status[data-tone="reported"]')?.textContent).toBe("已汇报");
+    expect(details.textContent).not.toContain("本场进度");
+    expect(details.querySelector("button, [data-session-key]")).toBeNull();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onVisibleOrder).toHaveBeenLastCalledWith([lead.key, worker.key]);
+    expect(container.querySelectorAll(`[data-session-key="${worker.key}"]`)).toHaveLength(1);
+
+    await search("旧审查任务");
+    expect(titles()).toEqual(["主任务"]);
+    expect(container.querySelector(".na-team-history-run")?.textContent).toContain("旧审查报告");
+    await search("");
+
+    const finished: CliTeamRunView = {
+      ...activeRun, status: "finished", finishedAt: now,
+      workers: [{ ...activeRun.workers[0]!, status: "reported" }],
+    };
+    const teams = indexTeams([oldRun, finished]);
+    const attention: AttentionSnapshot = {
+      byKey: new Map([[worker.key, { key: worker.key, phase: "done", rank: 20, since: now, counted: false }]]),
+      needsYou: 0, unread: 0,
+    };
+    await mount([lead], { teams, onVisibleOrder });
+    expect(container.querySelector(".na-child-count")).toBeNull();
     expect(container.querySelector(".na-team-history-toggle")?.textContent).toBe("历史协作 2");
+    expect([...container.querySelectorAll(".na-team-history-run-head strong")].map(el => el.textContent)).toEqual(["本场协作", "旧协作"]);
+    expect(onVisibleOrder).toHaveBeenLastCalledWith([lead.key]);
+    await mount([lead, worker], { teams, attention, onVisibleOrder });
+    expect(titles()).toEqual(["主任务"]);
+    // A selected native session stays reachable without turning its old result into a root unread.
+    await mount([lead, worker], { teams, attention, selectedKey: worker.key, onVisibleOrder });
+    expect(container.querySelectorAll(`[data-session-key="${worker.key}"]`)).toHaveLength(1);
+    expect(container.querySelector(".na-section-label")).toBeNull();
+    expect(container.querySelectorAll('.na-team-report .na-team-status[data-tone="reported"]')).toHaveLength(2);
   });
 
   it("keeps child session order stable inside a parent in desktop recent view when an older child becomes active", async () => {
@@ -1102,6 +1203,7 @@ describe("time view", () => {
     const other = session({ nativeId: "other", title: "其他会话", cwd: String.raw`D:\work\beta`, createdAt: recent(5), lastActivityAt: recent(5) });
 
     await mount([lead, first, second, other]);
+    await expandChildren();
     expect(titles()).toEqual(["其他会话", "主任务", "子二", "子一"]);
 
     // Earlier-created child emits newer activity: whole parent branch rises, but children keep createdAt order.
@@ -1239,6 +1341,15 @@ describe("time view", () => {
 });
 
 describe("content search", () => {
+  it("matches real branch names without indexing a missing branch as 未记录分支", async () => {
+    await mount([
+      session({ nativeId: "a", title: "已检出", gitBranch: "新分支", lastActivityAt: recent(1) }),
+      session({ nativeId: "b", title: "无仓库", lastActivityAt: recent(2) }),
+    ]);
+    await search("分支");
+    expect(titles()).toEqual(["已检出"]);
+  });
+
   it("finds a session by what was said in it and shows the matching line", async () => {
     vi.useFakeTimers();
     try {
@@ -1258,6 +1369,15 @@ describe("content search", () => {
 });
 
 describe("project manager dialog", () => {
+  async function openProjectManager() {
+    const entry = container.querySelector<HTMLButtonElement>("button.na-manage-projects-link");
+    expect(entry?.textContent).toBe("管理项目");
+    await click(entry);
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    expect(dialog).not.toBeNull();
+    return dialog;
+  }
+
   it("merges same-name folders like the sidebar, hides all picked sessions in one batch, and uses pointer drag instead of HTML5 draggable", async () => {
     const onHideProjectSessions = vi.fn<(deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>>(async () => {});
     const rows = [
@@ -1270,9 +1390,7 @@ describe("project manager dialog", () => {
     ];
     await mount(rows, { onHideProjectSessions });
 
-    await click(container.querySelector('[aria-label="管理项目"]'));
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
-    expect(dialog).not.toBeNull();
+    const dialog = await openProjectManager();
 
     const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
     expect(pmRows.map((row) => row.querySelector(".na-pm-name")?.textContent)).toEqual(["TokenDance", "make_video", "nex_drama"]);
@@ -1304,8 +1422,7 @@ describe("project manager dialog", () => {
       session({ nativeId: "c1", title: "丙", cwd: String.raw`D:\work\gamma`, hidden: true, lastActivityAt: recent(3) }),
     ];
     await mount(rows);
-    await click(container.querySelector('[aria-label="管理项目"]'));
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    const dialog = await openProjectManager();
     const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
     pmRows.forEach((row, index) => {
       row.getBoundingClientRect = () => ({ top: index * 44, bottom: index * 44 + 44, height: 44, left: 0, right: 300, width: 300, x: 0, y: index * 44, toJSON: () => ({}) });
