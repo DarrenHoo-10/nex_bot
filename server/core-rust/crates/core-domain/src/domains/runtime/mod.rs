@@ -117,6 +117,7 @@ impl TaskModel {
                 blocked_ranges: vec![],
                 opening_gap: options.opening_gap,
                 prepared_handover: None,
+                compaction_state: None,
                 handover_idle_timeout_ms: options.handover_idle_timeout_ms,
                 handover_total_timeout_ms: options.handover_total_timeout_ms,
                 handover_extended_timeout_ms: options.handover_extended_timeout_ms,
@@ -308,6 +309,70 @@ pub fn backoff(at: i64, attempts: i64) -> i64 {
         1 => at.saturating_add(1_800_000),
         2 => at.saturating_add(21_600_000),
         _ => 9_007_199_254_740_991,
+    }
+}
+
+pub const COMPACTION_MAX_ATTEMPTS: i32 = 4;
+
+/// Shared foreground/background cooldown backoff (1m -> 5m -> 15m -> 60m).
+pub fn shared_compaction_backoff(at: i64, attempts: i64) -> i64 {
+    match attempts {
+        ..=1 => at.saturating_add(60_000),
+        2 => at.saturating_add(300_000),
+        3 => at.saturating_add(900_000),
+        _ => at.saturating_add(3_600_000),
+    }
+}
+
+/// Shrinks incremental batch size after repeated failures (100% -> 75% -> 50% -> 25%).
+pub fn compaction_batch_scale_pct(attempts: i64) -> i32 {
+    match attempts {
+        ..=0 => 100,
+        1 => 75,
+        2 => 50,
+        _ => 25,
+    }
+}
+
+pub fn shared_cooldown_target(conversation: &str, checkpoint_id: &str, strategy: &str) -> String {
+    let cp = if checkpoint_id.is_empty() {
+        "none"
+    } else {
+        checkpoint_id
+    };
+    let strat = if strategy.is_empty() {
+        "incremental"
+    } else {
+        strategy
+    };
+    format!("shared:{conversation}|cp:{cp}|strat:{strat}")
+}
+
+pub fn failure_class(code: FailureCode) -> &'static str {
+    use FailureCode::*;
+    match code {
+        ContextOverflow => "context_overflow",
+        AuthFailed => "auth_failed",
+        NetworkBlocked => "network_blocked",
+        EndpointNotFound => "endpoint_not_found",
+        ModelTimeout => "model_timeout",
+        DnsFailure => "dns_failure",
+        TlsFailure => "tls_failure",
+        ConnectionReset => "connection_reset",
+        ConnectionRefused => "connection_refused",
+        InvalidPort => "invalid_port",
+        Truncated => "truncated",
+        InvalidSummary => "invalid_summary",
+        SummaryTooLong => "summary_too_long",
+        InvalidConfig => "invalid_config",
+        RateLimited => "rate_limited",
+        ServiceBusy => "service_busy",
+        ProviderError => "provider_error",
+        InvalidRequest => "invalid_request",
+        ModelUnavailable => "model_unavailable",
+        CompactionFailed => "compaction_failed",
+        Cancelled => "cancelled",
+        _ => "internal",
     }
 }
 pub fn range(first: &str, last: &str) -> String {

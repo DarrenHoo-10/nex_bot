@@ -4,6 +4,7 @@ import { ArrowUpRight } from "lucide-react";
 import { desktop, type ClientUpdateState } from "./api";
 import { AgentAvatar } from "./components/AgentAvatar";
 import { privacyPolicyUrl } from "./privacy-url";
+import { CancelUpdateWait, UpdateIssue } from "./UpdateBanner";
 import { webUpdates } from "./web-updates";
 
 export function AboutSettings() {
@@ -61,16 +62,19 @@ export function AboutSettings() {
     <div className="about-hero">
       <h3>NexBot</h3>
       <p><span>当前版本</span><span>{update?.current || "—"}</span></p>
+      {desktop?.platform === "win32" && update?.issue ? <UpdateIssue key={`${update.version}/${update.issue}`} state={update} about/> : <>
       {message ? <p role="status">{message}</p>
         : !updater.checkUpdate && update?.status !== "unsupported" ? <p role="status">此版本暂不支持手动检查更新</p> : null}
       {alertError ? <p role="alert" className="model-error">{alertError}</p> : null}
       <div className="preferences-actions">
+        {installing && <CancelUpdateWait state={update}/>}
         {(ready || installing) && updater.installUpdate ? <>
           <button type="button" className="primary" disabled={busy} onClick={() => void perform(true)}>{installing || pendingAction === "install" ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button>
           {desktop && updater.checkUpdate ? <button type="button" disabled={busy} onClick={() => void perform(false)}>检查更新</button> : null}
         </>
           : updater.checkUpdate && update?.status !== "unsupported" ? <button type="button" disabled={busy} onClick={() => void perform(false)}>{update?.status === "downloading" ? "正在下载…" : busy ? "检查中…" : "检查更新"}</button> : null}
       </div>
+      </>}
       <AgentAvatar appearance={{ kind: "plush", id: "blue" }} size={228} state={update?.status === "current" ? "done" : "idle"} showBadge={false}/>
     </div>
     <div className="pref-card">

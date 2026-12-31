@@ -20,6 +20,8 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+mod aggregation;
+pub use aggregation::EnqueueOutcome;
 mod mail;
 mod monitors;
 pub use monitors::HookAnswer;
@@ -541,6 +543,19 @@ impl PgWrite {
             "toggle" => {
                 let on = v["enabled"].as_bool().ok_or_else(|| invalid(CHANGED))?;
                 sqlx::query("UPDATE app.personal_connectors SET enabled=$3,version=version+1 WHERE wid=$1 AND id=$2").bind(wid).bind(id).bind(i64::from(on)).execute(self.connection()).await.map_err(db_error)?;
+                if !on {
+                    let monitors: Vec<String> = sqlx::query_scalar(
+                        "SELECT id FROM app.personal_connector_monitors WHERE wid=$1 AND connector_id=$2",
+                    )
+                    .bind(wid)
+                    .bind(id)
+                    .fetch_all(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    for m in monitors {
+                        self.cancel_pending_auto_events_for_monitor(&m, now).await?;
+                    }
+                }
             }
             "delete" => {
                 self.close_unknown_work(svc, id, None).await?;
@@ -565,6 +580,7 @@ impl PgWrite {
                 let monitors:Vec<String>=sqlx::query_scalar("SELECT id FROM app.personal_connector_monitors WHERE wid=$1 AND connector_id=$2").bind(wid).bind(id).fetch_all(self.connection()).await.map_err(db_error)?;
                 for m in monitors {
                     self.close_unknown_work(svc, &m, Some("scan")).await?;
+                    self.cancel_pending_auto_events_for_monitor(&m, now).await?;
                     svc.port
                         .route(self, RouteChange::Monitor(&m, false))
                         .await?
@@ -669,6 +685,10 @@ impl PgWrite {
         let version:i64=sqlx::query_scalar("INSERT INTO app.personal_connectors AS c(wid,id,name,url,transport,provider,enabled,credential,tools_json,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
  ON CONFLICT(wid,id) DO UPDATE SET name=$3,url=$4,transport=$5,enabled=$7,credential=$8,tools_json=$9,version=c.version+1,checked_at=NULL,error=NULL RETURNING version")
  .bind(wid).bind(&item).bind(name).bind(url).bind(transport).bind(provider).bind(i64::from(v["enabled"]!=false)).bind(encrypted).bind(tools(provider)?.to_string()).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
+        if !prev.is_null() && github {
+            self.cancel_pending_auto_events_for_connector(&item, now)
+                .await?;
+        }
         svc.port.audit(self, "connector.save", &item).await?;
         Ok(json!({"id":item,"version":version}))
     }

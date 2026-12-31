@@ -1229,6 +1229,7 @@ private struct MessageRow: View {
     let onOpenVideo: (ChatVideoPreview) -> Void
     @Environment(UIState.self) private var ui
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var copied = false
 
     private var peer: Bot? { workspace.bot(message.a2aPeerID ?? message.senderBotID ?? "") }
@@ -1493,13 +1494,34 @@ private struct MessageRow: View {
     /// A long reply (headings, or many lines) becomes a document card; anything else a card bubble.
     @ViewBuilder private func replyCard(_ body: String) -> some View {
         let taskID = message.role == "assistant" ? message.taskID : nil
+        let isRenderableAssistantBody = message.role == "assistant" && message.kind != "error" && message.kind != "system"
+        let notifyRendered = {
+            guard isRenderableAssistantBody, let taskID, !body.isEmpty else { return }
+            let conv = workspace.conversation(for: message.botID)
+            let isForeground = scenePhase == .active
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    conv.notifyAssistantBodyRendered(
+                        taskID: taskID,
+                        text: body,
+                        role: message.role,
+                        kind: message.kind,
+                        foreground: isForeground
+                    )
+                }
+            }
+        }
         if message.role == "assistant", case .document(let outline) = Self.replyStyle(body) {
             DocumentCard(outline: outline, tail: groupEnd) {
                 ChatMarkdown(source: body, handoffTaskID: taskID).equatable()
+                    .onAppear(perform: notifyRendered)
+                    .onChange(of: body) { _, _ in notifyRendered() }
             }
         } else {
             ChatMarkdown(source: body, hug: true, handoffTaskID: taskID)
                 .equatable()
+                .onAppear(perform: notifyRendered)
+                .onChange(of: body) { _, _ in notifyRendered() }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(Theme.assistantBubble, in: Bubble.assistant(tail: groupEnd && message.role == "assistant"))
         }
@@ -1642,9 +1664,28 @@ private struct FoldedReply: View {
 
 private struct StreamingReply: View {
     let workspace: WorkspaceStore
+    let conversation: ConversationStore
     let bot: Bot?
     let stream: NexClientKit.StreamingText
     var showStatus = true
+    @Environment(\.scenePhase) private var scenePhase
+
+    private func notifyStreamingBodyRendered(_ renderedText: String) {
+        let taskID = stream.taskId
+        let conv = conversation
+        let isForeground = scenePhase == .active
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                conv.notifyAssistantBodyRendered(
+                    taskID: taskID,
+                    text: renderedText,
+                    role: "assistant",
+                    kind: "message",
+                    foreground: isForeground
+                )
+            }
+        }
+    }
 
     var body: some View {
         let link = workspace.state?.delegations.first { $0.childTaskID == stream.taskId }
@@ -1662,6 +1703,8 @@ private struct StreamingReply: View {
                     VStack(alignment: .leading, spacing: 4) {
                         ChatMarkdown(source: stream.text, hug: true, pending: true, handoffTaskID: stream.taskId)
                             .equatable()
+                            .onAppear { notifyStreamingBodyRendered(stream.text) }
+                            .onChange(of: stream.text) { _, next in notifyStreamingBodyRendered(next) }
                             .padding(.horizontal, 16).padding(.vertical, 10)
                             .background(Theme.assistantBubble, in: Bubble.assistant(tail: true))
                         if showStatus {
@@ -1826,7 +1869,7 @@ private struct BotStreamingRows: View {
 
     var body: some View {
         ForEach(conversation.streaming, id: \.taskId) { stream in
-            StreamingReply(workspace: workspace, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
+            StreamingReply(workspace: workspace, conversation: conversation, bot: bot, stream: stream, showStatus: !livePlans.contains(where: { $0.taskID == stream.taskId }))
         }
     }
 }

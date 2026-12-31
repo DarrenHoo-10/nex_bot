@@ -622,7 +622,11 @@ impl PgWrite {
                             (target.to_owned(), version)
                         };
                         sqlx::query("UPDATE app.personal_connectors SET error=$4,credential=NULL,version=version+1 WHERE wid=$1 AND id=$2 AND version=$3")
- .bind(wid).bind(cid).bind(ver).bind(message).execute(self.connection()).await.map_err(db_error)?;
+ .bind(wid).bind(&cid).bind(ver).bind(message).execute(self.connection()).await.map_err(db_error)?;
+                        if p == "github" {
+                            self.cancel_pending_auto_events_for_connector(&cid, now)
+                                .await?;
+                        }
                     }
                     if matches!(outcome, Outcome::Sent(_)) {
                         outcome = Outcome::Failed

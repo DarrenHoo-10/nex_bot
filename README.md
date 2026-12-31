@@ -115,6 +115,7 @@ NexAgent 会话同样支持按运行工具切换权限模式（如计划模式�
 
 更多开发与部署文档：
 - [服务端部署说明](deploy/core/README.md)
+- [平台用户管理](server/bot-admin/README.md)（用户中心管理员专用）
 - [Android 构建说明](android/README.md)
 - [Mac／iPhone 原生客户端构建](apps/apple/README.md) 与 [验证记录](docs/verification/native-clients.md)
 - [Windows／Mac 客户端构建与验证](docs/verification/client-device-executor.md)

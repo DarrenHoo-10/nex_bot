@@ -399,7 +399,14 @@ fn sanitize_snapshot_with_masks(delta: &mut Snapshot, masks: &Masks) -> Result<(
             Event::ToolRequest(c) if masks.contains(&json!(c.arguments).to_string()) => {
                 return Err(CoreError::Forbidden);
             }
-            Event::Handover { summary, .. } => *summary = masks.redact(summary),
+            Event::Handover {
+                summary, segments, ..
+            } => {
+                *summary = masks.redact(summary);
+                for seg in segments {
+                    seg.body = masks.redact(&seg.body);
+                }
+            }
             _ => (),
         }
     }

@@ -178,6 +178,8 @@ async function probeAgyWeekly(
   systemProxy?: (platform: NodeJS.Platform, env: NodeJS.ProcessEnv) => Promise<Record<string, string>>,
   deadlineAt?: number,
 ): Promise<CliAccountWeeklyWindow[] | undefined> {
+  // Account-pool rows have no pool-side quota API; never display the host personal account's quota.
+  if (resolved.row.pool) return undefined;
   if (!executable) return undefined;
   if (remainingTimeoutMs(deadlineAt, AGY_USAGE_TIMEOUT_MS) === null) return undefined;
   const verifyDir = resolved.row.builtIn ? undefined : () => accounts.verifyAccountDirIdentity(resolved);

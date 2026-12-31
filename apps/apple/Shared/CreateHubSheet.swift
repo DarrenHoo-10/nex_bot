@@ -469,9 +469,9 @@ struct CreateHubSheet: View {
         }
     }
 
-    /// Single-row 7-column dock (6 official plush + 1 custom upload slot), no horizontal scroll.
+    /// Two rows keep the nine companions and upload slot at the original tap size.
     private var avatarDock: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 4) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 5), spacing: 4) {
             ForEach(PlushAvatar.allCases, id: \.self) { avatar in
                 let active = appearance == .plush(avatar)
                 Button {
@@ -499,7 +499,7 @@ struct CreateHubSheet: View {
         .padding(5)
         .background(Theme.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
-        .frame(maxWidth: 356)
+        .frame(maxWidth: 256)
     }
 
     @ViewBuilder

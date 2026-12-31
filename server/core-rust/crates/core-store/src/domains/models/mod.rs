@@ -206,6 +206,7 @@ impl PgWrite {
         if let Some(r) = reasoning {
             result["reasoning"] = json!(r)
         }
+        self.wake_model_maintenance(Some(&dest.id)).await?;
         Ok((dest.id.clone(), result))
     }
 }

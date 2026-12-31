@@ -1094,6 +1094,8 @@ export class ProfileLockManager {
     clearSessionTarget?: ClearSessionTarget | null;
     stopCondition?: StopCondition | null;
     beforeCommit?: (current: DesiredStateLedger) => string | null;
+    /** Resolve cold-start ownership under control.lock. Explicit null forbids a stale ledger fallback. */
+    resolveScopeKey?: (current: DesiredStateLedger) => string | null;
     timeoutMs?: number;
   }): Promise<
     | { stage: "stop_recorded"; skipped?: false; ledger: DesiredStateLedger }
@@ -1244,7 +1246,7 @@ export class ProfileLockManager {
           commandSeq: nextSeq,
           loginGeneration: nextLoginGen,
           tokenVersion: nextTokenVer,
-          scopeKey: input.scopeKey ?? current.scopeKey,
+          scopeKey: input.resolveScopeKey ? input.resolveScopeKey(current) : input.scopeKey ?? current.scopeKey,
           pendingCleanup: mergedCleanup,
           cleanupCompletedSeq: current.cleanupCompletedSeq,
           cleanupOutcome: "none",
@@ -1416,6 +1418,8 @@ export class ProfileLockManager {
     autoRelaunch?: boolean;
     expectedCommandSeq?: number;
     beforeCommit?: (current: DesiredStateLedger) => string | null;
+    /** Resolve cold-start ownership under control.lock. Explicit null forbids a stale ledger fallback. */
+    resolveScopeKey?: (current: DesiredStateLedger) => string | null;
     reason?: string;
   }): Promise<{
     resumed: boolean;
@@ -1460,7 +1464,7 @@ export class ProfileLockManager {
         commandSeq: nextSeq,
         loginGeneration: nextLoginGen,
         tokenVersion: nextTokenVer,
-        scopeKey: input.scopeKey !== undefined ? input.scopeKey : current.scopeKey,
+        scopeKey: input.resolveScopeKey ? input.resolveScopeKey(current) : input.scopeKey !== undefined ? input.scopeKey : current.scopeKey,
         pendingCleanup: [],
         cleanupCompletedSeq: nextSeq,
         cleanupOutcome: "none",

@@ -24,6 +24,7 @@ struct ChatView: View {
     @State private var composerFocused = false
     @State private var keyboardDismissGuard = IOSKeyboardDismissBridge()
     @AppStorage("nexbot.onboarding.hidden") private var onboardingHidden = false
+    @State private var displayedSteps: [OnboardingStep]?
     @State private var showMemory = false
     @State private var switchingAssistant = false
     @State private var follow = TranscriptFollow()
@@ -732,7 +733,7 @@ struct ChatView: View {
                     transcriptRows(conv)
                     optimisticRows(conv)
                     ChatStreamingRows(conversation: conv) { part in
-                        StreamingRow(text: part.text, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
+                        StreamingRow(text: part.text, taskID: part.taskId, conversation: conv, replyingTo: replyingTo(taskID: part.taskId), workspace: workspace, bot: bot, showStatus: !livePlans.contains(where: { $0.taskID == part.taskId })).padding(.top, 14)
                     }
                     ForEach(livePlans) { plan in
                         if isPhone && plan.status == .waiting {
@@ -1181,7 +1182,8 @@ struct ChatView: View {
 
     private var welcome: some View {
         let steps = onboardingHidden ? [] : (workspace.state?.pendingOnboardingSteps(forBotID: botID) ?? [])
-        let compact = isPhone && !steps.isEmpty
+        let displayed = onboardingHidden ? [] : displayedSteps ?? steps
+        let compact = isPhone && !displayed.isEmpty
         return VStack(spacing: 10) {
             if let bot {
                 let size: CGFloat = compact ? 68 : 86
@@ -1195,7 +1197,7 @@ struct ChatView: View {
                 Text(summary).font(Theme.font(14)).foregroundStyle(Theme.muted)
                     .lineSpacing(4).multilineTextAlignment(.center).lineLimit(compact ? 2 : 4)
             }
-            if steps.isEmpty {
+            if displayed.isEmpty {
                 FlowLayout(spacing: 8) {
                     Chip(title: "添加长期记忆", icon: "sparkles") { showMemory = true }
                     if let peer = firstPeer {
@@ -1207,12 +1209,24 @@ struct ChatView: View {
                 }
                 .frame(maxWidth: .infinity).padding(.top, 12)
             } else {
-                OnboardingChecklist(steps: steps, dismiss: { onboardingHidden = true }, write: focusComposerFromWelcome)
+                OnboardingChecklist(steps: steps, displayed: displayed, dismiss: { onboardingHidden = true }, write: focusComposerFromWelcome)
                     .padding(.top, 16)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 18)
+        .task(id: steps) {
+            // The model remains authoritative. Retain a completed row only long
+            // enough to draw the check, including the last one in the card.
+            let before = displayedSteps ?? steps
+            if !reduceMotion, !onboardingHidden, before.contains(where: { !steps.contains($0) }) {
+                do { try await Task.sleep(for: .milliseconds(380)) } catch { return }
+                withAnimation(.easeOut(duration: 0.18)) { displayedSteps = steps }
+            } else {
+                displayedSteps = steps
+            }
+        }
+        .onDisappear { displayedSteps = nil }
     }
 
     /// Peers whose work reachable from this agent's tasks waits for approval.
@@ -1285,75 +1299,113 @@ struct ChatView: View {
 
 private struct OnboardingChecklist: View {
     let steps: [OnboardingStep]
+    let displayed: [OnboardingStep]
     let dismiss: () -> Void
     let write: () -> Void
     @Environment(Navigation.self) private var nav
-    @Environment(\.pixelLength) private var pixel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colors
 
     var body: some View {
         let total = OnboardingStep.allCases.count
         let completed = total - steps.count
-        VStack(spacing: 0) {
+        VStack(spacing: 4) {
             HStack(spacing: 8) {
-                Text("开始使用").font(Theme.font(15, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                Text("\(completed)/\(total)").font(Theme.font(12).monospacedDigit()).foregroundStyle(Theme.muted)
+                Text("开始使用").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Text("\(completed)/\(total)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Theme.brandInk)
+                    .padding(.horizontal, 8).padding(.vertical, 2)
+                    .background(Theme.brandSoft, in: Capsule())
                     .accessibilityLabel("已完成 \(completed) 项，共 \(total) 项")
-                Spacer()
+                Spacer(minLength: 0)
                 Button(action: dismiss) {
-                    Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                    Text("不再显示").font(.caption.weight(.medium))
+                        .padding(.horizontal, 4).frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .foregroundStyle(Theme.muted).buttonStyle(.plain).accessibilityLabel("不再显示入门清单")
             }
-            .padding(.leading, 16).padding(.trailing, 2)
-            HStack(spacing: 4) {
-                ForEach(0..<total, id: \.self) { index in
-                    Capsule().fill(index < completed ? Theme.brand : Theme.progressTrack).frame(height: 3)
+            .padding(.horizontal, 4)
+            Capsule().fill(Theme.progressTrack)
+                .overlay {
+                    Capsule().fill(Theme.brand)
+                        .scaleEffect(x: CGFloat(completed) / CGFloat(total), anchor: .leading)
+                        .animation(reduceMotion ? nil : .spring(duration: 0.36), value: completed)
                 }
-            }
-            .padding(.horizontal, 16).padding(.bottom, 6).accessibilityHidden(true)
-            ForEach(steps, id: \.self) { step in
+                .frame(height: 3).padding(.horizontal, 4).padding(.bottom, 6).accessibilityHidden(true)
+            ForEach(displayed, id: \.self) { step in
                 row(for: step)
-                if step != steps.last { Rectangle().fill(Theme.border).frame(height: pixel).padding(.leading, 50) }
+                    .transition(.opacity)
             }
         }
-        .padding(.vertical, 4).foregroundStyle(Theme.ink)
+        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 10)
+        .foregroundStyle(Theme.ink)
         .frame(maxWidth: 430)
-        .background(Theme.secondary, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .background(Theme.dynamic(light: 0xF5F7FB, dark: 0x1D1E23), in: RoundedRectangle(cornerRadius: 20))
     }
 
     @ViewBuilder private func row(for step: OnboardingStep) -> some View {
+        let done = !steps.contains(step)
         switch step {
         case .model:
-            row("连接模型", icon: "sparkles", detail: "选好模型服务，填入密钥。", action: "去连接") { nav.openSettings(.model) }
+            row("连接模型", done: done, detail: "选好模型服务，填入密钥。", action: "去连接") { nav.openSettings(.model) }
         case .firstMessage:
-            row("和它说第一句话", icon: "bubble.left", detail: "问个问题，或告诉它你的偏好。", action: "写一句", run: write)
+            row("和它说第一句话", done: done, detail: "问个问题，或告诉它你的偏好。", action: "写一句", run: write)
         case .computer:
-            row("接入电脑", icon: "desktopcomputer", detail: "在 Agent 页查看电脑上的会话。", optional: true, action: "去接入") { nav.openDevices() }
+            row("接入电脑", done: done, detail: "在 Agent 页查看电脑上的会话。", optional: true, action: "去接入") { nav.openDevices() }
         case .feishu:
-            row("连接飞书", icon: "paperplane", detail: "在飞书里也能找到你的助手。", optional: true, action: "去连接") { nav.openConnectors() }
+            row("连接飞书", done: done, detail: "在飞书里也能找到你的助手。", optional: true, action: "去连接") { nav.openConnectors() }
         }
     }
 
-    private func row(_ title: String, icon: String, detail: String, optional: Bool = false, action: String, run: @escaping () -> Void) -> some View {
+    private func checkmark(_ done: Bool) -> some View {
+        ZStack {
+            Circle().fill(Theme.canvas).overlay(Circle().strokeBorder(Theme.borderStrong, lineWidth: 1.5))
+            Circle().fill(colors == .dark ? Theme.success : Theme.primary)
+                .scaleEffect(done ? 1.04 : 0)
+                .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.18), value: done)
+            Path { path in
+                path.move(to: CGPoint(x: 6, y: 11))
+                path.addLine(to: CGPoint(x: 10, y: 15))
+                path.addLine(to: CGPoint(x: 16, y: 7.5))
+            }
+            .trim(from: 0, to: done ? 1 : 0)
+            .stroke(Theme.canvas, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.28).delay(0.06), value: done)
+        }
+        .frame(width: 22, height: 22)
+        .accessibilityHidden(true)
+    }
+
+    private func row(_ title: String, done: Bool, detail: String, optional: Bool = false, action: String, run: @escaping () -> Void) -> some View {
         Button(action: run) {
-            HStack(spacing: 12) {
-                Image(systemName: icon).font(.system(size: 16, weight: .medium))
-                    .frame(width: 22).accessibilityHidden(true)
+            HStack(spacing: 10) {
+                checkmark(done)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(title).font(Theme.font(14.5, weight: .medium))
-                        if optional { Text("可选").font(Theme.font(11.5)).foregroundStyle(Theme.muted) }
+                        Text(title).font(.subheadline.weight(.medium)).strikethrough(done)
+                        if optional { Text("可选").font(.caption).foregroundStyle(Theme.muted) }
                     }
-                    Text(detail).font(Theme.font(12.5)).foregroundStyle(Theme.muted).lineLimit(2)
+                    Text(detail).font(.caption).foregroundStyle(Theme.muted)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
+                if !typeSize.isAccessibilitySize {
+                    Text(action).font(.caption.weight(.medium))
+                        .padding(.horizontal, 10).frame(minHeight: 32)
+                        .background(Theme.canvas, in: Capsule())
+                        .fixedSize().opacity(done ? 0 : 1)
+                        .accessibilityHidden(true)
+                }
             }
-            .padding(.horizontal, 16).padding(.vertical, 9).frame(minHeight: 59)
+            .padding(.horizontal, 6).padding(.vertical, 8).frame(minHeight: 52)
             .contentShape(Rectangle())
         }
         .chatPress(.row)
+        .disabled(done)
+        .opacity(done ? 0.6 : 1)
         .accessibilityHint(action)
     }
 }

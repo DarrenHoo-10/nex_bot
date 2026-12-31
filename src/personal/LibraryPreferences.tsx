@@ -92,6 +92,8 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
   const [confirm, setConfirm] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const enabled = !!summary?.enabled;
+  const platform = summary?.memoryModelSource === "platform";
+  const offered = summary?.platformMemory?.available === true;
   const connections = state.connections ?? [];
   const defaultProvider = connections.find(item => item.isDefault);
   const defaultModel = defaultProvider?.defaultModel || str(state.config?.default_model);
@@ -150,10 +152,22 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
           <Switch name="personalMemoryEnabled" aria-label="自动收集" checked={enabled} disabled={!summary || busy}
             onChange={event => event.target.checked ? void save({ enabled: true }) : setConfirm(true)}/>
         </div>
+        {(offered || platform) && <div className="ms-row">
+          <span className="ms-row-title">记忆模型来源</span>
+          <Select aria-label="记忆模型来源" value={platform ? "platform" : "custom"} disabled={busy}
+            options={[{ value: "custom", label: "自行配置" }, { value: "platform", label: "平台提供" }]}
+            onChange={value => { if (value === "platform" || value === "custom") void save({ memoryModelSource: value }); }}/>
+        </div>}
+        {platform && <div className="ms-row">
+          <span className="ms-row-title">记忆模型</span>
+          <span className={offered ? "ms-row-val" : "ms-row-val is-error"}>
+            {offered ? summary?.platformMemory?.label || summary?.platformMemory?.model : "平台模型暂不可用"}
+          </span>
+        </div>}
         <Fold open={enabled}>
           {enabled && <>
             <RecentMemories key={state.sync.privacyEpoch} open={openMemories}/>
-            {field(false)}
+            {!platform && field(false)}
             <div className="ms-row">
               <span className="ms-row-title">已用 Token</span>
               <span className="ms-row-val" data-memory-total>{summary.incomplete ? "≥ " : ""}{summary.totalTokens.toLocaleString()}</span>
@@ -180,7 +194,7 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
                 options={[{ value: "", label: "不使用" }, ...summary.organizers.map(bot => ({ value: bot.id, label: bot.name }))]}
                 onChange={value => void save({ organizerBotId: value || null })}/>
             </div> : null}
-            {field(true)}
+            {!platform && field(true)}
             <ChapterComposition active={advanced}/>
           </>}
           <RetrievalSettings active={advanced} compact/>

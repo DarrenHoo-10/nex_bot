@@ -11,6 +11,7 @@ const f = vi.hoisted(() => ({ desktop: undefined as undefined | {
 } }));
 vi.mock("./api", () => ({ get desktop() { return f.desktop; } }));
 import { AboutSettings } from "./AboutSettings";
+import { UpdateBanner } from "./UpdateBanner";
 let root: Root, host: HTMLDivElement, emit: (state: ClientUpdateState) => void;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -25,6 +26,82 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
 const render = () => act(async () => root.render(createElement(AboutSettings)));
 const click = () => act(async () => host.querySelector("button")!.click());
+
+
+it("keeps Windows blockers visible in About and exposes no raw diagnostic fields", async () => {
+  const recheckUpdate = vi.fn().mockResolvedValue(undefined);
+  Object.assign(f.desktop!, { platform: "win32", recheckUpdate });
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  await render();
+  await act(async () => emit({ status: "ready", version: "0.9.122", issue: "scope", error: "private" }));
+  expect(host.textContent).toContain("旧连接的任务归属不明");
+  expect(host.textContent).not.toMatch(/立即更新|private|操作失败/);
+  await act(async () => host.querySelectorAll("button")[0]!.click());
+  expect(write).toHaveBeenCalledWith("NexBot Windows 0.9.122 [scope]");
+  await act(async () => host.querySelectorAll("button")[1]!.click());
+  expect(recheckUpdate).toHaveBeenCalledOnce();
+  expect(f.desktop!.installUpdate).not.toHaveBeenCalled();
+  write.mockRestore();
+});
+
+it("collapses blockers at 5 seconds, pauses on focus, and announces a committed update once for 3 seconds", async () => {
+  Object.assign(f.desktop!, { platform: "win32" });
+  vi.useFakeTimers();
+  try {
+    const show = (state: ClientUpdateState) => act(async () => root.render(createElement(UpdateBanner, {
+      state, installing: false, watching: false, install: vi.fn(),
+    })));
+    const advance = (ms: number) => act(async () => { vi.advanceTimersByTime(ms); });
+    await show({ status: "ready", issue: "scope", version: "1.2.3" });
+    await advance(4999);
+    expect(host.textContent).toContain("查看原因");
+    await act(async () => host.querySelector("button")!.focus());
+    await advance(5001);
+    expect(host.textContent).toContain("查看原因");
+    await act(async () => host.querySelector("button")!.blur());
+    await advance(5000);
+    expect(host.textContent).toBe("更新异常");
+    await click();
+    await advance(6000);
+    expect(host.textContent).toContain("复制诊断信息");
+    await show({ status: "ready", version: "1.2.4" });
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="收起更新提示"]')!.click());
+    await show({ status: "ready", version: "1.2.4" });
+    expect(host.textContent).toBe("");
+    await show({ status: "ready", version: "1.2.5" });
+    expect(host.textContent).toContain("立即更新");
+    await show({ status: "current", completedVersion: "1.2.5" });
+    await advance(2999);
+    expect(host.textContent).toContain("已更新至 1.2.5");
+    await advance(1);
+    expect(host.textContent).toBe("");
+    await act(async () => root.render(null));
+    await show({ status: "current", completedVersion: "1.2.5" });
+    expect(host.textContent).toBe("");
+  } finally { vi.useRealTimers(); }
+});
+
+it("only cancels a local Windows wait and ignores Windows diagnostics on other platforms", async () => {
+  const cancelUpdateWait = vi.fn();
+  Object.assign(f.desktop!, { platform: "win32", cancelUpdateWait });
+  const show = (state: ClientUpdateState) => act(async () => root.render(createElement(UpdateBanner, {
+    state, installing: false, watching: false, install: vi.fn(),
+  })));
+  await show({ status: "installing", waiting: true, canCancel: true });
+  await click();
+  expect(cancelUpdateWait).toHaveBeenCalledOnce();
+  await show({ status: "installing", waiting: true });
+  expect(host.querySelector("button")).toBeNull();
+  for (const platform of ["android", undefined]) {
+    Object.assign(f.desktop!, { platform });
+    await show({ status: "ready", issue: "scope", version: "1.2.6" });
+    expect(host.textContent).toContain("立即更新");
+    expect(host.textContent).not.toContain("旧连接");
+  }
+  f.desktop = undefined;
+  await show({ status: "ready", issue: "scope" });
+  expect(host.textContent).toContain("刷新页面");
+});
 
 it("shows the installed version and reports current only after a successful check", async () => {
   await render();

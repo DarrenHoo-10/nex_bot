@@ -560,6 +560,7 @@ impl Protocol {
                 consumed_input_ids,
                 progress_length,
                 output,
+                ..
             } if self.pending.is_empty()
                 && self.invocation.is_none()
                 && self.effects.is_empty()

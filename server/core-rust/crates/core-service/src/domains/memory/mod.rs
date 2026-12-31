@@ -206,6 +206,14 @@ async fn read(
     };
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
+fn platform_memory_info() -> Value {
+    #[cfg(feature = "site")]
+    if let Some((label, model, _)) = crate::compose::memory_admin::availability() {
+        return json!({"available":true,"label":label,"model":model});
+    }
+    json!({"available":false})
+}
+
 async fn summary(
     store: &PgStore,
     ctx: &WorkspaceContext,
@@ -219,6 +227,9 @@ async fn summary(
     } else {
         tx.memory_settings(OWNER).await?
     };
+    if bot.is_none() {
+        v["platformMemory"] = platform_memory_info();
+    }
     let usage = tx.memory_statistics(OWNER, bot, days, &config.zone).await?;
     v.as_object_mut()
         .ok_or(CoreError::Internal)?
@@ -310,6 +321,12 @@ async fn write(
                 }
                 "core" => tx.save_memory_core(OWNER, v).await?,
                 "settings" => {
+                    if v["memoryModelSource"] == "platform"
+                        && platform_memory_info()["available"] != true
+                        && tx.memory_settings(OWNER).await?["memoryModelSource"] != "platform"
+                    {
+                        return Err(error("平台记忆模型暂不可用").into());
+                    }
                     tx.save_memory_settings_with_organizer(OWNER, v, config.ports.organizer())
                         .await?;
                     Value::Null

@@ -6,7 +6,8 @@ use super::*;
 macro_rules! chat {
     () => {
         "SELECT t.conversation_id,t.bot_id,r.id,t.id,d.selection,NULL::text,0::bigint,
-                t.run_generation,t.version,r.version,d.due_ms
+                t.run_generation,t.version,r.version,d.due_ms,
+                (a.origin='owner' OR a.origin IS NULL),t.created_at
          FROM app.tasks t
          JOIN app.chat_dispatch d ON d.task_id=t.id
          JOIN app.conversations c ON c.id=t.conversation_id AND c.bot_id=t.bot_id AND c.status='open'
@@ -34,7 +35,8 @@ macro_rules! eligible_chat {
 macro_rules! maintenance {
     () => {
         "SELECT c.id,c.bot_id,r.id,last.id,coalesce(d.selection,'{}'),m.reason,m.estimate,
-                m.generation,last.version,r.version,m.due_ms
+                m.generation,last.version,r.version,m.due_ms,
+                false,m.due_ms
          FROM app.runtime_maintenance_due m
          JOIN app.conversations c ON m.conversation_id=c.id
          JOIN app.runtime_sessions r ON r.conversation_id=c.id AND r.bot_id=c.bot_id AND r.status='active'
@@ -62,6 +64,8 @@ type DueRow = (
     i64,
     i64,
     i64,
+    bool,
+    i64,
 );
 
 /// Opaque observation, never an authorization or a lease.
@@ -81,11 +85,21 @@ pub struct DueRun {
     pub(super) version: i64,
     pub(super) runtime_version: i64,
     pub(super) due: i64,
+    pub(super) is_user: bool,
+    pub(super) created_at: i64,
 }
 
 impl DueRun {
     pub fn conversation(&self) -> &str {
         &self.conversation
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.is_user
+    }
+
+    pub fn created_at(&self) -> i64 {
+        self.created_at
     }
 
     pub(super) async fn current(&self, tx: &mut PgWrite) -> Result<bool> {
@@ -115,15 +129,26 @@ impl<M: Send> crate::postgres::PgTx<M> {
         maintenance: bool,
         excluded: &[String],
     ) -> Result<Option<DueRun>> {
-        // A finite head start keeps interactive requests responsive. A job
-        // waiting 30s outranks even a newly arriving owner message. Numeric
-        // arithmetic also accepts legacy timestamps at either bigint limit.
+        self.next_due_scoped(maintenance, excluded, true).await
+    }
+
+    pub(super) async fn next_due_scoped(
+        &mut self,
+        maintenance: bool,
+        excluded: &[String],
+        allow_auto: bool,
+    ) -> Result<Option<DueRun>> {
+        // Maintenance prioritizes urgent budget (75%+) -> prepare (60%+) -> idle digest.
+        // Chat strictly protects interactive user tasks ahead of auto tasks, and honors
+        // `allow_auto = false` when auto concurrency has reached its cap (2 of 3 slots).
         let row: Option<DueRow> = if maintenance {
             get!(
                 self,
                 concat!(
                     maintenance!(),
-                    " AND m.conversation_id<>ALL($2::text[]) ORDER BY m.due_ms,m.conversation_id LIMIT 1"
+                    " AND m.conversation_id<>ALL($2::text[])
+                      ORDER BY CASE m.reason WHEN 'budget' THEN 0 WHEN 'prepare' THEN 1 ELSE 2 END,
+                               m.due_ms,m.conversation_id LIMIT 1"
                 ),
                 now(),
                 excluded
@@ -134,11 +159,13 @@ impl<M: Send> crate::postgres::PgTx<M> {
                 concat!(
                     chat!(),
                     " AND t.conversation_id<>ALL($2::text[])
-                  ORDER BY d.due_ms::numeric - CASE WHEN a.origin='owner' THEN 30000 ELSE 0 END,
-                           d.due_ms,t.created_at,t.legacy_seq LIMIT 1"
+                      AND ($3 OR a.origin='owner' OR a.origin IS NULL)
+                      ORDER BY CASE WHEN a.origin='owner' OR a.origin IS NULL THEN 0 ELSE 1 END,
+                               d.due_ms,t.created_at,t.legacy_seq LIMIT 1"
                 ),
                 now(),
-                excluded
+                excluded,
+                allow_auto
             )
         };
         Ok(row.map(|row| self.observed(row)))
@@ -157,6 +184,8 @@ impl<M: Send> crate::postgres::PgTx<M> {
             version,
             runtime_version,
             due,
+            is_user,
+            created_at,
         ) = row;
         DueRun {
             wid: self.context().wid(),
@@ -173,6 +202,8 @@ impl<M: Send> crate::postgres::PgTx<M> {
             version,
             runtime_version,
             due,
+            is_user,
+            created_at,
         }
     }
 }
@@ -183,6 +214,15 @@ impl PgRead {
         maintenance: bool,
         excluded: &[String],
     ) -> Result<Option<DueRun>> {
-        self.next_due(maintenance, excluded).await
+        self.next_due_scoped(maintenance, excluded, true).await
+    }
+
+    pub async fn due_run_scoped(
+        &mut self,
+        maintenance: bool,
+        excluded: &[String],
+        allow_auto: bool,
+    ) -> Result<Option<DueRun>> {
+        self.next_due_scoped(maintenance, excluded, allow_auto).await
     }
 }

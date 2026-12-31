@@ -6,8 +6,10 @@ struct ConnectedView: View {
     let model: AppModel
     let workspace: WorkspaceStore
 
+    @Environment(\.openFirstAssistant) private var openFirstAssistant
+
     var body: some View {
-        ConnectedWorkspace(model: model, workspace: workspace)
+        ConnectedWorkspace(model: model, workspace: workspace, openFirstAssistant: openFirstAssistant)
             .id(ObjectIdentifier(workspace))
     }
 }
@@ -16,6 +18,7 @@ private struct ConnectedWorkspace: View {
     let model: AppModel
     let workspace: WorkspaceStore
     @State private var nav: Navigation
+    @State private var awaitingFirstAssistant: Bool
     @State private var preferences = ContactPreferences()
     @State private var updater = IOSAppUpdater()
     @State private var update: ClientUpdateOffer?
@@ -26,14 +29,17 @@ private struct ConnectedWorkspace: View {
     @State private var activityReady = false
     @Environment(\.openURL) private var openURL
 
-    init(model: AppModel, workspace: WorkspaceStore) {
+    init(model: AppModel, workspace: WorkspaceStore, openFirstAssistant: Bool) {
         self.model = model
         self.workspace = workspace
         let agents = CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope })
         agents.tracksWaitingSnapshot = AgentSessionLayout.isPhone
         agents.setNotifications(false, persist: false)
         _agents = State(initialValue: agents)
-        _nav = State(initialValue: Navigation(workspace: workspace, agents: agents))
+        let navigation = Navigation(workspace: workspace, agents: agents)
+        if openFirstAssistant, let id = workspace.firstCreatedBotID { navigation.openChat(id) }
+        _awaitingFirstAssistant = State(initialValue: openFirstAssistant && workspace.firstCreatedBotID == nil && workspace.state == nil)
+        _nav = State(initialValue: navigation)
     }
 
     private var chatVisible: Bool {
@@ -108,6 +114,13 @@ private struct ConnectedWorkspace: View {
                 syncPush(reconnected: previous != .connected && next == .connected)
             }
             .onChange(of: workspace.bots.map(\.id)) { _, _ in syncPush() }
+            .onChange(of: workspace.state != nil) { _, loaded in
+                guard loaded, awaitingFirstAssistant else { return }
+                awaitingFirstAssistant = false
+                guard nav.path.isEmpty, nav.rootTab == .bot, nav.groupTarget == nil,
+                      let id = workspace.firstCreatedBotID else { return }
+                nav.openChat(id)
+            }
             .onDisappear {
                 if model.workspace !== workspace {
                     agents.stop()
@@ -129,7 +142,9 @@ private struct ConnectedWorkspace: View {
 
     private var agentStreamBoundContacts: some View {
         workspaceBoundContacts
+            .onChange(of: nav.rootTab) { awaitingFirstAssistant = false }
             .onChange(of: nav.path) { _, next in
+                awaitingFirstAssistant = false
                 if !next.contains(.library) { nav.libraryItemID = nil }
             }
     }

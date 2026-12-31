@@ -54,3 +54,32 @@ ops/core-site admission
 "$sw" preserve --scope first-cut
 "$sw" next --scope first-cut
 ```
+
+## 平台记忆模型
+
+多工作区 W 服务可选配置 `CORE_MEMORY_PLATFORM_FILE`，值为本机私有 JSON 文件的绝对路径。未配置时不启动管理端口，新用户和已有用户都沿用自行配置。部署前先完成数据库迁移 1054。使用服务账号持有的独立目录和普通文件，目录权限 0700，文件权限 0600，路径不得经过符号链接。配置示例如下。
+
+```json
+{
+  "listen": "127.0.0.1:26117",
+  "operator_token_file": "/absolute/private/memory/operator.token",
+  "profiles": [
+    {
+      "id": "primary",
+      "label": "记忆整理",
+      "provider": "openai",
+      "model": "replace-with-provider-model-id",
+      "endpoint": "https://api.example.invalid/v1",
+      "api_key_file": "/absolute/private/memory/provider.key",
+      "context_window": 128000,
+      "max_output_tokens": 4096,
+      "background_timeout_seconds": 60
+    }
+  ]
+}
+```
+
+- 管理员令牌文件保存独立生成的 32 个随机字节的无填充 Base64URL 文本，供应商密钥文件保存独立的纯文本 API 密钥。凭据由受控渠道写入，不进入仓库、日志、命令行参数或发布包。供应商协议支持 `openai`、`anthropic`，使用公网 HTTPS 基址。平台后台任务的总时限为 10 至 120 秒，省略时默认 60 秒。用户自配调用和交互式反思仍沿用原时限。目录、供应商和凭据变更需要重启 W。变更供应商或模型时分配新 ID，保留历史归属。
+- 管理端口只绑定 127.0.0.1，不经公共反向代理。远程管理时通过 SSH 本地端口转发，浏览器访问 `http://127.0.0.1:26117/memory-admin/`。用管理员令牌登录，选择模型并开启“开放使用”。首次默认关闭。选择与版本写入目录内的 `memory-platform-active.json`，备份时保留此文件。停用会暂停平台模型新任务，已提交的请求按实际回执结算。外部整理助手沿用原优先级。
+- 用户在记忆设置中选“平台提供”，可以切回“自行配置”。平台来源适用于记忆整理、知识库模型任务和基于事实的反思，独立于聊天、上下文压缩、向量和重排模型。
+- 管理页按请求开始时间汇总当前 W 已加载工作区的最近 24 小时、7 天或 30 天数据。按工作区、模型、平台配置 ID 和版本分组。CSV 只包含匹配的明细，并附上 UTC 时间范围和读取失败的工作区数量。留意缺失标记，停用或卸载的工作区需重新加载后才能查询。每次请求只记一次，缓存读写包含在输入里。格式无效但有可信用量的响应计入消耗和失败次数。待核实请求不按预留量推算，核账时需与上游回执比对。这里不做扣费或全站账单结算。
