@@ -858,6 +858,18 @@ fn is_non_empty_json(v: &Value) -> bool {
     }
 }
 
+/// Stricter presence check for parameter whitelisting: treats `false` booleans
+/// as present values so unknown flags like `"sandbox": false` are never ignored.
+fn is_present_json(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 fn object_has_extra_permissions(obj: &serde_json::Map<String, Value>) -> bool {
     for key in [
         "additionalPermissions",
@@ -988,12 +1000,22 @@ fn extract_command_value(v: &Value) -> Option<(String, bool)> {
                 return None;
             }
             let mut out = Vec::with_capacity(parts.len());
+            let mut ambiguous = false;
             for part in parts {
                 let s = part.as_str()?;
+                if s.is_empty()
+                    || s.chars().any(|c| {
+                        c.is_whitespace()
+                            || matches!(c, '\'' | '"' | '`' | '\\')
+                            || is_invisible_or_bidi(c)
+                    })
+                {
+                    ambiguous = true;
+                }
                 out.push(s);
             }
             let joined = out.join(" ");
-            (!joined.trim().is_empty()).then_some((joined, false))
+            (!joined.trim().is_empty()).then_some((joined, ambiguous))
         }
         _ => None,
     }
@@ -1007,6 +1029,7 @@ pub fn assess_cli_request(
     tool: &str,
     summary: &Value,
     extra: &Value,
+    session_cwd: Option<&str>,
 ) -> RequestAssessment {
     let has_secret_extra = extra.as_object().is_some_and(object_has_secret_binding)
         || match &extra["secret"] {
@@ -1106,19 +1129,58 @@ pub fn assess_cli_request(
     }
 
     if is_shell_tool(tool) {
-        let raw_cmd_owned: Option<String> = detail_obj
-            .as_ref()
-            .and_then(|m| m.get("command").and_then(extract_command_value))
-            .map(|(s, _)| s)
-            .or_else(|| {
+        let mut ambiguous_argv = false;
+        let raw_cmd_owned: Option<String> = if let Some(m) = detail_obj.as_ref() {
+            // Shell detail JSON whitelist: only command/description/reason/timeout/run_in_background/cwd
+            // may carry non-empty values; any extra field (e.g. env) forces quick=false.
+            for (k, v) in m {
+                if !is_present_json(v) {
+                    continue;
+                }
+                if !matches!(
+                    k.as_str(),
+                    "command" | "description" | "reason" | "timeout" | "run_in_background" | "cwd"
+                ) {
+                    detail_truncated = true;
+                }
+            }
+            // If detail specifies a non-empty cwd, it MUST match the session's own cwd.
+            if let Some(cwd_val) = m.get("cwd").filter(|v| is_present_json(v)) {
+                let matches_session = cwd_val.as_str().is_some_and(|dcwd| {
+                    session_cwd.is_some_and(|scwd| {
+                        let s = scwd.trim();
+                        !s.is_empty() && dcwd.trim() == s
+                    })
+                });
+                if !matches_session {
+                    detail_truncated = true;
+                }
+            }
+            if let Some((cmd, amb)) = m.get("command").and_then(extract_command_value) {
+                ambiguous_argv = amb;
+                Some(cmd)
+            } else {
+                // Detail object without a valid command field must fail closed for quick.
+                detail_truncated = true;
                 let s = summary["summary"].as_str().unwrap_or("");
                 (!s.trim().is_empty()).then(|| s.to_owned())
-            });
+            }
+        } else {
+            let s = summary["summary"].as_str().unwrap_or("");
+            (!s.trim().is_empty()).then(|| s.to_owned())
+        };
         // If non-JSON detail was provided and differs from summary (e.g. truncated summary),
         // do not claim user saw the entire command.
         if detail_obj.is_none()
             && let Some(d) = extra["detail"].as_str().map(str::trim).filter(|s| !s.is_empty())
             && raw_cmd_owned.as_deref().is_none_or(|c| c.trim() != d)
+        {
+            detail_truncated = true;
+        }
+        if detail_obj.is_none()
+            && !extra["detail"].is_null()
+            && !extra["detail"].is_string()
+            && is_present_json(&extra["detail"])
         {
             detail_truncated = true;
         }
@@ -1130,7 +1192,7 @@ pub fn assess_cli_request(
                     tool,
                     raw_operation: Some(raw_cmd),
                     preview: &display,
-                    truncated: detail_truncated || cleaned.truncated,
+                    truncated: detail_truncated || cleaned.truncated || ambiguous_argv,
                     masked: cleaned.masked,
                     extra_permissions,
                     has_secret: false,
@@ -1177,32 +1239,31 @@ pub fn assess_cli_request(
     };
     let preview = format_approval_line(&tool_clean, &desc, true);
 
-    // Any hidden payload in detail (diffs, file bodies, extra params) means the user
-    // cannot see the full operation from the one-line summary -> quick MUST be false.
+    // Non-shell whitelist: every non-empty value in `detail` MUST be the exact
+    // single item shown in full in the body (`desc`); anything else -> quick=false.
     let hidden_detail = detail_truncated
-        || detail_obj.as_ref().is_some_and(|m| {
-            m.keys().any(|k| {
-                matches!(
-                    k.as_str(),
-                    "content"
-                        | "new_string"
-                        | "old_string"
-                        | "changes"
-                        | "patch"
-                        | "edits"
-                        | "body"
-                        | "arguments"
-                        | "input"
-                        | "url"
-                        | "prompt"
-                )
-            }) || m.len() > 2
-        })
-        || (detail_obj.is_none()
-            && extra["detail"]
-                .as_str()
-                .map(str::trim)
-                .is_some_and(|d| !d.is_empty() && d != raw_desc.trim()));
+        || if let Some(m) = detail_obj.as_ref() {
+            let mut present_count = 0usize;
+            let mut any_unshown = false;
+            for v in m.values() {
+                if !is_present_json(v) {
+                    continue;
+                }
+                present_count += 1;
+                let matches_shown = v
+                    .as_str()
+                    .is_some_and(|s| !desc.is_empty() && s.trim() == desc);
+                if !matches_shown {
+                    any_unshown = true;
+                }
+            }
+            any_unshown || present_count > 1
+        } else if let Some(d) = extra["detail"].as_str() {
+            let trimmed = d.trim();
+            !trimmed.is_empty() && (desc.is_empty() || trimmed != desc)
+        } else {
+            is_present_json(&extra["detail"])
+        };
 
     let masked = has_shell_meta
         || raw_desc.is_empty()
@@ -1343,7 +1404,22 @@ pub fn assess_bot_approval(
                 command: false,
             };
         }
-        if let Some((raw_cmd, _)) = args_obj
+        let has_extra_shell_keys = args_obj.is_none_or(|m| {
+            m.iter().any(|(k, v)| {
+                if !is_present_json(v) {
+                    return false;
+                }
+                match k.as_str() {
+                    "action" => v.as_str() != Some(tool_name),
+                    "deviceId" => !tool_name.to_ascii_lowercase().starts_with("device."),
+                    "command" | "description" | "reason" | "timeout" | "run_in_background"
+                    | "risk" | "riskReason" => false,
+                    // Note: Bot approvals have no CLI session cwd, so non-empty cwd/env/etc. -> false.
+                    _ => true,
+                }
+            })
+        });
+        if let Some((raw_cmd, ambiguous_argv)) = args_obj
             .and_then(|m| m.get("command").and_then(extract_command_value))
         {
             let cleaned = clean_command(masks, &raw_cmd);
@@ -1353,7 +1429,7 @@ pub fn assess_bot_approval(
                     tool: tool_name,
                     raw_operation: Some(&raw_cmd),
                     preview: &display,
-                    truncated: cleaned.truncated,
+                    truncated: cleaned.truncated || has_extra_shell_keys || ambiguous_argv,
                     masked: cleaned.masked,
                     extra_permissions,
                     has_secret: false,
@@ -1376,22 +1452,38 @@ pub fn assess_bot_approval(
         };
     }
 
-    let raw_op: Option<&str> = args_obj.and_then(|m| match tool_name {
-        "device.read" | "device.list" => m.get("path").and_then(Value::as_str),
-        "device.computer" => m.get("operation").and_then(Value::as_str),
+    let raw_op_entry: Option<(&'static str, &str)> = args_obj.and_then(|m| match tool_name {
+        "device.read" | "device.list" => m.get("path").and_then(Value::as_str).map(|s| ("path", s)),
+        "device.computer" => m
+            .get("operation")
+            .and_then(Value::as_str)
+            .map(|s| ("operation", s)),
         "device.phone" => m
             .get("operation")
-            .or_else(|| m.get("action"))
-            .and_then(Value::as_str),
-        "connector.call" => m.get("tool").and_then(Value::as_str),
-        "skill.delete" => m.get("skillId").and_then(Value::as_str),
+            .and_then(Value::as_str)
+            .map(|s| ("operation", s))
+            .or_else(|| m.get("action").and_then(Value::as_str).map(|s| ("action", s))),
+        "connector.call" => m.get("tool").and_then(Value::as_str).map(|s| ("tool", s)),
+        "skill.delete" => m
+            .get("skillId")
+            .and_then(Value::as_str)
+            .map(|s| ("skillId", s)),
         "memory.write" | "memory.forget" | "memory.delete" => m
             .get("title")
-            .or_else(|| m.get("documentId"))
-            .and_then(Value::as_str),
-        "agent.create" | "agent.update" => m.get("name").and_then(Value::as_str),
+            .and_then(Value::as_str)
+            .map(|s| ("title", s))
+            .or_else(|| {
+                m.get("documentId")
+                    .and_then(Value::as_str)
+                    .map(|s| ("documentId", s))
+            }),
+        "agent.create" | "agent.update" => {
+            m.get("name").and_then(Value::as_str).map(|s| ("name", s))
+        }
         _ => None,
     });
+    let raw_op = raw_op_entry.map(|(_, s)| s);
+    let shown_key = raw_op_entry.map(|(k, _)| k);
     let safe_op = raw_op
         .filter(|_| !has_secret_binding)
         .filter(|s| !has_private_path_or_url_or_fence(s))
@@ -1399,15 +1491,23 @@ pub fn assess_bot_approval(
         .unwrap_or_default();
     let preview = format_approval_line(tool_name, &safe_op, false);
 
-    // Non-shell Bot tools with extra unshown parameters (text/arguments/coordinates/
-    // instructions/body/image/etc.) cannot be read in full on a notification card.
+    // Non-shell Bot tools whitelist: every non-empty parameter must be the action
+    // itself, deviceId (for device.*), or the exact single value shown in preview.
     let has_hidden_params = args_obj.is_none_or(|m| {
         m.iter().any(|(k, v)| {
-            is_non_empty_json(v)
-                && !matches!(
-                    k.as_str(),
-                    "action" | "deviceId" | "path" | "skillId" | "risk" | "riskReason"
-                )
+            if !is_present_json(v) {
+                return false;
+            }
+            if k == "action" && v.as_str() == Some(tool_name) {
+                return false;
+            }
+            if k == "deviceId" && tool_name.to_ascii_lowercase().starts_with("device.") {
+                return false;
+            }
+            if shown_key == Some(k.as_str()) {
+                return false;
+            }
+            true
         })
     });
     let masked = has_secret_binding
@@ -1450,7 +1550,7 @@ pub fn request_preview(
     summary: &Value,
     extra: &Value,
 ) -> String {
-    assess_cli_request(masks, kind, tool, summary, extra).preview
+    assess_cli_request(masks, kind, tool, summary, extra, None).preview
 }
 
 #[cfg(test)]
@@ -1721,7 +1821,14 @@ mod tests {
         ];
 
         for case in cli_cases {
-            let got = assess_cli_request(&masks, case.kind, case.tool, &case.summary, &case.extra);
+            let got = assess_cli_request(
+                &masks,
+                case.kind,
+                case.tool,
+                &case.summary,
+                &case.extra,
+                Some("/workspace"),
+            );
             assert_eq!(got.quick, case.expect_quick, "quick mismatch for {}", case.name);
             assert_eq!(
                 got.command, case.expect_command,
@@ -1788,5 +1895,192 @@ mod tests {
         );
         assert!(!bot_mismatch.quick);
         assert_eq!(bot_mismatch.kind, "secret");
+    }
+
+    #[test]
+    fn quick_rejects_unshown_non_shell_detail_extra_shell_keys_and_ambiguous_argv() {
+        let masks = Masks::default();
+
+        // 1. ZCode non-shell tool (zcode-runtime.ts): summary is agent's reason ("清理一下"),
+        // detail has actual target {"path":"/x"} or {"path":"foo.txt"}.
+        let zcode_del = assess_cli_request(
+            &masks,
+            "permission",
+            "delete_file",
+            &json!({"summary": "清理一下"}),
+            &json!({"detail": r#"{"path":"/x"}"#}),
+            Some("/workspace"),
+        );
+        assert!(
+            !zcode_del.quick,
+            "zcode delete_file with unshown path in detail must NOT be quick"
+        );
+
+        let zcode_rel = assess_cli_request(
+            &masks,
+            "permission",
+            "delete_file",
+            &json!({"summary": "清理一下"}),
+            &json!({"detail": r#"{"path":"foo.txt"}"#}),
+            Some("/workspace"),
+        );
+        assert!(
+            !zcode_rel.quick,
+            "zcode delete_file whose summary is reason rather than detail.path must NOT be quick"
+        );
+
+        // Claude Code hooks.ts Read: single file_path matching summary passes; extra offset fails.
+        let claude_read_ok = assess_cli_request(
+            &masks,
+            "permission",
+            "Read",
+            &json!({"summary": "src/main.rs"}),
+            &json!({"detail": "{\n  \"file_path\": \"src/main.rs\"\n}"}),
+            Some("/workspace"),
+        );
+        assert!(claude_read_ok.quick, "single displayed file_path should be quick");
+
+        let claude_read_extra = assess_cli_request(
+            &masks,
+            "permission",
+            "Read",
+            &json!({"summary": "src/main.rs"}),
+            &json!({"detail": "{\n  \"file_path\": \"src/main.rs\",\n  \"offset\": 10\n}"}),
+            Some("/workspace"),
+        );
+        assert!(
+            !claude_read_extra.quick,
+            "non-shell tool with extra non-empty detail key must NOT be quick"
+        );
+
+        // Pi (pi.ts): guard read matching path passes; extra limit or confirm message mismatch fails.
+        let pi_read_ok = assess_cli_request(
+            &masks,
+            "permission",
+            "read",
+            &json!({"summary": "README.md"}),
+            &json!({"detail": r#"{"path":"README.md"}"#}),
+            Some("/workspace"),
+        );
+        assert!(pi_read_ok.quick);
+        let pi_confirm = assess_cli_request(
+            &masks,
+            "permission",
+            "Pi",
+            &json!({"summary": "确认操作"}),
+            &json!({"detail": "将删除本地缓存目录"}),
+            Some("/workspace"),
+        );
+        assert!(!pi_confirm.quick);
+
+        // Codex apply_patch (codex-daemon.ts detailOf/summaryOf) fails whitelist.
+        let codex_patch = assess_cli_request(
+            &masks,
+            "permission",
+            "apply_patch",
+            &json!({"summary": "更新配置"}),
+            &json!({"detail": r#"{"grantRoot":"/workspace","changes":{},"cwd":"/workspace","reason":"更新配置"}"#}),
+            Some("/workspace"),
+        );
+        assert!(!codex_patch.quick);
+
+        // 2. Shell tools: allowed keys pass when cwd matches session_cwd; extra keys (env) or
+        // mismatched/missing session_cwd fail.
+        let claude_bash_ok = assess_cli_request(
+            &masks,
+            "permission",
+            "Bash",
+            &json!({"summary": "cargo test --lib"}),
+            &json!({"detail": "{\n  \"command\": \"cargo test --lib\",\n  \"description\": \"Run tests\",\n  \"timeout\": 60000,\n  \"run_in_background\": false\n}"}),
+            Some("/workspace"),
+        );
+        assert!(claude_bash_ok.quick);
+
+        let shell_env = assess_cli_request(
+            &masks,
+            "permission",
+            "bash",
+            &json!({"summary": "npm test"}),
+            &json!({"detail": r#"{"command":"npm test","env":{"NODE_ENV":"production"}}"#}),
+            Some("/workspace"),
+        );
+        assert!(
+            !shell_env.quick,
+            "shell tool with env in detail must NOT be quick"
+        );
+
+        let codex_cwd_match = assess_cli_request(
+            &masks,
+            "permission",
+            "shell",
+            &json!({"summary": "cargo test --lib"}),
+            &json!({"detail": r#"{"command":["cargo","test","--lib"],"cwd":"/workspace","reason":"run tests"}"#}),
+            Some("/workspace"),
+        );
+        assert!(codex_cwd_match.quick, "matching session cwd should pass");
+
+        let codex_cwd_diff = assess_cli_request(
+            &masks,
+            "permission",
+            "shell",
+            &json!({"summary": "cargo test --lib"}),
+            &json!({"detail": r#"{"command":["cargo","test","--lib"],"cwd":"/other"}"#}),
+            Some("/workspace"),
+        );
+        assert!(
+            !codex_cwd_diff.quick,
+            "shell tool whose cwd differs from session cwd must NOT be quick"
+        );
+
+        let codex_cwd_missing = assess_cli_request(
+            &masks,
+            "permission",
+            "shell",
+            &json!({"summary": "cargo test --lib"}),
+            &json!({"detail": r#"{"command":["cargo","test","--lib"],"cwd":"/workspace"}"#}),
+            None,
+        );
+        assert!(
+            !codex_cwd_missing.quick,
+            "shell tool with cwd when session cwd is unknown must NOT be quick"
+        );
+
+        // 3. Codex array command with ambiguous argv boundaries -> quick=false.
+        for (label, detail) in [
+            ("space in arg", r#"{"command":["rm","a b"]}"#),
+            ("single quote", r#"{"command":["echo","a'b"]}"#),
+            ("double quote", r#"{"command":["echo","a\"b"]}"#),
+            ("backslash", r#"{"command":["echo","a\\b"]}"#),
+            ("empty arg", r#"{"command":["echo",""]}"#),
+        ] {
+            let got = assess_cli_request(
+                &masks,
+                "permission",
+                "shell",
+                &json!({"summary": "cmd"}),
+                &json!({"detail": detail}),
+                Some("/workspace"),
+            );
+            assert!(
+                !got.quick,
+                "array command with {label} must NOT be quick"
+            );
+        }
+
+        // Bot device.exec with env or cwd must also be quick=false.
+        let bot_env = assess_bot_approval(
+            &masks,
+            "device.exec",
+            r#"{"action":"device.exec","deviceId":"dev1","command":"npm test","env":{"A":"1"}}"#,
+            "{}",
+        );
+        assert!(!bot_env.quick);
+        let bot_cwd = assess_bot_approval(
+            &masks,
+            "device.exec",
+            r#"{"action":"device.exec","deviceId":"dev1","command":"npm test","cwd":"/etc"}"#,
+            "{}",
+        );
+        assert!(!bot_cwd.quick);
     }
 }

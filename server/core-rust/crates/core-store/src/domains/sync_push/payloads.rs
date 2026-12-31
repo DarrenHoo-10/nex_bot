@@ -42,6 +42,7 @@ pub struct PushReplyAlert {
 
 pub struct PushCliCard {
     pub session_key: String,
+    pub session_cwd: String,
     pub kind: String,
     pub tool: String,
     pub summary_enc: Option<String>,
@@ -330,7 +331,7 @@ impl<M: Send> PgTx<M> {
     pub async fn push_cli_card(&mut self, card_id: &str, at: i64) -> Result<Option<PushCliCard>> {
         let wid = self.context().wid();
         let row = sqlx::query(
-            "SELECT r.session_key, r.kind, r.tool, r.summary_json, r.options_json,
+            "SELECT r.session_key, s.cwd AS session_cwd, r.kind, r.tool, r.summary_json, r.options_json,
                     COALESCE((SELECT w.title FROM app.cli_agent_workbench w
                       WHERE w.wid=s.wid AND w.session_key=s.key
                         AND w.deleted_at IS NULL AND btrim(w.title)<>''
@@ -354,6 +355,7 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)?;
         if let Some(row) = row {
             let source_key: String = row.try_get("session_key").map_err(db_error)?;
+            let session_cwd: String = row.try_get("session_cwd").map_err(db_error)?;
             let Some((session_key, session_title, device_id, device_name, worker_name)) = self
                 .resolve_cli_card_target(
                     &source_key,
@@ -367,6 +369,7 @@ impl<M: Send> PgTx<M> {
             };
             return Ok(Some(PushCliCard {
                 session_key,
+                session_cwd,
                 kind: row.try_get("kind").map_err(db_error)?,
                 tool: row.try_get("tool").map_err(db_error)?,
                 summary_enc: Some(row.try_get("summary_json").map_err(db_error)?),
@@ -380,7 +383,7 @@ impl<M: Send> PgTx<M> {
 
         // Fall back to pending CLI vault cards (secret-fill / secret-reveal).
         let vault_row = sqlx::query(
-            "SELECT substr(r.requester, 5) AS session_key, r.kind,
+            "SELECT substr(r.requester, 5) AS session_key, s.cwd AS session_cwd, r.kind,
                     COALESCE((SELECT w.title FROM app.cli_agent_workbench w
                       WHERE w.wid=s.wid AND w.session_key=s.key
                         AND w.deleted_at IS NULL AND btrim(w.title)<>''
@@ -405,6 +408,7 @@ impl<M: Send> PgTx<M> {
             return Ok(None);
         };
         let source_key: String = vrow.try_get("session_key").map_err(db_error)?;
+        let session_cwd: String = vrow.try_get("session_cwd").map_err(db_error)?;
         let Some((session_key, session_title, device_id, device_name, worker_name)) = self
             .resolve_cli_card_target(
                 &source_key,
@@ -419,6 +423,7 @@ impl<M: Send> PgTx<M> {
         let reveal = vrow.try_get::<String, _>("kind").map_err(db_error)? == "reveal";
         Ok(Some(PushCliCard {
             session_key,
+            session_cwd,
             kind: if reveal {
                 "secret-reveal".into()
             } else {

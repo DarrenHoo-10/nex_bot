@@ -497,7 +497,14 @@ impl Authoritative {
             Some(raw) => self.cipher.decrypt_json(raw)?,
             None => Value::Null,
         };
-        let base = assess_cli_request(masks, &row.kind, &row.tool, &summary_val, &extra);
+        let base = assess_cli_request(
+            masks,
+            &row.kind,
+            &row.tool,
+            &summary_val,
+            &extra,
+            Some(row.session_cwd.as_str()),
+        );
         let assessed = if row.worker_name.is_some() {
             assess_worker_request(masks, row.worker_name.as_deref(), &base)
         } else {

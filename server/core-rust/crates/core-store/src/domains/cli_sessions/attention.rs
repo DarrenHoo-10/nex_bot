@@ -151,6 +151,7 @@ struct LeadAttention {
 struct CandidateSession {
     key: String,
     device_id: String,
+    cwd: String,
     title: String,
     state: String,
     last_activity_at: i64,
@@ -237,11 +238,19 @@ fn cap_chars(text: &str, max_chars: usize) -> String {
 
 fn assess_pending_card(
     card: &PendingCard,
+    session_cwd: Option<&str>,
     cipher: Option<&WorkspaceCipher>,
     masks: &Masks,
 ) -> RequestAssessment {
     if card.kind.starts_with("secret-") || card.tool.starts_with("nexbot:secret:") {
-        return assess_cli_request(masks, &card.kind, &card.tool, &Value::Null, &Value::Null);
+        return assess_cli_request(
+            masks,
+            &card.kind,
+            &card.tool,
+            &Value::Null,
+            &Value::Null,
+            session_cwd,
+        );
     }
     let summary_val = cipher
         .and_then(|c| {
@@ -257,7 +266,14 @@ fn assess_pending_card(
                 .and_then(|enc| c.decrypt_json::<Value>(enc).ok())
         })
         .unwrap_or(Value::Null);
-    assess_cli_request(masks, &card.kind, &card.tool, &summary_val, &extra_val)
+    assess_cli_request(
+        masks,
+        &card.kind,
+        &card.tool,
+        &summary_val,
+        &extra_val,
+        session_cwd,
+    )
 }
 
 impl<M> PgTx<M> {
@@ -443,6 +459,15 @@ impl<M> PgTx<M> {
             .collect();
         let titles = self.cli_mobile_titles(&keys, None, masks).await?;
         let subtitles = self.cli_mobile_subtitles(&keys, masks).await?;
+        let cwd_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, cwd FROM app.cli_agent_sessions
+             WHERE wid = app.current_wid() AND key = ANY($1)",
+        )
+        .bind(&keys)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let cwds: HashMap<String, String> = cwd_rows.into_iter().collect();
         for card in cards {
             let key = card["key"].as_str().unwrap_or("").to_owned();
             let title = titles
@@ -452,7 +477,14 @@ impl<M> PgTx<M> {
             let kind = card["kind"].as_str().unwrap_or("");
             let tool = card["tool"].as_str().unwrap_or("");
             let summary_obj = json!({"summary": card["summary"].as_str().unwrap_or("")});
-            let assessed = assess_cli_request(masks, kind, tool, &summary_obj, card);
+            let assessed = assess_cli_request(
+                masks,
+                kind,
+                tool,
+                &summary_obj,
+                card,
+                cwds.get(&key).map(String::as_str),
+            );
             card["mobileTitle"] = json!(title);
             if let Some(sub) = subtitles.get(&key) {
                 card["mobileSubtitle"] = json!(sub);
@@ -1176,7 +1208,7 @@ impl<M> PgTx<M> {
 
         // 7. Load visible candidate sessions + attention (including asked & reply) + spans + pending.
         let session_rows = sqlx::query(
-            "SELECT s.key, s.device_id, s.title, s.state, s.last_activity_at, s.derived,
+            "SELECT s.key, s.device_id, s.cwd, s.title, s.state, s.last_activity_at, s.derived,
                     a.phase AS att_phase, a.phase_since, a.turn_ended_at,
                     a.turn_reason, a.turn_error, a.turn_by_bot, a.seen_at,
                     COALESCE(a.asked, false) AS att_asked, a.reply AS att_reply,
@@ -1235,6 +1267,7 @@ impl<M> PgTx<M> {
                 CandidateSession {
                     key,
                     device_id: row.try_get("device_id").map_err(db_error)?,
+                    cwd: row.try_get("cwd").map_err(db_error)?,
                     title: row.try_get("title").map_err(db_error)?,
                     state: row.try_get("state").map_err(db_error)?,
                     last_activity_at: row.try_get("last_activity_at").map_err(db_error)?,
@@ -1325,7 +1358,8 @@ impl<M> PgTx<M> {
                     if card.expires_at <= at {
                         continue;
                     }
-                    let base = assess_pending_card(card, input.cipher, masks);
+                    let base =
+                        assess_pending_card(card, Some(ws.cwd.as_str()), input.cipher, masks);
                     let wrapped = assess_worker_request(masks, worker_name.as_deref(), &base);
                     team.cards.push((card.id.clone(), wrapped, card.created_at));
                     any = true;
@@ -1867,7 +1901,8 @@ impl<M> PgTx<M> {
                             Some(assessed.preview.clone())
                         } else if let Some(card) = visible_reqs.get(&v.key).and_then(|c| c.first())
                         {
-                            let assessed = assess_pending_card(card, input.cipher, masks);
+                            let sess_cwd = sessions.get(&v.key).map(|s| s.cwd.as_str());
+                            let assessed = assess_pending_card(card, sess_cwd, input.cipher, masks);
                             active_request = Some(json!({
                                 "id": card.id,
                                 "kind": assessed.kind,

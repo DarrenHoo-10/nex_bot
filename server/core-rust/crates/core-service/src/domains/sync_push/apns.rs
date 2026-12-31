@@ -237,6 +237,50 @@ pub fn activity(state: Value, at: i64, end: bool, digest: &str) -> core_domain::
     activity_with_priority(state, at, end, digest, 5)
 }
 
+fn fit_activity_aps(aps: &mut Value) -> core_domain::Result<String> {
+    let orig_previews: Vec<Option<String>> = aps["content-state"]["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item["preview"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    for limit in [usize::MAX, 80, 40, 0] {
+        if limit != usize::MAX
+            && let Some(items) = aps["content-state"]["items"].as_array_mut()
+        {
+            for (idx, item) in items.iter_mut().enumerate() {
+                for (key, n) in [
+                    ("title", if limit == 0 { 24 } else { 40 }),
+                    ("preview", limit),
+                ] {
+                    if let Some(s) = item[key].as_str() {
+                        item[key] = json!(s.chars().take(n).collect::<String>())
+                    }
+                }
+                if item["preview"].as_str() != orig_previews.get(idx).and_then(|o| o.as_deref())
+                    && let Some(req) = item.get_mut("request").and_then(Value::as_object_mut)
+                    && req.get("quick") == Some(&json!(true))
+                {
+                    req.insert("quick".into(), json!(false));
+                }
+            }
+        }
+        let body = json!({"aps": &aps}).to_string();
+        if body.len() <= 4000 {
+            return Ok(body);
+        }
+    }
+    aps["content-state"]["items"] = json!([]);
+    let body = json!({"aps": &aps}).to_string();
+    if body.len() > 4000 {
+        return Err(CoreError::TooLarge);
+    }
+    Ok(body)
+}
+
 pub fn activity_with_priority(
     state: Value,
     at: i64,
@@ -250,36 +294,7 @@ pub fn activity_with_priority(
     } else {
         aps["stale-date"] = json!(at + 1800)
     }
-    for limit in [usize::MAX, 80, 40, 0] {
-        if limit != usize::MAX
-            && let Some(items) = aps["content-state"]["items"].as_array_mut()
-        {
-            for item in items {
-                for (key, n) in [
-                    ("title", if limit == 0 { 24 } else { 40 }),
-                    ("preview", limit),
-                ] {
-                    if let Some(s) = item[key].as_str() {
-                        item[key] = json!(s.chars().take(n).collect::<String>())
-                    }
-                }
-            }
-        }
-        let body = json!({"aps":aps}).to_string();
-        if body.len() <= 4000 {
-            return Ok(Payload {
-                collapse_id: Some(hash(&format!("activity:{digest}"))),
-                body,
-                push_type: ApnsPushType::LiveActivity,
-                priority,
-            });
-        }
-    }
-    aps["content-state"]["items"] = json!([]);
-    let body = json!({"aps":aps}).to_string();
-    if body.len() > 4000 {
-        return Err(CoreError::TooLarge);
-    }
+    let body = fit_activity_aps(&mut aps)?;
     Ok(Payload {
         collapse_id: Some(hash(&format!("activity:{digest}"))),
         body,
@@ -319,36 +334,7 @@ pub fn activity_start(
             "body": push_line(body_text, "正在处理"),
         }
     });
-    for limit in [usize::MAX, 80, 40, 0] {
-        if limit != usize::MAX
-            && let Some(items) = aps["content-state"]["items"].as_array_mut()
-        {
-            for item in items {
-                for (key, n) in [
-                    ("title", if limit == 0 { 24 } else { 40 }),
-                    ("preview", limit),
-                ] {
-                    if let Some(s) = item[key].as_str() {
-                        item[key] = json!(s.chars().take(n).collect::<String>())
-                    }
-                }
-            }
-        }
-        let body = json!({"aps": aps}).to_string();
-        if body.len() <= 4000 {
-            return Ok(Payload {
-                collapse_id: Some(hash(&format!("activity-start:{digest}"))),
-                body,
-                push_type: ApnsPushType::LiveActivity,
-                priority: 10,
-            });
-        }
-    }
-    aps["content-state"]["items"] = json!([]);
-    let body = json!({"aps": aps}).to_string();
-    if body.len() > 4000 {
-        return Err(CoreError::TooLarge);
-    }
+    let body = fit_activity_aps(&mut aps)?;
     Ok(Payload {
         collapse_id: Some(hash(&format!("activity-start:{digest}"))),
         body,
@@ -471,11 +457,15 @@ impl Sounds {
                 !approval && !report,
             ),
         };
+        let rendered_body = push_line(alert.body, "有新消息");
+        let body_altered = rendered_body != alert.body;
         let request_kind = alert.request.map(|r| r.kind);
+        let effective_quick = alert.request.is_some_and(|r| r.quick && !body_altered);
         let can_quick_approve = alert.stage == Some("needs_you")
             && alert
                 .request
-                .is_some_and(|r| !r.id.is_empty() && r.kind == "permission" && r.quick);
+                .is_some_and(|r| !r.id.is_empty() && r.kind == "permission")
+            && effective_quick;
         let category = if can_quick_approve {
             "nexbot.approval"
         } else if alert.request.is_none()
@@ -497,7 +487,7 @@ impl Sounds {
 
         let mut message = json!({
             "title": push_line(alert.title, "NexBot"),
-            "body": push_line(alert.body, "有新消息")
+            "body": rendered_body
         });
         if let Some(sub) = format_subtitle(alert.stage, request_kind, alert.subtitle) {
             message["subtitle"] = json!(sub);
@@ -529,7 +519,7 @@ impl Sounds {
             let mut req_json = json!({
                 "id": req.id,
                 "kind": req.kind,
-                "quick": req.quick,
+                "quick": effective_quick,
                 "command": req.command,
             });
             if let Some(h) = req.hash.filter(|s| !s.is_empty()) {
@@ -543,6 +533,14 @@ impl Sounds {
         let mut body = out.to_string();
         if body.len() > 4096 {
             out["aps"]["alert"]["body"] = json!("有新消息");
+            if let Some(req_obj) = out.get_mut("request").and_then(Value::as_object_mut)
+                && req_obj.get("quick") == Some(&json!(true))
+            {
+                req_obj.insert("quick".into(), json!(false));
+            }
+            if out["aps"]["category"] == "nexbot.approval" {
+                out["aps"]["category"] = json!("nexbot.message");
+            }
             body = out.to_string();
             if body.len() > 4096 {
                 return Err(CoreError::TooLarge);
@@ -1033,5 +1031,151 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn final_assembly_downgrades_quick_when_body_or_preview_is_altered() {
+        let now = 1_700_000_000_000_i64;
+
+        // 1. Live Activity over 4000 bytes truncates preview (to 80/40/0) -> request.quick MUST become false.
+        let make_state = |pad_len: usize| {
+            json!({
+                "working": 0, "unread": 0, "waiting": 1, "phase": "needs_you", "key": "dev1:pi:s1",
+                "extra": "x".repeat(pad_len),
+                "items": [{
+                    "key": "dev1:pi:s1", "phase": "needs_you", "title": "修复登录页",
+                    "preview": "cargo test --lib --package core-domain --exact",
+                    "since": now, "source": "agent",
+                    "request": {"id": "card-1", "kind": "permission", "quick": true, "command": true}
+                }]
+            })
+        };
+        let p_upd = activity_with_priority(make_state(3600), now / 1000, false, "dig", 10).unwrap();
+        let upd_json: Value = serde_json::from_str(&p_upd.body).unwrap();
+        assert_ne!(
+            upd_json["aps"]["content-state"]["items"][0]["preview"],
+            "cargo test --lib --package core-domain --exact"
+        );
+        assert_eq!(
+            upd_json["aps"]["content-state"]["items"][0]["request"]["quick"],
+            false,
+            "truncated Live Activity preview must downgrade request.quick to false"
+        );
+
+        let p_start = activity_start(
+            make_state(3420),
+            now / 1000,
+            "sess-1",
+            "修复登录页",
+            "等你批准",
+            "start-dig",
+        )
+        .unwrap();
+        let start_json: Value = serde_json::from_str(&p_start.body).unwrap();
+        assert_ne!(
+            start_json["aps"]["content-state"]["items"][0]["preview"],
+            "cargo test --lib --package core-domain --exact"
+        );
+        assert_eq!(
+            start_json["aps"]["content-state"]["items"][0]["request"]["quick"],
+            false,
+            "truncated Live Activity start preview must downgrade request.quick to false"
+        );
+
+        // 2. Alert push_line alters body (collapses double space) -> quick=false & category=nexbot.message.
+        let sounds = Sounds::default();
+        let p_ws = sounds
+            .payload(
+                Alert {
+                    title: "修复登录页",
+                    subtitle: Some("开发机"),
+                    body: "echo   hello",
+                    look: None,
+                    stage: Some("needs_you"),
+                    request: Some(AlertRequest {
+                        id: "card-ws",
+                        kind: "permission",
+                        quick: true,
+                        command: true,
+                        hash: None,
+                    }),
+                    quiet: false,
+                    target: Target::Cli {
+                        session: "dev1:pi:s1",
+                        completed: false,
+                    },
+                },
+                "sess-1",
+                "card:card-ws",
+                now,
+            )
+            .unwrap();
+        let ws_json: Value = serde_json::from_str(&p_ws.body).unwrap();
+        assert_eq!(ws_json["aps"]["alert"]["body"], "echo hello");
+        assert_eq!(ws_json["request"]["quick"], false);
+        assert_eq!(ws_json["aps"]["category"], "nexbot.message");
+
+        // 3. Alert exceeds 4096 bytes and falls back to "有新消息" -> quick=false & category=nexbot.message.
+        let cmd_55 = "cargo test --lib --package core-domain --test-threads 4";
+        let base_p = sounds
+            .payload(
+                Alert {
+                    title: "修复登录页",
+                    subtitle: Some("开发机"),
+                    body: cmd_55,
+                    look: None,
+                    stage: Some("needs_you"),
+                    request: Some(AlertRequest {
+                        id: "card-4k",
+                        kind: "permission",
+                        quick: true,
+                        command: true,
+                        hash: None,
+                    }),
+                    quiet: false,
+                    target: Target::Cli {
+                        session: "dev1:pi:",
+                        completed: false,
+                    },
+                },
+                "sess-1",
+                "card:card-4k",
+                now,
+            )
+            .unwrap();
+        // Pad cliSessionKey so initial payload is 4110 bytes (>4096) while replacing the
+        // 55-byte body with "有新消息" (12 bytes) brings it safely under 4096 bytes.
+        let pad = (4110_usize).saturating_sub(base_p.body.len());
+        let huge_session = format!("dev1:pi:{}", "s".repeat(pad));
+        let p_4k = sounds
+            .payload(
+                Alert {
+                    title: "修复登录页",
+                    subtitle: Some("开发机"),
+                    body: cmd_55,
+                    look: None,
+                    stage: Some("needs_you"),
+                    request: Some(AlertRequest {
+                        id: "card-4k",
+                        kind: "permission",
+                        quick: true,
+                        command: true,
+                        hash: None,
+                    }),
+                    quiet: false,
+                    target: Target::Cli {
+                        session: &huge_session,
+                        completed: false,
+                    },
+                },
+                "sess-1",
+                "card:card-4k",
+                now,
+            )
+            .unwrap();
+        let j4k: Value = serde_json::from_str(&p_4k.body).unwrap();
+        assert_eq!(j4k["aps"]["alert"]["body"], "有新消息");
+        assert_eq!(j4k["request"]["quick"], false);
+        assert_eq!(j4k["aps"]["category"], "nexbot.message");
     }
 }
