@@ -33,7 +33,7 @@ import { isOutgoingQueueEntry, isVisibleQueueEntry, useCliQueue } from "./use-qu
 import { submitSheetAnswer, useSheetLock, useSheetMachine } from "./use-waiting-queue";
 import { usePhoneWidth } from "./use-phone-width";
 import { TeamPanel, type TeamPanelProps } from "./TeamPanel";
-import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
+import { isRunLive, isWorkerWorking, teamHistoryRuns, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
 import type { BackStep } from "../android-back";
 import type { CliAttentionView } from "./attention";
 import { SessionDispatch, type DispatchActions } from "./SessionDispatch";
@@ -146,7 +146,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   const liveMap = useContext(TeamLiveRunsContext);
   const liveDevices = useContext(TeamDevicesContext);
   const runs = liveMap?.get(leadKey) ?? fallbackRuns;
-  return <TeamPanel runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
+  return <TeamPanel key={runs.find(run => isRunLive(run.status))?.id} runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
 function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, answerError, onDismissAnswerError, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, notificationNonce, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
@@ -902,16 +902,15 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   }
   const activeTeamRun = teamRuns?.find((run) => isRunLive(run.status));
   const visibleActiveWorkers = activeTeamRun ? visibleTeamWorkers(activeTeamRun.workers) : [];
-  const hasVisibleHistoryRuns = Boolean(teamRuns?.some((run) => run.id !== activeTeamRun?.id && visibleTeamWorkers(run.workers).length > 0));
-  const showTeamControl = !compact && Boolean(activeTeamRun || hasVisibleHistoryRuns);
+  const showTeamControl = !compact && Boolean(activeTeamRun || (teamRuns && teamHistoryRuns(teamRuns).length));
   const teamDotTone = !activeTeamRun ? null
-    : activeTeamRun.limitHit || activeTeamRun.heldCount || visibleActiveWorkers.some((worker) => worker.status === "waiting") ? "alert"
+    : activeTeamRun.limitHit || activeTeamRun.heldCount || visibleActiveWorkers.some((worker) => worker.status === "waiting" || worker.pendingRequest) ? "alert"
       : activeTeamRun.status === "paused" ? "paused"
         : visibleActiveWorkers.some((worker) => isWorkerWorking(worker.status)) ? "running"
           : null;
-  const workerStatusTone = !workerBinding ? null
-    : pendingRequests.length > 0 || shown.state === "waiting" || workerBinding.worker.status === "waiting" ? "waiting"
-      : shown.online && (shown.state === "running" || workerBinding.worker.status === "starting") ? "running"
+  const workerStatusTone = !workerBinding?.isActiveRun ? null
+    : pendingRequests.length > 0 || shown.state === "waiting" || workerBinding.worker.status === "waiting" || workerBinding.worker.pendingRequest ? "waiting"
+      : isWorkerWorking(workerBinding.worker.status) ? "running"
         : workerBinding.worker.status === "failed" ? "failed"
           : workerBinding.worker.status === "reported" ? "reported"
             : "stopped";

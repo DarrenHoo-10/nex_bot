@@ -10,10 +10,11 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
         public var engine: CliEngine? { engineName.flatMap(CliEngine.init(rawValue:)) }
         private enum CodingKeys: String, CodingKey {
             case engineName = "engine"
-            case name, lead, role, sessionKey, status, activity, round, findings, seenAt, phase, reviewRound, reviewRounds, reviewIssues
+            case name, lead, role, sessionKey, status, activity, round, findings, seenAt, phase, reviewRound, reviewRounds, reviewIssues, replaced
         }
         public let role: String
         public let sessionKey: String?
+        public let replaced: Bool?
         public let status: String
         public let activity: String
         public let round: Int
@@ -168,6 +169,13 @@ public struct BotCollaboration: Decodable, Equatable, Identifiable, Sendable {
     }
 
     public var open: Bool { endedAt == nil && CliBoardDispatchStatus(rawValue: status)?.isOpen == true }
+
+    /// A dispatch can remain visible after its workers' native keys have moved on.
+    public func liveSessionKey(for member: Member) -> String? {
+        guard open, member.replaced != true, member.status != "stopped", member.status != "failed" else { return nil }
+        return member.sessionKey
+    }
+
     /// What a reply from the card quotes.
     public var quoteText: String { open ? question ?? title : title }
     public var scope: BotCollaborationFeed.Scope { group.map { .group($0.id) } ?? .bot(botId) }

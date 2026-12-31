@@ -8,6 +8,12 @@ group.update	1	1	1	0	0	1	1	1	1	1	0	0
 group.delete	1	1	1	0	0	1	1	1	1	1	0	0
 group.send	1	1	1	0	0	s	1	1	1	1	0	0
 group.file	1	1	1	0	0	s	1	1	1	1	0	0
+group.board.read	1	1	1	0	0	s	1	1	1	1	0	0
+group.board.write	0	0	0	0	0	s	0	0	0	0	0	0
+group.work.search	0	0	0	0	0	s	0	0	0	0	0	0
+group.work.create	0	0	0	0	0	s	0	0	0	0	0	0
+group.work.attach	0	0	0	0	0	s	0	0	0	0	0	0
+group.work.update	0	0	0	0	0	s	0	0	0	0	0	0
 agent.feishuDelivery	0	0	0	0	0	0	0	0	0	0	0	0
 tool.search	1	1	1	1	1	1	1	1	1	1	1	0
 todo.list	1	1	1	1	1	1	1	1	1	1	1	0

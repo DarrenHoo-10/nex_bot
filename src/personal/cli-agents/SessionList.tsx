@@ -945,7 +945,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       />;
   }
   const checkout = useCallback((s:CliSessionView) => review?.checkouts?.[s.cwd] ?? {
-    project:s.cwd, worktree:s.cwd, branch:s.gitBranch?.trim() || "未记录分支"
+    project:s.cwd, worktree:s.cwd, branch:s.gitBranch?.trim()
   }, [review]);
   // A selected historical worker may be shown at depth zero, but is still a child.
   const isUnread = useCallback((s: CliSessionView) =>

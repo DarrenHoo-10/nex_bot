@@ -487,6 +487,44 @@ describe("Offline team call staging and sync-gated replay (Phase 1)", () => {
     expect(t.teamCalls()).toHaveLength(1);
   });
 
+  it("never delays an unpinned lead send, including behind a queued call, but can query its original receipt", async () => {
+    const t = setupBridge();
+    await t.startV2("first");
+    const lead: CliSessionRef = `claude:${CID(91)}`;
+    const args = { worker: "codex-1", mode: "queue", body: "original task" };
+    const pending = t.invokeTeam(lead, "send", args, "sent");
+    expect(t.teamCalls()[0]?.args).toEqual(args);
+    t.bridge.unlink();
+    expect(await t.invokeTeam(lead, "send", args, "offline")).toMatchObject({ ok: false, data: { notSent: true } });
+    expect(t.bridge.queuedTeamCallCount()).toBe(1);
+    t.bridge.link(t.link, { syncRoundId: "later" });
+    t.bridge.markSynced("later");
+    const lookup = t.teamCalls()[1]!;
+    expect(lookup).toMatchObject({ ref: lead, command: "send", requestId: "sent" });
+    expect(lookup.args).toEqual({ _receiptOnly: true });
+    expect(await t.invokeTeam(lead, "send", args, "behind")).toMatchObject({ ok: false, data: { notSent: true } });
+    t.bridge.handle({ type: "cli.team.result", callId: lookup.callId, requestId: "sent", ok: true, text: "original receipt" });
+    expect(await pending).toMatchObject({ ok: true, text: "original receipt" });
+    expect(t.teamCalls()).toHaveLength(2);
+    expect(t.bridge.queuedTeamCallCount()).toBe(0);
+  });
+
+  it("drops legacy short-name backlog and stale bound worker writes on reconnect", async () => {
+    const t = setupBridge();
+    await t.startV2("before");
+    const ref: CliSessionRef = `codex:${XID(92)}`;
+    t.bridge.unlink();
+    const send = t.invokeTeam(ref, "send", { worker: "codex-1", body: "old", runId: "r", workerId: "w", assignmentId: "a" }, "old");
+    const report = t.invokeTeam(ref, "report", { outcome: "succeeded", _teamBinding: "superseded" }, "report");
+    const queue = (t.bridge as unknown as { teamCallQueue: { snapshot(): { args: Record<string, unknown> }[] } }).teamCallQueue;
+    // Model a pre-upgrade queue entry which never captured the assignment.
+    delete queue.snapshot()[0]!.args.assignmentId;
+    t.bridge.link(t.link, { syncRoundId: "after" });
+    t.bridge.markSynced("after");
+    for (const result of await Promise.all([send, report])) expect(result).toMatchObject({ ok: false, data: { notSent: true } });
+    expect(t.teamCalls()).toHaveLength(0);
+  });
+
   it("replays ack_lost safe submissions with same requestId and new callId across consecutive disconnects and rejects stale replies", async () => {
     const t = setupBridge();
     await t.startV2("r1");
@@ -506,7 +544,8 @@ describe("Offline team call staging and sync-gated replay (Phase 1)", () => {
     t.bridge.handle({ type: "cli.team.result", callId: firstHop.callId, requestId: "req-receipt-1", ok: true, text: "stale!" });
 
     // A second submission arrives while offline -> queued behind req-receipt-1 as not_sent.
-    const p2 = t.invokeTeam(workerRef, "send", { worker: "codex-1", body: "second" }, "req-not-sent-2");
+    const pinned = { worker: "codex-1", body: "second", runId: "r", workerId: "w", assignmentId: "a" };
+    const p2 = t.invokeTeam(workerRef, "send", pinned, "req-not-sent-2");
     expect(t.bridge.queuedTeamCallCount()).toBe(2);
 
     // Consecutive disconnect #1: Core links with r2, then drops BEFORE markSynced -> nothing sent yet.
@@ -522,6 +561,7 @@ describe("Offline team call staging and sync-gated replay (Phase 1)", () => {
     expect(t.teamCalls()).toHaveLength(2);
     const secondHop = t.teamCalls()[1]!;
     expect(secondHop).toMatchObject({ ref: workerRef, command: "report", requestId: "req-receipt-1" });
+    expect(secondHop.args).toEqual({ _receiptOnly: true });
     expect(secondHop.callId).not.toBe(firstHop.callId);
 
     t.bridge.unlink();
@@ -533,6 +573,7 @@ describe("Offline team call staging and sync-gated replay (Phase 1)", () => {
     expect(t.teamCalls()).toHaveLength(3);
     const thirdHop = t.teamCalls()[2]!;
     expect(thirdHop).toMatchObject({ ref: workerRef, command: "report", requestId: "req-receipt-1" });
+    expect(thirdHop.args).toEqual({ _receiptOnly: true });
     expect(thirdHop.callId).not.toBe(firstHop.callId);
     expect(thirdHop.callId).not.toBe(secondHop.callId);
 
@@ -562,6 +603,7 @@ describe("Offline team call staging and sync-gated replay (Phase 1)", () => {
     expect(t.teamCalls()).toHaveLength(4);
     const sendHop = t.teamCalls()[3]!;
     expect(sendHop).toMatchObject({ ref: workerRef, command: "send", requestId: "req-not-sent-2" });
+    expect(sendHop.args).toEqual(pinned);
     t.bridge.handle({ type: "cli.team.result", callId: sendHop.callId, requestId: "req-not-sent-2", ok: true, text: "sent ok" });
     expect(await p2).toMatchObject({ ok: true, text: "sent ok", requestId: "req-not-sent-2" });
     expect(t.bridge.queuedTeamCallCount()).toBe(0);

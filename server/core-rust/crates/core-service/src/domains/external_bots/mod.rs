@@ -671,6 +671,25 @@ fn auth(headers: &HeaderMap, op: Op) -> Result<Option<String>> {
     )
     .map(Some)
 }
+// Query strings arrive as text. Keep an omitted cursor distinct from afterSeq=0.
+fn board_query(data: &mut Value) -> Result<()> {
+    if let Some(cursor) = data.get_mut("afterSeq") {
+        let seq = cursor
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| error(400, "afterSeq 必须为非负整数"))?;
+        *cursor = json!(seq);
+    }
+    if let Some(closed) = data.get_mut("includeClosed") {
+        *closed = match closed.as_str() {
+            Some("true" | "1") => Value::Bool(true),
+            Some("false" | "0") => Value::Bool(false),
+            _ => return Err(error(400, "includeClosed 必须为布尔值")),
+        };
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle(
     State(state): State<AppState>,
@@ -701,6 +720,9 @@ async fn handle(
             .filter(Value::is_object)
             .ok_or(CoreError::MalformedBody)?
     };
+    if op == Op::GroupBoardRead {
+        board_query(&mut data)?;
+    }
     if op == Op::DeleteSecret
         && let Some(n) = version
     {

@@ -11,8 +11,12 @@ use core_wire::{
     internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
     public::RouteId,
 };
+#[path = "board_tests.rs"]
+mod board_tests;
 #[path = "bot_tests.rs"]
 mod bot_tests;
+#[path = "reuse_tests.rs"]
+mod reuse_tests;
 #[path = "revive_tests.rs"]
 mod revive_tests;
 #[path = "session_tests.rs"]

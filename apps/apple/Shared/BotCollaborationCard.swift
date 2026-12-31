@@ -261,7 +261,9 @@ struct BotCollaborationCard: View {
                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.muted.opacity(0.6)).frame(width: 13).accessibilityHidden(true)
                     }
-                    MemberLink(item: item, member: member, source: step.id, label: step.label) {
+                    // Completed steps only carry a short name which may now name another worker.
+                    MemberLink(item: item, member: step.state == "active" || step.state == "waiting" ? member : nil,
+                               source: step.id, label: step.label) {
                         chip(step, member: member)
                     }
                 }

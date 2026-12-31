@@ -164,6 +164,28 @@ fn scripts_and_guides_track_the_legacy_literals() {
         )
         .replace("${shellQuote(core)}", "'@@ORIGIN@@'");
     assert!(template(include_str!("templates/linux.txt")) == expected);
+    let tools: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../../core-domain/src/domains/external_bots/tools.json"
+    ))
+    .unwrap();
+    let guide = template(include_str!("templates/api.txt"));
+    let (_, rest) = guide.split_once("### 群共享板\n").unwrap();
+    let (board, rest) = rest.split_once("### 跨轮工作\n").unwrap();
+    let (work, _) = rest.split_once("## 2. ").unwrap();
+    for (method, tool) in [
+        ("GET", "nex_group_board_read"),
+        ("POST", "nex_group_board_write"),
+    ] {
+        assert!(board.contains(&format!(
+            "{method} @@ORIGIN@@/api/ext/v1/groups/<groupId>/board"
+        )));
+        assert!(board.contains(tool) && tools.iter().any(|t| t["name"] == tool));
+    }
+    assert!(work.contains("POST @@ORIGIN@@/api/ext/v1/groups/<groupId>/work"));
+    for suffix in ["search", "create", "attach", "update"] {
+        let name = format!("nex_group_work_{suffix}");
+        assert!(work.contains(&name) && tools.iter().any(|t| t["name"] == name));
+    }
     for (title, compiled) in [
         ("接入 NexBot（Grok Bot）", include_str!("templates/grok.txt")),
         ("接入 NexBot（Dot）", include_str!("templates/dot.txt")),

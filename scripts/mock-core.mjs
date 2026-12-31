@@ -106,6 +106,9 @@ function createEmptyWorkspace(coreId, ownerId, displayName, email, nicknameRequi
       nickname: displayName || (email ? email.split("@")[0] : "用户"),
       email: email || "",
       nicknameRequired,
+      version: 1,
+      needsNickname: nicknameRequired,
+      quota: { used: 0, limit: 3, remaining: 3 },
       nicknameRemainingThisMonth: 3,
       nicknameResetAt: Date.now() + 30 * 86_400_000,
     },
@@ -232,7 +235,7 @@ export async function createMockCore(options = {}) {
     return rec;
   }
 
-  function managedDevicesFor(ws, currentSessionId) {
+  function managedDevicesFor(ws, currentSessionId, sessions) {
     const nowMs = Date.now();
     const out = [];
     for (const dev of ws.devices) {
@@ -240,6 +243,9 @@ export async function createMockCore(options = {}) {
       const online = dcpSockets.has(dev.id);
       out.push({
         id: `device:${dev.id}`,
+        kind: "computer",
+        activeSessions: 0,
+        engines: [],
         deviceId: dev.id,
         sessionId: dev.session_id,
         name: dev.name,
@@ -250,6 +256,22 @@ export async function createMockCore(options = {}) {
         status: dev.status,
         lastSeenAt: online ? nowMs : dev.last_seen_at,
         capabilities: JSON.parse(dev.capabilities_json || "[]"),
+      });
+    }
+    const bound = new Set(out.map((d) => d.sessionId));
+    for (const session of sessions) {
+      if (bound.has(session.session_id)) continue;
+      out.push({
+        id: `session:${session.session_id}`,
+        kind: "client",
+        sessionId: session.session_id,
+        name: session.name,
+        platform: "web",
+        online: nowMs - session.last_seen_at < 90_000,
+        isCurrent: session.session_id === currentSessionId,
+        lastSeenAt: session.last_seen_at,
+        activeSessions: 0,
+        engines: [],
       });
     }
     return out;
@@ -340,7 +362,7 @@ export async function createMockCore(options = {}) {
       cliAgents: { waiting: 0, running: 0, needsYou: 0 },
       workspaceAdmin: true,
       userProfile: ws.userProfile,
-      node: { connected: false, hosted: true, computer: false, computerSupported: false },
+      node: { connected: false, hosted: true, computer: false, computerSupported: false, unknownCalls: [] },
       runtime: "mock-core",
       address: reqOrigin,
     };
@@ -559,6 +581,7 @@ export async function createMockCore(options = {}) {
         const session = await respondLoginTransaction({ ...txn, password });
         const ws = persisted.workspaces[session.user.userId];
         if (ws) {
+          ws.userProfile.needsNickname = true;
           ws.userProfile.nicknameRequired = true;
           saveState();
         }
@@ -668,6 +691,8 @@ export async function createMockCore(options = {}) {
       const nick = String(data.nickname ?? "").trim();
       if (!nick) { sendJson(res, 400, { error: "请输入昵称" }); return; }
       ws.userProfile.nickname = nick;
+      ws.userProfile.needsNickname = false;
+      ws.userProfile.version++;
       ws.userProfile.nicknameRequired = false;
       saveState();
       broadcastState();
@@ -959,7 +984,7 @@ export async function createMockCore(options = {}) {
         sessions: wsSessions,
         currentSessionId: session.sessionId,
         maxSessions: 20,
-        devices: managedDevicesFor(ws, session.sessionId),
+        devices: managedDevicesFor(ws, session.sessionId, wsSessions),
       });
       return;
     }
@@ -972,6 +997,14 @@ export async function createMockCore(options = {}) {
       saveState();
       broadcastState();
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (url.pathname === "/api/memory/library/reminders" && method === "GET") {
+      sendJson(res, 200, {
+        enabled: false, botId: "", bots: ws.bots.map(({ id, name }) => ({ id, name })),
+        days: [], hour: 9, timeZone: "Asia/Shanghai", version: 1, mutedKinds: [], items: [],
+      });
       return;
     }
 
@@ -1088,19 +1121,32 @@ export async function createMockCore(options = {}) {
         if (prev && prev.ws !== wsConn) prev.ws.close();
         dcpSockets.set(dev.id, { ws: wsConn, workspaceKey });
         dev.last_seen_at = Date.now();
+        // Match the v2 device handshake with one empty page on each lane.
+        const syncRoundId = randomUUID(), batchId = randomUUID(), cliBatch = randomUUID();
+        let bound = false, deviceDone = false, cliDone = false, synced = false;
         wsConn.on("message", (raw) => {
           try {
             const msg = JSON.parse(raw.toString());
-            if (msg.type === "hello") {
+            if (msg.type === "hello" && !bound) {
+              bound = true;
               wsConn.send(JSON.stringify({
                 type: "bound",
                 coreId: persisted.coreId,
                 deviceId: dev.id,
                 ownerId: ws.ownerId,
                 syncProtocol: 2,
-                syncRoundId: randomUUID(),
+                syncRoundId,
               }));
+              wsConn.send(JSON.stringify({ type: "reconcile", syncRoundId, batchId, calls: [], hasMore: false }));
+              wsConn.send(JSON.stringify({ type: "cli.resync", syncRoundId, batchId: cliBatch, reconcileOps: [], hasMore: false }));
               broadcastState();
+            } else if (bound && !synced && msg.syncRoundId === syncRoundId && dcpSockets.get(dev.id)?.ws === wsConn) {
+              if (msg.type === "dcp.sync.done" && msg.batchId === batchId) deviceDone = true;
+              if (msg.type === "cli.sync.done") cliDone = true;
+              if (deviceDone && cliDone) {
+                synced = true;
+                wsConn.send(JSON.stringify({ type: "synced", syncRoundId }));
+              }
             } else if (msg.type === "ping") {
               wsConn.send(JSON.stringify({ type: "pong", ts: msg.ts ?? Date.now() }));
             }

@@ -156,6 +156,7 @@ impl Hub {
                         l.generations.remove(k);
                         l.review_generations.remove(k);
                         l.turns.remove(k);
+                        l.meta.team_bindings.remove(k);
                     }
                 }
             }

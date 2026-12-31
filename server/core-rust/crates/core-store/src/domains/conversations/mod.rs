@@ -80,7 +80,7 @@ impl PgWrite {
         first_visible_ms: i64,
         platform: &str,
     ) -> Result<bool> {
-        let owner = user(self.context())?;
+        let owner = user(self.context())?.to_owned();
         if !(0..=600_000).contains(&first_visible_ms)
             || !matches!(platform, "web" | "windows" | "android" | "macos" | "ios")
         {

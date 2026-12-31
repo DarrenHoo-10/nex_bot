@@ -143,11 +143,18 @@ impl PgWrite {
     ) -> Result<()> {
         let run = s(r, "id");
         let mut changed = self.team_revive_page(facts, r, now).await?;
-        // Imported starts have no Rust outbox row. Only ask for the old operation;
-        // never issue a second start, including for an empty or missing receipt.
+        // Imported starts have no Rust outbox row. Only ask for the old operation.
+        // A resume always uses its sealed effect, never a reconstructed lookup
+        // missing the original proof, even if its receipt is still unknown.
         let starts = rows!(
             self,
-            "SELECT to_jsonb(d)||jsonb_build_object('device',w.device_id,'name',w.name,'title',w.title) FROM app.cli_team_workers w JOIN app.cli_team_dispatches d ON (d.wid,d.worker_id)=(w.wid,w.id) WHERE w.wid=app.current_wid() AND w.run_id=$1 AND d.status IN ('starting','unknown') AND (d.status='starting' OR d.start_op_id IS NOT NULL) AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.worker_id=d.worker_id AND e.operation IN ('start','wake-start')) ORDER BY d.created_at,d.legacy_seq LIMIT 20",
+            "SELECT to_jsonb(d)||jsonb_build_object('device',w.device_id,'name',w.name,'title',w.title)
+             FROM app.cli_team_workers w JOIN app.cli_team_dispatches d ON (d.wid,d.worker_id)=(w.wid,w.id)
+             WHERE w.wid=app.current_wid() AND w.run_id=$1 AND d.status IN ('starting','unknown')
+               AND NOT w.parked AND w.binding_id IS NULL AND w.reuse_mode IS DISTINCT FROM 'resume'
+               AND (d.status='starting' OR d.start_op_id IS NOT NULL)
+               AND NOT EXISTS(SELECT FROM app.cli_team_effects e WHERE e.wid=d.wid AND e.worker_id=d.worker_id
+                   AND e.operation IN ('start','wake-start')) ORDER BY d.created_at,d.legacy_seq LIMIT 20",
             run
         );
         for d in starts {
@@ -189,7 +196,11 @@ impl PgWrite {
             let mid = s(&m, "id");
             let worker = s(&m, "recipient").strip_prefix("worker:");
             let target = if let Some(w) = worker {
-                self.team_member(w).await?["session_key"].clone()
+                let member = self.team_member(w).await?;
+                if member["run_id"] != run || member["parked"] == true {
+                    continue;
+                }
+                member["session_key"].clone()
             } else {
                 r["lead_key"].clone()
             };
@@ -303,7 +314,7 @@ impl PgWrite {
                         worker,
                         now
                     );
-                    self.team_launch(cipher, worker, s(&t, "id"), json!({}), now)
+                    self.team_launch(cipher, facts, worker, s(&t, "id"), json!({}), now)
                         .await?;
                     changed = true
                 }
@@ -319,15 +330,24 @@ impl PgWrite {
             }
             let workers = rows!(
                 self,
-                "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND status='active' ORDER BY legacy_seq LIMIT 20",
+                "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND run_id=$1 AND status='active' AND NOT parked ORDER BY legacy_seq LIMIT 20",
                 run
             );
             for w in workers {
-                let Some(session) = facts.sessions.get(s(&w, "session_key")) else {
+                let key = s(&w, "session_key");
+                let Some(session) = facts.sessions.get(key) else {
                     continue;
                 };
                 changed |= self.team_resume_turn(cipher, &w, session, now).await?;
-                if session["state"] == "stopped" && session["confirmedStopped"] == true {
+                if session["state"] == "stopped"
+                    && session["confirmedStopped"] == true
+                    && session["teamBindingId"] == w["binding_id"]
+                    && self.team_seat_owns_key(run, s(&w, "id"), key).await?
+                    && (w["binding_id"].is_null()
+                        || self
+                            .cli_current_team_launch(key, s(&w, "binding_id"), None)
+                            .await?)
+                {
                     if !self.team_stopped_long_enough(&w, now).await? {
                         continue;
                     }

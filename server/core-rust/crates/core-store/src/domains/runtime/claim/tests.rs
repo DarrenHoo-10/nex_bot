@@ -107,6 +107,19 @@ async fn maintenance_must_still_match_the_original_generation_and_schedule() {
             VALUES(app.current_wid(),'one',0,'budget',100)",
         )
         .await;
+        // A model outage postpones exactly this generation. The entry remains
+        // eligible when it becomes due again and has not consumed an attempt.
+        {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let due = tx.next_due(true, &[]).await.unwrap().unwrap();
+            let retry_at = now() + 15 * 60_000;
+            due.defer(&mut tx, retry_at).await.unwrap();
+            assert!(tx.next_due(true, &[]).await.unwrap().is_none());
+            let state: (i64,i64) = sqlx::query_as(
+                "SELECT generation,due_ms FROM app.runtime_maintenance_due WHERE conversation_id='one'")
+                .fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(state, (due.generation, retry_at));
+        }
         for change in [
             "UPDATE app.runtime_maintenance_due SET generation=generation+1",
             "UPDATE app.runtime_maintenance_due SET estimate=101",

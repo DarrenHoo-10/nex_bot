@@ -8,6 +8,7 @@
 //
 // Design: docs/design/agent-mode.md. Plan: docs/plans/2026-11-15-agent-mode-implementation.md.
 import {
+  isTeamBindingId,
   parseTeamDeviceConfig,
   parseTeamRun,
   parseTeamStartMeta,
@@ -261,8 +262,7 @@ export interface CliSessionTelemetry {
   sampleCount?: number;
 }
 
-/** What a device sends for one session. Never a local file path. */
-export interface CliSessionWire {
+interface CliSessionFields {
   engine: CliEngine;
   nativeId: string;
   configDir: string;
@@ -305,6 +305,12 @@ export interface CliSessionWire {
   accountId?: string;
 }
 
+/** What a device sends for one session. Never a local file path. */
+export interface CliSessionWire extends CliSessionFields {
+  /** Identifies the worker launch behind a stopped snapshot. Device link only. */
+  teamBindingId?: string;
+}
+
 /** A running external writer must be released before stop or an account handoff. */
 export function isExternalCliSession(session: Pick<CliSessionWire, "state" | "sendVia" | "liveIn">): boolean {
   return session.state !== "stopped" && session.liveIn !== "nexbot" && session.sendVia !== "acp" && session.sendVia !== "rpc";
@@ -312,7 +318,7 @@ export function isExternalCliSession(session: Pick<CliSessionWire, "state" | "se
 
 
 /** What Core sends to browsers. */
-export interface CliSessionView extends CliSessionWire {
+export interface CliSessionView extends CliSessionFields {
   /** Set by Core only. Mobile clients require explicit eligibility for notifications. */
   mobileNotify?: boolean;
   key: CliSessionKey;
@@ -721,6 +727,8 @@ export interface CliRequestQuestion {
 /** What a device sends for a pending request. */
 export interface CliRequestWire {
   ref: CliSessionRef;
+  /** Worker launch that raised this request. Device link only. */
+  teamBindingId?: string;
   id: string;
   kind: CliRequestKind;
   tool: string;
@@ -915,15 +923,16 @@ export interface CliError {
 /** `dirs`: list a computer's folders, and `createDir` on `start` makes a missing folder first.
  * `gitBranch`: list local branches/dirty state (`branches`), switch `cwd` to a branch on `start`, and set `worktree.baseBranch`.
  * `sessionManage`: the executor natively archives, restores and deletes sessions (`archive`, `delete`).
+ * `teamResumeV1`: the executor verifies a Codex worker checkpoint and echoes the new team binding on start.
  * `dispatchChecks`: fixed, read-only completion checks in the session directory (`dispatch_checks`).
  * `files`: the executor reads a file on the computer for the file viewer and HTML page previews (`file`).
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up.
  * `accountApi`: an account can be a custom endpoint and key, kept on that computer (`account_upsert.api`).
  * `accountShell`: the executor reads such configurations from the user's shell aliases (`account_shell_scan`), and `agyPool` enables the AGY account-pool form. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell" | "agyPool";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "team" | "teamResumeV1" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell" | "agyPool";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell", "agyPool"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "team", "teamResumeV1", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell", "agyPool"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1550,7 +1559,7 @@ export interface CliOpResult {
   read: { items: CliItem[]; more: boolean; epoch?: number; view?: "conversation" | "detail"; activity?: CliSessionActivity };
   watch: Record<string, never>;
   unwatch: Record<string, never>;
-  start: { ref: CliSessionRef; terminal?: string; cwd?: string };
+  start: { ref: CliSessionRef; terminal?: string; cwd?: string; teamBindingId?: string };
   continue: { ref: CliSessionRef; terminal?: string };
   /** `held`: an idle Claude session outside nex_bot's terminals did not take the message in; Claude Code
    * holds it until someone allows it on that computer (with `unconfirmed`). */
@@ -1755,7 +1764,7 @@ export type DeviceCliMessage =
   | { type: "cli.turns"; ref: CliSessionRef; turns: TurnDigest[]; deviceNow: number }
   | { type: "cli.sessions"; full: boolean; upserts: CliSessionWire[]; removes: CliSessionRef[]; seq: number }
   | { type: "cli.items"; ref: CliSessionRef; items: CliItem[]; view?: "conversation"; epoch?: number; removeIds?: string[]; reset?: boolean; more?: boolean; continues?: boolean }
-  | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string }
+  | { type: "cli.turn"; ref: CliSessionRef; turn: number; endedAt: number; reason: CliTurnReason; error?: string; teamBindingId?: string }
   | { type: "cli.suggestion"; ref: CliSessionRef; text: string; turnId?: string }
   | ({ type: "cli.request" } & CliRequestWire)
   | { type: "cli.request.resolved"; id: string; by: CliRequestResolvedBy }
@@ -1952,6 +1961,11 @@ function optStr(o: Rec, key: string, max: number, min = 0): string | undefined {
   return present(o, key) ? str(o[key], max, min) : undefined;
 }
 
+function optTeamBindingId(o: Rec): string | undefined {
+  if (!present(o, "teamBindingId")) return undefined;
+  return isTeamBindingId(o.teamBindingId) ? o.teamBindingId : fail();
+}
+
 /** Validates an optional idempotency `requestId` on CLI call/result frames; drops invalid or oversized values. */
 function optRequestId(o: Rec): string | undefined {
   if (!present(o, "requestId") || typeof o.requestId !== "string") return undefined;
@@ -2016,6 +2030,12 @@ function deviceIdOf(value: unknown): string {
 
 function sessionWire(value: unknown): CliSessionWire {
   const o = rec(value);
+  const fields = sessionFields(o);
+  const teamBindingId = optTeamBindingId(o);
+  return teamBindingId === undefined ? fields : { ...fields, teamBindingId };
+}
+
+function sessionFields(o: Rec): CliSessionFields {
   const lastActivityAt = int(o.lastActivityAt, 0, COUNTER_MAX);
   const engine = oneOf(o.engine, CLI_ENGINES);
   return pick({
@@ -2079,7 +2099,7 @@ function sessionTelemetry(o: Rec): CliSessionTelemetry {
 
 function sessionView(value: unknown): CliSessionView {
   const o = rec(value);
-  const wire = sessionWire(o);
+  const wire = sessionFields(o);
   const deviceId = deviceIdOf(o.deviceId);
   const expected = `${deviceId}:${wire.engine}:${wire.nativeId}` as CliSessionKey;
   if (o.key !== expected) fail();
@@ -2575,6 +2595,9 @@ const ARGS_PARSERS: { [K in CliOp]: (o: Rec) => CliOpArgs[K] } = {
     if (present(o, "team")) {
       const parsed = parseTeamStartMeta(o.team);
       if (!parsed || forkFrom) fail();
+      // Match Core's team_resume gate before dropping unknown launch fields.
+      if (parsed.resume && (engine !== "codex" || worktree || branch || createDir ||
+        ["ref", "parentId", "handoffContext", "prompt"].some(key => present(o, key)))) fail();
       team = parsed;
     }
     return pick({
@@ -2739,6 +2762,7 @@ const RESULT_PARSERS: { [K in CliOp]: (o: Rec) => CliOpResult[K] } = {
       ref: session,
       terminal: protocol ? optStr(o, "terminal", CLI_LIMITS.terminal, 1) : str(o.terminal, CLI_LIMITS.terminal, 1),
       cwd: optStr(o, "cwd", CLI_LIMITS.cwd, 1),
+      teamBindingId: optTeamBindingId(o),
     });
   },
   continue: (o) => {
@@ -3138,6 +3162,7 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
           endedAt: int(o.endedAt, 0, COUNTER_MAX),
           reason: oneOf(o.reason, CLI_TURN_REASONS),
           error: optStr(o, "error", CLI_LIMITS.turnError),
+          teamBindingId: optTeamBindingId(o),
         });
       case "cli.suggestion":
         return pick({
@@ -3148,7 +3173,7 @@ export function parseDeviceCliMessage(value: unknown): DeviceCliMessage | null {
         });
       case "cli.request": {
         const fields = requestFields(o);
-        return pick({ type: "cli.request" as const, ref: ref(o.ref), ...fields });
+        return pick({ type: "cli.request" as const, ref: ref(o.ref), teamBindingId: optTeamBindingId(o), ...fields });
       }
       case "cli.request.resolved":
         return {

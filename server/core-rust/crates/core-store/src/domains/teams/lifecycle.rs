@@ -3,6 +3,36 @@
 use super::*;
 
 impl PgWrite {
+    /// A finished run may retain an active worker as delivery history. Only
+    /// the seat in an open run can act, and a reservation fences the key even
+    /// before the new worker has a session_key. Removing a bound candidate
+    /// disables future reuse without revoking the current assignment.
+    pub(super) async fn team_seat_owns_key(
+        &mut self,
+        run: &str,
+        worker: &str,
+        key: &str,
+    ) -> Result<bool> {
+        Ok(one!(self,"SELECT to_jsonb(true) FROM app.cli_team_workers w
+            JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+            LEFT JOIN app.cli_team_worker_pool p ON (p.wid,p.session_key)=(w.wid,w.session_key)
+            WHERE w.wid=app.current_wid() AND (w.run_id,w.id,w.session_key)=($1,$2,$3)
+              AND r.status IN ('active','paused') AND w.status IN ('active','failed')
+              AND NOT w.parked AND w.review_replaced_by IS NULL
+              AND ((p.id IS NULL AND w.pool_worker_id IS NULL AND w.binding_id IS NULL AND w.reuse_mode IS DISTINCT FROM 'resume')
+                OR (w.reuse_mode='resume' AND w.status='active' AND nullif(w.binding_id,'') IS NOT NULL
+                  AND (p.id,p.lead_key,p.source_worker_id)=(w.pool_worker_id,r.lead_key,w.source_worker_id)
+                  AND p.state='bound' AND p.reserved_worker_id=w.id))
+              AND NOT EXISTS(SELECT FROM app.cli_team_workers other
+                JOIN app.cli_team_runs ro ON (ro.wid,ro.id)=(other.wid,other.run_id)
+                WHERE (other.wid,other.session_key)=(w.wid,w.session_key) AND other.id<>w.id
+                  AND (other.run_id=w.run_id OR other.legacy_seq>w.legacy_seq OR (ro.status IN ('active','paused')
+                    AND NOT other.parked AND other.status IN ('starting','active'))))
+              AND NOT EXISTS(SELECT FROM app.cli_team_runs lead
+                WHERE (lead.wid,lead.lead_key)=(w.wid,w.session_key) AND lead.status IN ('active','paused'))",
+            run,worker,key)==true)
+    }
+
     pub(super) async fn team_can_assign(&mut self, run: &str) -> Result<()> {
         if one!(self, "SELECT to_jsonb(true) FROM app.cli_team_runs r
             JOIN app.cli_agent_workbench b ON b.wid=r.wid AND (b.session_key=r.lead_key OR EXISTS(
@@ -59,6 +89,20 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         if busy {
+            return Err(CoreError::Busy);
+        }
+        // A direct child deletion can miss a starting worker whose session
+        // has only been reserved. Recheck the same keys on both sides of D25.
+        if delete
+            && one!(
+                self,
+                "SELECT to_jsonb(true) FROM app.cli_team_worker_pool
+            WHERE wid=app.current_wid() AND state='reserved'
+              AND (session_key=ANY($1) OR session_key=ANY($2) OR lead_key=ANY($1)) LIMIT 1",
+                leads,
+                &keys
+            ) == true
+        {
             return Err(CoreError::Busy);
         }
         Ok(keys)
@@ -123,7 +167,13 @@ impl PgWrite {
                 .await?;
             self.team_release_dispatch(cipher, id, now).await?;
         }
-        if !runs.is_empty() || !workers.is_empty() || !cancelled.is_empty() {
+        let removed = exec!(
+            self,
+            "DELETE FROM app.cli_team_worker_pool
+            WHERE wid=app.current_wid() AND (lead_key=ANY($1) OR session_key=ANY($1))",
+            &keys
+        );
+        if removed > 0 || !runs.is_empty() || !workers.is_empty() || !cancelled.is_empty() {
             self.team_changed(now).await?
         }
         Ok(())

@@ -8,7 +8,10 @@ struct NativeGroupTarget: Identifiable {
     static let create = Self(id: "")
 }
 
-struct NativeGroupAck: Decodable, Sendable { let id: String }
+struct NativeGroupAck: Decodable, Sendable {
+    let id: String
+    let workId: String?
+}
 private struct GroupListing: Decodable, Sendable { let groups: [NativeGroup] }
 private struct GroupHit: Decodable, Identifiable, Equatable, Sendable { let id, groupId, name, content: String; let seq: Int }
 

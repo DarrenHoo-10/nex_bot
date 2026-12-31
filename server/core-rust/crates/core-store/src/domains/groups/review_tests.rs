@@ -4,7 +4,7 @@ use crate::postgres::PgStore;
 use core_domain::access::WriteFence;
 use std::time::Duration;
 
-async fn setup(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
+pub(super) async fn setup(db: &Database) -> (PgStore, WorkspaceContext, WriteFence) {
     let ctx = context(db.wid).await;
     let store = db.store().await;
     let fence = ctx.claim(&store, &call()).await.expect("claim");

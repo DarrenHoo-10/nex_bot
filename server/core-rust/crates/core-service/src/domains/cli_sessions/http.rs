@@ -542,6 +542,9 @@ impl Hub {
                 message: "「在电脑上打开」已下线，请使用远程终端并更新客户端".into(),
             }),
             "start" | "continue" => {
+                if b.get("resume").is_some() || b["team"].get("resume").is_some() {
+                    return Err(CoreError::Forbidden);
+                }
                 let mut args = select(&b, &["model", "effort", "permissions", "accountId"]);
                 if let Some(obj) = args.as_object_mut() {
                     obj.retain(|_, v| !v.is_null() && v != "");

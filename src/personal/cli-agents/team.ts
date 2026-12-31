@@ -309,6 +309,58 @@ export function activeWorkingWorkers(
 // ---------------------------------------------------------------------------
 // Collaboration message cards in transcript
 
+export type ResolveTeamCardSession = (card: CliTeamCard) => CliSessionKey | undefined;
+
+/** Resolve new mail by membership. Legacy mail needs a unique current session key. */
+export function createTeamCardResolver(runs: readonly CliTeamRunView[]): ResolveTeamCardSession {
+  const active = runs.find(run => isRunLive(run.status));
+  if (!active) return () => undefined;
+  const sessions = new Map<string, CliSessionKey>();
+  const legacyKeys = new Map<CliSessionKey, boolean>();
+  for (const run of runs) {
+    for (const worker of run.workers) {
+      const key = worker.sessionKey;
+      if (!key) continue;
+      const current = run === active && worker.runId === active.id && !worker.unused;
+      if (current) sessions.set(worker.id, key);
+      legacyKeys.set(key, current && !legacyKeys.has(key));
+    }
+  }
+  return card => {
+    const key = card.sourceSessionKey ?? card.targetSessionKey;
+    if (card.runId === undefined && card.workerId === undefined) return key && legacyKeys.get(key) ? key : undefined;
+    if (card.runId !== active.id || !card.workerId) return undefined;
+    const current = sessions.get(card.workerId);
+    return !key || key === current ? current : undefined;
+  };
+}
+
+type TeamCardLink = Pick<CliTeamCard, "runId" | "workerId" | "sourceSessionKey" | "targetSessionKey">;
+
+function parseTeamCardLink(meta: Record<string, unknown>): TeamCardLink {
+  const { runId, workerId, sourceSessionKey, targetSessionKey } = meta;
+  const link: TeamCardLink = {};
+  // Partial or malformed identity must never fall back to a session-only legacy link.
+  if (runId !== undefined || workerId !== undefined) {
+    if (!validCardId(runId) || !validCardId(workerId)) return {};
+    link.runId = runId;
+    link.workerId = workerId;
+  }
+  if (sourceSessionKey != null) {
+    if (!isCliKey(sourceSessionKey)) return {};
+    link.sourceSessionKey = sourceSessionKey;
+  }
+  if (targetSessionKey != null) {
+    if (!isCliKey(targetSessionKey)) return {};
+    link.targetSessionKey = targetSessionKey;
+  }
+  return link;
+}
+
+function validCardId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && !/[\s\p{Cc}]/u.test(value);
+}
+
 const CARD_ENVELOPE_RE = /^\s*<!--\s*nexagent-team:([\s\S]*?)-->\s*([\s\S]*)$/;
 const PLAIN_TEAM_HEAD_RE = /^\[NexAgent team\]\s+From\s+([^\s·]+)\s+·\s+([^\s·]+)\s+·\s+([^\n]+)(?:\n+([\s\S]*))?$/;
 const PLAIN_NUDGE_RE = /^\[NexAgent\]\s+(Your turn ended without a report\.[\s\S]*)$/;
@@ -447,8 +499,7 @@ export function parseTeamCard(text: string): CliTeamCard | null {
           ...(actorLabel ? { actorLabel } : {}),
           ...(isCliEngine(meta.targetEngine) ? { targetEngine: meta.targetEngine } : {}),
           ...(targetLabel ? { targetLabel } : {}),
-          ...(typeof meta.targetSessionKey === "string" && isCliKey(meta.targetSessionKey) ? { targetSessionKey: meta.targetSessionKey } : {}),
-          ...(typeof meta.sourceSessionKey === "string" && isCliKey(meta.sourceSessionKey) ? { sourceSessionKey: meta.sourceSessionKey } : {}),
+          ...parseTeamCardLink(meta),
           ...(role ? { role } : {}),
           ...(assignee ? { assignee } : {}),
           ...(workerName ? { workerName } : {}),
@@ -566,6 +617,8 @@ export function teamDispatchCard(worker: CliTeamWorkerView, leadEngine?: CliEngi
   const title = worker.title.trim() || worker.name;
   return {
     kind: "task",
+    runId: worker.runId,
+    workerId: worker.id,
     heading: `派发给 ${worker.name}`,
     subtitle: title !== worker.name ? title : undefined,
     actorEngine: leadEngine,

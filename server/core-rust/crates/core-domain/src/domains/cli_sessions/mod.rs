@@ -7,6 +7,37 @@ use std::sync::Arc;
 
 pub struct SessionPort(pub Arc<dyn Sessions>);
 
+/// Only a leased D23 start can use this mode. Never interpret an invalid
+/// resume as a fresh launch, even if the optional object was explicitly null.
+pub fn team_resume(args: &Value) -> crate::Result<Option<TeamResume<'_>>> {
+    let team = &args["team"];
+    let Some(value) = team.get("resume") else {
+        return Ok(None);
+    };
+    let resume = TeamResume::parse(value).ok_or(crate::CoreError::Invalid)?;
+    if args["engine"] != "codex"
+        || !team["runId"].is_string()
+        || team["runId"] == resume.source_run_id
+        || args.get("permissions").is_some_and(|mode| mode != "full")
+        || args["createDir"] == true
+        || [
+            "ref",
+            "parentId",
+            "worktree",
+            "forkFrom",
+            "forkAt",
+            "branch",
+            "handoffContext",
+            "prompt",
+        ]
+        .iter()
+        .any(|k| args.get(*k).is_some())
+    {
+        return Err(crate::CoreError::Invalid);
+    }
+    Ok(Some(resume))
+}
+
 pub trait Sessions: Send + Sync {
     fn perform<'a>(
         &'a self,
@@ -19,7 +50,7 @@ pub trait Sessions: Send + Sync {
 
 #[derive(Clone)]
 pub enum Action {
-    /// CliOpArgs["start"], including optional worktree/team. Returns {key,terminal?,cwd?}.
+    /// Ordinary start. D23 team resumes go through the authorized team port.
     Start {
         device: String,
         args: Value,

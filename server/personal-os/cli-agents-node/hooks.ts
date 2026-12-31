@@ -29,9 +29,10 @@ import {
   type CliTurnReason,
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
-import { detectDirectAgentCliBypass, directAgentCliBypassError } from "../../../shared/cli-team.ts";
 import { nexMessageArgsError } from "../../../shared/cli-message-args.mjs";
-import { isAllowedNativeCommand, NATIVE_HOOK_TEAM_COMMANDS, NATIVE_MUTATING_TEAM_COMMANDS, parseNativeCallerEvidence, type NativeCallerEvidence } from "./native-identity.ts";
+import { nexPoolArgsError } from "../../../shared/cli-pool-args.mjs";
+import { detectDirectAgentCliBypass, directAgentCliBypassError, isTeamBindingId, parsePureNexCommand } from "../../../shared/cli-team.ts";
+import { isAllowedNativeCommand, isNativeMutatingCommand, NATIVE_HOOK_TEAM_COMMANDS, parseNativeCallerEvidence, type NativeCallerEvidence } from "./native-identity.ts";
 import { CLAUDE_NEX_MCP_SERVER, isPathWithinWorkspace, isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES } from "./team-cli.ts";
 import { clipUnits, summarizeInput } from "./items.ts";
 import { quietPortCandidates, systemPortRanges, type SystemPortRanges } from "./quiet-port.ts";
@@ -311,7 +312,7 @@ export interface HookServerOptions {
   allowNexInAsk?: () => boolean;
   /** Whether to deny direct shell/PowerShell invocations of claude/codex/agy (active when dispatchMode !== "off"). */
   teamGuard?: () => boolean;
-  /** Whether the calling session is a collaboration worker (customizes bypass error message). */
+  /** Marks unbound workers for lead-only command checks and bypass errors. */
   isWorker?: (ref: CliSessionRef) => boolean;
   /** Forwarded `nex` collaboration command from a managed session to Core. */
   teamCall?: (
@@ -396,6 +397,15 @@ export function requestDetail(input: unknown): string | undefined {
 
 const isRec = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+function claimsTeamBinding(message: Record<string, unknown>): boolean {
+  return "_teamBinding" in message || (isRec(message.args) && "_teamBinding" in message.args) ||
+    (isRec(message.caller) && "_teamBinding" in message.caller);
+}
+
+function leadPoolCommand(command: string | null | undefined): boolean {
+  return command === "pool" || command === "park" || command === "status";
+}
+
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (isRec(value)) {
@@ -437,6 +447,16 @@ function questionsOf(input: unknown): CliRequestQuestion[] | null {
   return out;
 }
 
+interface WorkerBinding {
+  readonly id: string;
+  readonly generation: string;
+}
+
+interface ManagedCaller {
+  ref: CliSessionRef;
+  binding?: WorkerBinding;
+}
+
 export class HookServer {
   private readonly platform: NodeJS.Platform;
   private readonly secret: Buffer;
@@ -446,6 +466,8 @@ export class HookServer {
   private readonly unsent = new Map<string, CliRequestResolvedBy>();
   private readonly sockets = new Set<net.Socket>();
   private readonly refAliases = new Map<string, CliSessionRef>();
+  private readonly bindingFile: string;
+  private readonly workerBindings = new Map<string, WorkerBinding>();
   private server: net.Server | null = null;
   private httpServer: http.Server | null = null;
   private httpExtraServers: Array<{ server: http.Server; port: number }> = [];
@@ -521,6 +543,8 @@ export class HookServer {
       this.refused += 1;
       return { ok: false, error: `原生会话不支持命令: ${command}` };
     }
+    const error = nexPoolArgsError(command, args);
+    if (error) return { ok: false, error };
     if (!this.options.nativeCall) {
       return { ok: false, error: "原生协作功能未就绪" };
     }
@@ -529,7 +553,7 @@ export class HookServer {
       if (!isTokenValid()) {
         const effectiveId = result.requestId ?? requestId;
         const alreadyUncertain = result.uncertain === true || result.status === "unknown";
-        if (alreadyUncertain || (NATIVE_MUTATING_TEAM_COMMANDS.has(command) && result.ok === true)) {
+        if (alreadyUncertain || (isNativeMutatingCommand(command, args) && result.ok === true)) {
           const base = "操作已发出但连接或登录状态已变更，结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态";
           return {
             ok: false,
@@ -554,6 +578,8 @@ export class HookServer {
   constructor(private readonly options: HookServerOptions) {
     this.platform = options.platform ?? process.platform;
     this.secret = loadSecret(options.dir);
+    this.bindingFile = path.join(options.dir, `hook-workers-${this.mac("worker-scope", this.scopeKey)}.json`);
+    this.loadWorkerBindings();
     const name = `nexbot-hook-${this.mac("pipe", "").slice(0, 16)}`;
     this.pipePath = this.platform === "win32" ? `\\\\.\\pipe\\${name}` : path.join(options.socketDir ?? os.tmpdir(), `${name}.sock`);
   }
@@ -656,14 +682,92 @@ export class HookServer {
     return createHmac("sha256", this.secret).update(`nexbot-hook\0${purpose}\0${value}`).digest("hex");
   }
 
+  // A terminal can survive a bridge restart. Keep only the last generation per
+  // ref, indexed by a keyed digest, never a session token or a raw session id.
+  private loadWorkerBindings(): void {
+    let raw: string;
+    try {
+      raw = readFileSync(this.bindingFile, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    try {
+      const state: unknown = JSON.parse(raw);
+      if (!isRec(state) || state.version !== 1 || !isRec(state.bindings) ||
+          state.mac !== this.mac("worker-state", JSON.stringify([this.scopeKey, state.bindings]))) {
+        throw new Error();
+      }
+      for (const [key, value] of Object.entries(state.bindings)) {
+        if (!/^[0-9a-f]{64}$/.test(key) || !isRec(value) || !isTeamBindingId(value.id) ||
+            typeof value.generation !== "string" || !/^[0-9a-f]{32}$/.test(value.generation)) throw new Error();
+        this.workerBindings.set(key, { id: value.id, generation: value.generation });
+      }
+    } catch {
+      // Never quietly fall back to accepting the pre-resume credentials.
+      throw new HookError("invalid", "工人绑定记录无效");
+    }
+  }
+
+  /** Called after the old managed process exits, before issuing the new launch's credentials. */
+  bindTeamWorker(ref: CliSessionRef, bindingId: string): void {
+    if (this.closed || !parseCliRef(ref) || !isTeamBindingId(bindingId)) {
+      throw new HookError("invalid", "工人绑定无效");
+    }
+    const key = this.mac("worker-ref", ref);
+    const binding = { id: bindingId, generation: randomBytes(16).toString("hex") };
+    const bindings = Object.fromEntries(this.workerBindings);
+    bindings[key] = binding;
+    const mac = this.mac("worker-state", JSON.stringify([this.scopeKey, bindings]));
+    const temp = `${this.bindingFile}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temp, JSON.stringify({ version: 1, bindings, mac }), { mode: 0o600, flag: "wx" });
+      renameSync(temp, this.bindingFile);
+    } catch (error) {
+      try { unlinkSync(temp); } catch { /* ignore */ }
+      throw error;
+    }
+    this.workerBindings.set(key, binding);
+    this.refAliases.delete(ref);
+    for (const pending of this.pending.values()) {
+      if (pending.ref === ref) this.finish(pending, "gone", { decision: "pass" });
+    }
+  }
+
+  private workerBinding(ref: CliSessionRef): WorkerBinding | undefined {
+    return this.workerBindings.size ? this.workerBindings.get(this.mac("worker-ref", ref)) : undefined;
+  }
+
+  /** A previously bound ref must not be reopened as an ordinary session, even after restart. */
+  hasTeamBinding(ref: CliSessionRef): boolean {
+    return this.workerBinding(ref) !== undefined;
+  }
+
+  private credential(purpose: "session" | "token", ref: CliSessionRef): { mac: string; caller: ManagedCaller } {
+    const binding = this.workerBinding(ref);
+    const mac = binding
+      ? this.mac(`worker-${purpose}`, JSON.stringify([this.scopeKey, ref, binding.id, binding.generation]))
+      : this.mac(purpose, ref);
+    return { mac, caller: { ref, binding } };
+  }
+
+  private verifyCredential(purpose: "session" | "token", ref: CliSessionRef, signature: string): ManagedCaller | null {
+    // Return exactly the identity used to verify the MAC. Later callbacks,
+    // permission re-announcements and queue retries must never look it up afresh.
+    const { mac, caller } = this.credential(purpose, ref);
+    const given = Buffer.from(signature);
+    const expected = Buffer.from(mac);
+    return given.length === expected.length && timingSafeEqual(given, expected) ? caller : null;
+  }
+
   /** The token of one session: `<mac>.<native id>` (Claude hooks). It is only good while the session's terminal lives. */
   tokenFor(ref: CliSessionRef): string {
-    return `${this.mac("token", ref)}.${ref.slice(ref.indexOf(":") + 1)}`;
+    return `${this.credential("token", ref).mac}.${ref.slice(ref.indexOf(":") + 1)}`;
   }
 
   /** Engine-qualified session credential for `NEX_SESSION` (works for claude, codex, and agy). */
   sessionTokenFor(ref: CliSessionRef): string {
-    return `${this.mac("session", ref)}.${ref}`;
+    return `${this.credential("session", ref).mac}.${ref}`;
   }
 
   /** The variables the terminal of a Claude session gets. */
@@ -671,7 +775,7 @@ export class HookServer {
     return { NEXBOT_HOOK_NODE: node, NEXBOT_HOOK_PIPE: this.pipePath, NEXBOT_HOOK_TOKEN: this.tokenFor(ref) };
   }
 
-  private refFor(token: unknown): CliSessionRef | null {
+  private hookCaller(token: unknown): ManagedCaller | null {
     if (typeof token !== "string" || token.length > 400) return null;
     const dot = token.indexOf(".");
     if (dot !== 64) return null;
@@ -681,14 +785,12 @@ export class HookServer {
     } catch {
       return null;
     }
-    const given = Buffer.from(token.slice(0, dot));
-    const expected = Buffer.from(this.mac("token", ref));
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
-    return ref;
+    return this.verifyCredential("token", ref, token.slice(0, dot));
   }
 
   /** Maps a pre-assigned launch ref (e.g. AGY before session/new returns) to its final session ref. */
   aliasSession(from: CliSessionRef, to: CliSessionRef): void {
+    if (this.hasTeamBinding(from)) return;
     if (this.refAliases.size >= 500 && !this.refAliases.has(from)) {
       const oldest = this.refAliases.keys().next().value;
       if (oldest !== undefined) this.refAliases.delete(oldest);
@@ -698,27 +800,29 @@ export class HookServer {
 
   /** Validates either an engine-qualified `NEX_SESSION` token or a legacy Claude hook token. */
   refForSession(token: unknown): CliSessionRef | null {
+    return this.managedCaller(token)?.ref ?? null;
+  }
+
+  private managedCaller(token: unknown): ManagedCaller | null {
     if (typeof token !== "string" || token.length > 512) return null;
     const dot = token.indexOf(".");
     if (dot !== 64) return null;
     const rest = token.slice(dot + 1);
     const parsed = parseCliRef(rest);
-    if (parsed) {
-      const ref = cliRef(parsed.engine, parsed.nativeId);
-      const given = Buffer.from(token.slice(0, dot));
-      const expected = Buffer.from(this.mac("session", ref));
-      if (given.length === expected.length && timingSafeEqual(given, expected)) {
-        return this.refAliases.get(ref) ?? ref;
-      }
-    }
-    const legacy = this.refFor(token);
-    return legacy ? (this.refAliases.get(legacy) ?? legacy) : null;
+    const caller = parsed
+      ? this.verifyCredential("session", cliRef(parsed.engine, parsed.nativeId), token.slice(0, dot))
+      : this.hookCaller(token);
+    if (!caller) return null;
+    const alias = this.refAliases.get(caller.ref);
+    if (!alias || alias === caller.ref) return caller;
+    // A provisional credential was never issued for the resumed instance.
+    return caller.binding || this.hasTeamBinding(alias) ? null : { ref: alias };
   }
 
   /** A message needs a verified NEX_SESSION, never a native launcher or legacy Claude hook.
    * Check the original envelope before other team commands' requestId trimming/truncation. */
-  private validMessageEnvelope(payload: Record<string, unknown>, token: unknown, ref: CliSessionRef | null): boolean {
-    return ref !== null && !this.refFor(token) && !this.options.isWorker?.(ref) &&
+  private validMessageEnvelope(payload: Record<string, unknown>, token: unknown, caller: ManagedCaller | null): boolean {
+    return caller !== null && !caller.binding && !this.hookCaller(token) && !this.isWorker(caller.ref) &&
       (payload.token === undefined || payload.token === token) &&
       (payload.kind === undefined || payload.kind === "team") &&
       isAgentMessageRequestId(payload.requestId) && !nexMessageArgsError(payload.args) &&
@@ -1001,10 +1105,10 @@ export class HookServer {
     const route = req.url;
     const auth = req.headers.authorization;
     const token = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    const ref = this.refForSession(token);
+    const caller = this.managedCaller(token);
     let nativeEpoch: number | null = null;
-    if (ref) {
-      if (!(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+    if (caller) {
+      if (!(this.options.isTeamLive ?? this.options.isLive)(caller.ref)) {
         this.refused += 1;
         send(401, { ok: false, error: "只能在 NexBot 启动的会话里使用此命令" });
         return;
@@ -1043,7 +1147,7 @@ export class HookServer {
       send(400, { ok: false, error: "缺少 command 或 args" });
       return;
     }
-    if (route === "/team" && parsed.command === "message" && !this.validMessageEnvelope(parsed, token, ref)) {
+    if (route === "/team" && parsed.command === "message" && !this.validMessageEnvelope(parsed, token, caller)) {
       this.refused += 1;
       send(400, { ok: false, error: "主会话身份或消息请求无效" });
       return;
@@ -1052,13 +1156,26 @@ export class HookServer {
       typeof parsed.requestId === "string" && parsed.requestId.trim()
         ? parsed.requestId.trim().slice(0, 128)
         : undefined;
-    if (!ref) {
+    if (claimsTeamBinding(parsed)) {
+      this.refused += 1;
+      send(400, { v: 1, ok: false, error: "不允许指定工人绑定", requestId });
+      return;
+    }
+    if (!caller) {
       const nativeResult = await this.invokeNativeCall(nativeEpoch!, parsed.command, parsed.args, parsed.caller, requestId);
       const nativeStatus =
         nativeResult.ok === false && !nativeResult.uncertain && nativeResult.status !== "unknown" && nativeResult.data?.retryable === true
           ? 503
           : 200;
       send(nativeStatus, { v: 1, ...nativeResult, ...(requestId && !nativeResult.requestId ? { requestId } : {}) });
+      return;
+    }
+    // The request body can arrive after the terminal was replaced. Never
+    // upgrade an already authenticated request to the new worker generation.
+    const { ref } = caller;
+    if (this.refForSession(token) !== ref || !(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+      this.refused += 1;
+      send(401, { v: 1, ok: false, error: "会话凭据已失效", requestId });
       return;
     }
     const ac = new AbortController();
@@ -1073,7 +1190,7 @@ export class HookServer {
           ? await this.invokeMemory(ref, parsed.command, parsed.args, requestId)
           : route === "/kb"
             ? await this.invokeKb(ref, parsed.command, parsed.args, requestId)
-            : await this.invokeTeam(ref, parsed.command, parsed.args, requestId, ac.signal);
+            : await this.invokeTeam(caller, parsed.command, parsed.args, requestId, ac.signal);
     if (res.destroyed || res.writableEnded) return;
     const status = result.ok === false && result.data?.retryable === true ? 503 : 200;
     send(status, { v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) });
@@ -1217,6 +1334,12 @@ export class HookServer {
       socket.destroy();
       return;
     }
+    if (claimsTeamBinding(message)) {
+      this.refused += 1;
+      const requestId = typeof message.requestId === "string" ? message.requestId.trim().slice(0, 128) : undefined;
+      socket.end(JSON.stringify({ v: 1, ok: false, error: "不允许指定工人绑定", requestId }) + "\n");
+      return;
+    }
     if (message.kind === "team") {
       this.onTeamPipe(socket, message);
       return;
@@ -1241,12 +1364,13 @@ export class HookServer {
       socket.destroy();
       return;
     }
-    const ref = this.refFor(message.token);
-    if (!ref || !this.options.isLive(ref)) {
+    const caller = this.hookCaller(message.token);
+    if (!caller || !this.options.isLive(caller.ref)) {
       this.refused += 1;
       this.reply(socket, { decision: "pass" });
       return;
     }
+    const { ref } = caller;
     const input = message.input as HookInput;
     switch (message.event) {
       case "nex_pre": {
@@ -1263,6 +1387,13 @@ export class HookServer {
               (this.options.allowNexInAsk?.() ?? true) &&
               (NEX_MCP_TOOL_NAMES as readonly string[]).includes(mcpTool)
             ) {
+              const command = mcpTool.slice("nex_".length);
+              if ((toolInput && "_teamBinding" in toolInput) ||
+                  (leadPoolCommand(command) && (!toolInput || this.isWorker(ref))) ||
+                  (toolInput && nexPoolArgsError(command, toolInput))) {
+                this.reply(socket, { decision: "pass" });
+                return;
+              }
               // Never silently auto-approve spawning a full-access worker on another device, reusing another
               // worker's device/cwd via `in`, or targeting outside `sessionCwd` in ask mode.
               if (mcpTool === "nex_start") {
@@ -1301,12 +1432,16 @@ export class HookServer {
           if ((this.options.teamGuard?.() ?? false) && cmd) {
             const bypass = detectDirectAgentCliBypass(cmd);
             if (bypass) {
-              const isWorker = this.options.isWorker?.(ref) ?? false;
+              const isWorker = this.isWorker(ref);
               this.reply(socket, { decision: "deny", message: directAgentCliBypassError(bypass.engine, isWorker) });
               return;
             }
           }
           if (!oversized && (this.options.allowNexInAsk?.() ?? true) && cmd && isSafeAutoApproveNexCommand(cmd, cwd, this.platform)) {
+            if (this.isWorker(ref) && leadPoolCommand(parsePureNexCommand(cmd)?.subcommand)) {
+              this.reply(socket, { decision: "pass" });
+              return;
+            }
             this.reply(socket, { decision: "allow" });
             return;
           }
@@ -1321,10 +1456,10 @@ export class HookServer {
           this.reply(socket, { decision: "pass" });
           return;
         }
-        this.onPermission(socket, ref, input);
+        this.onPermission(socket, caller, input);
         return;
       case "permission":
-        this.onPermission(socket, ref, input);
+        this.onPermission(socket, caller, input);
         return;
       case "post":
         this.onPost(ref, input);
@@ -1354,14 +1489,14 @@ export class HookServer {
       if (socket.destroyed || !socket.writable) return;
       socket.end(JSON.stringify({ v: 1, ...result, ...(requestId && !result.requestId ? { requestId } : {}) }) + "\n");
     };
-    const ref = this.refForSession(message.token);
-    if (message.command === "message" && !this.validMessageEnvelope(message, message.token, ref)) {
+    const caller = this.managedCaller(message.token);
+    if (message.command === "message" && !this.validMessageEnvelope(message, message.token, caller)) {
       this.refused += 1;
       replyTeam({ ok: false, error: "主会话身份或消息请求无效" });
       return;
     }
-    if (ref) {
-      if (!(this.options.isTeamLive ?? this.options.isLive)(ref)) {
+    if (caller) {
+      if (!(this.options.isTeamLive ?? this.options.isLive)(caller.ref)) {
         this.refused += 1;
         replyTeam({ ok: false, error: "只能在 NexBot 启动的会话里使用 nex 命令" });
         return;
@@ -1370,7 +1505,7 @@ export class HookServer {
         replyTeam({ ok: false, error: "协作命令参数无效" });
         return;
       }
-      void this.invokeTeam(ref, message.command, message.args, requestId, ac.signal).then(replyTeam);
+      void this.invokeTeam(caller, message.command, message.args, requestId, ac.signal).then(replyTeam);
       return;
     }
     if (this.acceptsNativeToken(message.token)) {
@@ -1382,8 +1517,12 @@ export class HookServer {
     replyTeam({ ok: false, error: "只能在 NexBot 托管会话或已验证的活跃原生会话里使用 nex 命令" });
   }
 
+  private isWorker(ref: CliSessionRef): boolean {
+    return this.hasTeamBinding(ref) || this.options.isWorker?.(ref) === true;
+  }
+
   private async invokeTeam(
-    ref: CliSessionRef,
+    caller: ManagedCaller,
     command: string,
     args: Record<string, unknown>,
     requestId?: string,
@@ -1396,9 +1535,18 @@ export class HookServer {
       this.refused += 1;
       return { ok: false, error: `不支持的协作命令: ${command}` };
     }
+    const { ref, binding } = caller;
+    if (leadPoolCommand(command) && this.isWorker(ref)) {
+      this.refused += 1;
+      return { ok: false, error: `仅主会话可以使用 nex ${command}` };
+    }
+    const error = nexPoolArgsError(command, args);
+    if (error) return { ok: false, error };
     if (!this.options.teamCall) return { ok: false, error: "协作功能未就绪" };
     try {
-      return await this.options.teamCall(ref, command, args, requestId, signal ? { signal } : undefined);
+      // The bridge snapshots these args for offline staging and receipt replay.
+      const trustedArgs = binding ? { ...args, _teamBinding: binding.id } : args;
+      return await this.options.teamCall(ref, command, trustedArgs, requestId, signal ? { signal } : undefined);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" };
     }
@@ -1562,9 +1710,10 @@ export class HookServer {
 
   // -- permission prompts and questions -------------------------------------------------
 
-  private onPermission(socket: net.Socket, ref: CliSessionRef, input: HookInput): void {
+  private onPermission(socket: net.Socket, caller: ManagedCaller, input: HookInput): void {
+    const { ref, binding } = caller;
     const tool = typeof input.tool_name === "string" ? input.tool_name : "";
-    if (!tool || this.closed || !this.options.active()) {
+    if (!tool || this.closed || !this.options.active() || binding !== this.workerBinding(ref)) {
       this.reply(socket, { decision: "pass" });
       return;
     }
@@ -1602,6 +1751,7 @@ export class HookServer {
     const message: Extract<DeviceCliMessage, { type: "cli.request" }> = {
       type: "cli.request",
       ref,
+      ...(binding ? { teamBindingId: binding.id } : {}),
       id,
       kind: isQuestion ? "question" : "permission",
       tool: clipUnits(tool, CLI_LIMITS.requestTool),

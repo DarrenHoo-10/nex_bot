@@ -29,6 +29,7 @@ impl PgWrite {
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?;
+                self.board_release_bot(id, bot).await?;
                 port.membership(self, id, bot, None).await?
             }
         }
@@ -161,6 +162,7 @@ impl PgWrite {
             self.end_group_work(port, id, None).await?;
             self.cancel_deliveries(port, id, None, None, None).await?;
             self.invalidate_group(port, id, true).await?;
+            self.board_remove_group(id).await?;
             for m in &r.members {
                 if m.bot.external {
                     port.membership(self, id, &m.id, None).await?

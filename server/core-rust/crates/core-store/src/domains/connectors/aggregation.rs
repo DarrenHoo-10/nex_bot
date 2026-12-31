@@ -13,6 +13,7 @@
 //!   & credentials before dispatch; scrubs duplicated item bodies on terminal transition and prunes
 //!   expired terminal batches.
 use super::*;
+use crate::domains::routines::WorkflowItem;
 use core_domain::domains::auto_events::{
     AUTO_EVENT_MAX_RETRIES, AUTO_EVENT_RETENTION_MS, AggregationPolicy, AutoEvent, BatchItem,
     DOMAIN_GITHUB_MONITOR, auto_event_retry_backoff_ms, format_merged_batch,

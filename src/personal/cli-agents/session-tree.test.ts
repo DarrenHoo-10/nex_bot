@@ -975,7 +975,7 @@ describe("time view", () => {
       [pausedIdleLead, pausedDoneWorker, pausedWaitingLead, pausedWaitingWorker, pausedWorkingLead, normalIdle],
       { teams },
     );
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "最近 · 2"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 2", "已读 · 2"]);
     expect(titles()).toEqual(["已暂停待处理主任务", "已暂停仍运行主任务", "已暂停空闲主任务", "普通空闲会话"]);
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停空闲主任务"] .na-row-sub')?.textContent).toContain("协作已暂停");
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待处理主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
@@ -988,7 +988,7 @@ describe("time view", () => {
 
     // If the lead session itself is running while collaboration is paused, it stays in 进行中.
     await mount([{ ...pausedIdleLead, state: "running" }, pausedDoneWorker, normalIdle], { teams: indexTeams([pausedIdleRun]) });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["已暂停空闲主任务", "普通空闲会话"]);
 
     // Covers activeWorkingWorkers's pending map branch: an idle lead with only a reported, unlisted worker
@@ -1027,7 +1027,7 @@ describe("time view", () => {
       teams: pendingTeams,
       pending: new Map([[unlistedPendingWorkerKey, 1]]),
     });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "最近 · 1"]);
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "已读 · 1"]);
     expect(titles()).toEqual(["已暂停待审批主任务", "普通空闲会话"]);
     expect(container.querySelector('.na-flat .cli-row-main[title="已暂停待审批主任务"] .na-row-sub')?.textContent).toContain("1 项待处理 · 协作已暂停");
   });
@@ -1433,6 +1433,15 @@ describe("time view", () => {
 });
 
 describe("content search", () => {
+  it("matches real branch names without indexing a missing branch as 未记录分支", async () => {
+    await mount([
+      session({ nativeId: "a", title: "已检出", gitBranch: "新分支", lastActivityAt: recent(1) }),
+      session({ nativeId: "b", title: "无仓库", lastActivityAt: recent(2) }),
+    ]);
+    await search("分支");
+    expect(titles()).toEqual(["已检出"]);
+  });
+
   it("finds a session by what was said in it and shows the matching line", async () => {
     vi.useFakeTimers();
     try {
@@ -1452,6 +1461,15 @@ describe("content search", () => {
 });
 
 describe("project manager dialog", () => {
+  async function openProjectManager() {
+    const entry = container.querySelector<HTMLButtonElement>("button.na-manage-projects-link");
+    expect(entry?.textContent).toBe("管理项目");
+    await click(entry);
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    expect(dialog).not.toBeNull();
+    return dialog;
+  }
+
   it("merges same-name folders like the sidebar, hides all picked sessions in one batch, and uses pointer drag instead of HTML5 draggable", async () => {
     const onHideProjectSessions = vi.fn<(deviceId: string, sessions: readonly Row[], hidden: boolean) => Promise<void>>(async () => {});
     const rows = [
@@ -1464,9 +1482,7 @@ describe("project manager dialog", () => {
     ];
     await mount(rows, { onHideProjectSessions });
 
-    await click(container.querySelector('[aria-label="管理项目"]'));
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
-    expect(dialog).not.toBeNull();
+    const dialog = await openProjectManager();
 
     const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
     expect(pmRows.map((row) => row.querySelector(".na-pm-name")?.textContent)).toEqual(["TokenDance", "make_video", "nex_drama"]);
@@ -1498,8 +1514,7 @@ describe("project manager dialog", () => {
       session({ nativeId: "c1", title: "丙", cwd: String.raw`D:\work\gamma`, hidden: true, lastActivityAt: recent(3) }),
     ];
     await mount(rows);
-    await click(container.querySelector('[aria-label="管理项目"]'));
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="管理项目"]')!;
+    const dialog = await openProjectManager();
     const pmRows = [...dialog.querySelectorAll<HTMLElement>(".na-pm-row")];
     pmRows.forEach((row, index) => {
       row.getBoundingClientRect = () => ({ top: index * 44, bottom: index * 44 + 44, height: 44, left: 0, right: 300, width: 300, x: 0, y: index * 44, toJSON: () => ({}) });
