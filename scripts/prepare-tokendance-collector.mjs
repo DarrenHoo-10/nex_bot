@@ -28,8 +28,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const TOKENDANCE_COLLECTOR_COMMIT = "4aa8fde86b145148db3b07141d934bc2ce7841ad";
 export const TOKENDANCE_DEFAULT_GIT_URL = "https://github.com/DarrenHoo-10/token_dance.git";
-const quotaPatch = fileURLToPath(new URL("../third_party/tokendance-collector/quota-windows.patch", import.meta.url));
-const collectorRevision = `${TOKENDANCE_COLLECTOR_COMMIT}-${createHash("sha256").update(readFileSync(quotaPatch)).digest("hex").slice(0, 16)}`;
+const collectorPatches = ["quota-windows.patch", "codex-activity.patch"].map((name) =>
+  fileURLToPath(new URL(`../third_party/tokendance-collector/${name}`, import.meta.url)));
+const patchHash = createHash("sha256");
+for (const patch of collectorPatches) patchHash.update(readFileSync(patch));
+const collectorRevision = `${TOKENDANCE_COLLECTOR_COMMIT}-${patchHash.digest("hex").slice(0, 16)}`;
 
 const SUPPORTED_TARGETS = new Set(["win32-x64", "darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]);
 
@@ -112,8 +115,8 @@ function cloneAndBuildPinned(platform, arch, cargoBin, gitUrl) {
     }
     const checkout = spawnSync("git", ["-c", "core.autocrlf=false", "checkout", "-q", "FETCH_HEAD"], { cwd: tempRepo, stdio: "inherit" });
     if (checkout.status !== 0) throw new Error("git checkout FETCH_HEAD failed");
-    const patch = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--whitespace=error", quotaPatch], { cwd: tempRepo, stdio: "inherit" });
-    if (patch.status !== 0) throw new Error("Failed to apply the NexBot collector quota patch");
+    const patch = spawnSync("git", ["-c", "core.autocrlf=false", "apply", "--whitespace=error", ...collectorPatches], { cwd: tempRepo, stdio: "inherit" });
+    if (patch.status !== 0) throw new Error("Failed to apply the NexBot collector patches");
     const built = buildFromCollectorDir(path.join(tempRepo, "collector"), platform, cargoBin);
     const cached = userCacheBinaryPath(platform, arch);
     copyExecutable(built, cached, platform);
