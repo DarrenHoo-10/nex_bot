@@ -594,8 +594,8 @@ impl PgWrite {
         key: &str,
         cipher: &WorkspaceCipher,
     ) -> Result<bool> {
-        let pending: Option<(i64, Option<i64>)> = sqlx::query_as(
-            "SELECT turn_ended_at, turn_device_ended_at
+        let pending: Option<(i64, Option<i64>, i64)> = sqlx::query_as(
+            "SELECT turn_ended_at, turn_device_ended_at, turn_by_bot
              FROM app.cli_session_attention
              WHERE wid = app.current_wid() AND session_key = $1
                AND turn_reason = 'end' AND reply IS NULL
@@ -605,7 +605,7 @@ impl PgWrite {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        let Some((ended_at, dev_end)) = pending else {
+        let Some((ended_at, dev_end, turn_by_bot)) = pending else {
             return Ok(false);
         };
         let Some(extracted) = self
@@ -629,14 +629,214 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         if n.rows_affected() == 1 {
+            if extracted.asked && turn_by_bot == 0 {
+                let now = now_ms();
+                let _ = self
+                    .maybe_queue_immediate_turn_push(key, ended_at, dev_end, "asked", now)
+                    .await?;
+            }
             self.notify_push_activity();
             return Ok(true);
         }
         Ok(false)
     }
+
+    /// Queues an immediate APNs push for phases that bypass the 20s grace
+    /// window (`asked` and `lead_error`), provided the session is an eligible
+    /// mobile root, not draining/running/supervised, and within the 2-minute
+    /// freshness window.
+    pub(super) async fn maybe_queue_immediate_turn_push(
+        &mut self,
+        key: &str,
+        ended_at: i64,
+        device_ended_at: Option<i64>,
+        phase: &str,
+        at: i64,
+    ) -> Result<bool> {
+        if at.saturating_sub(ended_at) > 120_000 {
+            return Ok(false);
+        }
+        let roots = self.cli_mobile_roots(&[key.to_owned()]).await?;
+        if !roots.contains(key) {
+            return Ok(false);
+        }
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1
+               FROM app.cli_agent_sessions s
+               JOIN app.cli_session_attention a
+                 ON (a.wid, a.session_key) = (s.wid, s.key)
+               WHERE s.wid = app.current_wid() AND s.key = $1
+                 AND s.hidden = 0 AND NOT s.derived
+                 AND s.state NOT IN ('running', 'waiting', 'stopped')
+                 AND a.turn_ended_at = $2 AND a.turn_by_bot = 0
+                 AND a.seen_at < $2
+                 AND NOT EXISTS (
+                   SELECT 1 FROM app.cli_agent_requests r
+                   WHERE r.wid = s.wid AND r.session_key = s.key
+                     AND r.status = 'pending' AND r.expires_at > $3
+                     AND NOT r.team_held
+                     AND NOT EXISTS (
+                       SELECT 1 FROM app.approval_reviews ar
+                       WHERE (ar.wid, ar.source, ar.request_id)
+                             = (r.wid, split_part(r.session_key, ':', 2), r.id)
+                         AND ar.deadline > $3
+                     )
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM app.cli_agent_supervision_actions sa
+                   WHERE sa.wid = s.wid AND sa.session_key = s.key
+                     AND sa.status IN ('pending', 'sent')
+                     AND ($4::bigint IS NULL OR sa.ended_at = $4)
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM app.cli_agent_workbench w
+                   JOIN app.cli_agent_outbox q ON (q.wid, q.workbench_id) = (w.wid, w.id)
+                   LEFT JOIN app.cli_agent_queue_state qs ON (qs.wid, qs.workbench_id) = (w.wid, w.id)
+                   WHERE w.wid = s.wid AND w.session_key = s.key
+                     AND w.deleted_at IS NULL AND w.archived = 0
+                     AND q.status IN ('pending', 'claimed', 'uncertain')
+                     AND COALESCE(qs.paused, 0) = 0
+                 )
+             )",
+        )
+        .bind(key)
+        .bind(ended_at)
+        .bind(at)
+        .bind(device_ended_at)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !ready {
+            return Ok(false);
+        }
+        sqlx::query(
+            "DELETE FROM app.cli_mobile_pending
+             WHERE wid = app.current_wid() AND session_key = $1",
+        )
+        .bind(key)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.queue_apple_if_enabled(
+            &format!("{key}:{phase}:{ended_at}"),
+            crate::domains::sync_push::Audience::Cli,
+            at,
+        )
+        .await?;
+        self.notify_push_activity();
+        Ok(true)
+    }
 }
 
 impl<M> PgTx<M> {
+    /// Returns true if `key` is the lead of an active team run that still has
+    /// active/starting non-parked workers or pending non-pull lead mail.
+    pub(super) async fn cli_lead_team_working(&mut self, key: &str, at: i64) -> Result<bool> {
+        let paused = self.cli_paused().await?;
+        let working: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1
+               FROM app.cli_team_runs r
+               JOIN app.cli_agent_sessions ls ON (ls.wid, ls.key) = (r.wid, r.lead_key)
+               JOIN app.devices ld ON (ld.wid, ld.id) = (ls.wid, ls.device_id) AND ld.status = 'bound'
+               JOIN app.cli_links ll ON (ll.wid, ll.device_id, ll.socket) = (ld.wid, ld.id, ld.connection)
+               WHERE r.wid = app.current_wid()
+                 AND r.lead_key = $1
+                 AND r.status = 'active'
+                 AND ls.hidden = 0 AND ls.state <> 'stopped'
+                 AND (
+                   EXISTS (
+                     SELECT 1 FROM app.cli_team_mail m
+                     WHERE m.wid = r.wid AND m.run_id = r.id AND m.recipient = 'lead'
+                       AND m.status IN ('pending', 'queued')
+                       AND m.hold_reason IS DISTINCT FROM 'pull'
+                   )
+                   OR EXISTS (
+                     SELECT 1
+                     FROM app.cli_team_workers w
+                     LEFT JOIN app.cli_agent_sessions ws ON (ws.wid, ws.key) = (w.wid, w.session_key)
+                     LEFT JOIN app.cli_session_attention wa ON (wa.wid, wa.session_key) = (w.wid, w.session_key)
+                     LEFT JOIN LATERAL (
+                       SELECT x.status, x.updated_at
+                       FROM app.cli_team_dispatches x
+                       WHERE x.wid = w.wid AND x.worker_id = w.id
+                       ORDER BY x.created_at DESC, x.legacy_seq DESC
+                       LIMIT 1
+                     ) d ON true
+                     WHERE w.wid = r.wid AND w.run_id = r.id
+                       AND NOT COALESCE(w.parked, false)
+                       AND w.status NOT IN ('stopped', 'failed')
+                       AND (
+                         (d.status IN ('starting', 'running') AND (
+                           (ws.key IS NOT NULL
+                             AND ws.state IN ('running', 'waiting')
+                             AND EXISTS (
+                               SELECT 1 FROM app.devices wd
+                               JOIN app.cli_links wl ON (wl.wid, wl.device_id, wl.socket) = (wd.wid, wd.id, wd.connection)
+                               WHERE wd.wid = ws.wid AND wd.id = ws.device_id AND wd.status = 'bound'
+                             ))
+                           OR GREATEST(
+                                COALESCE(d.updated_at, 0),
+                                COALESCE(wa.turn_ended_at, 0),
+                                CASE WHEN COALESCE(ws.last_activity_at, 0) <= $2 THEN COALESCE(ws.last_activity_at, 0) ELSE 0 END
+                              ) + $3 > $2
+                         ))
+                         OR (w.status = 'starting' AND NOT $4
+                           AND EXISTS (
+                             SELECT 1 FROM app.devices wd
+                             JOIN app.cli_links wl ON (wl.wid, wl.device_id, wl.socket) = (wd.wid, wd.id, wd.connection)
+                             WHERE wd.wid = w.wid AND wd.id = w.device_id AND wd.status = 'bound'
+                           )
+                           AND EXISTS (
+                             SELECT 1 FROM app.cli_team_tasks t
+                             WHERE t.wid = r.wid AND t.run_id = r.id AND t.worker_id = w.id
+                               AND t.status = 'ready' AND t.updated_at + $3 > $2
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM app.cli_team_dispatches x
+                                 WHERE x.wid = r.wid AND x.task_id = t.id
+                                   AND x.status IN ('starting', 'running', 'unknown')
+                               )
+                           ))
+                       )
+                   )
+                 )
+             )",
+        )
+        .bind(key)
+        .bind(at)
+        .bind(TEAM_PROGRESS_GRACE_MS)
+        .bind(paused)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(working)
+    }
+
+    /// Returns true if `key` is the lead of an active or just-finished team run
+    /// so a lead error bypasses the 20s grace window.
+    pub(super) async fn cli_is_lead_error(&mut self, key: &str, turn_ended_at: i64) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM app.cli_team_runs r
+               WHERE r.wid = app.current_wid() AND r.lead_key = $1
+                 AND (r.status = 'active'
+                      OR (r.status = 'finished'
+                          AND r.created_at <= $2
+                          AND COALESCE(r.finished_at, r.updated_at) >= (
+                            SELECT MAX(o.created_at) FROM app.cli_agent_ops o
+                            WHERE o.wid = r.wid AND o.session_key = $1
+                              AND o.op IN ('send', 'steer') AND o.status <> 'failed'
+                              AND o.created_at <= $2
+                          )))
+             )",
+        )
+        .bind(key)
+        .bind(turn_ended_at)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
 
     /// Computes the authoritative CLI attention view for the current workspace.
     ///

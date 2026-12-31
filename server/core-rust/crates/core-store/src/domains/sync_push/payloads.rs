@@ -37,11 +37,12 @@ pub struct PushCliCard {
     pub session_key: String,
     pub kind: String,
     pub tool: String,
-    pub summary_enc: String,
+    pub summary_enc: Option<String>,
     pub options_enc: Option<String>,
     pub session_title: Option<String>,
     pub device_id: String,
     pub device_name: Option<String>,
+    pub worker_name: Option<String>,
 }
 
 pub struct PushCliAttention {
@@ -242,6 +243,66 @@ impl<M: Send> PgTx<M> {
         }))
     }
 
+    async fn resolve_cli_card_target(
+        &mut self,
+        source_key: &str,
+        fallback_title: Option<String>,
+        fallback_device_id: String,
+        fallback_device_name: Option<String>,
+    ) -> Result<Option<(String, Option<String>, String, Option<String>, Option<String>)>> {
+        let roots = self.cli_mobile_roots(&[source_key.to_owned()]).await?;
+        if roots.contains(source_key) {
+            return Ok(Some((
+                source_key.to_owned(),
+                fallback_title,
+                fallback_device_id,
+                fallback_device_name,
+                None,
+            )));
+        }
+        // Forward unheld team worker cards onto their mobile-eligible lead session.
+        let wid = self.context().wid();
+        let worker_row = sqlx::query(
+            "SELECT tr.lead_key, w.name AS worker_name,
+                    COALESCE((SELECT wb.title FROM app.cli_agent_workbench wb
+                      WHERE wb.wid=ls.wid AND wb.session_key=ls.key
+                        AND wb.deleted_at IS NULL AND btrim(wb.title)<>''
+                      ORDER BY wb.updated_at DESC, wb.legacy_seq DESC LIMIT 1), ls.title) AS lead_title,
+                    ls.device_id AS lead_device_id,
+                    ld.name AS lead_device_name
+             FROM app.cli_team_workers w
+             JOIN app.cli_team_runs tr ON (tr.wid, tr.id) = (w.wid, w.run_id)
+             JOIN app.cli_agent_sessions ls ON (ls.wid, ls.key) = (tr.wid, tr.lead_key)
+             LEFT JOIN app.devices ld ON (ld.wid, ld.id) = (ls.wid, ls.device_id) AND ld.status <> 'revoked'
+             WHERE w.wid = $1 AND w.session_key = $2 AND ls.hidden = 0
+             ORDER BY (tr.status = 'active') DESC,
+                      (tr.status = 'paused') DESC,
+                      COALESCE(w.parked, false) ASC,
+                      w.created_at DESC
+             LIMIT 1",
+        )
+        .bind(wid)
+        .bind(source_key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some(row) = worker_row else {
+            return Ok(None);
+        };
+        let lead_key: String = row.try_get("lead_key").map_err(db_error)?;
+        let lead_roots = self.cli_mobile_roots(&[lead_key.clone()]).await?;
+        if !lead_roots.contains(&lead_key) {
+            return Ok(None);
+        }
+        Ok(Some((
+            lead_key,
+            row.try_get("lead_title").map_err(db_error)?,
+            row.try_get("lead_device_id").map_err(db_error)?,
+            row.try_get("lead_device_name").map_err(db_error)?,
+            Some(row.try_get("worker_name").map_err(db_error)?),
+        )))
+    }
+
     pub async fn push_cli_card(&mut self, card_id: &str, at: i64) -> Result<Option<PushCliCard>> {
         let wid = self.context().wid();
         let row = sqlx::query(
@@ -257,7 +318,9 @@ impl<M: Send> PgTx<M> {
              JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(d.wid,d.id,d.connection)
              WHERE r.wid=$1 AND r.id=$2 AND r.status='pending' AND NOT r.team_held
                AND r.expires_at>$3 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
-               AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=r.wid AND ar.source<>'NexBot' AND ar.request_id=r.id AND ar.deadline>$3)",
+               AND NOT EXISTS(SELECT FROM app.approval_reviews ar
+                 WHERE (ar.wid,ar.source,ar.request_id)=(r.wid,split_part(r.session_key,':',2),r.id)
+                   AND ar.deadline>$3)",
         )
         .bind(wid)
         .bind(card_id)
@@ -265,23 +328,89 @@ impl<M: Send> PgTx<M> {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        let Some(row) = row else {
+        if let Some(row) = row {
+            let source_key: String = row.try_get("session_key").map_err(db_error)?;
+            let Some((session_key, session_title, device_id, device_name, worker_name)) = self
+                .resolve_cli_card_target(
+                    &source_key,
+                    row.try_get("title").map_err(db_error)?,
+                    row.try_get("device_id").map_err(db_error)?,
+                    row.try_get("device_name").map_err(db_error)?,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(PushCliCard {
+                session_key,
+                kind: row.try_get("kind").map_err(db_error)?,
+                tool: row.try_get("tool").map_err(db_error)?,
+                summary_enc: Some(row.try_get("summary_json").map_err(db_error)?),
+                options_enc: row.try_get("options_json").map_err(db_error)?,
+                session_title,
+                device_id,
+                device_name,
+                worker_name,
+            }));
+        }
+
+        // Fall back to pending CLI vault cards (secret-fill / secret-reveal).
+        let vault_row = sqlx::query(
+            "SELECT substr(r.requester, 5) AS session_key, r.kind,
+                    COALESCE((SELECT w.title FROM app.cli_agent_workbench w
+                      WHERE w.wid=s.wid AND w.session_key=s.key
+                        AND w.deleted_at IS NULL AND btrim(w.title)<>''
+                      ORDER BY w.updated_at DESC, w.legacy_seq DESC LIMIT 1), s.title) AS title,
+                    s.device_id, d.name AS device_name
+             FROM app.vault_requests r
+             JOIN app.cli_agent_sessions s ON (s.wid,s.key)=(r.wid,substr(r.requester, 5))
+             JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status='bound'
+             JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(d.wid,d.id,d.connection)
+             WHERE r.wid=$1 AND r.cli_request_id=$2 AND r.status='pending'
+               AND r.expires_at>$3 AND r.requester LIKE 'cli:%'
+               AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
+             ORDER BY r.created_at DESC LIMIT 1",
+        )
+        .bind(wid)
+        .bind(card_id)
+        .bind(at)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some(vrow) = vault_row else {
             return Ok(None);
         };
-        let session_key: String = row.try_get("session_key").map_err(db_error)?;
-        let roots = self.cli_mobile_roots(&[session_key.clone()]).await?;
-        if !roots.contains(&session_key) {
+        let source_key: String = vrow.try_get("session_key").map_err(db_error)?;
+        let Some((session_key, session_title, device_id, device_name, worker_name)) = self
+            .resolve_cli_card_target(
+                &source_key,
+                vrow.try_get("title").map_err(db_error)?,
+                vrow.try_get("device_id").map_err(db_error)?,
+                vrow.try_get("device_name").map_err(db_error)?,
+            )
+            .await?
+        else {
             return Ok(None);
-        }
+        };
+        let reveal = vrow.try_get::<String, _>("kind").map_err(db_error)? == "reveal";
         Ok(Some(PushCliCard {
             session_key,
-            kind: row.try_get("kind").map_err(db_error)?,
-            tool: row.try_get("tool").map_err(db_error)?,
-            summary_enc: row.try_get("summary_json").map_err(db_error)?,
-            options_enc: row.try_get("options_json").map_err(db_error)?,
-            session_title: row.try_get("title").map_err(db_error)?,
-            device_id: row.try_get("device_id").map_err(db_error)?,
-            device_name: row.try_get("device_name").map_err(db_error)?,
+            kind: if reveal {
+                "secret-reveal".into()
+            } else {
+                "secret-fill".into()
+            },
+            tool: if reveal {
+                "nexbot:secret:reveal".into()
+            } else {
+                "nexbot:secret:fill".into()
+            },
+            summary_enc: None,
+            options_enc: None,
+            session_title,
+            device_id,
+            device_name,
+            worker_name,
         }))
     }
 

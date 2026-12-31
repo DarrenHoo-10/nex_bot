@@ -388,12 +388,26 @@ impl Authoritative {
         let Some(row) = tx.push_cli_card(card_id, at).await? else {
             return Ok(None);
         };
-        let summary_val: Value = self.cipher.decrypt_json(&row.summary_enc)?;
+        let summary_val: Value = match row.summary_enc.as_deref() {
+            Some(raw) => self.cipher.decrypt_json(raw)?,
+            None => Value::Null,
+        };
         let extra: Value = match row.options_enc.as_deref() {
             Some(raw) => self.cipher.decrypt_json(raw)?,
             None => Value::Null,
         };
-        let body = request_preview(masks, &row.kind, &row.tool, &summary_val, &extra);
+        let raw_body = request_preview(masks, &row.kind, &row.tool, &summary_val, &extra);
+        let body = if let Some(worker) = row.worker_name.as_deref() {
+            let clean_name = notification_text(masks, worker, false, false);
+            let prefix = if clean_name.is_empty() {
+                "工人：".to_owned()
+            } else {
+                format!("工人 {clean_name}：")
+            };
+            clip_preview(&format!("{prefix}{raw_body}"), 140)
+        } else {
+            raw_body
+        };
         let title = mobile_session_title(masks, row.session_title.as_deref().unwrap_or(""));
         let subtitle = row
             .device_name
@@ -428,6 +442,10 @@ impl Authoritative {
         let Some((key, phase, decision_id, since)) = parse_cli_event(event_id) else {
             return Ok(None);
         };
+        // Never replay stale (>2 min) CLI attention events across restarts.
+        if at.saturating_sub(since) > 120_000 {
+            return Ok(None);
+        }
         let Some(row) = tx.push_cli_attention(&key, since).await? else {
             return Ok(None);
         };

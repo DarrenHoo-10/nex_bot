@@ -35,9 +35,9 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<()> {
         let end = counter(&event["endedAt"])?;
-        let row: Option<(i64, bool, bool)> = sqlx::query_as(
+        let row: Option<(i64, bool, bool, Option<String>)> = sqlx::query_as(
             "SELECT turn_ended_at, turn_by_bot=0 AND turn_reason IN ('end','error'),
-                    COALESCE(asked, false)
+                    COALESCE(asked, false), turn_reason
              FROM app.cli_session_attention
              WHERE wid=app.current_wid() AND session_key=$1 AND turn_device_ended_at=$2",
         )
@@ -46,7 +46,7 @@ impl PgWrite {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        let Some((ended, eligible, asked)) = row else {
+        let Some((ended, eligible, asked, turn_reason)) = row else {
             return Ok(());
         };
         let due = ended + GRACE;
@@ -55,6 +55,17 @@ impl PgWrite {
             return self
                 .cli_schedule("attention", key, &source, &json!({"mobile":true}), due, c)
                 .await;
+        }
+        let lead_error = turn_reason.as_deref() == Some("error")
+            && self.cli_is_lead_error(key, ended).await?;
+        if asked || lead_error {
+            let phase = if lead_error { "error" } else { "asked" };
+            if self
+                .maybe_queue_immediate_turn_push(key, ended, Some(end), phase, now_ms())
+                .await?
+            {
+                return Ok(());
+            }
         }
         let n=sqlx::query("INSERT INTO app.cli_mobile_pending AS p(wid,session_key,ended_at,due_at,asked,preview)
          SELECT app.current_wid(),$1,$2,$3,$5,NULL WHERE NOT EXISTS(SELECT FROM app.cli_tasks WHERE wid=app.current_wid() AND kind='attention' AND source_key=$4)
@@ -134,6 +145,7 @@ impl PgWrite {
              JOIN app.cli_agent_sessions s ON (s.wid, s.key)=(d.wid, d.session_key)
              WHERE d.due_at>=$2
                AND a.turn_ended_at=d.ended_at
+               AND a.turn_ended_at>=$2
                AND a.turn_by_bot=0
                AND a.turn_reason IN ('end','error')
                AND (a.seen_at<d.ended_at OR d.desktop_seen)
@@ -185,6 +197,16 @@ impl PgWrite {
             let device_name: Option<String> = row.try_get("device_name").map_err(db_error)?;
 
             let is_error = att_phase.as_deref() == Some("error") && turn_reason == "error";
+
+            // A lead session finishing its dispatch turn while workers are still
+            // running/starting (or lead mail is pending) must NOT push; the later
+            // summary turn once workers finish or are parked will push once.
+            if !asked
+                && !(is_error && self.cli_is_lead_error(&key, ended_at).await?)
+                && self.cli_lead_team_working(&key, at).await?
+            {
+                continue;
+            }
 
             // Transcript items can arrive slightly after cli.turn: retry once at 20s grace expiry.
             if !is_error && reply_enc.is_none() {

@@ -84,6 +84,7 @@ impl PgWrite {
         let n = cli_flags.len();
         if cli_flags.into_iter().any(|v| v) {
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.notify_push_activity();
         }
         Ok(n == 128)
     }
@@ -104,6 +105,7 @@ impl PgWrite {
         .rows_affected() as usize;
         if n > 0 {
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.notify_push_activity();
         }
         Ok((n, n == 128))
     }
@@ -287,8 +289,17 @@ impl PgWrite {
             .bind(wid).bind(&rid).bind(kind).bind(id).bind(scene).bind(form).bind(requester)
             .bind(conv).bind(cli_req).bind(tool_call_id).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected).bind(&request_hash)
             .execute(self.connection()).await.map_err(db_error)?;
-        if cli_req.is_some() && requester.starts_with("cli:") {
+        if let Some(cli_id) = cli_req.filter(|id| !id.is_empty())
+            && requester.starts_with("cli:")
+        {
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.queue_apple_if_enabled(
+                &format!("card:{cli_id}"),
+                crate::domains::sync_push::Audience::Cli,
+                now,
+            )
+            .await?;
+            self.notify_push_activity();
         }
         let card = self
             .vault_card(CardLookup::Id(&rid))
@@ -421,6 +432,7 @@ impl PgWrite {
             && r["cli_request_id"].as_str().is_some_and(|s| !s.is_empty())
         {
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.notify_push_activity();
         }
         Ok(result)
     }
