@@ -4,14 +4,14 @@ import type { CliSessionKey } from "../../../shared/cli-agents";
 import { device, session } from "./fixtures";
 import { newlyWaiting, notifyWaiting, sessionStates } from "./notifications";
 import { computeSessionSortUpdates } from "../../../shared/cli-agents";
-import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderRecentChildren, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, treeParents, waitingCount, worktreeName, worktreeRoot } from "./session-model";
+import { byCreatedDesc, canAttach, canReprobe, composerMode, deviceBlocker, folderLabel, foldHistory, forkParentKey, groupSessions, hiddenCount, isScratchCwd, matchesTerms, moveProject, normalizePath, orderProjects, orderRecentChildren, orderSessions, projectGroups, rememberProjects, projectOf, recentCwds, samePath, sendsOutside, sessionStatusLabel, sessionTitle, terminalBlocker, recentSessionOutline, indexSessionTree, waitingCount, worktreeName, worktreeRoot } from "./session-model";
 
 describe("recent session branches", () => {
-  it("retains orphans, drops ineligible ancestors and safely cuts cycles", () => {
+  it("does not expose missing or cyclic branches as recent roots", () => {
     const [a, b, solo, hidden] = ["a", "b", "solo", "hidden"].map(nativeId => session({ nativeId }));
     const parent = new Map([[a.key, b.key], [b.key, a.key], [solo.key, hidden.key]]);
     const rows = recentSessionOutline([a, b, solo], [a, b, solo, hidden, solo], s => parent.get(s.key), () => false);
-    expect(rows.map(r => [r.session.key, r.depth])).toEqual([[b.key, 0], [a.key, 1], [solo.key, 0]]);
+    expect(rows).toEqual([]);
   });
 
   it("keeps a sibling rail under the grandchild and counts direct children when folded", () => {
@@ -367,20 +367,17 @@ describe("fork nesting", () => {
     expect(forkParentKey(session())).toBeNull();
   });
 
-  it("keeps only parents that are listed and cuts loops so every row stays reachable", () => {
+  it("excludes cycles, their descendants and missing parents", () => {
     const rows = [session({ nativeId: "a" }), session({ nativeId: "b" }), session({ nativeId: "c" }), session({ nativeId: "d" })];
     const links: Record<string, CliSessionKey> = { "dev1:claude:a": "dev1:claude:b", "dev1:claude:b": "dev1:claude:a", "dev1:claude:c": "dev1:claude:b", "dev1:claude:d": "dev1:claude:gone" };
-    const parents = treeParents(rows, (row) => links[row.key]);
-    expect(parents.get("dev1:claude:d")).toBeNull();
-    expect(parents.get("dev1:claude:c")).toBe("dev1:claude:b");
-    const roots = rows.filter((row) => !parents.get(row.key));
-    expect(roots.map((row) => row.nativeId)).toContain("a");
-    expect(parents.get("dev1:claude:b")).toBe("dev1:claude:a");
+    const { parents, roots } = indexSessionTree(rows, row => links[row.key]);
+    expect(parents.size).toBe(0);
+    expect(roots.size).toBe(0);
   });
 });
 
 describe("history fold", () => {
-  const parents = (links: Record<string, string>) => treeParents(rows, (row) => links[row.nativeId] ? `dev1:claude:${links[row.nativeId]}` : null);
+  const parents = (links: Record<string, string>) => indexSessionTree(rows, (row) => links[row.nativeId] ? `dev1:claude:${links[row.nativeId]}` : null).parents;
   const rows = ["a", "b", "c", "d", "e"].map((nativeId) => session({ nativeId }));
   const active = (...ids: string[]) => (row: { nativeId: string }) => ids.includes(row.nativeId);
 

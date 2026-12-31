@@ -782,6 +782,24 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Codable {
     public var updatedAt: Int
     public var finishedAt: Int?
     public var visibleWorkers: [CliTeamWorkerView] { workers.filter(\.isVisible) }
+    public var hasHistory: Bool {
+        !status.isLive && (summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            || workers.contains { !$0.unused })
+    }
+
+    public func matchesHistory(_ query: String) -> Bool {
+        guard hasHistory else { return false }
+        if query.isEmpty || CliSessions.matchesTerms([title, summary ?? ""].joined(separator: " "), query: query) {
+            return true
+        }
+        return workers.contains { worker in
+            guard !worker.unused else { return false }
+            let text = [title, worker.title, worker.name, worker.role ?? "", worker.engine.rawValue,
+                        worker.cwd, worker.summary ?? ""].joined(separator: " ")
+            return CliSessions.matchesTerms(text, query: query)
+        }
+    }
+
     public var leadDeviceId: String? { CliTeamDeviceResolver.deviceId(fromSessionKey: leadKey) }
 
     /// Concise device name when a collaborator targets a different device than the lead, or nil for same-device / legacy unknown.
@@ -968,14 +986,13 @@ public struct CliTeamWorkerBinding: Sendable, Hashable {
     public var run: CliTeamRunView
     public var worker: CliTeamWorkerView
     public var isActiveRun: Bool
-    public var inPrimaryGroup: Bool
+    public var inPrimaryGroup: Bool { isActiveRun }
 
     public func strippingLiveStats() -> CliTeamWorkerBinding {
         CliTeamWorkerBinding(
             run: run.strippingLiveStats(),
             worker: worker.strippingLiveStats(),
-            isActiveRun: isActiveRun,
-            inPrimaryGroup: inPrimaryGroup
+            isActiveRun: isActiveRun
         )
     }
 }
@@ -984,48 +1001,128 @@ public struct CliTeamIndex: Sendable {
     public let runs: [CliTeamRunView]
     public let runsByLead: [CliSessionKey: [CliTeamRunView]]
     public let activeRunByLead: [CliSessionKey: CliTeamRunView]
+    /// Each closed run owns its reports, including workers without a native session.
+    public let historyByLead: [CliSessionKey: [CliTeamRunView]]
+    /// Current ownership of the native row. A session can participate in many runs.
     public let workerBySession: [CliSessionKey: CliTeamWorkerBinding]
     public let workerKeysByLead: [CliSessionKey: [CliSessionKey]]
 
-    public static let empty = CliTeamIndex(runs: [], runsByLead: [:], activeRunByLead: [:], workerBySession: [:], workerKeysByLead: [:])
+    public static let empty = build([])
 
     public static func build(_ runs: [CliTeamRunView]) -> CliTeamIndex {
         var byLead: [CliSessionKey: [CliTeamRunView]] = [:]
         var activeByLead: [CliSessionKey: CliTeamRunView] = [:]
+        var history: [CliSessionKey: [CliTeamRunView]] = [:]
         var workerBySession: [CliSessionKey: CliTeamWorkerBinding] = [:]
         var workerKeysByLead: [CliSessionKey: [CliSessionKey]] = [:]
 
-        for run in runs {
-            byLead[run.leadKey, default: []].append(run)
+        // A closed snapshot supersedes any open copy of the same run. Resolve
+        // live owners before history, even if a session changed leads.
+        let unique = Dictionary(runs.map { ($0.id, $0) }, uniquingKeysWith: { a, b in
+            if a.status.isLive != b.status.isLive { return a.status.isLive ? b : a }
+            return a.updatedAt >= b.updatedAt ? a : b
+        })
+        let ordered = unique.values.sorted { a, b in
+            if a.status.isLive != b.status.isLive { return a.status.isLive }
+            let ta = a.finishedAt ?? a.updatedAt, tb = b.finishedAt ?? b.updatedAt
+            if ta != tb { return ta > tb }
+            if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+            return a.id < b.id
         }
-        for (leadKey, var list) in byLead {
-            list.sort { a, b in
-                let la = a.status.isLive ? 1 : 0, lb = b.status.isLive ? 1 : 0
-                if la != lb { return la > lb }
-                let ta = a.finishedAt ?? a.updatedAt, tb = b.finishedAt ?? b.updatedAt
-                if ta != tb { return ta > tb }
-                return a.createdAt > b.createdAt
-            }
-            byLead[leadKey] = list
-            let active = list.first { $0.status.isLive }
-            if let active { activeByLead[leadKey] = active }
-            let primaryRunId = active?.id ?? list.first?.id
-            var keys: [CliSessionKey] = []
-            for run in list {
-                for worker in run.workers {
-                    guard let sk = worker.sessionKey, !sk.isEmpty else { continue }
-                    keys.append(sk)
-                    workerBySession[sk] = CliTeamWorkerBinding(
-                        run: run,
-                        worker: worker,
-                        isActiveRun: run.id == active?.id,
-                        inPrimaryGroup: run.id == primaryRunId
-                    )
+        for var run in ordered where !run.id.isEmpty {
+            let lead = run.leadKey
+            byLead[lead, default: []].append(run)
+            let current = run.status.isLive
+            guard !current || activeByLead[lead] == nil else { continue }
+            run.workers = directoryWorkers(in: run)
+            if current {
+                run.workers.removeAll { worker in
+                    guard let key = worker.sessionKey, !key.isEmpty else { return false }
+                    return key == lead || workerBySession[key] != nil
                 }
+                activeByLead[lead] = run
+            } else if run.hasHistory {
+                history[lead, default: []].append(run)
             }
-            workerKeysByLead[leadKey] = keys
+            for worker in run.workers {
+                guard let key = worker.sessionKey, !key.isEmpty, key != lead, workerBySession[key] == nil else { continue }
+                workerBySession[key] = CliTeamWorkerBinding(run: run, worker: worker, isActiveRun: current)
+                workerKeysByLead[lead, default: []].append(key)
+            }
         }
-        return CliTeamIndex(runs: runs, runsByLead: byLead, activeRunByLead: activeByLead, workerBySession: workerBySession, workerKeysByLead: workerKeysByLead)
+        return CliTeamIndex(runs: runs, runsByLead: byLead, activeRunByLead: activeByLead, historyByLead: history,
+                            workerBySession: workerBySession, workerKeysByLead: workerKeysByLead)
+    }
+
+    private static func directoryWorkers(in run: CliTeamRunView) -> [CliTeamWorkerView] {
+        var seen: [String: Int] = [:]
+        var rows: [CliTeamWorkerView] = []
+        for var worker in run.workers where worker.runId == run.id && !worker.id.isEmpty {
+            if !run.status.isLive {
+                // Live telemetry may already belong to the next task on this session.
+                worker.context = nil
+                worker.stats = nil
+                worker.pendingRequest = nil
+                worker.unreadCount = nil
+                if worker.status.isLive { worker.status = .stopped }
+            }
+            if let index = seen[worker.id] {
+                if worker.updatedAt > rows[index].updatedAt { rows[index] = worker }
+            } else {
+                seen[worker.id] = rows.count
+                rows.append(worker)
+            }
+        }
+        guard run.status.isLive else { return rows }
+        // A replacement can share its native key with the worker it replaces.
+        func rank(_ worker: CliTeamWorkerView) -> (Int, Int, Int, String) {
+            (worker.status.isLive ? 2 : worker.status == .reported ? 1 : 0, worker.createdAt, worker.updatedAt, worker.id)
+        }
+        var owners: [CliSessionKey: CliTeamWorkerView] = [:]
+        for worker in rows {
+            guard let key = worker.sessionKey, !key.isEmpty else { continue }
+            if let prior = owners[key], rank(prior) >= rank(worker) { continue }
+            owners[key] = worker
+        }
+        return rows.filter { worker in
+            guard let key = worker.sessionKey, !key.isEmpty else { return true }
+            return owners[key]?.id == worker.id
+        }
+    }
+
+    /// A closed run normally contributes its report under the original lead.
+    /// A native row needed for interaction or as a parent keeps that same lineage.
+    public func nativeDirectoryRows(
+        _ sessions: [CliSession], parents: [CliSessionKey: CliSessionKey], query: String,
+        keepSession: (CliSessionKey) -> Bool
+    ) -> [CliSession] {
+        guard !historyByLead.isEmpty else { return sessions }
+        let hasChildren = Set(sessions.compactMap { parents[$0.key] })
+        return sessions.filter { session in
+            let key = session.key
+            guard let binding = workerBySession[key], !binding.isActiveRun,
+                  !hasChildren.contains(key), historyByLead[key] == nil, !keepSession(key),
+                  !session.online || (session.state != .waiting && session.state != .running) else { return true }
+            return !query.isEmpty && !binding.run.matchesHistory(query)
+        }
+    }
+
+    /// A lead's runs follow its last visible descendant. A history-only lead
+    /// still observes its own disclosure even though childCount is zero.
+    public func historyFooters(
+        in outline: [CliSessionOutline], closed: (CliSessionKey) -> Bool
+    ) -> [CliSessionKey: [CliSessionOutline]] {
+        guard !historyByLead.isEmpty else { return [:] }
+        var result: [CliSessionKey: [CliSessionOutline]] = [:]
+        var leads: [CliSessionOutline] = []
+        for (index, node) in outline.enumerated() {
+            if historyByLead[node.id] != nil && !closed(node.id) { leads.append(node) }
+            let nextDepth = index + 1 < outline.count ? outline[index + 1].depth : 0
+            while let lead = leads.last, lead.depth >= nextDepth {
+                result[node.id, default: []].append(leads.removeLast())
+            }
+        }
+        return result
     }
 
     public func activeWorkingWorkers(
@@ -1040,7 +1137,7 @@ public struct CliTeamIndex: Sendable {
             guard worker.isVisible else { continue }
             let session = worker.sessionKey.flatMap { sessionsByKey[$0] }
             let hasPending = worker.sessionKey.map { (pending[$0] ?? 0) > 0 } ?? false
-            if hasPending || worker.status == .waiting || (session?.online == true && session?.state == .waiting) {
+            if hasPending || worker.pendingRequest != nil || worker.status == .waiting || (session?.online == true && session?.state == .waiting) {
                 waiting += 1
             } else if worker.status.isWorking || (session?.online == true && session?.state == .running) {
                 working += 1

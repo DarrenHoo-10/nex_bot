@@ -2419,9 +2419,8 @@ struct AgentSessionDetail: View {
 
     #if os(iOS)
     private func stepDetailSession(_ delta: Int) {
-        let keys = model.visibleSessionKeys.isEmpty
-            ? model.displaySessions.filter { !model.isDeleted($0) && !model.isSideSession($0) && !model.isArchived($0) }.map(\.key)
-            : model.visibleSessionKeys
+        // An empty filtered directory has no navigation targets.
+        let keys = model.visibleSessionKeys
         guard let next = CliAttention.stepSession(visibleKeys: keys, selectedKey: key, delta: delta) else { return }
         onKeyChange(next)
     }

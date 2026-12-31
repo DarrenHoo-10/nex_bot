@@ -28,7 +28,7 @@ import {
   type LiveWorkbenchEntry,
 } from "./waiting-queue";
 import type { LiveAgentWaitingFeed } from "./use-waiting-queue";
-import { forkParentKey, groupSessions, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
+import { forkParentKey, groupSessions, isChildSession, listTitle, projectOf, recentCwds, sessionStatusLabel, sessionTitle, sessionTone } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { localCacheScope } from "../local-content-cache";
 import { isEnvironmentIdle, registerBusySource, retainIdleGate, runInPrefetchSlot, sleepWithSignal } from "../idle-gate";
@@ -517,6 +517,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       map.set(row.sessionKey, {
         title: row.title,
         parent: parent?.sessionKey ?? null,
+        parentId: row.parentId,
         kind: row.kind === "side" ? "side" : row.kind === "fork" ? "fork" : row.kind === "worker" ? "worker" : undefined,
         archived: row.archived,
         id: row.id,
@@ -1371,14 +1372,12 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
       const meta = listMeta.get(session.key);
       if (review?.records[session.key]?.deleted || review?.records[session.key]?.archived) return false;
       if (meta?.archived || session.archived || session.hidden) return false;
-      if (meta?.kind === "side" || session.sideOf || review?.records[session.key]?.kind === "side") return false;
-      const worker = teams.index.workerBySession.get(session.key);
-      if (worker && session.key !== selectedKey) return false;
-      return true;
+      return !isChildSession(session, review?.records[session.key] ?? meta)
+        && !teams.index.workerBySession.has(session.key);
     });
     rows.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
     return rows.slice(0, 24);
-  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession, selectedKey]);
+  }, [active, slotted, listed, listMeta, review, teams.index.workerBySession]);
 
   const readAll = useCallback(() => { void markSeen({ all: true }).catch(() => undefined); }, []);
   const recordVisibleOrder = useCallback((keys: CliSessionKey[]) => { visibleOrder.current = keys; }, []);
