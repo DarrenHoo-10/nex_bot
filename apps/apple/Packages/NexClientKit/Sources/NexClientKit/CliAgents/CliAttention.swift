@@ -133,6 +133,8 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     /// Collaboration progress while the lead's workers are still going.
     public var mobileTeam: Team?
     public var mobileSilent = false
+    /// Optional active request metadata pushed by Core for quick approve/command rendering.
+    public var request: NotificationRequestMetadata?
     /// Last turn's error text, only kept for session errors and failed dispatches.
     public var error: String?
 
@@ -163,7 +165,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, turnReason, mobileTitle, mobileSubtitle, mobilePreview, workerCards, mobileTeam, mobileSilent
+        case key, phase, rank, counted, since, pendingResult, mobilePendingResult, dispatch, error, turnReason, mobileTitle, mobileSubtitle, mobilePreview, workerCards, mobileTeam, mobileSilent, request
     }
 
     public init(from decoder: Decoder) throws {
@@ -196,6 +198,7 @@ public struct CliAttentionView: Sendable, Hashable, Decodable {
         self.mobileSilent = (try? c.decode(Bool.self, forKey: .mobileSilent)) ?? false
         self.workerCards = (try? c.decode([WorkerCard].self, forKey: .workerCards)) ?? []
         self.mobileTeam = try? c.decodeIfPresent(Team.self, forKey: .mobileTeam)
+        self.request = try? c.decodeIfPresent(NotificationRequestMetadata.self, forKey: .request)
     }
 }
 

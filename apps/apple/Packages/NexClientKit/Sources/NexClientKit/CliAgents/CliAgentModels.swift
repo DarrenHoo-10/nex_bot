@@ -552,6 +552,10 @@ public struct CliRequest: Sendable, Hashable, Identifiable, Decodable {
     public var mobileTitle: String?
     public var mobileSubtitle: String?
     public var mobilePreview: String?
+    /// Core explicitly marks whether a permission card may offer quick approve/deny on notifications or Live Activity.
+    public var quick: Bool?
+    /// Core marks whether the mobile preview is a shell command.
+    public var command: Bool?
     /// The tool's arguments in full, when the computer sent them.
     public var detail: String?
     public var options: [String]?

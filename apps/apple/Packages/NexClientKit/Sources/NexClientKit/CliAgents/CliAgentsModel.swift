@@ -268,6 +268,10 @@ public final class CliAgentsModel {
     public var onWorkspaceCleared: (@MainActor () -> Void)?
     /// Called when a session is removed/deleted from the workspace so app-level send/draft state drops it.
     public var onSessionDeleted: (@MainActor (_ key: CliSessionKey) -> Void)?
+    /// Fired when Core confirms a request card has been resolved, so the app can withdraw delivered notifications.
+    public var onRequestResolved: (@MainActor (_ key: CliSessionKey, _ id: String) -> Void)?
+    /// Fired when a session is marked seen, so the app can withdraw delivered notifications for that session.
+    public var onSessionSeen: (@MainActor (_ key: CliSessionKey) -> Void)?
     /// Parses the newest replies of a stored session off the main thread before they are shown, so opening it does not do
     /// that inside the push animation. Set by the phone app.
     @ObservationIgnored public var prepareReplies: (@Sendable ([String]) async -> Void)?
@@ -1583,6 +1587,7 @@ public final class CliAgentsModel {
               let token = seenTracker.begin(view, source: source ?? .explicit) else { return nil }
         let gen = seenGeneration
         let client = clientProvider()
+        onSessionSeen?(token.key)
         return Task { [weak self] in
             do {
                 try await client.markSeen(key: token.key, source: source)
@@ -3965,6 +3970,7 @@ public final class CliAgentsModel {
             requestsGeneration += 1
             let before = requests
             requests.resolve(key, id, by: by)
+            onRequestResolved?(key, id)
             if requests != before {
                 scheduleBoardRefresh()
             }

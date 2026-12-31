@@ -99,6 +99,8 @@ public final class WorkspaceStore {
     @ObservationIgnored var onUserProfileUpdated: (@MainActor (UserProfile) -> Void)?
     /// Local OS notification hook for new approvals and unread replies on non-active bots.
     @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind) -> Void)?
+    /// Fired when Bot approvals resolve/expire or a Bot conversation becomes read, so delivered notifications are withdrawn.
+    @ObservationIgnored public var onWithdrawNotifications: (@MainActor (_ requestIDs: [String], _ botIDs: [String]) -> Void)?
     /// Parses the newest messages off the main thread before they are published, so opening a chat does not have to do
     /// it inside the push animation. Set by the phone app; answers at once for messages it has already seen.
     @ObservationIgnored public var prepareMessages: (@Sendable ([AgentMessage]) async -> Void)?
@@ -1833,8 +1835,11 @@ public final class WorkspaceStore {
             releaseAcceptedSends(request)
             scheduleBotsSave(published.bots)
             scheduleBotPrefetch(bots: published.bots, sync: published.sync)
-            if let previousState, let onNotify {
-                emitNotifications(previous: previousState, next: published, notify: onNotify)
+            if let previousState {
+                emitWithdrawals(previous: previousState, next: published)
+                if let onNotify {
+                    emitNotifications(previous: previousState, next: published, notify: onNotify)
+                }
             } else {
                 seedNotifications(published)
             }
@@ -1856,6 +1861,24 @@ public final class WorkspaceStore {
             if let seq = bot.row.int("notification_seq"), seq > 0 {
                 notifiedBotSeqs[bot.id] = max(notifiedBotSeqs[bot.id] ?? 0, seq)
             }
+        }
+    }
+
+    private func emitWithdrawals(previous: WorkspaceState, next: WorkspaceState) {
+        guard let onWithdrawNotifications else { return }
+        let nextApprovalIDs = Set(next.approvals.map(\.id))
+        let withdrawnRequests = previous.approvals
+            .filter { !$0.isExternalGroup && !nextApprovalIDs.contains($0.id) }
+            .map(\.id)
+        let prevBots = Dictionary(previous.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let withdrawnBots = next.bots
+            .filter { bot in
+                guard bot.unreadCount == 0, let prior = prevBots[bot.id], prior.unreadCount > 0 else { return false }
+                return true
+            }
+            .map(\.id)
+        if !withdrawnRequests.isEmpty || !withdrawnBots.isEmpty {
+            onWithdrawNotifications(withdrawnRequests, withdrawnBots)
         }
     }
 

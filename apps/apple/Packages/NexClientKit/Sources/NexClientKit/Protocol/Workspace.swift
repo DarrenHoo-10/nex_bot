@@ -248,6 +248,7 @@ public struct LiveActivityItem: Codable, Sendable, Hashable {
     public var since: Int
     public var source: String
     public var botId: String?
+    public var request: NotificationRequestMetadata?
 
     public init(
         key: String,
@@ -257,7 +258,8 @@ public struct LiveActivityItem: Codable, Sendable, Hashable {
         preview: String,
         since: Int,
         source: String = "bot",
-        botId: String? = nil
+        botId: String? = nil,
+        request: NotificationRequestMetadata? = nil
     ) {
         self.key = key
         self.phase = phase
@@ -267,10 +269,11 @@ public struct LiveActivityItem: Codable, Sendable, Hashable {
         self.since = since
         self.source = source
         self.botId = botId
+        self.request = request
     }
 
     enum CodingKeys: String, CodingKey {
-        case key, phase, rank, title, preview, since, source, botId
+        case key, phase, rank, title, preview, since, source, botId, request
     }
 
     public init(from decoder: Decoder) throws {
@@ -283,6 +286,7 @@ public struct LiveActivityItem: Codable, Sendable, Hashable {
         since = (try? c.decode(Int.self, forKey: .since)) ?? 0
         source = (try? c.decode(String.self, forKey: .source)) ?? "bot"
         botId = try? c.decodeIfPresent(String.self, forKey: .botId)
+        request = try? c.decodeIfPresent(NotificationRequestMetadata.self, forKey: .request)
     }
 }
 
