@@ -56,6 +56,7 @@ class RepositoryTest {
         private val pendingCleanupLock = Any()
         private var pendingCleanup: Set<String> = emptySet()
         private val notificationPrefs = mutableMapOf<String, Boolean>()
+        private val notificationRules = mutableMapOf<String, String>()
         @Volatile var failClearCommit = false
         @Volatile var failSave = false
         val atomicClearCalls = AtomicInteger(0)
@@ -65,6 +66,13 @@ class RepositoryTest {
 
         override fun saveNotificationPreference(scopeKey: String, enabled: Boolean) {
             synchronized(notificationPrefs) { notificationPrefs[scopeKey] = enabled }
+        }
+
+        override fun loadNotificationRules(scopeKey: String): String? =
+            synchronized(notificationRules) { notificationRules[scopeKey] }
+
+        override fun saveNotificationRules(scopeKey: String, json: String) {
+            synchronized(notificationRules) { notificationRules[scopeKey] = json }
         }
 
         override fun webStorageEpoch(): Long = epoch.get()
@@ -130,6 +138,8 @@ class RepositoryTest {
             urgent: Boolean,
             look: CompanionLook?,
             report: Boolean,
+            silent: Boolean,
+            stage: String?,
         ) {
             replies.add(ReplyNotice(botId, botName, preview, urgent))
         }
@@ -870,7 +880,7 @@ class RepositoryTest {
     }
 
     @Test
-    fun `only the open bot loses its notification when its last local approval disappears`() = runBlocking {
+    fun `resolved approvals withdraw notifications for any bot whose last local approval disappears`() = runBlocking {
         val notifier = RecordingNotifier()
         val repo = readyRepo(notifier)
         try {
@@ -893,16 +903,16 @@ class RepositoryTest {
             snapshot(1, first, second, otherBot, external)
             assertEquals(listOf("bot-1", "bot-2"), notifier.approvals.map { it.first })
             snapshot(2, second, external)
-            assertTrue(notifier.cancelledBots.isEmpty()) // One remains and bot-2 is not open.
+            assertEquals(listOf("bot-2"), notifier.cancelledBots.toList()) // bot-2's approval resolved; bot-1 still has second.
 
             snapshot(3, replacement, external)
             assertEquals(listOf("bot-1", "bot-2", "bot-1"), notifier.approvals.map { it.first })
-            assertTrue(notifier.cancelledBots.isEmpty())
+            assertEquals(listOf("bot-2"), notifier.cancelledBots.toList())
 
             snapshot(4, external)
-            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+            assertEquals(listOf("bot-2", "bot-1"), notifier.cancelledBots.toList())
             snapshot(5)
-            assertEquals(listOf("bot-1"), notifier.cancelledBots.toList())
+            assertEquals(listOf("bot-2", "bot-1"), notifier.cancelledBots.toList())
         } finally {
             repo.close()
         }

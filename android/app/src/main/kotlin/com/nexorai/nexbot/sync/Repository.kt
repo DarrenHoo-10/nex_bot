@@ -26,6 +26,8 @@ import com.nexorai.nexbot.core.TaskRow
 import com.nexorai.nexbot.core.UploadedAttachment
 import com.nexorai.nexbot.data.ConnectionStore
 import com.nexorai.nexbot.data.StoredConnection
+import com.nexorai.nexbot.notifications.NotificationRequestMeta
+import com.nexorai.nexbot.notifications.NotificationRules
 import com.nexorai.nexbot.notifications.Notifier
 import com.nexorai.nexbot.notifications.notificationAccountDigest
 import com.nexorai.nexbot.ui.CompanionLook
@@ -180,6 +182,8 @@ class Repository(
     val liveStreamActive: StateFlow<Boolean> = _liveStreamActive.asStateFlow()
     private val _cliNotificationsEnabled = MutableStateFlow(false) // Wait for the signed-in workspace preference.
     val cliNotificationsEnabled: StateFlow<Boolean> = _cliNotificationsEnabled.asStateFlow()
+    private val _notificationRules = MutableStateFlow(NotificationRules.ALL_OFF)
+    val notificationRules: StateFlow<NotificationRules> = _notificationRules.asStateFlow()
     @Volatile private var notificationPreferenceExplicit = false
     @Volatile private var activeTarget: NotificationTarget? = null
     @Volatile private var botsAnnounceSeeded = false
@@ -810,6 +814,7 @@ class Repository(
             botsAnnounceSeeded = false
             announcedBotSeq.clear()
             _cliNotificationsEnabled.value = false
+            _notificationRules.value = NotificationRules.ALL_OFF
             notificationPreferenceExplicit = false
             _liveStreamActive.value = false
             notifier.cancelAllMessageNotifications()
@@ -1648,6 +1653,7 @@ class Repository(
         botsAnnounceSeeded = false
         announcedBotSeq.clear()
         _cliNotificationsEnabled.value = false
+        _notificationRules.value = NotificationRules.ALL_OFF
         notificationPreferenceExplicit = false
         _liveStreamActive.value = false
         notifier.cancelAllMessageNotifications()
@@ -1853,11 +1859,26 @@ class Repository(
     }
 
     fun setCliNotificationsEnabled(enabled: Boolean) {
-        _cliNotificationsEnabled.value = enabled
+        val current = _notificationRules.value
+        val next = if (!enabled) {
+            current.copy(attention = false, completion = NotificationRules.Completion.Off, replies = false)
+        } else if (!current.anyEnabled) {
+            current.copy(attention = true, completion = NotificationRules.Completion.Always, replies = true)
+        } else {
+            current
+        }
+        setNotificationRules(next)
+    }
+
+    fun setNotificationRules(rules: NotificationRules) {
+        val clamped = rules.clamped
+        _notificationRules.value = clamped
+        _cliNotificationsEnabled.value = clamped.anyEnabled
         notificationPreferenceExplicit = true
         synchronized(persistenceLock) {
             notificationPreferenceScope(_state.value.connection)?.let { scopeKey ->
-                store.saveNotificationPreference(scopeKey, enabled)
+                store.saveNotificationRules(scopeKey, clamped.toJson().toString())
+                store.saveNotificationPreference(scopeKey, clamped.anyEnabled)
             }
         }
     }
@@ -1876,18 +1897,71 @@ class Repository(
             val scopeKey = notificationPreferenceScope(conn)
             if (scopeKey == null) {
                 if (!notificationPreferenceExplicit) {
+                    _notificationRules.value = NotificationRules()
                     _cliNotificationsEnabled.value = true
                 }
                 return
             }
             if (notificationPreferenceExplicit) {
-                store.saveNotificationPreference(scopeKey, _cliNotificationsEnabled.value)
+                val current = _notificationRules.value.clamped
+                store.saveNotificationRules(scopeKey, current.toJson().toString())
+                store.saveNotificationPreference(scopeKey, current.anyEnabled)
                 return
             }
-            val saved = store.loadNotificationPreference(scopeKey)
-            _cliNotificationsEnabled.value = saved ?: true
-            notificationPreferenceExplicit = saved != null
+            val savedRules = NotificationRules.fromJsonString(store.loadNotificationRules(scopeKey))
+            if (savedRules != null) {
+                _notificationRules.value = savedRules.clamped
+                _cliNotificationsEnabled.value = savedRules.anyEnabled
+                notificationPreferenceExplicit = true
+                return
+            }
+            val savedLegacy = store.loadNotificationPreference(scopeKey)
+            val migrated = if (savedLegacy == false) NotificationRules.ALL_OFF else NotificationRules()
+            _notificationRules.value = migrated
+            _cliNotificationsEnabled.value = migrated.anyEnabled
+            notificationPreferenceExplicit = savedLegacy != null
         }
+    }
+
+    /** Executes a one-shot CLI permission answer from a notification action (`always` is never sent). */
+    suspend fun answerCliRequestFromNotification(requestId: String, allow: Boolean, expectedAccountDigest: String) {
+        val core = verifiedClientForNotification(expectedAccountDigest)
+        core.cliAnswer(requestId = requestId, allow = allow)
+    }
+
+    /** Executes a one-shot Bot approval decision from a notification action (`remember` is always false). */
+    suspend fun decideBotApprovalFromNotification(
+        approvalId: String,
+        argumentHash: String?,
+        allow: Boolean,
+        expectedAccountDigest: String,
+    ) {
+        val core = verifiedClientForNotification(expectedAccountDigest)
+        val hash = argumentHash?.takeIf { it.isNotBlank() }
+            ?: _state.value.approvals.firstOrNull { it.id == approvalId }?.argumentHash?.takeIf { it.isNotBlank() }
+            ?: core.state(summary = true).approvals.firstOrNull { it.id == approvalId }?.argumentHash?.takeIf { it.isNotBlank() }
+            ?: throw CoreException(404, "该请求已处理或已过期", code = "not_found")
+        core.decide(approvalId = approvalId, argumentHash = hash, allow = allow)
+    }
+
+    /** Sends a plain reply to an Agent session from a notification RemoteInput action. */
+    suspend fun sendCliReplyFromNotification(sessionKey: String, text: String, expectedAccountDigest: String) {
+        val core = verifiedClientForNotification(expectedAccountDigest)
+        val id = UUID.randomUUID().toString()
+        core.cliSend(sessionKey = sessionKey, text = text, clientMessageId = id, requestId = id)
+    }
+
+    /** Sends a plain reply to a Bot via `/api/agents/input` from a notification RemoteInput action. */
+    suspend fun sendBotReplyFromNotification(botId: String, text: String, expectedAccountDigest: String) {
+        val core = verifiedClientForNotification(expectedAccountDigest)
+        core.send(botId = botId, text = text, clientId = UUID.randomUUID().toString())
+    }
+
+    private fun verifiedClientForNotification(expectedAccountDigest: String): CoreClient {
+        if (!isSameAccountDigest(expectedAccountDigest)) {
+            throw CoreException(401, "登录已失效", code = "unauthorized")
+        }
+        return client ?: throw CoreException(401, "登录已失效", code = "unauthorized")
     }
 
     fun areSystemNotificationsEnabled(): Boolean = notifier.isSystemEnabled()
@@ -2593,15 +2667,34 @@ class Repository(
         } else {
             null
         }
-        // Retire a visible approval even during seeding or after notifications are turned off.
-        // A replacement in this snapshot shares the same notification tag and must survive.
+        // Retire notifications whenever a local approval resolves/expires or a bot becomes read elsewhere.
         fun UiState.hasLocalApproval(botId: String) = approvals.any { it.botId == botId && it.externalGroup == 0 }
         val connection = next.connection
-        if (suppressedBotId != null && previous.hasLocalApproval(suppressedBotId) && !next.hasLocalApproval(suppressedBotId) &&
-            connection != null && previous.connection?.workspaceCoreId == connection.workspaceCoreId &&
+        val sameWorkspaceSession = connection != null &&
+            previous.connection?.workspaceCoreId == connection.workspaceCoreId &&
             isSameSession(connection.sessionId, connection.storageEpoch)
-        ) {
-            notifier.cancelBot(suppressedBotId)
+        if (sameWorkspaceSession) {
+            val previousApprovalBots = previous.approvals.asSequence()
+                .filter { it.externalGroup == 0 }
+                .map { it.botId }
+                .toSet()
+            val cancelled = mutableSetOf<String>()
+            for (botId in previousApprovalBots) {
+                if (!next.hasLocalApproval(botId) && cancelled.add(botId)) {
+                    notifier.cancelBot(botId)
+                }
+            }
+            val previousUnreadBots = previous.bots.asSequence()
+                .filter { it.unreadCount > 0L }
+                .map { it.id }
+                .toSet()
+            for (bot in next.bots) {
+                if (bot.unreadCount <= 0L && bot.id in previousUnreadBots &&
+                    !next.hasLocalApproval(bot.id) && cancelled.add(bot.id)
+                ) {
+                    notifier.cancelBot(bot.id)
+                }
+            }
         }
 
         if (invalid) {
@@ -2619,7 +2712,9 @@ class Repository(
             return
         }
         val accountDigest = currentAccountDigest() ?: return
-        if (!_cliNotificationsEnabled.value) {
+        val rules = _notificationRules.value
+        val quietNow = rules.isQuietAt(clock())
+        if (!rules.anyEnabled) {
             for (bot in next.bots) {
                 val seq = bot.notificationSeq
                 if (seq != null && seq > 0L) {
@@ -2631,33 +2726,47 @@ class Repository(
         fun notificationName(bot: BotRow?): String = bot?.notificationTitle?.takeIf { it.isNotBlank() } ?: "NexBot"
         val knownApprovals = previous.approvals.map { it.id }.toSet()
         val approvedBots = mutableSetOf<String>()
-        for (approval in next.approvals) {
-            // An open conversation suppresses replies, but approvals still need a decision.
-            if (approval.externalGroup != 0 || approval.id in knownApprovals) continue
-            if (!approvedBots.add(approval.botId)) continue
-            val bot = next.bots.firstOrNull { it.id == approval.botId }
-            notifier.approval(
-                botId = approval.botId,
-                botName = notificationName(bot),
-                look = CompanionLook.chosen(bot, next.bots),
-                accountDigest = accountDigest,
-                preview = approval.toolName.takeIf { Regex("[A-Za-z0-9_.-]{1,48}").matches(it) }?.let { tool ->
-                    when (tool) {
-                        "plan.propose" -> "方案已整理好，可以开始吗？"
-                        "memory.forget" -> "需要清理相关记忆，允许吗？"
-                        "connector.call" -> "需要调用连接器，允许吗？"
-                        "agent.update" -> "需要修改助手资料，允许吗？"
-                        "device.phone" -> "需要操作安卓手机，允许吗？"
-                        "secret.delete" -> "需要删除密钥，允许吗？"
-                        "user.avatar" -> "需要修改账号头像，允许吗？"
-                        else -> {
-                            val label = Copy.approvalLabel(tool)
-                            if (label == tool) "有一项操作待你批准" else "需要${label}，允许吗？"
+        if (rules.attention) {
+            for (approval in next.approvals) {
+                // An open conversation suppresses replies, but approvals still need a decision.
+                if (approval.externalGroup != 0 || approval.id in knownApprovals) continue
+                if (!approvedBots.add(approval.botId)) continue
+                val bot = next.bots.firstOrNull { it.id == approval.botId }
+                val preview = approval.mobilePreview?.takeIf { it.isNotBlank() }
+                    ?: approval.toolName.takeIf { Regex("[A-Za-z0-9_.-]{1,48}").matches(it) }?.let { tool ->
+                        when (tool) {
+                            "plan.propose" -> "方案已整理好，可以开始吗？"
+                            "memory.forget" -> "需要清理相关记忆，允许吗？"
+                            "connector.call" -> "需要调用连接器，允许吗？"
+                            "agent.update" -> "需要修改助手资料，允许吗？"
+                            "device.phone" -> "需要操作安卓手机，允许吗？"
+                            "secret.delete" -> "需要删除密钥，允许吗？"
+                            "user.avatar" -> "需要修改账号头像，允许吗？"
+                            else -> {
+                                val label = Copy.approvalLabel(tool)
+                                if (label == tool) "有一项操作待你批准" else "需要${label}，允许吗？"
+                            }
                         }
                     }
-                },
-                eventId = "bot-approval:${approval.id}",
-            )
+                val requestMeta = NotificationRequestMeta(
+                    id = approval.id,
+                    kind = "permission",
+                    // Safety gate: never infer quick=true; keep Core's explicit boolean only.
+                    quick = if (approval.quick == true) true else null,
+                    command = approval.command,
+                    hash = approval.argumentHash.takeIf { it.isNotBlank() },
+                )
+                notifier.approval(
+                    botId = approval.botId,
+                    botName = notificationName(bot),
+                    look = CompanionLook.chosen(bot, next.bots),
+                    accountDigest = accountDigest,
+                    preview = preview,
+                    eventId = "bot-approval:${approval.id}",
+                    request = requestMeta,
+                    silent = quietNow,
+                )
+            }
         }
         for (bot in next.bots) {
             val seq = bot.notificationSeq
@@ -2677,6 +2786,22 @@ class Repository(
                 continue
             }
             val isReport = bot.notificationReport == true
+            val isUrgent = bot.notificationUrgent == true
+            if (isUrgent) {
+                if (!rules.attention) continue
+            } else if (isReport) {
+                if (quietNow) continue
+                when (rules.completion) {
+                    NotificationRules.Completion.Off -> continue
+                    NotificationRules.Completion.Long -> {
+                        val dur = bot.notificationDurationMs
+                        if (dur != null && dur < NotificationRules.Completion.LONG_TURN_MS) continue
+                    }
+                    NotificationRules.Completion.Always -> Unit
+                }
+            } else {
+                if (quietNow || !rules.replies) continue
+            }
             val preview = bot.notificationPreview ?: if (isReport) "查看最新回复" else null
             val eventId = if (seq != null) {
                 "bot-reply:${bot.id}:seq:$seq"
@@ -2690,8 +2815,10 @@ class Repository(
                 report = isReport,
                 accountDigest = accountDigest,
                 preview = preview,
-                urgent = bot.notificationUrgent == true,
+                urgent = isUrgent,
                 eventId = eventId,
+                silent = quietNow && isUrgent,
+                stage = bot.notificationStage,
             )
         }
     }

@@ -44,6 +44,10 @@ interface ConnectionStore {
 
     fun saveNotificationPreference(scopeKey: String, enabled: Boolean) = Unit
 
+    fun loadNotificationRules(scopeKey: String): String? = null
+
+    fun saveNotificationRules(scopeKey: String, json: String) = Unit
+
     fun load(): StoredConnection?
 
     fun save(connection: StoredConnection)
@@ -100,6 +104,13 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
         prefs.edit().putBoolean(NOTIFY_PREF_PREFIX + scopeKey, enabled).apply()
     }
 
+    override fun loadNotificationRules(scopeKey: String): String? =
+        prefs.getString(NOTIFY_RULES_PREFIX + scopeKey, null)
+
+    override fun saveNotificationRules(scopeKey: String, json: String) {
+        prefs.edit().putString(NOTIFY_RULES_PREFIX + scopeKey, json).apply()
+    }
+
     override fun load(): StoredConnection? {
         val sealed = prefs.getString(KEY, null) ?: return null
         val plain = box.open(sealed) ?: run {
@@ -128,5 +139,6 @@ class PrefsConnectionStore(context: Context, private val box: SecretBox) : Conne
         const val STORAGE_EPOCH_KEY = "web_storage_epoch"
         const val PENDING_CLEANUP_KEY = "pending_cleanup_namespaces"
         const val NOTIFY_PREF_PREFIX = "notify_pref_"
+        const val NOTIFY_RULES_PREFIX = "notify_rules_"
     }
 }

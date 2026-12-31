@@ -15,6 +15,8 @@ interface Notifier {
         eventId: String? = null,
         preview: String? = null,
         look: CompanionLook? = CompanionLook.Blue,
+        request: NotificationRequestMeta? = null,
+        silent: Boolean = false,
     ) = approval(botId, botName)
 
     fun reply(
@@ -26,6 +28,8 @@ interface Notifier {
         urgent: Boolean = false,
         look: CompanionLook? = CompanionLook.Blue,
         report: Boolean = false,
+        silent: Boolean = false,
+        stage: String? = null,
     ) = reply(botId, botName)
 
     fun cliSession(
@@ -35,6 +39,17 @@ interface Notifier {
         accountDigest: String?,
         eventId: String? = null,
         passive: Boolean = false,
+        stage: String? = null,
+        request: NotificationRequestMeta? = null,
+        silent: Boolean = false,
+    ) = Unit
+
+    fun actionFeedback(
+        kind: String,
+        targetId: String,
+        title: String,
+        body: String,
+        accountDigest: String?,
     ) = Unit
 
     fun cancelBot(botId: String) = Unit

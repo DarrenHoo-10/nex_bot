@@ -368,8 +368,37 @@ class CoreClient(
     suspend fun decide(approvalId: String, argumentHash: String, allow: Boolean) {
         post(
             "/api/approvals",
-            jsonBody("id" to approvalId, "hash" to argumentHash, "allow" to allow),
+            jsonBody("id" to approvalId, "hash" to argumentHash, "allow" to allow, "remember" to false),
             OkReply.serializer(),
+        )
+    }
+
+    /** One-shot CLI permission answer from a notification action (`always` is never sent). */
+    suspend fun cliAnswer(requestId: String, allow: Boolean) {
+        post(
+            "/api/cli-agents/answer",
+            jsonBody("id" to requestId, "decision" to if (allow) "allow" else "deny"),
+            JsonObject.serializer(),
+        )
+    }
+
+    /** Plain message reply to an Agent session from a notification RemoteInput action. */
+    suspend fun cliSend(
+        sessionKey: String,
+        text: String,
+        clientMessageId: String,
+        requestId: String,
+    ) {
+        post(
+            "/api/cli-agents/send",
+            jsonBody(
+                "key" to sessionKey,
+                "text" to text,
+                "delivery" to "send",
+                "clientMessageId" to clientMessageId,
+                "requestId" to requestId,
+            ),
+            JsonObject.serializer(),
         )
     }
 
