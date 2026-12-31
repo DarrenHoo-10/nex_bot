@@ -876,14 +876,20 @@ async fn turn_attribution_terminal_pushes_and_automated_actors_skip() {
         let batch = tx.cli_mobile_batch(now_ms() + 25_000, &cipher).await.unwrap();
         assert_eq!(batch.len(), 1);
 
-        // 2. Automated actors (bot:*, supervisor, secret:*, system, core, team:x:worker) -> turn_by_bot = 1!
-        for (i, actor) in [
-            "bot:b1",
-            "supervisor",
-            "secret:req-1",
-            "system",
-            "core",
-            "team:run-1:worker",
+        // 2. Automated actors (including peer `agent:*`, `group:*`, `group`, `bot`,
+        //    and `workbench` with `handoffContext`) -> turn_by_bot = 1!
+        for (i, (actor, args_json)) in [
+            ("bot:b1", "{}"),
+            ("bot", "{}"),
+            ("supervisor", "{}"),
+            ("secret:req-1", "{}"),
+            ("system", "{}"),
+            ("core", "{}"),
+            ("team:run-1:worker", "{}"),
+            ("agent:dev1:pi:peer", "{}"),
+            ("group:g1", "{}"),
+            ("group", "{}"),
+            ("workbench", r#"{"handoffContext":"summary"}"#),
         ]
         .into_iter()
         .enumerate()
@@ -891,10 +897,11 @@ async fn turn_attribution_terminal_pushes_and_automated_actors_skip() {
             let turn = (i as i64) + 2;
             sqlx::query(
                 "INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
-                 VALUES(app.current_wid(),$1,'dev1',$2,'send','{}','succeeded',$3,$4)",
+                 VALUES(app.current_wid(),$1,'dev1',$2,'send',$3,'succeeded',$4,$5)",
             )
             .bind(format!("op-auto-{turn}"))
             .bind(MAIN)
+            .bind(args_json)
             .bind(actor)
             .bind(now_ms() + turn)
             .execute(tx.connection())
@@ -910,7 +917,7 @@ async fn turn_attribution_terminal_pushes_and_automated_actors_skip() {
             .fetch_one(tx.connection())
             .await
             .unwrap();
-            assert_eq!(flag, 1, "actor {actor} must be classified as automated");
+            assert_eq!(flag, 1, "actor {actor} ({args_json}) must be classified as automated");
             assert!(
                 tx.cli_mobile_batch(now_ms() + 30_000, &cipher)
                     .await
@@ -919,6 +926,27 @@ async fn turn_attribution_terminal_pushes_and_automated_actors_skip() {
                 "actor {actor} must not push"
             );
         }
+
+        // 3. Plain `workbench` (user-queued send without handoffContext) -> human (`turn_by_bot = 0`).
+        sqlx::query(
+            "INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+             VALUES(app.current_wid(),'op-wb-human','dev1',$1,'send','{\"text\":\"hi\"}','succeeded','workbench',$2)",
+        )
+        .bind(MAIN)
+        .bind(now_ms() + 50)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        let ev_wb = json!({"type":"cli.turn","turn":50,"endedAt":200,"reason":"end"});
+        tx.cli_event(MAIN, &ev_wb, &cipher, "ws", "owner").await.unwrap();
+        let flag_wb: i64 = sqlx::query_scalar(
+            "SELECT turn_by_bot FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1",
+        )
+        .bind(MAIN)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(flag_wb, 0, "plain workbench without handoffContext must be human");
         tx.commit().await.unwrap();
     })
     .await;
@@ -1196,7 +1224,7 @@ async fn explain_uses_indexes_with_5000_sessions() {
                AND NOT EXISTS (SELECT 1 FROM app.cli_agent_workbench w WHERE w.wid = s.wid AND w.session_key = s.key AND (w.kind <> 'main' OR w.parent_id IS NOT NULL OR w.archived = 1 OR w.deleted_at IS NOT NULL))
                AND NOT EXISTS (SELECT 1 FROM app.cli_agent_workbench_segments seg JOIN app.cli_agent_workbench w ON (w.wid, w.id) = (seg.wid, seg.workbench_id) WHERE seg.wid = s.wid AND seg.session_key = s.key AND w.session_key IS DISTINCT FROM s.key)
                AND NOT EXISTS (SELECT 1 FROM app.cli_agent_ops o WHERE o.wid = s.wid AND o.session_key = s.key AND o.op = 'start' AND o.status = 'succeeded' AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%' OR (pg_input_is_valid(o.args_json, 'jsonb') AND jsonb_typeof(o.args_json::jsonb) = 'object' AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
-               AND NOT EXISTS (SELECT 1 FROM app.bot_cli_dispatches bd WHERE bd.wid = s.wid AND bd.session_key = s.key AND bd.status IN ('running', 'reviewing', 'needs_user'))",
+               AND NOT EXISTS (SELECT 1 FROM app.bot_cli_dispatches bd WHERE bd.wid = s.wid AND bd.session_key = s.key AND bd.status IN ('running', 'needs_user'))",
         )
         .bind(&vec!["dev1:pi:idle-1".to_owned(), "dev1:pi:idle-2".to_owned(), "dev1:pi:idle-3".to_owned()])
         .fetch_all(read.connection())
@@ -1226,6 +1254,123 @@ async fn explain_uses_indexes_with_5000_sessions() {
             3,
             "only the 2 running + 1 unseen sessions appear out of 5000"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ended_bot_dispatch_releases_mobile_root_and_never_emits_reviewing() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let cipher = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let now = now_ms();
+        seed_base(&db, &store, &ctx, &fence, "").await;
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for (idx, (status, reason)) in [
+            ("reviewing", "end"),
+            ("completed", "end"),
+            ("failed", "error"),
+            ("cancelled", "interrupted"),
+            ("accepted", "end"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("dev1:pi:disp-{idx}");
+            sqlx::query(
+                "INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at)
+                 VALUES(app.current_wid(),$1,'dev1','pi',$2,'','/repo','派单会话','idle',false,$3,1,$3)",
+            )
+            .bind(&key)
+            .bind(format!("disp-{idx}"))
+            .bind(now)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
+                 VALUES(app.current_wid(),$1,'b1',$2,'派活任务',$3,$4,$4,$5)",
+            )
+            .bind(format!("bd-{idx}"))
+            .bind(&key)
+            .bind(status)
+            .bind(now - 5_000)
+            .bind(now + 100)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,seen_at)
+                 VALUES(app.current_wid(),$1,'ws','owner',$2,$3,$3,$3,$4,$5,1,0)",
+            )
+            .bind(&key)
+            .bind(if reason == "error" { "error" } else { "done" })
+            .bind(now)
+            .bind(reason)
+            .bind((reason == "error").then_some("boom"))
+            .execute(tx.connection())
+            .await
+            .unwrap();
+
+            let roots = tx.cli_mobile_roots(std::slice::from_ref(&key)).await.unwrap();
+            assert!(
+                roots.contains(&key),
+                "closed dispatch status {status} must release session back to mobile roots"
+            );
+        }
+
+        // Closed/legacy dispatches must not emit `reviewing`, `dispatch`, or bump counts.
+        let att = tx
+            .compute_cli_attention(&AttentionInput {
+                now_ms: now + 30_000,
+                boot_ms: 0,
+                online_devices: None,
+                live_sessions: &HashMap::new(),
+                watched_keys: None,
+                cipher: Some(&cipher),
+                masks: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(att.needs_you, 0);
+        assert_eq!(att.unread, 0);
+        assert!(
+            att.frame["sessions"].as_array().unwrap().is_empty(),
+            "ended bot dispatches must not emit reviewing or unread rows: {}",
+            att.frame
+        );
+
+        // An independent pending request on a released session still surfaces `needs_you`.
+        let released_key = "dev1:pi:disp-0";
+        tx.cli_event(
+            released_key,
+            &json!({"type":"cli.request","id":"req-released","kind":"permission","tool":"Bash","summary":"run","expiresAt":now + 600_000}),
+            &cipher,
+            "ws",
+            "owner",
+        )
+        .await
+        .unwrap();
+        let att2 = tx
+            .compute_cli_attention(&AttentionInput {
+                now_ms: now + 30_000,
+                boot_ms: 0,
+                online_devices: None,
+                live_sessions: &HashMap::new(),
+                watched_keys: None,
+                cipher: Some(&cipher),
+                masks: None,
+            })
+            .await
+            .unwrap();
+        let row = find_session(&att2.frame, released_key).expect("released session with request");
+        assert_eq!(row["phase"], "needs_you");
+        assert!(row.get("dispatch").is_none());
+        assert_eq!(att2.needs_you, 1);
+        tx.commit().await.unwrap();
     })
     .await;
 }

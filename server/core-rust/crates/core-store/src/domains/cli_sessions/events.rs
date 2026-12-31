@@ -1,12 +1,4 @@
 use super::*;
-fn is_human_send_actor(actor: &str) -> bool {
-    !matches!(
-        actor,
-        "" | "team" | "supervisor" | "system" | "bot-links" | "core"
-    ) && !["team:", "bot:", "secret:"]
-        .iter()
-        .any(|prefix| actor.starts_with(prefix))
-}
 
 impl PgWrite {
     async fn is_automated_turn(
@@ -14,8 +6,8 @@ impl PgWrite {
         key: &str,
         prev_turn_ended_at: Option<i64>,
     ) -> Result<bool> {
-        let op: Option<(String, i64)> = sqlx::query_as(
-            "SELECT created_by, created_at
+        let op: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT created_by, created_at, args_json
              FROM app.cli_agent_ops
              WHERE wid = app.current_wid() AND session_key = $1
                AND op IN ('send', 'steer') AND status <> 'failed'
@@ -26,7 +18,7 @@ impl PgWrite {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        if let Some((actor, created_at)) = op
+        if let Some((actor, created_at, args_json)) = op
             && prev_turn_ended_at.is_none_or(|prev| created_at >= prev)
         {
             if let Some(run_id) = actor
@@ -53,7 +45,7 @@ impl PgWrite {
                     return Ok(false);
                 }
             }
-            return Ok(!is_human_send_actor(&actor));
+            return Ok(!recovery::human_op(&actor, Some(&args_json)));
         }
         sqlx::query_scalar(
             "SELECT EXISTS (

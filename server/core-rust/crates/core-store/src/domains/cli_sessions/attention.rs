@@ -184,7 +184,6 @@ fn phase_rank(phase: &str) -> i32 {
         "done" => 20,
         "working" => 30,
         "dispatched" => 31,
-        "reviewing" => 32,
         _ => 40,
     }
 }
@@ -233,7 +232,7 @@ impl<M> PgTx<M> {
     /// team workers (including pooled/reused workers), non-main / child / archived /
     /// deleted workbench rows, superseded workbench segments, sessions started by
     /// `team:*` / `bot:*` / `forkFrom`, and sessions with an open Bot dispatch
-    /// (`running`/`reviewing`/`needs_user`).
+    /// (`running`/`needs_user`).
     ///
     /// Callers with live in-memory session views should additionally exclude live
     /// `hidden`, `archived`, `forkOf`, and `sideOf` fields.
@@ -283,7 +282,7 @@ impl<M> PgTx<M> {
                AND NOT EXISTS (
                  SELECT 1 FROM app.bot_cli_dispatches bd
                  WHERE bd.wid = s.wid AND bd.session_key = s.key
-                   AND bd.status IN ('running', 'reviewing', 'needs_user')
+                   AND bd.status IN ('running', 'needs_user')
                )",
         )
         .bind(keys)
@@ -964,7 +963,7 @@ impl<M> PgTx<M> {
              FROM app.bot_cli_dispatches d
              JOIN app.bots b ON (b.wid, b.id) = (d.wid, d.bot_id)
              WHERE d.wid = app.current_wid() AND b.status <> 'deleted'
-               AND d.status IN ('running', 'reviewing', 'needs_user')
+               AND d.status IN ('running', 'needs_user')
              ORDER BY d.created_at ASC, d.legacy_seq ASC",
         )
         .fetch_all(self.connection())
@@ -1507,12 +1506,14 @@ impl<M> PgTx<M> {
                 && turn_reason != Some("interrupted")
                 && (!session.turn_by_bot || child);
             let handling = route.is_some_and(|r| {
-                r.dispatch_status.as_deref() == Some("accepted")
-                    || (!paused
-                        && (r.supervised
-                            || r.worker_lead
-                                .as_deref()
-                                .is_some_and(|lead| !lead.is_empty() && running_leads.contains(lead))))
+                matches!(
+                    r.dispatch_status.as_deref(),
+                    Some("completed" | "failed" | "cancelled" | "accepted" | "reviewing")
+                ) || (!paused
+                    && (r.supervised
+                        || r.worker_lead.as_deref().is_some_and(|lead| {
+                            !lead.is_empty() && running_leads.contains(lead)
+                        })))
             });
             let draining = online && session.state != "stopped" && auto_sending.contains(key);
             let asked = !is_child_session
@@ -1569,8 +1570,6 @@ impl<M> PgTx<M> {
                     "dispatched"
                 } else if session.state == "running" {
                     "working"
-                } else if dispatch.is_some_and(|d| d.effective_status() == "reviewing") {
-                    "reviewing"
                 } else if team.is_some_and(|t| t.working) || (has_result && draining) {
                     from_team_working = team.is_some_and(|t| t.working);
                     "working"
@@ -1670,7 +1669,7 @@ impl<M> PgTx<M> {
                             .flatten()
                     })
                     .unwrap_or(session.last_activity_at)
-            } else if matches!(phase, "dispatched" | "reviewing") {
+            } else if phase == "dispatched" {
                 dispatch.map_or(at, |d| d.updated_at)
             } else {
                 session.phase_since.unwrap_or(at)

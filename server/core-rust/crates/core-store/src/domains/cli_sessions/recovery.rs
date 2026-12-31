@@ -14,10 +14,26 @@ pub(super) fn strict(row: &Value, body: &Value) -> bool {
         && (body["noQueueFallback"] == true || worker)
 }
 pub(super) fn human(actor: &str) -> bool {
-    !matches!(actor, "" | "team" | "supervisor" | "system" | "bot-links")
-        && !["team:", "bot:", "secret:", "agent:"]
-            .iter()
-            .any(|prefix| actor.starts_with(prefix))
+    !matches!(
+        actor,
+        "" | "team" | "supervisor" | "system" | "bot-links" | "core" | "group" | "bot"
+    ) && !["team:", "bot:", "secret:", "agent:", "group:"]
+        .iter()
+        .any(|prefix| actor.starts_with(prefix))
+}
+pub(super) fn human_op(actor: &str, args_json: Option<&str>) -> bool {
+    if !human(actor) {
+        return false;
+    }
+    if actor == "workbench"
+        && args_json
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .is_some_and(|o| o.contains_key("handoffContext"))
+    {
+        return false;
+    }
+    true
 }
 fn hidden_command(body: &Value) -> bool {
     matches!(
