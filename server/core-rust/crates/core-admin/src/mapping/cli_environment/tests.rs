@@ -2,7 +2,7 @@ use super::*;
 use crate::import::{Plan, Snapshot};
 
 #[tokio::test]
-async fn legacy_import_keeps_device_scoped_keys_and_metadata() {
+async fn legacy_schema_143_without_pool_json_imports_cli_agent_accounts() {
     core_store::postgres::fixture::isolated(|db|async move{
  let path=std::env::temp_dir().join(format!("core_test_{}.db",uuid::Uuid::new_v4()));
  rusqlite::Connection::open(&path).unwrap().execute_batch(r#"

@@ -23,6 +23,7 @@ pub(super) fn read_only(op: &str, args: &Value) -> bool {
             // D24 account_probe projects a snapshot. Its receipt must survive
             // the socket so recovery can look it up by the original source.
             | "account_shell_scan"
+            | "account_pool_scan"
             | "harness_status"
     ) || op == "git" && args["action"] == "info"
 }
