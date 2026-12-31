@@ -158,11 +158,20 @@ class NotificationNotifier(private val context: Context) : Notifier {
         title: String,
         body: String,
         accountDigest: String?,
+        failedReplyText: String?,
+        stage: String?,
     ) {
         if (!allowed()) return
         val channel = if (enabled(ACTION_CHANNEL)) ACTION_CHANNEL else if (enabled(QUIET_CHANNEL)) QUIET_CHANNEL else return
         val subject = sanitizeNotificationLine(title, context.getString(R.string.app_name), MAX_TITLE_CHARS)
         val message = sanitizeNotificationLine(body, "操作未成功，请打开应用查看", 150)
+        val preservedReply = failedReplyText?.trim()?.takeIf { it.isNotEmpty() }
+        val expandedMessage = if (preservedReply != null) {
+            formatReplyFailureExpandedText(message, preservedReply)
+        } else {
+            message
+        }
+        val canReplyAgain = preservedReply != null && !accountDigest.isNullOrBlank()
         val pending = PendingIntent.getActivity(
             context,
             requestCodeFor("feedback:$kind", targetId),
@@ -173,21 +182,30 @@ class NotificationNotifier(private val context: Context) : Notifier {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(subject)
             .setContentText(message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expandedMessage))
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
             .setContentIntent(pending)
+        if (canReplyAgain) {
+            attachReplyAction(builder, kind, targetId, subject, stage, accountDigest!!, requestCodeSuffix = "feedback")
+        }
         runCatching {
-            manager.notify("${TAG_PREFIX}feedback:$kind:$targetId", FEEDBACK_NOTIFICATION_ID, builder.build())
+            manager.notify(feedbackTag(kind, targetId), FEEDBACK_NOTIFICATION_ID, builder.build())
         }
     }
 
     override fun cancelBot(botId: String) {
-        if (botId.isNotBlank()) cancelChild(botTag(botId), BOT_NOTIFICATION_ID)
+        if (botId.isNotBlank()) {
+            cancelChild(botTag(botId), BOT_NOTIFICATION_ID)
+            cancelChild(feedbackTag(TARGET_BOT, botId), FEEDBACK_NOTIFICATION_ID)
+        }
     }
 
     override fun cancelCliSession(sessionKey: String) {
-        if (sessionKey.isNotBlank()) cancelChild(cliTag(sessionKey), CLI_NOTIFICATION_ID)
+        if (sessionKey.isNotBlank()) {
+            cancelChild(cliTag(sessionKey), CLI_NOTIFICATION_ID)
+            cancelChild(feedbackTag(TARGET_CLI, sessionKey), FEEDBACK_NOTIFICATION_ID)
+        }
     }
 
     @Synchronized
@@ -396,28 +414,41 @@ class NotificationNotifier(private val context: Context) : Notifier {
             return
         }
         if (canShowReplyButton(status, request)) {
-            val remoteInput = RemoteInput.Builder(NotificationActionReceiver.KEY_REPLY_TEXT)
-                .setLabel(context.getString(R.string.notification_reply))
-                .build()
-            val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val replyPending = PendingIntent.getBroadcast(
-                context,
-                requestCodeFor("reply:$kind", targetId),
-                buildActionIntent(NotificationActionReceiver.ACTION_REPLY, kind, targetId, title, accountDigest, stage, null),
-                replyFlags,
-            )
-            val replyAction = NotificationCompat.Action.Builder(0, context.getString(R.string.notification_reply), replyPending)
-                .addRemoteInput(remoteInput)
-                .setAuthenticationRequired(true)
-                .setShowsUserInterface(false)
-                .setAllowGeneratedReplies(false)
-                .build()
-            builder.addAction(replyAction)
+            attachReplyAction(builder, kind, targetId, title, stage, accountDigest)
         }
+    }
+
+    private fun attachReplyAction(
+        builder: NotificationCompat.Builder,
+        kind: String,
+        targetId: String,
+        title: String,
+        stage: String?,
+        accountDigest: String,
+        requestCodeSuffix: String? = null,
+    ) {
+        val remoteInput = RemoteInput.Builder(NotificationActionReceiver.KEY_REPLY_TEXT)
+            .setLabel(context.getString(R.string.notification_reply))
+            .build()
+        val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val requestKind = if (requestCodeSuffix.isNullOrBlank()) "reply:$kind" else "reply:$requestCodeSuffix:$kind"
+        val replyPending = PendingIntent.getBroadcast(
+            context,
+            requestCodeFor(requestKind, targetId),
+            buildActionIntent(NotificationActionReceiver.ACTION_REPLY, kind, targetId, title, accountDigest, stage, null),
+            replyFlags,
+        )
+        val replyAction = NotificationCompat.Action.Builder(0, context.getString(R.string.notification_reply), replyPending)
+            .addRemoteInput(remoteInput)
+            .setAuthenticationRequired(true)
+            .setShowsUserInterface(false)
+            .setAllowGeneratedReplies(false)
+            .build()
+        builder.addAction(replyAction)
     }
 
     private fun buildActionIntent(
@@ -543,6 +574,8 @@ class NotificationNotifier(private val context: Context) : Notifier {
         internal fun botTag(botId: String): String = "${TAG_PREFIX}bot:$botId"
 
         internal fun cliTag(sessionKey: String): String = "${TAG_PREFIX}cli:$sessionKey"
+
+        internal fun feedbackTag(kind: String, targetId: String): String = "${TAG_PREFIX}feedback:$kind:$targetId"
 
         internal fun requestCodeFor(kind: String, targetId: String): Int =
             "$kind:$targetId".hashCode() and 0x7FFFFFFF

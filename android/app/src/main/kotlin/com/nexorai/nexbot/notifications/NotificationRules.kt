@@ -179,8 +179,14 @@ internal fun classifyActionFailure(
         )
     }
     if (isReply) {
-        return ActionFailureFeedback(body = "回复未发出，请打开应用查看", isStale = false)
+        return ActionFailureFeedback(body = "回复未发出", isStale = false)
     }
     val body = if (trimmed.isEmpty()) "操作未成功，请打开应用查看" else "操作未成功：$trimmed"
     return ActionFailureFeedback(body = body, isStale = false)
+}
+
+internal fun formatReplyFailureExpandedText(headline: String, failedReplyText: String?): String {
+    val cleanHeadline = headline.trim().ifEmpty { "回复未发出" }
+    val cleanDraft = failedReplyText?.trim().orEmpty()
+    return if (cleanDraft.isEmpty()) cleanHeadline else "$cleanHeadline\n$cleanDraft"
 }

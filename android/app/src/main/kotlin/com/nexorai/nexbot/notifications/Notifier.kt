@@ -50,6 +50,8 @@ interface Notifier {
         title: String,
         body: String,
         accountDigest: String?,
+        failedReplyText: String? = null,
+        stage: String? = null,
     ) = Unit
 
     fun cancelBot(botId: String) = Unit

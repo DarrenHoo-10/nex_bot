@@ -119,6 +119,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         title = title,
                         body = feedback.body,
                         accountDigest = verifiedDigest,
+                        failedReplyText = if (action == ACTION_REPLY) replyText else null,
+                        stage = stage,
                     )
                 }
             } finally {

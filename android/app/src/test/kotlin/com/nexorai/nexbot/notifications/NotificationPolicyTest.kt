@@ -101,7 +101,12 @@ class NotificationPolicyTest {
         assertEquals("该请求已处理或已过期", stale.body)
         val replyErr = classifyActionFailure(503, null, "离线", isReply = true)
         assertFalse(replyErr.isStale)
-        assertEquals("回复未发出，请打开应用查看", replyErr.body)
+        assertEquals("回复未发出", replyErr.body)
+        assertEquals(
+            "回复未发出\n请先合并测试分支",
+            formatReplyFailureExpandedText(replyErr.body, "  请先合并测试分支  "),
+        )
+        assertEquals("回复未发出", formatReplyFailureExpandedText(replyErr.body, "   "))
     }
 
     @Test
