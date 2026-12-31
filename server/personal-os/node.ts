@@ -6,7 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { DatabaseSync } from "node:sqlite";
 import { isIP } from "node:net";
 import { WebSocket } from "ws";
-import { hash, now, text, type CoreStore } from "./store.ts";
+import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS, hash, now, text, type NodeSecretStore } from "./node-utils.ts";
 import os from "node:os";
 import { ComputerExecutor, isDeviceRead, type ComputerExecutorOptions, type PreviewTarget } from "./computer.ts";
 import { PowerHelperSupervisor, type PowerHelperDiagnostics, type PowerHelperOptions } from "./power-helper.ts";
@@ -28,7 +28,6 @@ import {
   verifyProcessTreeExited,
   type EndProcessTreeOptions,
 } from "./cli-agents-node/ownership.ts";
-import { DEVICE_DEADLINE_MS, DEVICE_LEASE_MS } from "./devices.ts";
 import { CLI_LINK_FRAME_MAX } from "../../shared/cli-agents.ts";
 import { CLI_VIDEO_MAX_BYTES, cliVideoMime, isVideoFileName } from "../../shared/cli-images.ts";
 import {
@@ -1600,7 +1599,7 @@ export class DeviceNode {
     };
   }
   constructor(
-    readonly store: Pick<CoreStore, "dir" | "get" | "run" | "encrypt" | "decrypt">,
+    readonly store: NodeSecretStore,
     readonly changed: () => void,
     enabled = true,
     readonly agent: AgentModeOptions | null = null,

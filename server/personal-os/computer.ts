@@ -7,7 +7,7 @@ import { secretRefsIn } from "../../shared/secrets.ts";
 import { NexComputerDriver, type NexComputerTarget } from "./computer-native.ts";
 import { WindowsComputerPreviewDriver, type WindowsComputerPreviewOptions } from "./computer-windows-preview.ts";
 import { sameProcessStart } from "./cli-agents-node/liveness.ts";
-import { phoneReads } from "./phone.ts";
+import { phoneReads } from "./node-utils.ts";
 
 // Both NexComputer and cua-driver use the same operation and permission boundary.
 export const computerReads: readonly string[] = [

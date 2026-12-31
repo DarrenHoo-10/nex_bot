@@ -9,7 +9,7 @@ import { WebSocket } from "ws";
 import { NexComputerDriver } from "./computer-native.ts";
 import { ComputerExecutor, nativeSdkLibraryName } from "./computer.ts";
 import { DeviceNode } from "./node.ts";
-import { hash, now } from "./store.ts";
+import { hash, now } from "./node-utils.ts";
 
 // Keep the real pipes and Unix sockets. Only LaunchServices is simulated on Linux.
 const launch = vi.hoisted(() => vi.fn());
