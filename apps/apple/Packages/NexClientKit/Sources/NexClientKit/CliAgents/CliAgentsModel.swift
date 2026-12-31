@@ -3601,13 +3601,8 @@ public final class CliAgentsModel {
         case .telemetry(let key, let telemetry):
             guard subscribed[key] != nil else { return }
             if telemetries[key] != telemetry { telemetries[key] = telemetry }
-        case .suggestion(let key, let suggestion):
-            guard subscribed[key] != nil else { return }
-            if suggestion.text.isEmpty {
-                if suggestions[key] != nil { suggestions[key] = nil }
-            } else if suggestions[key] != suggestion {
-                suggestions[key] = suggestion
-            }
+        case .suggestion:
+            break // Ignore predictions from older Core versions.
         case .workbench(let rows):
             workbenchGeneration += 1
             setWorkbench(rows)

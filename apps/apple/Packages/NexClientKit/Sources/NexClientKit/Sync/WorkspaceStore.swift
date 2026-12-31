@@ -83,10 +83,6 @@ public final class WorkspaceStore {
     /// Changing a model can leave translation enabled while invalidating its result text.
     public internal(set) var cliTranslationState: CliTranslationSettings?
     public var cliTranslationEnabled: Bool? { cliTranslationState.map { $0.version > 0 && $0.available } }
-    public internal(set) var cliNextStepState: CliNextStepSettings?
-    @ObservationIgnored internal var cliNextStepReadGeneration = 0
-    @ObservationIgnored internal var cliNextStepWriteGeneration = 0
-    @ObservationIgnored internal var cliNextStepInFlightSaves = 0
     var pendingAgentModels: [String: AgentModelChoice] = [:]
     var savedAgentModels: [String: AgentModelReceipt] = [:]
     /// Called once when the session ends (expired, revoked, identity unavailable).
@@ -1543,10 +1539,6 @@ public final class WorkspaceStore {
         optimisticMainReads.removeAll(); optimisticTopicReads.removeAll()
         notifiedApprovalIDs.removeAll(); notifiedApprovalOrder.removeAll(); notifiedBotSeqs.removeAll()
         cliTranslationState = nil
-        cliNextStepState = nil
-        cliNextStepReadGeneration &+= 1
-        cliNextStepWriteGeneration &+= 1
-        cliNextStepInFlightSaves = 0
         clearLocalAssets()
         privacyDeadline?.cancel(); privacyDeadline = nil; staleTopicKeys.removeAll()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []

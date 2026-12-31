@@ -23,6 +23,7 @@ import { DaemonIpcClient, type PeerIdentity } from "./daemon-ipc.ts";
 import {
   isStopDesired,
   needsCleanupOnly,
+  UNSCOPED_STOP_LEDGER_REASON,
   ProfileLockManager,
   type DesiredDaemonState,
   type LockEnvironment,
@@ -507,7 +508,10 @@ export async function inspectInstallProfilesForHandoff(options: {
         canProceed: false,
         allIdle: false,
         profiles: inspected,
-        reason: "profile_cleanup_pending",
+        // Checking installation readiness must never repair or stop another profile.
+        reason: !ledger.scopeKey && ledger.unverifiedTargets.some(
+          (item) => item.kind === "scope_unverifiable" && item.reason === UNSCOPED_STOP_LEDGER_REASON,
+        ) ? "profile_scope_unverified" : "profile_cleanup_pending",
         error: `配置目录存在未完成清场任务（${profileDir}），已延后更新`,
       };
     }

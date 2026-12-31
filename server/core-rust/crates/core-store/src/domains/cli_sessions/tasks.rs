@@ -40,6 +40,16 @@ pub enum State {
 }
 
 impl<M> PgTx<M> {
+    /// Match cli_take_task's strict stale-running cutoff. This is a hint only:
+    /// claiming still rechecks the row atomically in a separate transaction.
+    pub async fn cli_task_deadline(&mut self, kind: &str) -> Result<Option<i64>> {
+        sqlx::query_scalar("SELECT least(
+            (SELECT min(due_at) FROM app.cli_tasks WHERE wid=app.current_wid() AND kind=$1 AND state='pending'),
+            (SELECT min(due_at) FROM app.cli_tasks WHERE wid=app.current_wid() AND kind=$1 AND state='unknown'),
+            (SELECT min(updated_at)+120001 FROM app.cli_tasks WHERE wid=app.current_wid() AND kind=$1 AND state='running'))")
+            .bind(kind).fetch_one(self.connection()).await.map_err(db_error)
+    }
+
     pub async fn cli_task_state(
         &mut self,
         kind: &str,
@@ -132,6 +142,17 @@ impl<M> PgTx<M> {
     }
 }
 impl PgWrite {
+    pub(super) fn wake_cli_task(&mut self, kind: &str) {
+        let topic = match kind {
+            "attention" => "cli.attention",
+            "supervision" => "cli.supervision",
+            "translation" => "cli.translation",
+            "fork" => "cli.fork",
+            _ => return,
+        };
+        self.notify_on_commit(topic);
+    }
+
     pub async fn cli_schedule(
         &mut self,
         kind: &str,
@@ -141,9 +162,12 @@ impl PgWrite {
         due: i64,
         c: &WorkspaceCipher,
     ) -> Result<()> {
-        sqlx::query("INSERT INTO app.cli_tasks(wid,kind,session_key,source_key,input,state,due_at,updated_at)
+        let inserted = sqlx::query("INSERT INTO app.cli_tasks(wid,kind,session_key,source_key,input,state,due_at,updated_at)
  VALUES(app.current_wid(),$1,$2,$3,$4,'pending',$5,$6) ON CONFLICT DO NOTHING")
  .bind(kind).bind(key).bind(source).bind(c.encrypt_json(input)?).bind(due).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        if inserted.rows_affected() > 0 {
+            self.wake_cli_task(kind);
+        }
         Ok(())
     }
     pub async fn cli_plan_summary(
@@ -203,11 +227,6 @@ impl PgWrite {
         self.mobile_pending(key, v, c).await?;
         self.cli_schedule("attention", key, &src, v, now + 300, c)
             .await?;
-        if self.cli_settings("next-step/settings").await?["enabled"] == true && v["reason"] == "end"
-        {
-            self.cli_schedule("next_step", key, &src, v, now + 1500, c)
-                .await?;
-        }
         self.plan_supervision(key, v, c).await
     }
     pub async fn cli_restore_actions(&mut self, c: &WorkspaceCipher) -> Result<bool> {
@@ -285,6 +304,9 @@ impl PgWrite {
  .bind(&t.kind).bind(&t.source).bind(state).bind(body).bind(now).bind(t.attempt).bind(&t.key).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() == 0 {
             return Err(CoreError::Conflict);
+        }
+        if state == "unknown" {
+            self.wake_cli_task(&t.kind);
         }
         if t.kind == "summary" && result.as_ref().is_ok_and(|v| v["skipped"] == true) {
             return Ok(());

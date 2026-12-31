@@ -578,3 +578,22 @@ impl PgWrite {
         Ok(())
     }
 }
+
+impl crate::postgres::PgRead {
+    /// Use the same clocks and filters as cli_expire and vault_expire_cli.
+    pub async fn cli_expiry_delay(&mut self, now: i64) -> Result<Option<i64>> {
+        sqlx::query_scalar(
+            "SELECT least(
+          (SELECT min(expires_at) FROM app.cli_agent_requests
+            WHERE wid=app.current_wid() AND status='pending') - $1::bigint,
+          (SELECT min(expires_at) FROM app.vault_requests
+            WHERE wid=app.current_wid() AND status='pending' AND cli_request_id IS NOT NULL
+              AND cli_request_id<>'' AND requester LIKE 'cli:%')
+            - floor(extract(epoch FROM clock_timestamp())*1000)::bigint)",
+        )
+        .bind(now)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+}

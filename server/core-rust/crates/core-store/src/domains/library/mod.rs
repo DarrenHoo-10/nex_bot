@@ -377,6 +377,9 @@ impl PgWrite {
         .await
         .map_err(db_error)?
         .rows_affected();
+        if changed > 0 {
+            self.notify_on_commit("library.drafts");
+        }
         if !enabled && changed > 0 {
             // Catch any draft committed between the first DELETE and the
             // settings version bump; still-uncommitted drafts fail the

@@ -43,6 +43,7 @@ async fn claimed(db: &Database) -> Driver {
         stop: CancellationToken::new(),
         vault: None,
         sync: None,
+        job_concurrency: None,
     }
 }
 

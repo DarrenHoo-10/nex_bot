@@ -283,3 +283,36 @@ async fn binding_and_remove_validate_the_same_target_across_dispatch_and_receipt
         assert_eq!(tx.cli_switch(&switch("second",2),&cipher).await,Err(CoreError::Busy));
     }).await;
 }
+
+#[tokio::test]
+async fn account_snapshot_skips_identical_rows_and_fences_empty_replacements() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let socket = Uuid::new_v4();
+        db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+              VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let first = json!({"id":"first","engine":"pi","name":"first","builtIn":false,
+            "isDefault":false,"sharedHome":false,"continuationKey":"dir","dirLabel":"","status":"ok"});
+        let mut other = first.clone();
+        other["id"] = json!("second");
+        let parse = |v| AccountSnapshot::parse("d", &v).unwrap();
+        tx.cli_replace_accounts(socket, parse(json!([first,other]))).await.unwrap();
+        sqlx::query("UPDATE app.cli_agent_accounts SET updated_at=1 WHERE wid=app.current_wid()")
+            .execute(tx.connection()).await.unwrap();
+        other["name"] = json!("changed");
+        tx.cli_replace_accounts(socket, parse(json!([other,first]))).await.unwrap();
+        let rows: Vec<(String,String,bool)> = sqlx::query_as("SELECT account_id,name,updated_at=1
+            FROM app.cli_agent_accounts WHERE wid=app.current_wid() ORDER BY account_id")
+            .fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(rows, vec![("first".into(),"first".into(),true), ("second".into(),"changed".into(),false)]);
+        assert!(tx.cli_replace_accounts(Uuid::new_v4(), parse(json!([]))).await.is_err());
+        assert_eq!(tx.cli_accounts("d").await.unwrap().len(), 2);
+        tx.cli_replace_accounts(socket, parse(json!([]))).await.unwrap();
+        assert!(tx.cli_accounts("d").await.unwrap().is_empty());
+        tx.commit().await.unwrap();
+    }).await;
+}

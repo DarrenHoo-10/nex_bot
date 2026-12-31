@@ -287,6 +287,9 @@ impl PgWrite {
             .bind(wid).bind(&rid).bind(kind).bind(id).bind(scene).bind(form).bind(requester)
             .bind(conv).bind(cli_req).bind(tool_call_id).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected).bind(&request_hash)
             .execute(self.connection()).await.map_err(db_error)?;
+        if cli_req.is_some() && requester.starts_with("cli:") {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+        }
         let card = self
             .vault_card(CardLookup::Id(&rid))
             .await?
