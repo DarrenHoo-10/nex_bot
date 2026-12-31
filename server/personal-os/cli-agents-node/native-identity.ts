@@ -19,7 +19,8 @@ export type NativeCallerSource = (typeof NATIVE_CALLER_SOURCES)[number];
 
 /** Public lead collaboration commands available from native CLI / Codex MCP sessions.
  * Worker-only commands (`task`, `ask`, `report`, `escalate`, `note`) and non-team commands
- * (`secret`, `todo`, `kb`, `memory`, `linux`) are intentionally excluded. */
+ * (`secret`, `todo`, `kb`, `memory`, `linux`) are intentionally excluded. `board` is shared
+ * by both lead (including native lead) and active worker sessions. */
 export const NATIVE_PUBLIC_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "devices",
   "wake",
@@ -36,6 +37,7 @@ export const NATIVE_PUBLIC_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "stop",
   "decide",
   "done",
+  "board",
 ]);
 
 /** Internal prompt-hook commands (never exposed as CLI subcommands or MCP tools). */
@@ -55,6 +57,10 @@ export const NATIVE_MUTATING_TEAM_COMMANDS: ReadonlySet<string> = new Set([
   "done",
   "pull-ack",
 ]);
+
+export function isNativeMutatingCommand(command: string, args?: Record<string, unknown>): boolean {
+  return NATIVE_MUTATING_TEAM_COMMANDS.has(command) || (command === "board" && args?.action !== "read");
+}
 
 export function isAllowedNativeCommand(source: NativeCallerSource, command: string): boolean {
   if (source === "codex-hook" || source === "claude-hook") {

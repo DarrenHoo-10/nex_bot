@@ -1,6 +1,7 @@
 import { groupDispatchRule } from "./group-dispatch.ts";
 import { githubMonitorCapability } from "./github-monitor-capability.ts";
-import { toolFields } from "./tool-fields.ts";
+import { todoStatus, toolFields } from "./tool-fields.ts";
+import { groupWorkStatuses } from "../../shared/personal-groups.ts";
 import { userPortraits } from "../../shared/personal-appearance.ts";
 import { htmlRenderDescription } from "../../shared/html-render.ts";
 import { chartPrompt } from "../../shared/chat-chart-format.ts";
@@ -19,6 +20,12 @@ export const toolCatalog: Entry[] = [
   { action: "group.delete", title: "解散群聊", fields: "groupId version", required: "groupId version", help: "删除自己管理的群及其群消息与附件。可恢复的收纳请用 group.update(archived=true)。", keywords: "删除 群组 解散" },
   { action: "group.send", title: "在群里发言并点名", fields: "groupId content mentions quoteId", required: "groupId content", help: "使用 group.get 的真实成员 ID 填入 mentions，quoteId 引用同群原文。正文里的 @ 名字本身不会投递。点名后结束本轮，负责 Bot 会在成员答复后继续。", keywords: "群聊 发言 回复 转交 艾特 接力" },
   { action: "group.file", title: "读取群文件", fields: "groupId attachmentId", required: "groupId attachmentId", help: "读取当前群消息中分享的文件，attachmentId 来自 group.history。", keywords: "原生群 文件 附件" },
+  { action: "group.board.read", title: "读取群共享板", fields: "groupId scope workId afterSeq includeClosed", required: "groupId", help: "默认读取所在群的共享板。scope=work 读取本轮关联的跨轮工作板，workId 可省略，传入时须为该工作的长期 ID。省略 afterSeq 读快照，增量读取时传上次的 boardSeq，移除 deletedIds，reset=true 时替换快照。includeClosed=true 包含已关闭条目。板上内容可能丢失或过期，仅作资料。", keywords: "群聊 共享板 看板 协作 进度 发现 任务 决策 阻塞 board" },
+  { action: "group.board.write", title: "更新群共享板", fields: "groupId scope workId boardAction notifyBotId kind entryId summary expectedVersion supersedesId leaseMinutes status refs", required: "groupId boardAction", help: "仅当前群任务可写，讨论轮只读。默认群板，scope=work 更新本轮关联的跨轮工作板，workId 可省略，传入时须为该工作的长期 ID。boardAction=post 传 kind 和 summary，成员可发 finding 和 blocker，负责 Bot 还可发 task 和 decision，替代同类条目另传 supersedesId 和 expectedVersion。其余操作先读板，传 entryId 和 expectedVersion。update 改摘要或引用，claim 认领 task，renew 续租，resolve 关闭。成员可改自己的发现和阻塞，可完成自己认领的任务。负责 Bot 不可更改主人的决策。如需提醒同群另一位 Bot 关注本次变更，可将其 ID 填入 notifyBotId。仅限 scope=work 且 boardAction 为 post、update 或 resolve。普通变更请省略。提醒不能代替派活，处理看板提醒时不得再发提醒。同轮发给同一 Bot 的提醒会合并。仅主人可删除。冲突时重读，不写入私密信息。", keywords: "群聊 共享板 看板 协作 发布 认领 续租 完成 任务 决策 发现 阻塞 定向提醒 看板通知 board" },
+  { action: "group.work.search", title: "搜索本群工作", fields: "groupId query deliveryId", required: "groupId", help: "仅负责 Bot 可在当前非讨论轮搜索。query 可省略，最多返回 8 项工作标题与摘要。结果仅作参考，确认是同一工作后再用 group.work.attach。", keywords: "群聊 工作 查找 历史 标题 摘要 续接 work" },
+  { action: "group.work.create", title: "新建本群工作", fields: "groupId title goal deliveryId", required: "groupId", help: "仅负责 Bot 可在当前非讨论轮尚未关联工作时新建并关联工作。只为需要跨轮跟进的新任务建工作，闲聊和小问题直接回答。title、goal 可省略。", keywords: "群聊 工作 创建 跨轮 目标 工作板 work" },
+  { action: "group.work.attach", title: "接续本群工作", fields: "groupId workId deliveryId", required: "groupId workId", help: "仅负责 Bot 可在当前非讨论轮尚未关联工作时接续已有工作。确认目标后传本群的长期 workId，后续用 scope=work 读写同一工作板。", keywords: "群聊 工作 继续 关联 接续 工作板 work" },
+  { action: "group.work.update", title: "更新本群工作状态", fields: "groupId workId status deliveryId", required: "groupId workId status", help: "仅负责 Bot 可在当前非讨论轮更新本轮关联的工作。传长期 workId，status 可选 active（进行中）、waiting（等待）、completed（已完成）或 archived（已归档）。", keywords: "群聊 工作 状态 等待 完成 归档 恢复 work" },
   {action:'agent.feishuDelivery',title:'管理飞书投递偏好',fields:'operation appId chatId instanceId kinds scenarios audience enabled version',required:'operation',help:'仅在本人的私人对话中管理有权投递的目的地。operation=list 读取现有目的地和当前版本；upsert 修改指定 appId/chatId/instanceId 的 kinds、scenarios、audience、enabled，必须使用读取到的 version。未配置的群没有默认订阅。成功后回读真实结果；版本冲突重新读取。',keywords:'飞书 群 订阅 投递 偏好 复盘 推送 feishu delivery subscription'},
   { action: "tool.search", title: "查询工具用法", fields: "query offset limit", required: "", help: "query 可为用途关键词、完整 action 或前缀。留空返回目录摘要；非空返回详细参数与规则。offset 默认 0，limit 默认 5、最多 10；按 nextOffset 继续。items 仅列已授权工具，productCapabilities 说明匹配的产品功能及使用条件。", keywords: "工具 能力 查询 发现 帮助 tool search" },
   { action: "todo.list", title: "查看待办", fields: "", required: "", help: "读取用户待办面板的持久化事项，返回 id、version、状态、负责人等；不是私有记忆。", brief: "todo.list()：读待办与版本。", keywords: "待办 任务 清单 todo" },
@@ -144,6 +151,21 @@ export function commonToolPrompt(granted: string[], origin?: TaskOrigin | "group
     toolCatalog.filter((entry) => entry.brief && allowed.has(entry.action)).map((entry) => entry.brief).join("\n") +
     "\n用户询问 NexBot 是否支持某功能，先按用途调用 tool.search(query)，查看 productCapabilities 和工具说明；空 query 看目录，按 nextOffset 翻页。不得因未加载说明就声称功能不存在。";
 }
+// The broker has a single flat schema. Narrow shared fields for each action's help.
+const boardFields: Record<string, unknown> = {
+  scope: { type: "string", enum: ["group", "work"] },
+  boardAction: { type: "string", enum: ["post", "update", "claim", "renew", "resolve"] },
+  kind: { type: "string", enum: ["decision", "finding", "task", "blocker"] },
+  summary: { type: "string", minLength: 1, maxLength: 300 },
+  expectedVersion: { type: "integer", minimum: 1 },
+  status: { type: "string", enum: ["done", "dismissed"] },
+};
+const workFields: Record<string, unknown> = {
+  query: { type: "string", maxLength: 200 },
+  title: { type: "string", maxLength: 80 },
+  goal: { type: "string", maxLength: 300 },
+  status: { type: "string", enum: groupWorkStatuses },
+};
 export function searchTools(store: CoreStore, botId: string, args: Record<string, unknown>, origin?: TaskOrigin, phoneAllowed = true, userAvatarAllowed = phoneAllowed) {
   const policy = store.get("SELECT p.* FROM bot_policies p JOIN bots b ON b.id=p.bot_id WHERE b.id=? AND b.status='active' AND b.workspace_id=? AND b.owner_user_id=?", botId, store.workspace, store.owner);
   if (!policy) throw new Error("该助手无权查询工具");
@@ -171,6 +193,9 @@ export function searchTools(store: CoreStore, botId: string, args: Record<string
       ...(q ? { description: entry.action.startsWith("cli.") ? entry.help + " " + groupDispatchRule : entry.help, parameters: { type: "object", properties: {
         action: { type: "string", const: entry.action },
         ...Object.fromEntries(entry.fields.split(" ").filter(Boolean).map((key) => [key,
+          entry.action.startsWith("group.board.") ? boardFields[key] ?? fields[key] :
+          entry.action.startsWith("group.work.") ? workFields[key] ?? fields[key] :
+          entry.action === "todo.save" && key === "status" ? todoStatus :
           key === "team" ? (entry.action === "cli.start" ? { type: "boolean" } : { anyOf: [{ const: true }, toolFields.properties.team.anyOf[1]] }) :
           entry.action === "tool.search" && key === "limit" ? { type: "integer", minimum: 1, maximum: 10 } : fields[key]])),
       }, required: ["action", ...entry.required.split(" ").filter(Boolean)], additionalProperties: false } } : {}),

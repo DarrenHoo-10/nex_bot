@@ -91,6 +91,8 @@ impl PgWrite {
                 self.end_group_work(port, group, Some(&root)).await?
             }
         }
+        self.board_forget_messages(group, messages).await?;
+        self.forget_work_messages(group, messages).await?;
         self.invalidate_group(port, group, false).await
     }
     async fn transfer_answer(
@@ -202,6 +204,7 @@ impl PgWrite {
         .map_err(db_error)?;
         for id in groups {
             let mut room = self.room(port, &id).await?;
+            self.board_release_bot(&id, bot).await?;
             if room.lead.as_deref() == Some(bot) {
                 room.members.retain(|m| m.id != bot);
                 if let Some(lead) = room.select_lead(None)? {
@@ -304,6 +307,7 @@ impl PgWrite {
         if !live {
             return Err(CoreError::Forbidden);
         }
+        self.ensure_work(group, root, now).await?;
         let raw = get(v, "title")?;
         let redacted = self.vault_redact(svc.key, raw).await?;
         let content = dispatch_card_content(raw, &redacted, !room.outsiders().is_empty(), |s| {

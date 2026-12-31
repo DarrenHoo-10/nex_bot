@@ -341,6 +341,44 @@ async fn seed<'a>(
     (a.or(b).expect("one pair"), svc, store)
 }
 #[tokio::test]
+async fn board_notice_cannot_consume_an_unread_owner_message() {
+    isolated(|db| async move {
+        let key=VaultKey::from_root(&[7;32],None).unwrap();
+        let (grant,svc,store)=seed(&db,"muse",&key).await;
+        let svc=Services{port:&BASIC,..svc};
+        let bot=context(db.wid,Principal::ExternalBot("b".into())).await;
+        let token=sha(get(&grant,"token").unwrap());
+        let f=bot.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&bot,&f,"
+          INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at)
+            VALUES(app.current_wid(),'g','group','{}',1,0,0,0);
+          INSERT INTO app.group_members(wid,group_id,bot_id,position,manager,external_join)
+            VALUES(app.current_wid(),'g','b',1,0,0);
+          INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'s',0);
+          INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+            VALUES(app.current_wid(),'original','g','root','owner','original text','[]','quiet','',1,0);
+          INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,
+              external_unread,attempt,board_ready_at,board_entry_ids)
+            VALUES(app.current_wid(),'notice','g','root','original','b','board','running','','ext:1:notice',1,0,1,ARRAY['x']);
+        ").await;
+        let mut tx=store.write(&bot,&f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let inbox=req(Op::Inbox,json!({}));
+        let before=json_response(tx.external_api(&svc,&token,&inbox).await.unwrap());
+        assert_eq!(before["chats"].as_array().unwrap().iter().find(|v|v["chatId"]=="group:g").unwrap()["unread"],2);
+        let mut r=req(Op::ReadChat,json!({"limit":1}));
+        r.object="group:g".into();
+        let page=json_response(tx.external_api(&svc,&token,&r).await.unwrap());
+        assert_eq!(page["messages"][0]["messageId"],"original");
+        assert_eq!(page["messages"][0]["text"],"original text");
+        assert_eq!(page["hasMore"],true);
+        let after=json_response(tx.external_api(&svc,&token,&inbox).await.unwrap());
+        assert_eq!(after["chats"].as_array().unwrap().iter().find(|v|v["chatId"]=="group:g").unwrap()["unread"],1);
+        tx.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
 async fn pairing_signal_group_rejoin_and_revoke() {
     async fn scenario(db: Database) {
         let key = VaultKey::from_root(&[9; 32], None).expect("key");
@@ -403,6 +441,8 @@ async fn pairing_signal_group_rejoin_and_revoke() {
         r.object = "group:g".into();
         let history = json_response(tx.external_api(&svc, &token, &r).await.expect("page"));
         assert_eq!(history["messages"][0]["text"], "visible");
+        assert_eq!(history["messages"][0]["messageId"], "new");
+        assert!(history["messages"][0].get("workId").is_none());
         assert_eq!(history["messages"].as_array().expect("page").len(), 1);
         assert_eq!(
             tx.external_signal(&svc, &signal, true).await.expect("read")["wake"],

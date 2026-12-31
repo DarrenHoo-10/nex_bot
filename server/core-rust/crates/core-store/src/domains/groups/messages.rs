@@ -99,6 +99,7 @@ impl PgWrite {
         input: &Value,
         a: &Actor<'_>,
         now: i64,
+        plan: WorkPlan<'_>,
     ) -> Result<Value> {
         let wid = self.context().wid();
         let group = &r.group;
@@ -137,9 +138,15 @@ impl PgWrite {
         if external {
             let delivery:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(d)||jsonb_build_object('route',m.route) FROM app.group_deliveries d JOIN app.group_messages m ON d.wid=m.wid AND d.message_id=m.id
               WHERE d.wid=$1 AND d.group_id=$2 AND d.bot_id=$3 AND d.status='running' AND d.task_id LIKE 'ext:%' AND m.deleted_at IS NULL AND m.seq>$4 AND ($5::text IS NULL OR d.id=$5)
+              AND (d.stage<>'board' OR $5 IS NOT NULL)
               ORDER BY d.legacy_seq,d.id LIMIT 1 FOR UPDATE OF d")
                 .bind(wid).bind(group).bind(a.bot).bind(joined).bind(input["deliveryId"].as_str()).fetch_optional(self.connection()).await.map_err(db_error)?;
             if let Some(d) = delivery {
+                if d["stage"] == "board"
+                    && (!mentions.is_empty() || !ids(input.get("fileIds"))?.is_empty())
+                {
+                    return Err(invalid("工作板提醒只能回复文字"));
+                }
                 if d["route"] == "discuss"
                     && (!mentions.is_empty() || !ids(input.get("fileIds"))?.is_empty())
                 {
@@ -152,6 +159,12 @@ impl PgWrite {
             } else {
                 if !input["deliveryId"].is_null() {
                     return Err(error(409, "投递已结束"));
+                }
+                let notice:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries
+                    WHERE wid=$1 AND group_id=$2 AND bot_id=$3 AND status='running' AND stage='board')")
+                    .bind(wid).bind(group).bind(a.bot).fetch_one(self.connection()).await.map_err(db_error)?;
+                if notice {
+                    return Err(error(409, "回复工作板提醒请指定 deliveryId"));
                 }
                 let last:String=sqlx::query_scalar("SELECT root_id FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND deleted_at IS NULL AND seq>$3 ORDER BY seq DESC LIMIT 1")
                     .bind(wid).bind(group).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(409,"群里还没有可回复的消息"))?;
@@ -297,6 +310,11 @@ impl PgWrite {
             .and_then(|id| r.member(id))
             .map_or("我", |m| m.bot.name.as_str());
         let id = Uuid::new_v4().to_string();
+        let route_work = if a.bot.is_none() {
+            self.resolve_work(r, input, &quoted, plan, now).await?
+        } else {
+            WorkDecision::None
+        };
         let msg:Value=sqlx::query_scalar("INSERT INTO app.group_messages AS m(wid,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,source_task,created_at,return_pending)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'',$11,$12,0) RETURNING to_jsonb(m)")
             .bind(wid).bind(&id).bind(group).bind(&root).bind(a.bot).bind(author).bind(content).bind(if discuss==Some("respond"){"[]".to_owned()}else{json!(mentions).to_string()})
@@ -316,12 +334,15 @@ impl PgWrite {
             self.enqueue_group(&msg, bot, "reply", None).await?;
         }
         if let Some(sender) = a.bot {
-            self.handoff(&msg, sender, &targets, lead).await?
+            self.handoff(&msg, sender, &targets, lead).await?;
+            if targets.iter().any(|id| id != sender) {
+                self.track_handoff(group, &root, &id, now).await?;
+            }
         } else {
-            for target in targets {
+            for target in &targets {
                 self.enqueue_group(
                     &msg,
-                    &target,
+                    target,
                     discuss.unwrap_or(if summary.is_some() {
                         "opinion"
                     } else {
@@ -339,6 +360,14 @@ impl PgWrite {
             sqlx::query("UPDATE app.group_deliveries SET status='done',detail='' WHERE wid=$1 AND id=$2 AND status='running'").bind(wid).bind(d).execute(self.connection()).await.map_err(db_error)?;
         }
         let mut result = response(&msg);
+        if a.bot.is_none() {
+            if let Some(work) = self
+                .apply_work(group, &root, &id, route_work, input, now)
+                .await?
+            {
+                result["workId"] = json!(work);
+            }
+        }
         if external {
             result["seq"] = msg["seq"].clone()
         }

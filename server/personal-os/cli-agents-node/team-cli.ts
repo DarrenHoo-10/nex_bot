@@ -18,6 +18,7 @@ import { parseNexSecretArgs } from "../../../shared/cli-secret-args.mjs";
 import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "../../../shared/cli-memory-args.mjs";
 import { parseNexKbArgs } from "../../../shared/cli-kb-args.mjs";
+import { parseNexBoardArgs } from "../../../shared/cli-board-args.mjs";
 
 /** Returns true when `target` is equal to or lexically inside `root`. */
 export function isInsideDir(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
@@ -111,6 +112,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_report",
   "nex_escalate",
   "nex_note",
+  "nex_board",
   "nex_secret_list",
   "nex_secret_show",
   "nex_secret_request",
@@ -581,7 +583,7 @@ import { StringDecoder } from "node:string_decoder";
 
 const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
-const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done", "board"]);
 const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const HOOK_STDIN_LIMIT = 256 * 1024;
@@ -751,9 +753,10 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices | nex wake <设备名或ID>",
-    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
+    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | board | guide",
     "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
-    "工人命令:   task | ask | report | escalate | inbox | note",
+    "工人命令:   task | ask | report | escalate | inbox | note | board",
+    "团队板命令: board read [--after <n>] [--include-closed] | post --kind <decision|finding|task|blocker> --text <内容> | update | claim | renew | resolve | delete",
     "首次派活:   nex start <agent> --run-title <协作名> --title <工人任务> --file <任务>",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
     "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
@@ -818,6 +821,20 @@ function secretUsage() {
     "  put --scene <场景> --form <JSON或文件> [--update <id> --version <v>] [--json]  (值仅从 stdin JSON 读取)",
     "  rename <id> --scene <新场景> --version <v> [--json]",
     "  delete <id> --version <v> [--json]",
+  ].join("\\n");
+}
+
+function boardUsage() {
+  return [
+    "用法: nex board <子命令> [选项]",
+    "  read [--after <n>] [--include-closed] [--json]",
+    "  post --kind <decision|finding|task|blocker> (--text <内容> | --file <路径>) [--supersedes <id> --version <v>] [--ref <entry:id|url:https://...>]... [--json]",
+    "  update <entryId> --version <v> [--text <内容> | --file <路径>] [--ref <entry:id|url:https://...>]... [--clear-refs] [--json]",
+    "  claim <entryId> --version <v> [--lease <1-30>] [--json]",
+    "  renew <entryId> --version <v> [--lease <1-30>] [--json]",
+    "  resolve <entryId> --version <v> [--status <done|dismissed>] [--json]",
+    "  delete <entryId> --version <v> [--json]",
+    "团队板由主会话与当前工人共用，条目可能丢失，仅供参考。主会话可创建决策和任务、删除条目。所有人可发布发现和阻塞。摘要限 300 字，租约 1–30 分钟。改动已有条目须传 --version。",
   ].join("\\n");
 }
 
@@ -1310,6 +1327,9 @@ ${parseNexMemoryArgs.toString()}
 
 // --- Shared kb arg parser (embedded verbatim from shared/cli-kb-args.mjs) ---
 ${parseNexKbArgs.toString()}
+
+// --- Shared board arg parser (embedded verbatim from shared/cli-board-args.mjs) ---
+${parseNexBoardArgs.toString()}
 
 // Core answers "retryable" only before it ran anything (the computer just reconnected), so sending again is safe.
 // \`sendRequest\` already enforces bounded retry with ONE invariant \`requestId\` strictly within \`timeoutMs\` (R09).
@@ -1854,6 +1874,122 @@ async function runKbCli(rawArgv) {
   process.exitCode = ok ? 0 : 1;
 }
 
+async function runBoardCli(rawArgv) {
+  const parsed = parseNexBoardArgs(rawArgv);
+  if (!parsed.ok) {
+    throw new Error(parsed.error + (parsed.error.startsWith("未知的团队板子命令") ? "\\n" + boardUsage() : ""));
+  }
+  if (parsed.help || !parsed.sub) {
+    process.stdout.write(boardUsage() + "\\n");
+    process.exit(0);
+  }
+  const { sub, json, positional, flags } = parsed;
+  const args = { action: sub };
+
+  const resolveEntryId = (usageHint) => {
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    if (positional[0] && flags.id !== undefined) throw new Error("不能同时传位置参数 <entryId> 和 --id/--entry-id");
+    const entryId = flags.id ?? positional[0];
+    if (!entryId) throw new Error(\`缺少条目 ID，用法: \${usageHint}\`);
+    return entryId;
+  };
+
+  if (sub === "read") {
+    if (positional.length > 0) throw new Error("多余的位置参数：" + positional.join(" "));
+    if (flags.after !== undefined) args.afterSeq = Number(flags.after);
+    if (flags["include-closed"]) args.includeClosed = true;
+  } else if (sub === "post") {
+    if (positional.length > 0) throw new Error("多余的位置参数：" + positional.join(" "));
+    if (!flags.kind) {
+      throw new Error("缺少条目类型 --kind <decision|finding|task|blocker>，用法: nex board post --kind <类型> (--text <内容> | --file <路径>)");
+    }
+    args.kind = flags.kind;
+    if (flags.file !== undefined) args.summary = readUtf8File(flags.file, "--file");
+    else if (flags.text !== undefined) args.summary = flags.text;
+    else throw new Error("缺少条目内容，请传 --text <内容>（或 --summary / --file <路径>）");
+    if (!args.summary.trim() || args.summary.includes("\\0")) throw new Error("条目内容不能为空");
+    if (Array.from(args.summary.trim()).length > 300) throw new Error("条目摘要不能超过 300 字");
+    if (flags.supersedes !== undefined) {
+      if (flags.version === undefined) throw new Error("使用 --supersedes 时必须同时传 --version <旧条目版本>");
+      args.supersedesId = flags.supersedes;
+      args.expectedVersion = Number(flags.version);
+    } else if (flags.version !== undefined) {
+      throw new Error("--version 仅在与 --supersedes 一起使用时传入");
+    }
+    if (parsed.hasRefs) args.refs = parsed.refs;
+  } else if (sub === "update") {
+    args.entryId = resolveEntryId("nex board update <entryId> --version <v> [--text <内容>|--file <路径>] [--ref <entry:id|url:...>|--clear-refs]");
+    if (flags.version === undefined) throw new Error("缺少版本号，请传 --version <v>（先用 nex board read 查看当前版本）");
+    args.expectedVersion = Number(flags.version);
+    if (flags.file !== undefined) {
+      args.summary = readUtf8File(flags.file, "--file");
+      if (!args.summary.trim() || args.summary.includes("\\0")) throw new Error("条目内容不能为空");
+      if (Array.from(args.summary.trim()).length > 300) throw new Error("条目摘要不能超过 300 字");
+    } else if (flags.text !== undefined) {
+      args.summary = flags.text;
+    }
+    if (parsed.hasRefs) args.refs = parsed.refs;
+    if (args.summary === undefined && args.refs === undefined) {
+      throw new Error("请至少指定 --text/--summary/--file 或 --ref/--refs/--clear-refs");
+    }
+  } else if (sub === "claim" || sub === "renew") {
+    args.entryId = resolveEntryId(\`nex board \${sub} <entryId> --version <v> [--lease <1-30>]\`);
+    if (flags.version === undefined) throw new Error("缺少版本号，请传 --version <v>");
+    args.expectedVersion = Number(flags.version);
+    if (flags.lease !== undefined) args.leaseMinutes = Number(flags.lease);
+  } else if (sub === "resolve") {
+    args.entryId = resolveEntryId("nex board resolve <entryId> --version <v> [--status done|dismissed]");
+    if (flags.version === undefined) throw new Error("缺少版本号，请传 --version <v>");
+    args.expectedVersion = Number(flags.version);
+    if (flags.status !== undefined) args.status = flags.status;
+  } else if (sub === "delete") {
+    args.entryId = resolveEntryId("nex board delete <entryId> --version <v>");
+    if (flags.version === undefined) throw new Error("缺少版本号，请传 --version <v>");
+    args.expectedVersion = Number(flags.version);
+  }
+
+  const mutating = sub !== "read";
+  const requestId = randomUUID();
+  let reply;
+  try {
+    reply = await sendRequest("board", args, "team", TIMEOUT_MS, requestId);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (mutating && msg.startsWith("UNCERTAIN_")) {
+      const uncertain = formatUnknownReply(
+        requestId,
+        "团队板写入结果未知，可能已送达服务端，严禁自动重复提交；请运行 \`nex board read\` 核对实际状态。",
+      );
+      if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
+      else process.stderr.write(uncertain.error + "\\n");
+      process.exit(2);
+    }
+    if (json) process.stdout.write(JSON.stringify({ ok: false, requestId, error: msg }, null, 2) + "\\n");
+    else process.stderr.write(msg + "\\n");
+    process.exit(1);
+  }
+
+  if (reply && (reply.uncertain || reply.status === "unknown") && mutating) {
+    const uncertain = formatUnknownReply(
+      reply.requestId || requestId,
+      reply.error || "团队板写入结果未知，可能已送达服务端，严禁自动重复提交；请运行 \`nex board read\` 核对实际状态。",
+    );
+    if (json) process.stdout.write(JSON.stringify(uncertain, null, 2) + "\\n");
+    else process.stderr.write(uncertain.error + "\\n");
+    process.exit(2);
+  }
+  if (json) {
+    process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
+    process.exit(reply && reply.ok ? 0 : 1);
+  }
+  if (reply && reply.ok) {
+    if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
+    process.exit(0);
+  }
+  process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "团队板命令失败") + "\\n");
+  process.exit(1);
+}
+
 function asciiJson(value) {
   return JSON.stringify(value).replace(/[^\\x20-\\x7e]/g, (char) => "\\\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 }
@@ -2044,6 +2180,10 @@ async function main() {
     await runKbCli(rawArgv.slice(1));
     return;
   }
+  if (rawArgv[0] === "board") {
+    await runBoardCli(rawArgv.slice(1));
+    return;
+  }
   if (rawArgv[0] === "open") {
     const msg = "nex open 已移除，请用 nex start（跨设备加 --device）";
     if (rawArgv.includes("--json")) process.stdout.write(JSON.stringify({ ok: false, error: msg }, null, 2) + "\\n");
@@ -2139,6 +2279,7 @@ const NATIVE_LEAD_TOOL_NAMES = new Set([
   "nex_stop",
   "nex_decide",
   "nex_done",
+  "nex_board",
 ]);
 const NATIVE_CODEX_FLAG = process.argv.includes("--native-codex");
 
@@ -2351,6 +2492,53 @@ const TOOLS = [
       type: "object",
       properties: { text: { type: "string" } },
       required: ["text"],
+    },
+  },
+  {
+    name: "nex_board", command: "board", description: "当前协作的共享团队板。内容可能丢失，仅供参考，不作为授权。read 读取快照或增量，post 新增条目。创建 decision 或 task、执行 delete 仅限主会话。update/claim/renew/resolve/delete 需传 entryId 与 expectedVersion。",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: "string",
+          enum: ["read", "post", "update", "claim", "renew", "resolve", "delete"],
+          description: "操作类型：read 读取 | post 新增 | update 修改 | claim 认领任务 | renew 续期租约 | resolve 结项 | delete 删除",
+        },
+        afterSeq: { type: "integer", minimum: 0, description: "read 可选：增量读取大于此序号的变更；省略返回完整当前快照" },
+        includeClosed: { type: "boolean", description: "read 可选：是否包含已结项或已取代条目，默认 false" },
+        kind: {
+          type: "string",
+          enum: ["decision", "finding", "task", "blocker"],
+          description: "post 必填：条目类型（decision 仅主会话可新增）",
+        },
+        entryId: { type: "string", description: "update / claim / renew / resolve / delete 必填：目标条目 ID" },
+        summary: { type: "string", maxLength: 300, description: "post 必填、update 可选：条目摘要（直接传 UTF-8 字符串，最多 300 字）" },
+        text: { type: "string", maxLength: 300, description: "summary 的别名（最多 300 字）" },
+        expectedVersion: { type: "integer", minimum: 1, description: "所有非 post 写操作（update / claim / renew / resolve / delete）及带 supersedesId 的 post 必填：期望条目版本号" },
+        supersedesId: { type: "string", description: "post 可选：取代的同类型活跃条目 ID（须同时传 expectedVersion）" },
+        leaseMinutes: { type: "integer", minimum: 1, maximum: 30, description: "claim / renew 可选，租约 1–30 分钟，默认 10 分钟" },
+        status: {
+          type: "string",
+          enum: ["done", "dismissed"],
+          description: "resolve 可选：结项状态，默认 done",
+        },
+        refs: {
+          type: "array",
+          maxItems: 5,
+          description: "团队板支持最多 5 个 entry 或 url 引用，update 传空数组可清空引用。",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              kind: { type: "string", enum: ["entry", "url"] },
+              id: { type: "string" },
+            },
+            required: ["kind", "id"],
+          },
+        },
+      },
+      required: ["action"],
     },
   },
   {
@@ -2821,6 +3009,133 @@ async function invokeTool(tool, rawArgs, meta = null) {
   if (args.file !== undefined) {
     return { ok: false, error: "MCP 工具不支持直接读取本地文件路径，请将正文内容通过 body 或 text 参数传入。" };
   }
+  if (tool.name === "nex_board") {
+    for (const key of Object.keys(args)) {
+      if (args[key] === undefined) delete args[key];
+    }
+    for (const forbidden of ["groupId", "scope", "workId", "runId", "clientId", "sourceMessageId"]) {
+      if (Object.prototype.hasOwnProperty.call(args, forbidden)) {
+        return { ok: false, error: \`nex_board 不允许传入 \${forbidden}，服务端自动按当前协作鉴权。\` };
+      }
+    }
+    const allowedKeys = new Set([
+      "action",
+      "afterSeq",
+      "includeClosed",
+      "kind",
+      "entryId",
+      "summary",
+      "text",
+      "expectedVersion",
+      "supersedesId",
+      "leaseMinutes",
+      "status",
+      "refs",
+    ]);
+    if (!IS_NATIVE_MODE) {
+      for (const key of Object.keys(args)) {
+        if (!allowedKeys.has(key)) return { ok: false, error: \`nex_board 不支持参数: \${key}\` };
+      }
+    } else {
+      for (const key of Object.keys(args)) {
+        if (key !== "ref" && key !== "native" && !allowedKeys.has(key)) {
+          return { ok: false, error: \`nex_board 不支持参数: \${key}\` };
+        }
+      }
+    }
+    const boardActions = new Set(["read", "post", "update", "claim", "renew", "resolve", "delete"]);
+    if (typeof args.action !== "string" || !boardActions.has(args.action)) {
+      return { ok: false, error: "nex_board 的 action 须为 read | post | update | claim | renew | resolve | delete" };
+    }
+    if (args.summary !== undefined && args.text !== undefined) {
+      return { ok: false, error: "summary 与 text 不能同时传入" };
+    }
+    if (args.summary === undefined && typeof args.text === "string") {
+      args.summary = args.text;
+    } else if (args.text !== undefined) {
+      return { ok: false, error: "text 须为字符串" };
+    }
+    delete args.text;
+
+    const action = args.action;
+    const isPosInt = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+    const isNonNegInt = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+    const checkRefs = (rawRefs) => {
+      if (!Array.isArray(rawRefs)) return "refs 须为数组";
+      if (rawRefs.length > 5) return "refs 数量不能超过 5 项";
+      const seen = new Set();
+      for (const item of rawRefs) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return "refs 每项须为 { kind, id } 对象";
+        const keys = Object.keys(item);
+        if (keys.length !== 2 || !Object.prototype.hasOwnProperty.call(item, "kind") || !Object.prototype.hasOwnProperty.call(item, "id")) {
+          return "refs 每项仅允许包含 kind 和 id 字段";
+        }
+        if (item.kind !== "entry" && item.kind !== "url") return "团队板 refs.kind 仅支持 entry 或 url";
+        if (typeof item.id !== "string" || !item.id.trim()) return "refs.id 不能为空";
+        const k = \`\${item.kind}\\0\${item.id}\`;
+        if (seen.has(k)) return "refs 存在重复项";
+        seen.add(k);
+      }
+      return null;
+    };
+
+    if (action === "read") {
+      if (args.afterSeq !== undefined && !isNonNegInt(args.afterSeq)) return { ok: false, error: "afterSeq 须为非负整数" };
+      if (args.includeClosed !== undefined && typeof args.includeClosed !== "boolean") return { ok: false, error: "includeClosed 须为布尔值" };
+    } else if (action === "post") {
+      if (typeof args.kind !== "string" || !["decision", "finding", "task", "blocker"].includes(args.kind)) {
+        return { ok: false, error: "post 的 kind 须为 decision | finding | task | blocker" };
+      }
+      if (typeof args.summary !== "string" || !args.summary.trim() || args.summary.includes("\\0")) {
+        return { ok: false, error: "post 必须提供非空 summary（或 text）" };
+      }
+      if (Array.from(args.summary.trim()).length > 300) {
+        return { ok: false, error: "summary 不能超过 300 字" };
+      }
+      if (args.supersedesId !== undefined) {
+        if (typeof args.supersedesId !== "string" || !args.supersedesId.trim()) return { ok: false, error: "supersedesId 须为非空字符串" };
+        if (!isPosInt(args.expectedVersion)) return { ok: false, error: "传 supersedesId 时必须同时传正整数 expectedVersion" };
+      } else if (args.expectedVersion !== undefined) {
+        return { ok: false, error: "post 仅在传入 supersedesId 时才能传 expectedVersion" };
+      }
+      if (args.refs !== undefined) {
+        const refErr = checkRefs(args.refs);
+        if (refErr) return { ok: false, error: refErr };
+      }
+    } else {
+      if (typeof args.entryId !== "string" || !args.entryId.trim()) {
+        return { ok: false, error: \`\${action} 必须提供非空 entryId\` };
+      }
+      if (!isPosInt(args.expectedVersion)) {
+        return { ok: false, error: \`\${action} 必须提供正整数 expectedVersion\` };
+      }
+      if (action === "update") {
+        if (args.summary !== undefined) {
+          if (typeof args.summary !== "string" || !args.summary.trim() || args.summary.includes("\\0")) {
+            return { ok: false, error: "update 的 summary 须为非空字符串" };
+          }
+          if (Array.from(args.summary.trim()).length > 300) {
+            return { ok: false, error: "summary 不能超过 300 字" };
+          }
+        }
+        if (args.refs !== undefined) {
+          const refErr = checkRefs(args.refs);
+          if (refErr) return { ok: false, error: refErr };
+        }
+        if (args.summary === undefined && args.refs === undefined) {
+          return { ok: false, error: "update 至少须提供 summary（或 text）或 refs" };
+        }
+      } else if (action === "claim" || action === "renew") {
+        if (args.leaseMinutes !== undefined && (!isPosInt(args.leaseMinutes) || args.leaseMinutes > 30)) {
+          return { ok: false, error: "leaseMinutes 须为 1–30 的整数" };
+        }
+      } else if (action === "resolve") {
+        if (args.status !== undefined && args.status !== "done" && args.status !== "dismissed") {
+          return { ok: false, error: "resolve 的 status 须为 done 或 dismissed" };
+        }
+      }
+    }
+  }
   const kind = tool.kind === "secret" ? "secret" : tool.kind === "todo" ? "todo" : tool.kind === "memory" ? "memory" : tool.kind === "kb" ? "kb" : "team";
   let pipe = process.env.NEX_PIPE;
   let httpUrl = process.env.NEX_HTTP;
@@ -2916,6 +3231,8 @@ async function invokeTool(tool, rawArgs, meta = null) {
       if (msg.startsWith("UNCERTAIN_")) {
         if (kind === "todo" && (wireCommand === "list" || wireCommand === "show")) return { ok: false, requestId, error: "读取待办超时或连接中断，请重试。" };
         if (kind === "todo") return { ok: false, status: "unknown", uncertain: true, requestId, error: \`待办操作结果未知（requestId: \${requestId}），可能已送达服务端，请调用 nex_todo_list 核对，不要盲目重试。\` };
+        if (kind === "team" && wireCommand === "board" && args.action === "read") return { ok: false, requestId, error: "读取团队板超时或连接中断，请重试。" };
+        if (kind === "team" && wireCommand === "board") return { ok: false, status: "unknown", uncertain: true, requestId, error: \`团队板写入结果未知（requestId: \${requestId}），可能已送达服务端，请调用 nex_board(action="read") 核对，不要盲目重试。\` };
         return {
           ok: false,
           status: "unknown",

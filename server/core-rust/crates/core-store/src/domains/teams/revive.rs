@@ -24,7 +24,7 @@ pub(super) fn alive(facts: &Snapshot, key: &str, passive: bool) -> bool {
         })
 }
 
-fn mine(g: &V, worker: &str) -> bool {
+pub(super) fn mine(g: &V, worker: &str) -> bool {
     if g.is_null() {
         return true;
     }

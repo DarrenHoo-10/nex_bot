@@ -58,10 +58,11 @@ impl<M: Send> PgTx<M> {
             'author',m.author,'content',m.content,'quoteId',CASE WHEN $3=0 OR q.seq>$3 THEN m.quote_id END,'createdAt',m.created_at,
             'mentions',m.mentions::jsonb,'route',m.route,'note',m.note,'files',coalesce((SELECT jsonb_agg(jsonb_build_object('id',f.id,'name',f.name,'size',f.size)
             ORDER BY f.legacy_seq,f.id) FROM app.group_files f WHERE f.wid=m.wid AND f.message_id=m.id),'[]'::jsonb))
-            ||jsonb_strip_nulls(jsonb_build_object('discuss',CASE WHEN m.route='discuss' THEN (SELECT d.stage FROM app.group_deliveries d
+            ||jsonb_strip_nulls(jsonb_build_object('workId',w.work_id,'discuss',CASE WHEN m.route='discuss' THEN (SELECT d.stage FROM app.group_deliveries d
             WHERE d.wid=m.wid AND d.message_id=m.id AND d.stage IN ('opinion','respond') LIMIT 1) END,
             'part',CASE WHEN question.route='discuss' AND answer.stage IN ('opinion','respond','summary') THEN answer.stage END))
             FROM app.group_messages m LEFT JOIN app.group_messages q ON q.wid=m.wid AND q.id=m.quote_id AND q.group_id=m.group_id AND q.deleted_at IS NULL
+            LEFT JOIN app.group_work_roots w ON (w.wid,w.group_id,w.root_id)=(m.wid,m.group_id,m.root_id)
             LEFT JOIN app.group_deliveries answer ON answer.wid=m.wid AND answer.task_id=m.source_task AND answer.group_id=m.group_id
             LEFT JOIN app.group_messages question ON question.wid=m.wid AND question.id=answer.message_id
             WHERE m.wid=$1 AND m.group_id=$2 AND m.deleted_at IS NULL AND m.seq>$3 AND (m.seq<$4 OR ($6 AND m.seq=$4)) ORDER BY m.seq DESC LIMIT $5")
@@ -74,7 +75,7 @@ impl<M: Send> PgTx<M> {
             .map(|v| get(v, "rootId"))
             .collect::<Result<Vec<_>>>()?;
         let mut deliveries:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',d.id,'rootId',d.root_id,'messageId',d.message_id,'botId',d.bot_id,
-            'stage',CASE WHEN d.dispatch_id IS NOT NULL OR d.stage LIKE 'consent:%' THEN 'reply' ELSE d.stage END,
+            'stage',CASE WHEN d.dispatch_id IS NOT NULL OR d.stage LIKE 'consent:%' OR d.stage='board' THEN 'reply' ELSE d.stage END,
             'status',CASE WHEN d.status='running' AND t.status IN ('queued','paused','needs_reconciliation','awaiting_approval') THEN t.status ELSE d.status END,'detail',d.detail)
             FROM app.group_deliveries d LEFT JOIN app.tasks t ON t.wid=d.wid AND t.id=d.task_id JOIN app.group_messages m ON m.wid=d.wid AND m.id=d.message_id
             WHERE d.wid=$1 AND d.group_id=$2 AND d.root_id=ANY($3) AND ($4 OR (d.dispatch_id IS NULL AND d.stage NOT LIKE 'consent:%'))

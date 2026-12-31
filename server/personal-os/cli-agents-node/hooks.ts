@@ -29,7 +29,7 @@ import {
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
 import { detectDirectAgentCliBypass, directAgentCliBypassError } from "../../../shared/cli-team.ts";
-import { isAllowedNativeCommand, NATIVE_HOOK_TEAM_COMMANDS, NATIVE_MUTATING_TEAM_COMMANDS, parseNativeCallerEvidence, type NativeCallerEvidence } from "./native-identity.ts";
+import { isAllowedNativeCommand, isNativeMutatingCommand, NATIVE_HOOK_TEAM_COMMANDS, parseNativeCallerEvidence, type NativeCallerEvidence } from "./native-identity.ts";
 import { CLAUDE_NEX_MCP_SERVER, isPathWithinWorkspace, isSafeAutoApproveNexCommand, NEX_MCP_TOOL_NAMES } from "./team-cli.ts";
 import { clipUnits, summarizeInput } from "./items.ts";
 import { quietPortCandidates, systemPortRanges, type SystemPortRanges } from "./quiet-port.ts";
@@ -527,7 +527,7 @@ export class HookServer {
       if (!isTokenValid()) {
         const effectiveId = result.requestId ?? requestId;
         const alreadyUncertain = result.uncertain === true || result.status === "unknown";
-        if (alreadyUncertain || (NATIVE_MUTATING_TEAM_COMMANDS.has(command) && result.ok === true)) {
+        if (alreadyUncertain || (isNativeMutatingCommand(command, args) && result.ok === true)) {
           const base = "操作已发出但连接或登录状态已变更，结果未知，请勿重复派发，请运行 `nex status` 或 `nex inbox` 核对状态";
           return {
             ok: false,

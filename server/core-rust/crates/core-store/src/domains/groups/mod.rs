@@ -16,12 +16,18 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+mod board;
 mod delivery;
 mod dispatch;
 mod material;
 mod membership;
 mod messages;
+mod notices;
+mod registry;
+mod routing;
 mod scope;
+use work::{WorkDecision, WorkInput};
+type WorkPlan<'a> = Option<(&'a WorkInput, &'a WorkDecision)>;
 pub use scope::ToolPermission;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
@@ -198,6 +204,23 @@ impl PgRead {
             "defaults" => self.group_defaults().await,
             "list" => self.group_list(port, &a, false).await,
             "search" => self.search_groups(input).await,
+            "board/list" => {
+                // Owner only (verified above). Avoid rebuilding the roster
+                // and waiting for each bot directory on every incremental read.
+                let id = text(&input["groupId"], 100)?;
+                if !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM app.native_groups WHERE wid=$1 AND id=$2)",
+                )
+                .bind(self.context().wid())
+                .bind(id)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?
+                {
+                    return Err(error(404, GROUP_MISSING));
+                }
+                self.owner_board_list(id, input).await
+            }
             "get" | "history" | "file" => {
                 let room = self
                     .load_room(port, text(&input["groupId"], 100)?, false)
@@ -232,6 +255,18 @@ impl PgWrite {
         op: &str,
         input: &Value,
     ) -> Result<Value> {
+        self.group_command_planned(svc, op, input, None).await
+    }
+
+    /// The optional routing judgment comes from the service, never the
+    /// request body. It is deliberately outside the request receipt digest.
+    pub async fn group_command_planned(
+        &mut self,
+        svc: &Services<'_>,
+        op: &str,
+        input: &Value,
+        plan: WorkPlan<'_>,
+    ) -> Result<Value> {
         let session = match self.context().principal() {
             Principal::User(id) if id == "local-owner" => self
                 .context()
@@ -240,7 +275,7 @@ impl PgWrite {
                 .ok_or(CoreError::Unauthorized)?,
             _ => return Err(error(403, "群聊不属于此账号")),
         };
-        self.handle_group(
+        self.handle_group_planned(
             svc,
             op,
             input,
@@ -250,6 +285,7 @@ impl PgWrite {
                 task: None,
                 operation: None,
             },
+            plan,
         )
         .await
     }
@@ -268,15 +304,19 @@ impl PgWrite {
         if !self.tool_caller(task).await?.source.allows(name) {
             return Err(CoreError::Forbidden);
         }
-        let op = name
-            .strip_prefix("group.")
-            .filter(|op| {
-                matches!(
-                    *op,
-                    "create" | "list" | "get" | "history" | "update" | "delete" | "send" | "file"
-                )
-            })
-            .ok_or(CoreError::Forbidden)?;
+        let op = match name.strip_prefix("group.") {
+            Some("work.search") => "work/search",
+            Some("work.create") => "work/create",
+            Some("work.attach") => "work/attach",
+            Some("work.update") => "work/update",
+            Some("board.read") => "board/list",
+            Some("board.write") => "board/write",
+            Some(
+                op
+                @ ("create" | "list" | "get" | "history" | "update" | "delete" | "send" | "file"),
+            ) => op,
+            _ => return Err(CoreError::Forbidden),
+        };
         let active:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tasks WHERE wid=$1 AND id=$2 AND bot_id=$3 AND ended_at IS NULL)")
             .bind(self.context().wid()).bind(task).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
         if !active {
@@ -306,6 +346,16 @@ impl PgWrite {
         op: &str,
         input: &Value,
         a: &Actor<'_>,
+    ) -> Result<Value> {
+        self.handle_group_planned(svc, op, input, a, None).await
+    }
+    async fn handle_group_planned(
+        &mut self,
+        svc: &Services<'_>,
+        op: &str,
+        input: &Value,
+        a: &Actor<'_>,
+        plan: WorkPlan<'_>,
     ) -> Result<Value> {
         let now = self.group_lock().await?;
         let wid = self.context().wid();
@@ -338,6 +388,8 @@ impl PgWrite {
             match op {
                 "get" => return self.group_view(r, joined).await,
                 "history" => return self.group_history(r, input, joined, a.bot.is_none()).await,
+                // Board operations use the board's bounded replay cache, never group_receipts.
+                "board/list" => return self.group_board(svc, r, a, input, false).await,
                 "read" if a.bot.is_none() => {
                     if let Some(seq) = integer(&input["seq"]) {
                         sqlx::query("UPDATE app.native_groups SET read_seq=$3 WHERE wid=$1 AND id=$2 AND read_seq<$3 AND EXISTS(SELECT FROM app.group_messages WHERE wid=$1 AND group_id=$2 AND seq=$3)")
@@ -348,6 +400,10 @@ impl PgWrite {
                 "file" | "external-file" => return self.group_file(svc, r, a, input, joined).await,
                 "update" => {}
                 _ if r.archived() => return Err(error(409, "群已归档")),
+                "work/search" | "work/create" | "work/attach" | "work/update" => {
+                    return self.agent_work(svc, r, a, op, input, now).await;
+                }
+                "board/write" => return self.group_board(svc, r, a, input, true).await,
                 "upload" if a.bot.is_none() || a.task.is_none() => {
                     return self.upload_group(svc, group, a.session, input, now).await;
                 }
@@ -388,7 +444,10 @@ impl PgWrite {
             _ => {
                 let r = room.ok_or(CoreError::Internal)?;
                 match op {
-                    "send" | "external-send" => self.group_send(svc, &r, input, a, now).await?,
+                    "send" | "external-send" => {
+                        self.group_send(svc, &r, input, a, now, plan).await?
+                    }
+                    "work" if a.bot.is_none() => self.owner_work(&r, input, now).await?,
                     _ if a.bot.is_none() => self.control_group(port, &r, op, input).await?,
                     _ => return Err(invalid("不支持的群操作")),
                 }

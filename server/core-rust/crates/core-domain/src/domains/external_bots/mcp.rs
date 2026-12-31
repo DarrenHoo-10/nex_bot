@@ -42,7 +42,7 @@ pub fn request(v: &Value) -> Result<Rpc> {
             json!({"tools":serde_json::from_str::<Value>(include_str!("tools.json")).map_err(|_|CoreError::Internal)?}),
         ),
         "tools/call" => {
-            let data = if params["arguments"].is_object() {
+            let mut data = if params["arguments"].is_object() {
                 params["arguments"].clone()
             } else {
                 json!({})
@@ -57,6 +57,16 @@ pub fn request(v: &Value) -> Result<Rpc> {
                 "nex_bot_message" => Peer,
                 "nex_task_status" => Task,
                 "nex_groups_list" => Groups,
+                "nex_group_board_read" => GroupBoardRead,
+                "nex_group_board_write" => GroupBoardWrite,
+                name @ ("nex_group_work_search"
+                | "nex_group_work_create"
+                | "nex_group_work_attach"
+                | "nex_group_work_update") => {
+                    // Only the selected tool can choose the operation.
+                    data["action"] = json!(name.trim_start_matches("nex_group_work_"));
+                    GroupWork
+                }
                 "nex_find" => Find,
                 "nex_memory_save" => SaveMemory,
                 "nex_memory_recall" => Recall,
@@ -90,6 +100,9 @@ pub fn request(v: &Value) -> Result<Rpc> {
             let mut object = String::new();
             match op {
                 ReadChat | SendChat => object = text(&data["chatId"], 200)?.into(),
+                GroupBoardRead | GroupBoardWrite | GroupWork => {
+                    object = text(&data["groupId"], 100)?.into()
+                }
                 Upload | ReadFile => {
                     let group = data["groupId"].as_str().unwrap_or("").trim();
                     if !group.is_empty() {

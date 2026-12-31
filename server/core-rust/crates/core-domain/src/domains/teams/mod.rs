@@ -81,11 +81,12 @@ pub fn valid_model(model: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._@:/-[]".contains(&b))
 }
-/// `task` and `inbox` consume messages. Native `pull` only previews them
-/// until a separate `pull-ack` commits. Unknown commands never take a lock.
+/// `task` and `inbox` consume messages. Board access is serialized with
+/// assignment changes, but only the board keeps its (ephemeral) replay data.
 pub fn read_only(cmd: &str) -> bool {
-    !mutating(cmd) && !matches!(cmd, "task" | "inbox")
+    !mutating(cmd) && !matches!(cmd, "task" | "inbox" | "board")
 }
+/// Commands with a durable team call receipt.
 pub fn mutating(command: &str) -> bool {
     matches!(
         command,
@@ -160,6 +161,10 @@ mod tests {
     }
     #[test]
     fn caller_roles() {
+        assert!(!read_only("board"));
+        assert!(!mutating("board"));
+        assert!(deny("board", true, false).is_none());
+        assert!(deny("board", false, true).is_none());
         assert!(deny("start", true, false).is_some());
         assert!(deny("report", false, false).is_some());
         assert!(deny("pull", false, false).is_some());

@@ -96,6 +96,14 @@ fn arguments(action: &str, source: Source) -> Value {
         "plan.propose" | "plan.update" => json!({"action":action,"title":"plan",
             "steps":[{"text":"one","done":false},{"text":"two","done":false}]}),
         "skill.delete" => json!({"action":action,"skillId":"x","expectedVersion":1}),
+        "group.board.write" => {
+            json!({"action":action,"groupId":"g","boardAction":"post","kind":"finding","summary":"fixture"})
+        }
+        "group.work.search" | "group.work.create" => json!({"action":action,"groupId":"g"}),
+        "group.work.attach" => json!({"action":action,"groupId":"g","workId":"w"}),
+        "group.work.update" => {
+            json!({"action":action,"groupId":"g","workId":"w","status":"waiting"})
+        }
         _ if action.starts_with("cli.") && source == Group => {
             json!({"action":action,"key":"cli","title":"work","cwd":"."})
         }
@@ -331,6 +339,18 @@ async fn native_group_rejects_cross_group_history_and_private_cli_files() {
         for (action, args) in [
             ("group.history", json!({"groupId":"other"})),
             ("group.file", json!({"groupId":"other"})),
+            ("group.board.read", json!({"groupId":"other"})),
+            (
+                "group.board.write",
+                json!({"groupId":"other","boardAction":"post"}),
+            ),
+            ("group.work.search", json!({"groupId":"other"})),
+            ("group.work.create", json!({"groupId":"other"})),
+            ("group.work.attach", json!({"groupId":"other","workId":"w"})),
+            (
+                "group.work.update",
+                json!({"groupId":"other","workId":"w","status":"waiting"}),
+            ),
             ("group.send", json!({"groupId":"other","content":"no"})),
             ("cli.read", json!({"key":"private"})),
             ("cli.start", json!({"attachmentIds":["private"]})),
@@ -338,6 +358,63 @@ async fn native_group_rejects_cross_group_history_and_private_cli_files() {
         ] {
             assert!(
                 tx.check_group_tool(&bridge, "t", action, &args)
+                    .await
+                    .is_err(),
+                "{action}"
+            );
+        }
+        // The executing group handler resolves work scope under the workflow lock.
+        let svc = core_store::domains::groups::Services {
+            port: &bridge,
+            key: &ports.vault,
+        };
+        let call =
+            |action: &str| json!({"id":action,"task_id":"t","bot_id":"b","tool_name":action});
+        let work = tx
+            .group_tool(
+                &svc,
+                &call("group.work.create"),
+                &json!({"groupId":"g"}),
+                "session",
+            )
+            .await
+            .unwrap();
+        assert!(work["workId"].is_string());
+        for action in ["group.board.read", "group.board.write"] {
+            let mut args = json!({"groupId":"g","scope":"work","workId":"other"});
+            if action == "group.board.write" {
+                args["action"] = json!("post");
+                args["kind"] = json!("finding");
+                args["summary"] = json!("fixture");
+            }
+            assert!(
+                tx.group_tool(&svc, &call(action), &args, "session")
+                    .await
+                    .is_err()
+            );
+            args.as_object_mut().unwrap().shift_remove("workId");
+            tx.group_tool(&svc, &call(action), &args, "session")
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.group_messages SET route='discuss' WHERE wid=app.current_wid() AND id='m'",
+        )
+        .await;
+        let mut tx = d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        for action in [
+            "group.work.search",
+            "group.work.create",
+            "group.work.attach",
+            "group.work.update",
+        ] {
+            assert!(
+                tx.check_group_tool(&bridge, "t", action, &arguments(action, Group))
                     .await
                     .is_err(),
                 "{action}"

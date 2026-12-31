@@ -1,5 +1,18 @@
 import { expect, it } from "vitest";
-import { DEFAULT_TEAM_SETTINGS, isCliTeamCommand, parsePureNexCommand, parseTeamSettings } from "./cli-team.ts";
+import {
+  DEFAULT_TEAM_SETTINGS,
+  isCliTeamCommand,
+  isTeamBoardWriteAction,
+  parseCliTeamBoardReadResult,
+  parseCliTeamBoardWriteResult,
+  parsePureNexCommand,
+  parseSharedBoardEntry,
+  parseTeamSettings,
+  SHARED_BOARD_MAX_LEASE_MINUTES,
+  SHARED_BOARD_MAX_SUMMARY_CHARS,
+  SHARED_BOARD_MIN_LEASE_MINUTES,
+} from "./cli-team.ts";
+import { parseNexBoardArgs } from "./cli-board-args.mjs";
 import { isCliAccountEngine } from "./cli-accounts.ts";
 
 it("enables Pi dispatch without enabling multi-account management", () => {
@@ -16,4 +29,157 @@ it("recognizes standalone nex wake commands with positional or --device target",
   expect(parsePureNexCommand('nex wake "Grok 云电脑"')).toMatchObject({ subcommand: "wake" });
   expect(parsePureNexCommand("nex wake --device dev-grok --json")).toMatchObject({ subcommand: "wake", deviceArg: "dev-grok" });
   expect(parsePureNexCommand("nex wake dev-grok && whoami")).toBeNull();
+});
+
+it("parses standalone nex board CLI commands and rejects invalid flags, foreign scope options, or shell chaining", () => {
+  expect(isCliTeamCommand("board")).toBe(true);
+  expect(isTeamBoardWriteAction("read")).toBe(false);
+  for (const action of ["post", "update", "claim", "renew", "resolve", "delete"]) {
+    expect(isTeamBoardWriteAction(action)).toBe(true);
+  }
+
+  expect(parsePureNexCommand("nex board")).toMatchObject({ subcommand: "board", fileArgs: [] });
+  expect(parsePureNexCommand("nex board --help")).toMatchObject({ subcommand: "board", fileArgs: [] });
+  expect(parsePureNexCommand("nex board read")).toMatchObject({ subcommand: "board read", fileArgs: [] });
+  expect(parsePureNexCommand("nex board read --after 12 --include-closed --json")).toMatchObject({
+    subcommand: "board read",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand('nex board post --kind finding --text "根因在重放队列" --ref entry:e1 --ref url:https://example.com/pr/1')).toMatchObject({
+    subcommand: "board post",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand("nex board post --kind blocker --file .nex-team/blocker.md")).toMatchObject({
+    subcommand: "board post",
+    fileArgs: [".nex-team/blocker.md"],
+  });
+  expect(parsePureNexCommand("nex board post --kind decision --text 新结论 --supersedes e1 --version 2")).toMatchObject({
+    subcommand: "board post",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand('nex board update e1 --version 2 --text "修正摘要" --clear-refs')).toMatchObject({
+    subcommand: "board update",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand("nex board claim e1 --version 2 --lease 30")).toMatchObject({
+    subcommand: "board claim",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand("nex board renew e1 --version 3 --lease-minutes 15")).toMatchObject({
+    subcommand: "board renew",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand("nex board resolve e1 --version 3 --status dismissed")).toMatchObject({
+    subcommand: "board resolve",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand("nex board delete e1 --version 3")).toMatchObject({
+    subcommand: "board delete",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand(`nex board post --kind finding --text ok --refs '[{"kind":"entry","id":"e1"}]'`)).toMatchObject({
+    subcommand: "board post",
+    fileArgs: [],
+  });
+
+  // Bare brackets on --refs could expand as a shell glob.
+  expect(parsePureNexCommand('nex board post --kind finding --text ok --refs [{"kind":"entry","id":"e1"}]')).toBeNull();
+  // Scope/clientId/identity options and invalid values are rejected.
+  expect(parsePureNexCommand("nex board read --group-id g1")).toBeNull();
+  expect(parsePureNexCommand("nex board read --scope group")).toBeNull();
+  expect(parsePureNexCommand("nex board read --work-id w1")).toBeNull();
+  expect(parsePureNexCommand("nex board post --kind finding --text ok --client-id c1")).toBeNull();
+  expect(parsePureNexCommand("nex board post --kind invalid --text ok")).toBeNull();
+  expect(parsePureNexCommand("nex board post --kind finding --text ok --version 1")).toBeNull();
+  expect(parsePureNexCommand("nex board post --kind finding --text ok --supersedes e1")).toBeNull();
+  expect(parsePureNexCommand("nex board post --kind finding --text ok --ref message:m1")).toBeNull();
+  expect(parsePureNexCommand("nex board post --kind finding --text ok --refs notes.json")).toBeNull();
+  expect(SHARED_BOARD_MAX_SUMMARY_CHARS).toBe(300);
+  expect(SHARED_BOARD_MIN_LEASE_MINUTES).toBe(1);
+  expect(SHARED_BOARD_MAX_LEASE_MINUTES).toBe(30);
+  expect(parsePureNexCommand(`nex board post --kind finding --text "${"a".repeat(300)}"`)).toMatchObject({
+    subcommand: "board post",
+    fileArgs: [],
+  });
+  expect(parsePureNexCommand(`nex board post --kind finding --text "${"a".repeat(301)}"`)).toBeNull();
+  expect(parsePureNexCommand("nex board claim e1 --version 0")).toBeNull();
+  expect(parsePureNexCommand("nex board claim e1 --version 1 --lease 31")).toBeNull();
+  expect(parsePureNexCommand("nex board update e1 --text ok")).toBeNull();
+  expect(parsePureNexCommand("nex board claim e1")).toBeNull();
+  expect(parsePureNexCommand("nex board renew e1")).toBeNull();
+  expect(parsePureNexCommand("nex board resolve e1")).toBeNull();
+  expect(parsePureNexCommand("nex board delete e1")).toBeNull();
+  expect(parsePureNexCommand("nex board resolve e1 --version 1 --status open")).toBeNull();
+  expect(parsePureNexCommand("nex board read && whoami")).toBeNull();
+  expect(parsePureNexCommand("nex board post --kind finding --text hi \\--file secret.txt")).toBeNull();
+
+  expect(parseNexBoardArgs(["post", "--kind", "finding", "--text", "a", "--file", "a.md"])).toEqual({
+    ok: false,
+    error: "不能同时指定 --text/--summary 和 --file",
+  });
+  expect(parseNexBoardArgs(["post", "--kind", "finding", "--text", "字".repeat(301)])).toEqual({
+    ok: false,
+    error: "选项 --text 不能超过 300 字",
+  });
+  expect(parseNexBoardArgs(["claim", "e1", "--version", "1", "--lease", "31"])).toEqual({
+    ok: false,
+    error: "选项 --lease 必须为 1–30 的整数",
+  });
+  for (const sub of ["update", "claim", "renew", "resolve", "delete"]) {
+    expect(parseNexBoardArgs([sub, "e1"])).toEqual({
+      ok: false,
+      error: "缺少版本号，请传 --version <v>",
+    });
+  }
+  expect(parseNexBoardArgs(["update", "e1", "--version", "2", "--ref", "entry:e0", "--clear-refs"])).toEqual({
+    ok: false,
+    error: "不能同时使用 --clear-refs 和 --ref/--refs",
+  });
+  expect(parseNexBoardArgs(["read", "--after-seq", "7", "--all", "--json"])).toMatchObject({
+    ok: true,
+    sub: "read",
+    json: true,
+    flags: { after: "7", "include-closed": true },
+  });
+});
+
+it("parses camelCase shared board entries and team board read/write wire results strictly", () => {
+  const entry = parseSharedBoardEntry({
+    id: "ent-1",
+    kind: "task",
+    summary: "补齐团队板 CLI 入口",
+    status: "claimed",
+    authorId: "owner",
+    assigneeId: "agy-1",
+    version: 2,
+    updatedSeq: 5,
+    updatedAt: 1_767_200_000_000,
+    leaseUntil: 1_767_200_900_000,
+    refs: [{ kind: "entry", id: "ent-0" }, { kind: "url", id: "https://example.com/spec" }],
+  });
+  expect(entry).toEqual({
+    id: "ent-1",
+    kind: "task",
+    summary: "补齐团队板 CLI 入口",
+    status: "claimed",
+    authorId: "owner",
+    assigneeId: "agy-1",
+    version: 2,
+    updatedSeq: 5,
+    updatedAt: 1_767_200_000_000,
+    leaseUntil: 1_767_200_900_000,
+    refs: [{ kind: "entry", id: "ent-0" }, { kind: "url", id: "https://example.com/spec" }],
+  });
+  expect(parseCliTeamBoardReadResult({ boardSeq: 5, entries: [entry], deletedIds: ["ent-old"], reset: false })).toEqual({
+    boardSeq: 5,
+    entries: [entry],
+    deletedIds: ["ent-old"],
+    reset: false,
+  });
+  expect(parseCliTeamBoardWriteResult({ boardSeq: 6, entry })).toEqual({ boardSeq: 6, entry });
+  expect(parseCliTeamBoardWriteResult({ boardSeq: 7 })).toEqual({ boardSeq: 7 });
+
+  expect(parseSharedBoardEntry({ id: "e", kind: "unknown", summary: "x", status: "open", authorId: "lead", version: 1, updatedSeq: 1, updatedAt: 1 })).toBeNull();
+  expect(parseCliTeamBoardReadResult({ boardSeq: -1, entries: [] })).toBeNull();
+  expect(parseCliTeamBoardWriteResult({ boardSeq: 1, entry: { bad: true } })).toBeNull();
 });

@@ -167,10 +167,31 @@ fn scripts_and_guides_track_the_legacy_literals() {
     let bots = source("server/personal-os/external-bots.ts");
     let api = source("server/personal-os/external-bot-ecosystem.ts");
     let task: String = serde_json::from_str(between(&bots, "const TASK_CHATS = ", ";\n")).unwrap();
-    let tools = between(&api, "const MCP_TOOLS: readonly McpToolDef[] = [", "\n];")
-        .lines()
-        .filter(|s| s.starts_with("    name: "))
-        .count();
+    // The board section is Rust-only. Compare the remaining text with the
+    // frozen Node guide and the advertised count with the live MCP catalog.
+    let tools: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../core-domain/src/domains/external_bots/tools.json"
+    ))
+    .unwrap();
+    let guide = template(include_str!("templates/api.txt"));
+    let (intro, rest) = guide.split_once("### 群共享板\n").unwrap();
+    let (board, rest) = rest.split_once("### 跨轮工作\n").unwrap();
+    let (work, tail) = rest.split_once("## 2. ").unwrap();
+    for (method, tool) in [
+        ("GET", "nex_group_board_read"),
+        ("POST", "nex_group_board_write"),
+    ] {
+        assert!(board.contains(&format!(
+            "{method} @@ORIGIN@@/api/ext/v1/groups/<groupId>/board"
+        )));
+        assert!(board.contains(tool) && tools.iter().any(|t| t["name"] == tool));
+    }
+    assert!(work.contains("POST @@ORIGIN@@/api/ext/v1/groups/<groupId>/work"));
+    for suffix in ["search", "create", "attach", "update"] {
+        let name = format!("nex_group_work_{suffix}");
+        assert!(work.contains(&name) && tools.iter().any(|t| t["name"] == name));
+    }
+    let legacy_guide = format!("{intro}## 2. {tail}");
     for (input, title, compiled) in [
         (
             &bots,
@@ -190,7 +211,7 @@ fn scripts_and_guides_track_the_legacy_literals() {
         (
             &api,
             "NexBot 完整生态接口参考（REST & MCP）",
-            include_str!("templates/api.txt"),
+            legacy_guide.as_str(),
         ),
     ] {
         let prefix = format!("return `# {title}");
@@ -199,7 +220,7 @@ fn scripts_and_guides_track_the_legacy_literals() {
             .replace("${origin}", "@@ORIGIN@@")
             .replace("${new URL(origin).host}", "@@HOST@@")
             .replace("${TASK_CHATS}", &task)
-            .replace("${MCP_TOOLS.length}", &tools.to_string());
+            .replace("${MCP_TOOLS.length}", &tools.len().to_string());
         assert!(template(compiled) == expected, "{title}");
     }
 }

@@ -174,6 +174,18 @@ impl PgWrite {
         }
         Ok(success(text, json!({"messages":items})))
     }
+    pub(super) async fn team_task_withdrawn(&mut self, c: &Command<'_>) -> Result<bool> {
+        let reason = one!(
+            self,
+            "SELECT to_jsonb(coalesce(hold_reason,'')) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='task' ORDER BY seq DESC LIMIT 1",
+            c.run_id(),
+            recipient(c)
+        );
+        Ok(matches!(
+            reason.as_str(),
+            Some("cancelled" | "denied" | "withdrawn")
+        ))
+    }
     pub(super) async fn team_task_details(&mut self, c: &Command<'_>) -> Result<V> {
         let w = &c.worker;
         let worker = s(w, "id");
@@ -203,16 +215,7 @@ impl PgWrite {
             return Ok(fail("目前没有可执行的审查流程指派，请结束本轮等待。"));
         }
         self.team_restore_mail(run, Some(&recipient(c))).await?;
-        let initial = one!(
-            self,
-            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='task' ORDER BY seq DESC LIMIT 1",
-            run,
-            recipient(c)
-        );
-        if matches!(
-            s(&initial, "hold_reason"),
-            "cancelled" | "denied" | "withdrawn"
-        ) {
+        if self.team_task_withdrawn(c).await? {
             return Ok(fail("当前任务已取消，请勿执行。"));
         }
         let mut spec = c.cipher.decrypt(s(&task, "spec"))?.to_string();
@@ -260,6 +263,7 @@ impl PgWrite {
         if !followups.is_empty() {
             text.push_str(&format!("\n## 主控补充消息\n{}\n", followups.join("\n")))
         }
+        self.team_board_context(c, &task, &gate, &mut text).await?;
         if !gate.is_null() {
             let assign = s(&task, "assignment_id");
             data["assignmentId"] = assign.into();

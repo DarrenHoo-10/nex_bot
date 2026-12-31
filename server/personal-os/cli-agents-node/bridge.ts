@@ -544,6 +544,9 @@ const HC_LABELS = { nexbot: "1" } as const;
 const FIRST_CODEX_INPUT = "nexbot.codex-first-input";
 const TEAM_RUN_LABEL = "nexbot.team-run";
 const READ_ONLY_TEAM_COMMANDS = new Set(["guide", "devices", "agents", "models", "status", "inbox", "read", "task", "pull"]);
+function isReadOnlyTeamCommand(command: string, args?: Record<string, unknown>): boolean {
+  return READ_ONLY_TEAM_COMMANDS.has(command) || (command === "board" && args?.action === "read");
+}
 /** Bounded wait after v2 `markSynced` for Core's `notifyDeviceSynced` -> `cli.team.config` frame before failing closed. */
 const DEFAULT_TEAM_CONFIG_GRACE_MS = 3_000;
 /** The model relay port a terminal's CLI was launched with ("off": none). It lives on the terminal, so a
@@ -3274,7 +3277,7 @@ export class CliAgentBridge {
         }
         return false;
       }
-      if (READ_ONLY_TEAM_COMMANDS.has(input.command)) {
+      if (isReadOnlyTeamCommand(input.command, input.args)) {
         input.resolve(buildTeamNotSentResult(input.requestId, "当前电脑未连接到 Core", { retryable: true }));
       } else {
         input.resolve(buildTeamNotSentResult(input.requestId, "当前电脑未连接到 Core，命令未发出，请重连后显式重试"));
@@ -3393,9 +3396,14 @@ export class CliAgentBridge {
     return this.syncedAtForLink !== null && this.now() - this.syncedAtForLink < graceMs;
   }
 
-  private teamSyncNotReadyResult(command: string, requestId: string | undefined, awaitingConfig = false): HookTeamResult {
+  private teamSyncNotReadyResult(
+    command: string,
+    args: Record<string, unknown>,
+    requestId: string | undefined,
+    awaitingConfig = false,
+  ): HookTeamResult {
     const phase = awaitingConfig ? "设备正在同步协作配置" : "设备正在同步状态";
-    if (READ_ONLY_TEAM_COMMANDS.has(command)) {
+    if (isReadOnlyTeamCommand(command, args)) {
       return buildTeamNotSentResult(requestId, `${phase}，请求未发出，请稍后重试`, { retryable: true });
     }
     return buildTeamNotSentResult(requestId, `${phase}，命令未发出，请同步完成后显式重试`);
@@ -3403,6 +3411,7 @@ export class CliAgentBridge {
 
   private gateCrossDeviceReady(
     command: string,
+    args: Record<string, unknown>,
     kind: "native" | "device",
     requestId: string | undefined,
   ): HookTeamResult | null {
@@ -3410,7 +3419,7 @@ export class CliAgentBridge {
       return { ok: false, error: "本机控制已停止", ...(requestId ? { requestId } : {}) };
     }
     if (!this.link_) {
-      return READ_ONLY_TEAM_COMMANDS.has(command)
+      return isReadOnlyTeamCommand(command, args)
         ? buildTeamNotSentResult(requestId, "当前电脑未连接到 Core", { retryable: true })
         : buildTeamNotSentResult(requestId, "当前电脑未连接到 Core，命令未发出，请重连后显式重试");
     }
@@ -3426,11 +3435,11 @@ export class CliAgentBridge {
     // v2 link still completing handshake (`bound` -> `synced`) or within bounded grace awaiting `cli.team.config`:
     // return explicit not-sent sync state (retryable ONLY for read-only / hook queries, never for mutating writes).
     if (!this.syncedForRound) {
-      return this.teamSyncNotReadyResult(command, requestId, false);
+      return this.teamSyncNotReadyResult(command, args, requestId, false);
     }
     if (this.teamConfig.crossDevice !== true) {
       if (this.isAwaitingTeamConfigForLink()) {
-        return this.teamSyncNotReadyResult(command, requestId, true);
+        return this.teamSyncNotReadyResult(command, args, requestId, true);
       }
       return { ok: false, error: unsupportedError, ...(requestId ? { requestId } : {}) };
     }
@@ -3459,7 +3468,7 @@ export class CliAgentBridge {
     if (!isStillValid()) {
       return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
     }
-    const gateBefore = this.gateCrossDeviceReady(command, "native", requestId);
+    const gateBefore = this.gateCrossDeviceReady(command, args, "native", requestId);
     if (gateBefore) return gateBefore;
 
     // Cheap no-active-run short-circuit for UserPromptSubmit pull/pull-ack:
@@ -3520,7 +3529,7 @@ export class CliAgentBridge {
     if (!isStillValid()) {
       return { ok: false, error: "NexBot 连接或登录状态已变更，请求未发出", ...(requestId ? { requestId } : {}) };
     }
-    const gateAfter = this.gateCrossDeviceReady(command, "native", requestId);
+    const gateAfter = this.gateCrossDeviceReady(command, args, "native", requestId);
     if (gateAfter) return gateAfter;
     if (!resolved.ok) {
       return { ok: false, error: resolved.error, ...(requestId ? { requestId } : {}) };
@@ -3562,14 +3571,14 @@ export class CliAgentBridge {
           ...(requestId ? { requestId } : {}),
         });
       }
-      const nativeGate = this.gateCrossDeviceReady(command, "native", requestId);
+      const nativeGate = this.gateCrossDeviceReady(command, args, "native", requestId);
       if (nativeGate) return Promise.resolve(nativeGate);
     }
     if (command === "wake" || ((command === "start" || command === "agents" || command === "models") && args.device !== undefined)) {
-      const deviceGate = this.gateCrossDeviceReady(command, "device", requestId);
+      const deviceGate = this.gateCrossDeviceReady(command, args, "device", requestId);
       if (deviceGate) return Promise.resolve(deviceGate);
     }
-    const isReadOnlyCommand = READ_ONLY_TEAM_COMMANDS.has(command);
+    const isReadOnlyCommand = isReadOnlyTeamCommand(command, args);
     if (this.options.canAcceptNewWork?.() === false) {
       if (this.options.canContinueActiveTurn?.() === true) {
         // S3.03 (draining): allow read-only queries and mutating writes ONLY from an active lead

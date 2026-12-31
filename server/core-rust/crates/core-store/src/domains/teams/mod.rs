@@ -268,7 +268,10 @@ impl PgWrite {
                 return Ok(stored(&cache, &req));
             }
         }
-        self.team_revive_self(call, facts).await?;
+        // A board lookup or replay must never reopen a failed assignment.
+        if cmd != "board" {
+            self.team_revive_self(call, facts).await?;
+        }
         let (worker, run) = match self.team_actor(call, facts).await? {
             Ok(v) => v,
             Err(v) => return Ok(v),
@@ -320,6 +323,7 @@ impl PgWrite {
                 "done" => self.team_done(&c).await?,
                 "approve" => self.team_approve(&c).await?,
                 "decide" => self.team_decide(&c).await?,
+                "board" => return self.team_board(&c).await,
                 "task" => self.team_task_details(&c).await?,
                 "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
                 "inbox" | "pull-ack" => self.team_inbox(&c).await?,
@@ -529,6 +533,7 @@ impl PgRead {
 mod approvals;
 mod authorize;
 mod batch;
+mod board;
 mod bot_approvals;
 mod bot_tools;
 mod bots;

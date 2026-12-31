@@ -28,11 +28,16 @@ pub async fn team_frame(
     call: &TeamCall,
     facts: &Snapshot,
 ) -> Value {
-    match handle(state,ctx,fence,call,facts).await{
- Ok(v)=>call.reply(&v),
- Err(error) if core_domain::domains::teams::read_only(&call.command)=>call.reply(&json!({"ok":false,"error":error.public().message})),
- Err(_)=>call.reply(&json!({"ok":false,"status":"unknown","uncertain":true,"error":format!("持久幂等收据不可用（requestId: {}），已拒绝执行写入；请稍后运行 `nex status` 核对。",call.request().unwrap_or_default())}))
- }
+    match handle(state, ctx, fence, call, facts).await {
+        Ok(v) => call.reply(&v),
+        Err(error) if call.command == "board" || core_domain::domains::teams::read_only(&call.command) => {
+            call.reply(&json!({"ok":false,"error":error.public().message}))
+        }
+        Err(_) => call.reply(&json!({
+            "ok":false,"status":"unknown","uncertain":true,
+            "error":format!("持久幂等收据不可用（requestId: {}），已拒绝执行写入；请稍后运行 `nex status` 核对。",call.request().unwrap_or_default())
+        })),
+    }
 }
 // A caller can wait on the workflow lock while its device is replaced.
 // Re-read the synchronous D25 view after acquisition without doing device IO.
@@ -69,7 +74,7 @@ fn refresh_caller(facts: &Snapshot, current: Snapshot) -> Result<Snapshot> {
         sessions: current.sessions,
         devices: current.devices,
         synced: current.synced,
-        automation_paused: current.automation_paused,
+        automation_paused: facts.automation_paused || current.automation_paused,
         ..facts.clone()
     })
 }
@@ -130,7 +135,7 @@ async fn handle(
     let mut tx = state.store()?.write(ctx, fence).await?;
     tx.lock_workflow().await?;
     let current;
-    let facts = if matches!(call.command.as_str(), "send" | "reply")
+    let facts = if matches!(call.command.as_str(), "send" | "reply" | "board" | "task")
         || tx.team_revival_needed(call, facts).await?
     {
         current = current_directory(state, ctx, facts)?;
@@ -139,7 +144,13 @@ async fn handle(
         facts
     };
     let mut result = tx.team_call(call, facts, &cipher).await?;
-    tx.commit().await?;
+    if let Err(error) = tx.commit().await {
+        if call.command == "board" && call.args["action"] != "read" && result["ok"] == true {
+            return Ok(json!({"ok":false,"status":"unknown","uncertain":true,
+                "error":"团队板写入结果未确认，请用 `nex board read` 核对后再操作。"}));
+        }
+        return Err(error);
+    }
     if result["uncertain"] == true
         && matches!(call.command.as_str(), "start" | "wake" | "approve" | "send")
     {

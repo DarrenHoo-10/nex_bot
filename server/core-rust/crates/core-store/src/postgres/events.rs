@@ -195,7 +195,9 @@ impl PgWrite {
         for check in &self.mode.commit_checks {
             check()?;
         }
+        self.board_edits.committing();
         self.sql.commit().await.map_err(commit_error)?;
+        self.boards.publish(self.board_edits);
         let has_effects = !self.mode.effects.is_empty();
         self.mode.topics.insert(super::topics::STATE);
         let mut emitted_outbox = false;

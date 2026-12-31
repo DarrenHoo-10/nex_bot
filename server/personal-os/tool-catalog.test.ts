@@ -7,6 +7,7 @@ import { CoreStore } from "./store.ts";
 import { actions, evaluateTool, policyTools } from "./policy.ts";
 import { commonToolPrompt, missingToolArguments, searchTools, toolCatalog } from "./tool-catalog.ts";
 import { brokerDeclaration, brokerParameters } from "./broker-tool.ts";
+import { todoStatus } from "./tool-fields.ts";
 import { tokens } from "./assistant-model.ts";
 import { createPersonalApp } from "./index.ts";
 import { startFakeModel } from "../runtime/pi/p0/fake-model.ts";
@@ -141,16 +142,50 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
   expect(prompt).toContain("cli.status(");
   expect(prompt).toContain("screens=true");
   expect(tokens(prompt)).toBeLessThanOrEqual(ownerHelp + 150);
-  const { options, screens, parts, ...previous } = brokerParameters.properties;
+  const boardKeys = new Set(["workId", "afterSeq", "includeClosed", "boardAction", "kind", "entryId", "supersedesId", "leaseMinutes", "refs"]);
+  const { options, screens, parts, engine, deliveryId, goal, notifyBotId, ...rest } = brokerParameters.properties;
+  const previous = {
+    ...Object.fromEntries(Object.entries(rest).filter(([key]) => !boardKeys.has(key))),
+    status: todoStatus,
+    engine: { anyOf: engine.anyOf.filter(item => item.const !== "pi") },
+  };
   expect(options.type).toBe("array");
   expect(screens.type).toBe("boolean");
   expect(parts.type).toBe("array");
-  const priorWire = tokens([{ ...brokerDeclaration[0], parameters: { ...brokerParameters, properties: previous } }]);
+  const wireSize = (properties: Record<string, unknown>) => tokens([{ ...brokerDeclaration[0], parameters: { ...brokerParameters, properties } }]);
+  const priorWire = wireSize(previous);
   expect(priorWire).toBeLessThanOrEqual(wire);
-  expect(tokens(brokerDeclaration) - priorWire).toBeLessThanOrEqual(115);
+  const withParts = wireSize({ ...previous, options, screens, parts });
+  expect(withParts - priorWire).toBeLessThanOrEqual(115);
+  const withPi = wireSize({ ...previous, options, screens, parts, engine });
+  expect(withPi - withParts).toBeLessThanOrEqual(11);
+  const withBoard = wireSize({ ...rest, options, screens, parts, engine,
+    status: { anyOf: rest.status.anyOf.filter(item => ["todo", "done", "dismissed"].includes(item.const)) },
+  });
+  expect(withBoard - withPi).toBeLessThanOrEqual(170);
+  const withWork = wireSize({ ...rest, options, screens, parts, engine, deliveryId, goal });
+  expect(withWork - withBoard).toBeLessThanOrEqual(75);
+  expect(tokens(brokerDeclaration) - withWork).toBeLessThanOrEqual(12);
+  expect(notifyBotId.type).toBe("string");
+  expect(deliveryId.type).toBe("string");
+  expect(goal.type).toBe("string");
   for (const entry of toolCatalog) for (const key of entry.fields.split(" ").filter(Boolean))
     expect(brokerParameters.properties, `${entry.action}.${key}`).toHaveProperty(key);
   const { store: schemaStore, bot: schemaBot } = directoryFixture();
+  const properties = (query: string) => searchTools(schemaStore, schemaBot, { query }).items[0].parameters!.properties;
+  expect(properties("group.board.read")).toMatchObject({ afterSeq: { type: "integer" }, includeClosed: { type: "boolean" } });
+  expect(properties("group.board.read")).not.toHaveProperty("notifyBotId");
+  expect(missingToolArguments("group.board.write", {
+    groupId: "g", scope: "work", boardAction: "post", kind: "finding", summary: "checked",
+  })).toBeUndefined();
+  expect(properties("group.board.write")).toMatchObject({
+    action: { const: "group.board.write" },
+    boardAction: { enum: ["post", "update", "claim", "renew", "resolve"] },
+    notifyBotId: { type: "string" },
+    status: { enum: ["done", "dismissed"] },
+    refs: { type: "array", items: { required: ["kind", "id"] } },
+  });
+  expect(properties("todo.save")).toMatchObject({ status: todoStatus });
   const cliStartSchema = searchTools(schemaStore, schemaBot, { query: "cli.start" }).items[0].parameters!;
   expect(cliStartSchema.properties).toMatchObject({
     worktree: { type: "boolean" },
@@ -175,6 +210,25 @@ it("keeps todo resident while bounding common help and the wire declaration", ()
     date: { anyOf: [{ type: "string" }, { type: "null" }] },
     query: { type: "string" }, offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1 },
   });
+});
+
+it("describes work tools separately from board and todo actions", () => {
+  const { store, bot } = directoryFixture();
+  for (const [action, fields, required] of [
+    ["group.work.search", ["query"], []],
+    ["group.work.create", ["title", "goal"], []],
+    ["group.work.attach", ["workId"], ["workId"]],
+    ["group.work.update", ["workId", "status"], ["workId", "status"]],
+  ] as const) {
+    const schema = searchTools(store, bot, { query: action }).items[0].parameters!;
+    expect(schema.required).toEqual(["action", "groupId", ...required]);
+    expect(Object.keys(schema.properties)).toEqual(["action", "groupId", ...fields, "deliveryId"]);
+    expect(schema.properties).toMatchObject({ deliveryId: { type: "string" } });
+    if (action === "group.work.update")
+      expect(schema.properties).toMatchObject({ status: { enum: ["active", "waiting", "completed", "archived"] } });
+    expect(missingToolArguments(action, {})).toMatchObject({ fields: ["groupId", ...required] });
+    expect(missingToolArguments(action, { groupId: "g", ...Object.fromEntries(required.map(k => [k, k === "status" ? "waiting" : "w"])) })).toBeUndefined();
+  }
 });
 
 it("diagnoses absent required fields without turning optional search fields into requirements", () => {

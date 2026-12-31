@@ -2,6 +2,7 @@
 mod adapters;
 mod attachments;
 mod auto_approval;
+mod boards;
 mod channels;
 mod connectors;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod external;
 mod feishu_interaction;
 mod group_dispatch;
 mod group_views;
+mod group_work;
 mod models;
 pub mod push;
 mod push_channels;
@@ -226,7 +228,10 @@ impl Application {
                 .await
                 .map_err(|_| io::Error::other("workspace memory journal unavailable"))
         };
-        http::supervise_checked(state, registry, admitted, server).await
+        let boards = boards::register(state)?;
+        let result = http::supervise_checked(state, registry, admitted, server).await;
+        boards.drain().await;
+        result
     }
 }
 
@@ -499,6 +504,7 @@ async fn compose_checked_with_concurrency(
         .with_service(domains::groups::Directory(|| {
             Box::<group_views::Directory>::default()
         }))
+        .with_service(group_work::from_env(&workspace_core))
         .with_service(domains::approvals::SettingsModel(Box::new(
             (*links).clone(),
         )))
@@ -598,6 +604,13 @@ struct Config {
 #[cfg(unix)]
 mod site;
 pub async fn start() -> io::Result<()> {
+    tokio::select! {
+        result = start_service() => result,
+        () = boards::run() => Err(io::Error::other("board scheduler stopped")),
+    }
+}
+
+async fn start_service() -> io::Result<()> {
     #[cfg(unix)]
     if std::env::var_os("CORE_PERMIT_FILE").is_some()
         || std::env::var_os("CORE_CONFIG_FILE").is_some()

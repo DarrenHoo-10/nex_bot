@@ -8,6 +8,7 @@ import { parseNexSecretArgs } from "./cli-secret-args.mjs";
 import { parseNexTodoArgs } from "./cli-todo-args.mjs";
 import { parseNexMemoryArgs } from "./cli-memory-args.mjs";
 import { parseNexKbArgs } from "./cli-kb-args.mjs";
+import { parseNexBoardArgs } from "./cli-board-args.mjs";
 
 export type CliTeamRunStatus = "active" | "paused" | "finished" | "cancelled";
 export type CliTeamWorkerStatus = "starting" | "running" | "waiting" | "reported" | "stopped" | "failed";
@@ -38,8 +39,89 @@ export const CLI_TEAM_COMMANDS = [
   "report",
   "escalate",
   "note",
+  "board",
 ] as const;
 export type CliTeamCommand = (typeof CLI_TEAM_COMMANDS)[number];
+
+export const SHARED_BOARD_ACTIONS = ["read", "post", "update", "claim", "renew", "resolve", "delete"] as const;
+export type SharedBoardAction = (typeof SHARED_BOARD_ACTIONS)[number];
+
+export const SHARED_BOARD_WRITE_ACTIONS = ["post", "update", "claim", "renew", "resolve", "delete"] as const;
+export type SharedBoardWriteAction = (typeof SHARED_BOARD_WRITE_ACTIONS)[number];
+
+export const SHARED_BOARD_KINDS = ["decision", "finding", "task", "blocker"] as const;
+export type SharedBoardKind = (typeof SHARED_BOARD_KINDS)[number];
+
+export const SHARED_BOARD_STATUSES = ["open", "claimed", "done", "dismissed", "superseded"] as const;
+export type SharedBoardStatus = (typeof SHARED_BOARD_STATUSES)[number];
+
+export const SHARED_BOARD_RESOLVE_STATUSES = ["done", "dismissed"] as const;
+export type SharedBoardResolveStatus = (typeof SHARED_BOARD_RESOLVE_STATUSES)[number];
+
+export const SHARED_BOARD_REF_KINDS = ["message", "entry", "url"] as const;
+export type SharedBoardRefKind = (typeof SHARED_BOARD_REF_KINDS)[number];
+
+export const TEAM_BOARD_REF_KINDS = ["entry", "url"] as const;
+export type TeamBoardRefKind = (typeof TEAM_BOARD_REF_KINDS)[number];
+
+export const SHARED_BOARD_MAX_SUMMARY_CHARS = 300;
+export const SHARED_BOARD_MIN_LEASE_MINUTES = 1;
+export const SHARED_BOARD_MAX_LEASE_MINUTES = 30;
+
+export interface SharedBoardRef<K extends string = SharedBoardRefKind> {
+  kind: K;
+  id: string;
+}
+
+export interface SharedBoardEntry {
+  id: string;
+  kind: SharedBoardKind;
+  summary: string;
+  status: SharedBoardStatus;
+  authorId: string;
+  assigneeId?: string | null;
+  version: number;
+  updatedSeq: number;
+  updatedAt: number;
+  leaseUntil?: number | null;
+  refs?: SharedBoardRef[];
+}
+
+export interface CliTeamBoardReadArgs {
+  action: "read";
+  afterSeq?: number;
+  includeClosed?: boolean;
+}
+
+export interface CliTeamBoardWriteArgs {
+  action: SharedBoardWriteAction;
+  kind?: SharedBoardKind;
+  entryId?: string;
+  summary?: string;
+  expectedVersion?: number;
+  supersedesId?: string;
+  leaseMinutes?: number;
+  status?: SharedBoardResolveStatus;
+  refs?: SharedBoardRef<TeamBoardRefKind>[];
+}
+
+export type CliTeamBoardArgs = CliTeamBoardReadArgs | CliTeamBoardWriteArgs;
+
+export interface CliTeamBoardReadResult {
+  boardSeq: number;
+  entries: SharedBoardEntry[];
+  deletedIds?: string[];
+  reset?: boolean;
+}
+
+export interface CliTeamBoardWriteResult {
+  boardSeq: number;
+  entry?: SharedBoardEntry;
+}
+
+export function isTeamBoardWriteAction(value: unknown): value is SharedBoardWriteAction {
+  return typeof value === "string" && (SHARED_BOARD_WRITE_ACTIONS as readonly string[]).includes(value);
+}
 
 export interface CliTeamFinding {
   severity: "high" | "medium" | "low" | string;
@@ -1030,6 +1112,30 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       fileArgs: parsedKb.fileArgs,
     };
   }
+  if (sub === "board") {
+    const parsedBoard = parseNexBoardArgs(tokens.slice(2));
+    if (!parsedBoard.ok) return null;
+    // Bare `[...]` brackets can expand as a shell glob before reaching the CLI.
+    for (let i = 2; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok === "--refs") {
+        const val = tokens[i + 1];
+        const raw = rawTokens[i + 1];
+        if (val === undefined || (raw !== `'${val}'` && raw !== `"${val}"`)) return null;
+        i++;
+      } else if (tok.startsWith("--refs=")) {
+        const val = tok.slice("--refs=".length);
+        const raw = rawTokens[i];
+        if (raw !== `--refs='${val}'` && raw !== `--refs="${val}"`) return null;
+      }
+    }
+    return {
+      bin,
+      subcommand: parsedBoard.sub ? `board ${parsedBoard.sub}` : "board",
+      tokens,
+      fileArgs: parsedBoard.fileArgs,
+    };
+  }
   if (sub !== "--help" && sub !== "-h" && !isCliTeamCommand(sub)) {
     return null;
   }
@@ -1820,5 +1926,97 @@ export function parseTeamDeviceConfig(value: unknown): CliTeamDeviceConfig | nul
     ...(activeWorkerRefs !== undefined ? { activeWorkerRefs } : {}),
     ...(activeTeamRuns !== undefined ? { activeTeamRuns } : {}),
     ...(crossDevice ? { crossDevice } : {}),
+  };
+}
+
+export function parseSharedBoardEntry(value: unknown): SharedBoardEntry | null {
+  const row = asRecord(value);
+  if (!row || typeof row.id !== "string" || !row.id.trim()) return null;
+  if (typeof row.kind !== "string" || !(SHARED_BOARD_KINDS as readonly string[]).includes(row.kind)) return null;
+  if (typeof row.summary !== "string") return null;
+  if (typeof row.status !== "string" || !(SHARED_BOARD_STATUSES as readonly string[]).includes(row.status)) return null;
+  if (typeof row.authorId !== "string" || !row.authorId.trim()) return null;
+  if (typeof row.version !== "number" || !Number.isSafeInteger(row.version) || row.version < 0) return null;
+  if (typeof row.updatedSeq !== "number" || !Number.isSafeInteger(row.updatedSeq) || row.updatedSeq < 0) return null;
+  if (typeof row.updatedAt !== "number" || !Number.isFinite(row.updatedAt)) return null;
+
+  let assigneeId: string | null | undefined;
+  if (row.assigneeId === null) assigneeId = null;
+  else if (typeof row.assigneeId === "string" && row.assigneeId.trim()) assigneeId = row.assigneeId;
+  else if (row.assigneeId !== undefined) return null;
+
+  let leaseUntil: number | null | undefined;
+  if (row.leaseUntil === null) leaseUntil = null;
+  else if (typeof row.leaseUntil === "number" && Number.isFinite(row.leaseUntil)) leaseUntil = row.leaseUntil;
+  else if (row.leaseUntil !== undefined) return null;
+
+  let refs: SharedBoardRef[] | undefined;
+  if (row.refs !== undefined) {
+    if (!Array.isArray(row.refs)) return null;
+    refs = [];
+    for (const item of row.refs) {
+      const rec = asRecord(item);
+      if (!rec) return null;
+      if (typeof rec.kind !== "string" || !(SHARED_BOARD_REF_KINDS as readonly string[]).includes(rec.kind)) return null;
+      if (typeof rec.id !== "string" || !rec.id.trim()) return null;
+      refs.push({ kind: rec.kind as SharedBoardRefKind, id: rec.id });
+    }
+  }
+
+  return {
+    id: row.id,
+    kind: row.kind as SharedBoardKind,
+    summary: row.summary,
+    status: row.status as SharedBoardStatus,
+    authorId: row.authorId,
+    ...(assigneeId !== undefined ? { assigneeId } : {}),
+    version: row.version,
+    updatedSeq: row.updatedSeq,
+    updatedAt: row.updatedAt,
+    ...(leaseUntil !== undefined ? { leaseUntil } : {}),
+    ...(refs !== undefined ? { refs } : {}),
+  };
+}
+
+export function parseCliTeamBoardReadResult(value: unknown): CliTeamBoardReadResult | null {
+  const row = asRecord(value);
+  if (!row || typeof row.boardSeq !== "number" || !Number.isSafeInteger(row.boardSeq) || row.boardSeq < 0) return null;
+  if (!Array.isArray(row.entries)) return null;
+  const entries: SharedBoardEntry[] = [];
+  for (const item of row.entries) {
+    const parsed = parseSharedBoardEntry(item);
+    if (!parsed) return null;
+    entries.push(parsed);
+  }
+  let deletedIds: string[] | undefined;
+  if (row.deletedIds !== undefined) {
+    if (!Array.isArray(row.deletedIds) || !row.deletedIds.every((id) => typeof id === "string" && id.length > 0)) return null;
+    deletedIds = row.deletedIds;
+  }
+  let reset: boolean | undefined;
+  if (row.reset !== undefined) {
+    if (typeof row.reset !== "boolean") return null;
+    reset = row.reset;
+  }
+  return {
+    boardSeq: row.boardSeq,
+    entries,
+    ...(deletedIds !== undefined ? { deletedIds } : {}),
+    ...(reset !== undefined ? { reset } : {}),
+  };
+}
+
+export function parseCliTeamBoardWriteResult(value: unknown): CliTeamBoardWriteResult | null {
+  const row = asRecord(value);
+  if (!row || typeof row.boardSeq !== "number" || !Number.isSafeInteger(row.boardSeq) || row.boardSeq < 0) return null;
+  let entry: SharedBoardEntry | undefined;
+  if (row.entry !== undefined && row.entry !== null) {
+    const parsed = parseSharedBoardEntry(row.entry);
+    if (!parsed) return null;
+    entry = parsed;
+  }
+  return {
+    boardSeq: row.boardSeq,
+    ...(entry !== undefined ? { entry } : {}),
   };
 }

@@ -240,6 +240,7 @@ fn splits_allowlisted_keys_per_role_copies_google_creds_and_pins_digests() {
         ("NEX_TOKENDANCE_INTERNAL_SECRET", "td-sec".to_owned()),
         ("TOKENDANCE_NEX_INTERNAL_SECRET", "td-sec2".to_owned()),
         ("NEX_TRANSLATION_JEV_CORE_ID", "core-1".to_owned()),
+        ("NEX_GROUP_WORK_JEV_CORE_ID", "core-1".to_owned()),
         (
             "NEX_TRANSLATION_JEV_PROXY",
             "http://127.0.0.1:12001".to_owned(),
@@ -364,6 +365,7 @@ fn splits_allowlisted_keys_per_role_copies_google_creds_and_pins_digests() {
         "https://td-pub2.example.invalid"
     );
     assert_eq!(work["NEX_JEV_ALLOWED_CORE_IDS"], "core-1");
+    assert_eq!(work["NEX_GROUP_WORK_JEV_CORE_ID"], "core-1");
     assert_eq!(work["OMB_DISABLE_MODEL_CATALOG_FETCH"], "1");
     assert_eq!(work["NEX_CLI_AUTO_TRANSLATION"], "1");
     assert_eq!(work["http_proxy"], "http://127.0.0.1:12001");

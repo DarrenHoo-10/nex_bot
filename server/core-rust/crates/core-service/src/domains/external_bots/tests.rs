@@ -317,10 +317,31 @@ impl net::Transport for Fake {
         })
     }
 }
+#[test]
+fn board_query_keeps_omitted_and_zero_cursors_distinct() {
+    let mut full = json!({});
+    board_query(&mut full).unwrap();
+    assert_eq!(full, json!({}));
+    let mut delta = json!({"scope":"work","workId":"r","afterSeq":"0","includeClosed":"false"});
+    board_query(&mut delta).unwrap();
+    assert_eq!(
+        delta,
+        json!({"scope":"work","workId":"r","afterSeq":0,"includeClosed":false})
+    );
+    for mut query in [
+        json!({"afterSeq":"-1"}),
+        json!({"afterSeq":"1.5"}),
+        json!({"afterSeq":"18446744073709551616"}),
+        json!({"includeClosed":"unknown"}),
+    ] {
+        assert!(board_query(&mut query).is_err());
+    }
+}
+
 #[tokio::test]
 async fn protected_routes_long_poll_revocation_and_mcp() {
     async fn scenario(db: Database) {
-        assert_eq!(ROUTES.len(), 46);
+        assert_eq!(ROUTES.len(), 48);
         let store = db.store().await;
         let actor = Principal::ExternalBot("b".into());
         let ctx = context(db.wid, actor.clone()).await;
@@ -461,7 +482,37 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
         };
         let (s, v) = rpc(r#"{"method":"tools/list","id":12}"#).await;
         assert_eq!(s, 200);
-        assert_eq!(v["result"]["tools"].as_array().expect("catalog").len(), 36);
+        assert_eq!(v["result"]["tools"].as_array().expect("catalog").len(), 42);
+        for (method, path, body) in [
+            (
+                "GET",
+                "/api/ext/v1/groups/other/board?afterSeq=0&includeClosed=true",
+                "",
+            ),
+            (
+                "POST",
+                "/api/ext/v1/groups/other/board",
+                r#"{"groupId":"g","botId":"owner","clientId":"c","action":"post"}"#,
+            ),
+            (
+                "POST",
+                "/api/ext/v1/groups/other/work",
+                r#"{"groupId":"g","botId":"owner","action":"search"}"#,
+            ),
+        ] {
+            assert_eq!(
+                http(method, path, "authorization", "Bearer nbsig_test", body)
+                    .await
+                    .0,
+                401
+            );
+            assert_eq!(
+                http(method, path, "authorization", "Bearer nbext_fixture", body)
+                    .await
+                    .0,
+                403
+            );
+        }
         assert_eq!(
             rpc(r#"{"method":"notifications/initialized"}"#).await.0,
             202
@@ -553,6 +604,151 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
                 .await
                 .expect("prompt revocation");
         assert_eq!(status, 401);
+    }
+    isolated(scenario).await;
+}
+
+#[cfg(feature = "site")]
+#[tokio::test]
+async fn imported_lead_and_owner_share_work_across_distinct_deliveries() {
+    use crate::domains::groups::Groups;
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let (ctx, workspace) =
+            crate::compose::tools::fixture_workspace(store.clone(), db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, &format!("
+            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
+                VALUES(app.current_wid(),'b','personal','local-owner','active');
+            INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at)
+                VALUES(app.current_wid(),'b','muse','{}',1,1);
+            INSERT INTO app.native_groups VALUES(app.current_wid(),'g','group','{{}}',1,0,0,0,'b',1);
+            INSERT INTO app.group_members(wid,group_id,bot_id,position,manager)
+                VALUES(app.current_wid(),'g','b',1,1);
+            INSERT INTO app.group_roots SELECT app.current_wid(),'r'||n,0,0,'owner',0 FROM generate_series(1,3) n;
+            INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
+                SELECT app.current_wid(),'m'||n,'g','r'||n,'owner','topic','[]','direct','',1,0 FROM generate_series(1,3) n;
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
+                SELECT app.current_wid(),'d'||n,'g','r'||n,'m'||n,'b','reply','running','',
+                       'ext:'||floor(extract(epoch FROM clock_timestamp())*1000)::bigint||':'||n,1,1
+                FROM generate_series(1,3) n;",sha("nbext_fixture"))).await;
+        let groups = Arc::new(Groups(
+            Box::new(workspace.bridge()),
+            Box::new(workspace.bridge()),
+        ));
+        let app = |actor| {
+            crate::router(
+                AppState::new(
+                    CancellationToken::new(),
+                    Config {
+                        core_id: "fixture".into(),
+                        now: SystemTime::now,
+                    },
+                    store.clone(),
+                    Arc::new(Owner(db.wid, actor)),
+                )
+                .with_service(VaultKey::from_root(&[9; 32], None).unwrap())
+                .with_service_arc(groups.clone())
+                .with_service(External {
+                    port: Box::new(Fake::new(true)),
+                    reader: Box::new(Fake::new(true)),
+                    transport: Box::new(Fake::new(true)),
+                    origin: "https://test.example".into(),
+                    groups: Some(groups.clone()),
+                    signals: Signals::default(),
+                }),
+            )
+        };
+        let bot = app(Principal::ExternalBot("b".into()));
+        let owner = app(Principal::User("local-owner".into()));
+        let request = async |path: &str, body: Value, expected: u16| {
+            let mut req = Http::builder()
+                .uri(path)
+                .header("content-type", "application/json");
+            let router = if path.starts_with("/api/ext/") {
+                req = req.header("authorization", "Bearer nbext_fixture");
+                &bot
+            } else {
+                &owner
+            };
+            let req = if body.is_null() {
+                req.method("GET").body(Body::empty())
+            } else {
+                req.method("POST").body(Body::from(body.to_string()))
+            };
+            let reply = router.clone().oneshot(req.unwrap()).await.unwrap();
+            assert_eq!(reply.status().as_u16(), expected, "{path}");
+            serde_json::from_slice::<Value>(&to_bytes(reply.into_body(), 65536).await.unwrap())
+                .unwrap()
+        };
+        let path = "/api/ext/v1/groups/g/work";
+        request(path, json!({"action":"create"}), 409).await;
+        request(path, json!({"action":"delete","deliveryId":"d1"}), 400).await;
+        let created = request(
+            path,
+            json!({"action":"create","deliveryId":"d1","title":"Topic","goal":"First"}),
+            200,
+        )
+        .await;
+        let id = created["workId"].as_str().unwrap();
+        let found = request(path, json!({"action":"search","deliveryId":"d2"}), 200).await;
+        assert_eq!(found["works"][0]["id"], id);
+        assert!(found["currentWorkId"].is_null());
+        request(
+            path,
+            json!({"action":"update","deliveryId":"d2","workId":id,"status":"completed"}),
+            403,
+        )
+        .await;
+        let rpc = request("/api/ext/v1/mcp", json!({"method":"tools/call","id":1,"params":{
+            "name":"nex_group_work_attach","arguments":{"groupId":"g","deliveryId":"d2","workId":id}
+        }}), 200).await;
+        let attached: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(attached, created);
+        request(
+            path,
+            json!({"action":"update","deliveryId":"d2","workId":id,"status":"idle"}),
+            400,
+        )
+        .await;
+        request(
+            path,
+            json!({"action":"update","deliveryId":"d2","workId":id,"status":"waiting"}),
+            200,
+        )
+        .await;
+        let inbox = request("/api/ext/v1/chats/group:g/messages", Value::Null, 200).await;
+        let messages = inbox["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        for message in messages {
+            if message["deliveryId"] == "d3" {
+                assert!(message.get("workId").is_none());
+            } else {
+                assert_eq!(message["workId"], id);
+            }
+        }
+        let board = request("/api/groups/board/list", json!({"groupId":"g"}), 200).await;
+        assert_eq!(board["works"].as_array().unwrap().len(), 1);
+        let work = &board["works"][0];
+        assert!(work["updatedAt"].is_i64());
+        assert_eq!(
+            work,
+            &json!({"id":id,"title":"Topic","goal":"First","status":"waiting","updatedAt":work["updatedAt"]})
+        );
+        let sent = request(
+            "/api/groups/send",
+            json!({"groupId":"g","clientId":"next","content":"continue","workId":id}),
+            200,
+        )
+        .await;
+        assert_eq!(sent["workId"], id);
+        assert!(sent["rootId"].is_string());
+        assert_ne!(sent["rootId"], id);
+        let changed = request("/api/groups/work", json!({"groupId":"g","clientId":"finish","action":"update","status":"completed","workId":id}), 200).await;
+        assert_eq!(changed, json!({"ok":true,"workId":id}));
     }
     isolated(scenario).await;
 }

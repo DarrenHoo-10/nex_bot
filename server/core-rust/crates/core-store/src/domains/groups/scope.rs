@@ -62,6 +62,8 @@ impl PgWrite {
         self.lock_workflow().await?;
         let wid = self.context().wid();
         let origin = self.group_origin(port, task).await?;
+        let board = matches!(action, "group.board.read" | "group.board.write");
+        let work = action.starts_with("group.work.");
         let key = input["key"].as_str().unwrap_or("");
         let cli = action.starts_with("cli.");
         let session_group = if cli && !key.is_empty() {
@@ -88,7 +90,8 @@ impl PgWrite {
             .fetch_one(self.connection())
             .await
             .map_err(db_error)?;
-            if group {
+            if group || work || (board && (action == "group.board.write" || board::is_work(input)?))
+            {
                 return Err(CoreError::Forbidden);
             }
             if cli
@@ -104,16 +107,42 @@ impl PgWrite {
         }
         let group = origin.group.as_deref().ok_or(CoreError::Forbidden)?;
         let r = self.room(port, group).await?;
-        let (bot,root,route):(String,String,String)=sqlx::query_as("SELECT d.bot_id,d.root_id,m.route FROM app.group_deliveries d
-          JOIN app.group_roots r ON r.wid=d.wid AND r.id=d.root_id JOIN app.group_messages m ON m.wid=d.wid AND m.id=d.message_id
+        let (bot,root,route,notice):(String,String,String,bool)=sqlx::query_as("SELECT d.bot_id,d.root_id,m.route,d.stage='board' FROM app.group_deliveries d
+          JOIN app.group_roots r ON r.wid=d.wid AND r.id=d.root_id
+          JOIN app.group_messages m ON (m.wid,m.group_id,m.root_id,m.id)=(d.wid,d.group_id,d.root_id,d.message_id)
           JOIN app.tasks t ON t.wid=d.wid AND t.id=d.task_id AND t.bot_id=d.bot_id
           WHERE d.wid=$1 AND d.group_id=$2 AND d.task_id=$3 AND d.status='running' AND r.stopped=0 AND m.deleted_at IS NULL AND t.ended_at IS NULL")
           .bind(wid).bind(group).bind(task).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(403,INACTIVE))?;
         if r.archived() || r.member(&bot).is_none() {
             return Err(error(403, INACTIVE));
         }
+        if notice {
+            // An informational board wake is never a fresh command from the
+            // owner. It cannot delegate, launch tools or create another wake.
+            if action == "group.board.write" && input["notifyBotId"].is_null() {
+                if input["groupId"] != group || origin.root.as_deref() != Some(root.as_str()) {
+                    return Err(CoreError::Forbidden);
+                }
+            } else if !matches!(
+                action,
+                "tool.search" | "group.history" | "group.file" | "group.get" | "group.board.read"
+            ) || (action.starts_with("group.") && input["groupId"] != group)
+            {
+                return Err(invalid("工作板提醒不允许派活、转发或执行其他操作"));
+            }
+        }
         if route == "discuss" {
             check_discussion(action, input, group)?
+        }
+        if board || work {
+            if input["groupId"] != group || origin.root.as_deref() != Some(root.as_str()) {
+                return Err(CoreError::Forbidden);
+            }
+            if work && r.lead.as_deref() != Some(bot.as_str()) {
+                return Err(CoreError::Forbidden);
+            }
+            // Board scope is checked against the durable work binding by
+            // group_board, not against the authority root of this turn.
         }
         if cli {
             if r.lead.as_ref() != Some(&bot) || r.member(&bot).is_none_or(|m| m.bot.external) {
@@ -152,8 +181,9 @@ impl PgWrite {
                     }
                     if r.raw["dispatch_consent"].is_null() {
                         sqlx::query("INSERT INTO app.group_dispatch_waits(wid,group_id,bot_id,root_id,message_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,group_id,root_id) DO NOTHING")
-                            .bind(wid).bind(group).bind(bot).bind(root).bind(message).execute(self.connection()).await.map_err(db_error)?;
+                            .bind(wid).bind(group).bind(bot).bind(&root).bind(message).execute(self.connection()).await.map_err(db_error)?;
                         self.notify_on_commit("groups.consent");
+                        self.ensure_work(group, &root, routing::now_ms()).await?;
                         return Ok(ToolPermission::ConsentRequired(
                             "本群有外部 Bot，等主人确认是否允许派活。确认后会自动续投，请先结束本次回复。",
                         ));
@@ -201,7 +231,9 @@ impl PgWrite {
     ) -> Result<Value> {
         match self.context().principal() {
             Principal::ExternalBot(id) if id == bot => {}
-            Principal::Job(_) => {}
+            Principal::Job(_)
+                if !action.starts_with("work/")
+                    && !matches!(action, "board/list" | "board/write") => {}
             _ => return Err(CoreError::Forbidden),
         }
         self.lock_workflow().await?;
@@ -218,6 +250,15 @@ impl PgWrite {
         let mut data = json!({"groupId":group});
         let key;
         let op = match action {
+            "board/list" | "board/write" | "work/search" | "work/create" | "work/attach"
+            | "work/update" => {
+                if !input.is_object() || input.get("groupId").is_some_and(|id| id != group) {
+                    return Err(CoreError::Forbidden);
+                }
+                data = input.clone();
+                data["groupId"] = json!(group);
+                action
+            }
             "send" => {
                 key = format!("ext:{group}:{}", text(&input["opKey"], 200)?);
                 a.operation = Some(&key);
