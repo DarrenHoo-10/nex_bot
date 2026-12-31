@@ -6,7 +6,6 @@ import { userErrorText } from "../../lib/http-errors";
 import { createContext, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowLeft, CornerUpLeft, GitBranch, MessageSquare, Network, PanelRightOpen, PictureInPicture2, RotateCcw, SquareTerminal, X } from "lucide-react";
 import { SegmentedControl } from "../ui/motion";
-import { useModalFocus } from "../ui/modal-layer";
 import { TerminalView } from "./TerminalView";
 import { terminalLabels } from "./terminal-i18n";
 import { useSessionView, type SessionView } from "./session-view";
@@ -31,8 +30,7 @@ import { guideTail, hasNewAgentItem, settlePending, trackGuideStream, type Guide
 import { TranscriptView } from "./TranscriptView";
 import { QueueTray } from "./QueuedMessage";
 import { isOutgoingQueueEntry, isVisibleQueueEntry, useCliQueue } from "./use-queue";
-import { addBackStep } from "../android-back";
-import { submitSheetAnswer, uncertainText, useSheetLock, useSheetMachine } from "./use-waiting-queue";
+import { submitSheetAnswer, useSheetLock, useSheetMachine } from "./use-waiting-queue";
 import { usePhoneWidth } from "./use-phone-width";
 import { TeamPanel, type TeamPanelProps } from "./TeamPanel";
 import { isRunLive, isWorkerWorking, TEAM_WORKER_STATUS_LABEL, visibleTeamWorkers, type CliTeamRunView, type TeamWorkerBinding } from "./team";
@@ -60,6 +58,9 @@ export interface SessionPaneProps extends DispatchActions {
   waitingSynced?: boolean;
   retryWaiting?: () => void;
   onAnswer?(id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<unknown>;
+  /** Inline error surfaced in the session view when an asynchronous approval submission fails (no modal popup). */
+  answerError?: string;
+  onDismissAnswerError?(): void;
   /** persists dismissal of lapsed cards in the workspace store across session switches */
   onDismissRequests?(ids: readonly string[]): void;
   onBranchReply?(itemId: string, turnId?: string): void | Promise<void>;
@@ -148,7 +149,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   return <TeamPanel runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, notificationNonce, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, answerError, onDismissAnswerError, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, notificationNonce, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -245,39 +246,11 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   paneVisibleRef.current = paneVisible;
   const pendingStreamTelemetryRef = useRef<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
   const [streamTelemetry, setStreamTelemetry] = useState<{ key: CliSessionKey; value?: CliSessionTelemetry } | null>(null);
-  const [streamSuggestion, setStreamSuggestion] = useState<{ key: CliSessionKey; text: string; id?: string; turnId?: string } | null>(null);
   useEffect(() => {
     pendingStreamTelemetryRef.current = null;
     setStreamTelemetry(prev => (prev === null ? prev : null));
-    setStreamSuggestion(prev => (prev === null ? prev : null));
     return stream.on((event) => {
-      if (event.type === "status") {
-        if (event.status !== "open") setStreamSuggestion(prev => (prev === null ? prev : null));
-        return;
-      }
       if (event.type !== "message") return;
-      if (event.message.type === "suggestion" && event.message.key === session.key) {
-        const nextText = event.message.text;
-        if (!nextText) {
-          setStreamSuggestion(prev => (prev === null ? prev : null));
-        } else {
-          const next = {
-            key: session.key,
-            text: nextText,
-            ...(event.message.id ? { id: event.message.id } : {}),
-            ...(event.message.turnId ? { turnId: event.message.turnId } : {}),
-          };
-          setStreamSuggestion(prev => (
-            prev?.key === next.key &&
-            prev.text === next.text &&
-            prev.id === next.id &&
-            prev.turnId === next.turnId
-              ? prev
-              : next
-          ));
-        }
-        return;
-      }
       if (event.message.type !== "telemetry" || event.message.key !== session.key) return;
       const next = { key: session.key, value: event.message.telemetry };
       if (!paneVisibleRef.current) {
@@ -301,9 +274,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   useEffect(() => {
     const prev = prevStateRef.current;
     prevStateRef.current = session.state;
-    if (session.state === "running") {
-      setStreamSuggestion(current => (current === null ? current : null));
-    }
     if (prev === "running" && session.state === "idle") {
       setCelebrateNonce((n) => n + 1);
       workspaceTelemetry?.refresh();
@@ -358,20 +328,14 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
   const inlineCards = visibleCards.filter(record => !isModalRequest(record));
   const modalKey = String(sheet.token);
   const [minimizedRequestId, setMinimizedRequestId] = useState<string | null>(null);
-  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === modalKey));
+  const [expandedReopenedKey, setExpandedReopenedKey] = useState<string | null>(null);
+  const reopenedMinimized = Boolean(activeModalCard?.reopenedAfterFailure && expandedReopenedKey !== modalKey);
+  const modalMinimized = Boolean(activeModalCard && onAnswer && (inTerminal || minimizedRequestId === modalKey || reopenedMinimized));
   const locked = useSheetLock(sheet, paneVisible && !modalMinimized && waitingSynced && !!liveModalCard);
-  // A hidden pane or the terminal view must not take the focus, Esc or the Android back press.
-  const uncertainVisible = sheetStatus === "uncertain" && paneVisible && !inTerminal;
-  const dismissUncertain = useCallback(() => {
-    sendSheet({ type: "dismiss" });
-    window.requestAnimationFrame(() => {
-      composerInput.current?.focus({ preventScroll: true });
-    });
-  }, [sendSheet]);
   useEffect(() => {
-    if (!uncertainVisible) return;
-    return addBackStep(() => { dismissUncertain(); return true; });
-  }, [uncertainVisible, dismissUncertain]);
+    // Never show a modal popup for uncertain approval outcomes; errors render inline in the session banner.
+    if (sheetStatus === "uncertain") sendSheet({ type: "dismiss" });
+  }, [sheetStatus, sendSheet]);
   const [scrollPillVisible, setScrollPillVisible] = useState(false);
   const pendingRequests = requests.filter((record) => cardState(record, now) === "pending");
   // on a phone the Git workspace card would cover a new request, so it gives way
@@ -675,7 +639,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
 
   async function send(text:string, delivery?:"send"|"queue"|"steer", retry?: SendRetry, pasteRanges = retry?.options.pasteRanges) {
     dismissLapsed();
-    setStreamSuggestion(null);
     const known = new Set(itemsRef.current.map((item) => item.id));
     const localId = uploadId.current;
     const echoId = retry?.options.clientMessageId ?? localId ?? crypto.randomUUID();
@@ -843,7 +806,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     features?.includes("regenerate") && (managedTerminal || managedProtocol || shown.sendVia === "daemon" ||
       (shown.engine === "claude" && shown.sendVia === "inbox"));
   async function regenerate(messageId: string, text: string, requestId: string) {
-    setStreamSuggestion(null);
     if (effectiveQueue?.entries.some(entry => entry.revisesMessageId === messageId &&
       ["pending", "claimed", "uncertain"].includes(entry.status))) throw new CliApiError("请等本轮结束后再试");
     const known = new Set(itemsRef.current.map(item => item.id));
@@ -859,38 +821,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
     setScrollPinNonce(n => n + 1);
     setAwaiting({ known, resuming: false });
   }
-  const dismissSuggestion = useCallback(() => {
-    setStreamSuggestion(null);
-  }, []);
-  const composerSuggestion = useMemo(
-    () =>
-      streamSuggestion?.key === session.key &&
-      !inTerminal &&
-      shown.online &&
-      shown.state !== "running" &&
-      !projectedRunning &&
-      !awaitingActive &&
-      !compactBlocksMessages &&
-      !startFailure &&
-      pendingRequests.length === 0 &&
-      !activeModalCard
-        ? { text: streamSuggestion.text, id: streamSuggestion.id, turnId: streamSuggestion.turnId }
-        : undefined,
-    [
-      streamSuggestion,
-      session.key,
-      inTerminal,
-      shown.online,
-      shown.state,
-      projectedRunning,
-      awaitingActive,
-      compactBlocksMessages,
-      startFailure,
-      pendingRequests.length,
-      activeModalCard,
-    ],
-  );
-
   const canSteer = shown.online && !compactBlocksMessages && !effectiveQueue?.paused && (
     (managedTerminal && (steerQuestionId || interruptWaiting)) ||
     (shown.state === "running" && (managedTerminal || managedProtocol || (shown.engine === "claude" && shown.sendVia === "inbox" && features?.includes("inboxSteer"))))
@@ -1052,9 +982,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
             ))}
           </div>
         ) : null}
-        {uncertainVisible ? (
-          <SessionUncertainDialog message={uncertainText(sheet)} phone={phone} onDismiss={dismissUncertain} />
-        ) : activeModalCard && onAnswer ? (
+        {activeModalCard && onAnswer ? (
           <div className="cli-requests cli-request-modal-host" role="region" aria-label="等你处理的请求">
             <RequestCard
               key={modalKey}
@@ -1076,8 +1004,14 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
               }}
               queueCount={pendingCards.length}
               minimized={modalMinimized}
-              onMinimize={() => setMinimizedRequestId(modalKey)}
-              onExpand={() => setMinimizedRequestId(null)}
+              onMinimize={() => {
+                setExpandedReopenedKey(null);
+                setMinimizedRequestId(modalKey);
+              }}
+              onExpand={() => {
+                setMinimizedRequestId(null);
+                setExpandedReopenedKey(modalKey);
+              }}
               sheetContext={{
                 locked,
                 retryWaiting,
@@ -1136,8 +1070,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           activeAccountId={activeAccountId}
           onSwitchAccount={onSwitchAccount}
           onManageAccounts={onManageAccounts}
-          suggestion={composerSuggestion}
-          onDismissSuggestion={dismissSuggestion}
         />
       </div>
     </>
@@ -1215,6 +1147,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
           {!phone && workerMeta}
         </div>
       ) : null}
+      {answerError ? <div role="alert" className="cli-banner cli-answer-error"><span>{answerError}</span>{onDismissAnswerError ? <button type="button" className="text-button" onClick={onDismissAnswerError}>关闭</button> : null}</div> : null}
       {branchError?<div role="alert" className="cli-banner">{branchError}<button type="button" className="text-button" onClick={()=>setBranchError("")}>关闭</button></div>:null}
       {compact && details?.quote?<blockquote className="na-side-quote" aria-label="引用的原文">{details.quote}</blockquote>:null}
       {compact ? chat : <div className="cli-view-stack">
@@ -1261,77 +1194,6 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
         </div>
       </div>}
     </section>
-  );
-}
-
-function SessionUncertainDialog({
-  message,
-  phone,
-  onDismiss,
-}: {
-  message: string;
-  phone: boolean;
-  onDismiss(): void;
-}) {
-  const cardRef = useRef<HTMLElement>(null);
-  useModalFocus(true, cardRef);
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-      event.preventDefault();
-      onDismiss();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [onDismiss]);
-
-  return (
-    <div
-      className="na-request-modal-overlay"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onDismiss();
-      }}
-    >
-      {phone ? (
-        <article
-          ref={cardRef}
-          tabIndex={-1}
-          className="cli-request na-island is-modal na-ask is-mobile-sheet"
-          data-state="pending"
-          role="dialog"
-          aria-modal="true"
-          aria-label="等你处理"
-        >
-          <div className="na-sheet-body">
-            <div className="na-sheet-status-box is-error" role="alert">{message}</div>
-          </div>
-          <div className="na-sheet-single">
-            <button type="button" className="na-sheet-act is-yes" onClick={onDismiss}>知道了</button>
-          </div>
-        </article>
-      ) : (
-        <article
-          ref={cardRef}
-          tabIndex={-1}
-          className="cli-request na-island is-modal na-ask"
-          data-state="pending"
-          role="dialog"
-          aria-modal="true"
-          aria-label="等你处理"
-        >
-          <div className="na-request-modal-body">
-            <p className="na-request-modal-message" role="alert">{message}</p>
-          </div>
-          <div className="na-request-modal-foot">
-            <span />
-            <div className="cli-request-actions na-island-pill">
-              <ConversationActionButton onClick={onDismiss}>知道了</ConversationActionButton>
-            </div>
-          </div>
-        </article>
-      )}
-    </div>
   );
 }
 

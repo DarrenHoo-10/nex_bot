@@ -14,8 +14,13 @@ fn branch(v: &Value) -> bool {
             && !s.ends_with(".lock")
     })
 }
-pub fn aliases(mut rows: Vec<Value>, live: &Value) -> Value {
+const LEGACY_WORKTREE_LIMIT: usize = 200;
+const WORKTREE_LIMIT: usize = 1000;
+
+pub fn aliases(mut rows: Vec<Value>, live: &Value, truncated: bool) -> Value {
     if let Some(trees) = live.as_array() {
+        let incomplete =
+            truncated || trees.len() == LEGACY_WORKTREE_LIMIT || trees.len() >= WORKTREE_LIMIT;
         let map = trees
             .iter()
             .filter_map(|t| Some((path_key(t["path"].as_str()?), t)))
@@ -25,7 +30,7 @@ pub fn aliases(mut rows: Vec<Value>, live: &Value) -> Value {
                 if t["branch"].as_str().is_some_and(|s| !s.is_empty()) {
                     r["branch"] = t["branch"].clone()
                 }
-            } else {
+            } else if !incomplete {
                 r["stale"] = json!(true)
             }
         }
@@ -49,7 +54,7 @@ fn branches(v: &Value) -> Result<Value> {
     }
     if v["worktrees"].is_array() {
         let mut list = vec![];
-        for t in array(&v["worktrees"], 200)? {
+        for t in array(&v["worktrees"], WORKTREE_LIMIT)? {
             if absolute(&t["path"]).is_err() {
                 continue;
             }
@@ -59,6 +64,9 @@ fn branches(v: &Value) -> Result<Value> {
             list.push(fields(t, &["path", "branch"]))
         }
         out["worktrees"] = Value::Array(list)
+    }
+    if v["worktreesTruncated"] == true {
+        out["worktreesTruncated"] = json!(true)
     }
     Ok(out)
 }
@@ -147,6 +155,7 @@ pub fn result(dev: &str, name: &str, expected: Option<&str>, v: &Value) -> Resul
             Ok(json!({"accounts":accounts::snapshot(dev,&v["accounts"])?}))
         }
         "account_shell_scan" => accounts::imports(&v["imports"]),
+        "account_pool_scan" => accounts::pool_import(v),
         "auth_start" | "auth_submit" => Ok(json!({"flow":accounts::flow(dev,&v["flow"])?})),
         "harness_status" => Ok(
             json!({"harnesses":array(&v["harnesses"],5)?.iter().map(harness).collect::<Result<Vec<_>>>()?}),

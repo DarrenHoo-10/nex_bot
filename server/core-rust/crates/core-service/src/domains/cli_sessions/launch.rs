@@ -15,6 +15,120 @@ fn branch(name: &str) -> bool {
         && !name.ends_with(".lock")
 }
 
+pub(super) fn valid_effort(engine: &str, effort: &str) -> bool {
+    match effort {
+        "low" | "medium" | "high" | "xhigh" | "max" => true,
+        "minimal" => matches!(engine, "pi" | "codex" | "zcode"),
+        "ultra" => matches!(engine, "codex" | "zcode"),
+        _ => false,
+    }
+}
+
+pub(super) fn supports_permission(cap: &CliAgentsCapability, engine: &str, mode: &str) -> bool {
+    if !cap.has("permissions") {
+        return false;
+    }
+    match mode {
+        "full" | "ask" => true,
+        "readonly" => matches!(engine, "codex" | "pi") && cap.has("permissionModes"),
+        "edits" => engine != "codex" && cap.has("permissionModes"),
+        "plan" => matches!(engine, "claude" | "zcode") && cap.has("permissionModes"),
+        _ => false,
+    }
+}
+
+pub(super) fn is_agy_desktop_config_dir(config_dir: &str) -> bool {
+    let trimmed = config_dir.trim_end_matches(['/', '\\']);
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_suffix(".gemini/antigravity")
+        .or_else(|| lower.strip_suffix(".gemini\\antigravity"))
+    else {
+        return false;
+    };
+    rest.is_empty() || rest.ends_with('/') || rest.ends_with('\\')
+}
+
+pub(super) fn is_agy_desktop_takeover(
+    human: bool,
+    meta: &CliSessionMeta,
+    has_send_via: bool,
+    writer_unknown: bool,
+    op: &str,
+) -> bool {
+    if !human || has_send_via || meta.engine != "agy" {
+        return false;
+    }
+    if meta.live_in.as_deref() == Some("desktop") {
+        return true;
+    }
+    if op == "send" && !writer_unknown {
+        return false;
+    }
+    meta.state == "stopped" && is_agy_desktop_config_dir(&meta.config_dir)
+}
+
+/// A session opened outside NexBot (or under another account) has no recorded mode.
+/// The human user resuming it gets full access, matching every session opened here
+/// (user decision, 2026-12-23); automation and already-running/managed sessions keep
+/// the CLI's own settings.
+pub(super) fn unrecorded_permission(
+    human: bool,
+    meta: &CliSessionMeta,
+    cap: &CliAgentsCapability,
+) -> Option<&'static str> {
+    if !human
+        || meta.live_in.as_deref() == Some("nexbot")
+        || matches!(meta.state.as_str(), "running" | "waiting")
+    {
+        return None;
+    }
+    cap.has("permissions").then_some("full")
+}
+
+pub(super) enum Inherit {
+    Continue,
+    Fork,
+    DesktopTakeover,
+}
+
+/// Callers supply only explicit options. A damaged record must never reach
+/// either the external-session default or the desktop takeover default.
+pub(super) fn inherit_settings(
+    args: &mut Value,
+    meta: &CliSessionMeta,
+    cap: &CliAgentsCapability,
+    human: bool,
+    action: Inherit,
+) -> Result<()> {
+    let engine = meta.engine.as_str();
+    if args.get("permissions").is_none() {
+        let recorded = meta.permissions.inherited()?;
+        let mode = match (action, recorded) {
+            (_, Some(mode @ ("readonly" | "plan"))) => {
+                if !supports_permission(cap, engine, mode) {
+                    return Err(err(CliErrorCode::Invalid));
+                }
+                Some(mode)
+            }
+            (Inherit::DesktopTakeover, _) => Some("full"),
+            (Inherit::Fork, Some("full")) if !human => None,
+            (Inherit::Continue, None) => unrecorded_permission(human, meta, cap),
+            (_, mode) => mode.filter(|p| supports_permission(cap, engine, p)),
+        };
+        if let Some(mode) = mode {
+            args["permissions"] = json!(mode);
+        }
+    }
+    if args.get("effort").is_none()
+        && cap.has("launchOptions")
+        && let Some(eff) = meta.effort.as_deref().filter(|e| valid_effort(engine, e))
+    {
+        args["effort"] = json!(eff);
+    }
+    Ok(())
+}
+
 pub(super) fn validate(
     ctx: &WorkspaceContext,
     cap: &CliAgentsCapability,
@@ -127,12 +241,10 @@ pub(super) fn validate(
             }
             if let Some(e) = args.get("effort") {
                 require("launchOptions")?;
-                if !match e.as_str() {
-                    Some("low" | "medium" | "high" | "xhigh" | "max") => true,
-                    Some("minimal") => matches!(engine, "pi" | "codex" | "zcode"),
-                    Some("ultra") => matches!(engine, "codex" | "zcode"),
-                    _ => false,
-                } {
+                if !e
+                    .as_str()
+                    .is_some_and(|effort| valid_effort(engine, effort))
+                {
                     return Err(CoreError::Invalid);
                 }
             }
@@ -167,6 +279,178 @@ mod tests {
         for s in ["-x", "a..b", "a.lock", "a//b", "a b"] {
             assert!(!branch(s))
         }
+    }
+
+    #[test]
+    fn damaged_permissions_never_default_to_full_or_drop_an_unsupported_restriction() {
+        let mut cap = CliAgentsCapability::parse(&json!({
+            "version":1, "engines":ENGINES, "features":["permissions","permissionModes","launchOptions"],
+            "terminal":{"name":"herdr-core","version":"1","ready":true}
+        })).unwrap();
+        let mut meta = CliSessionMeta {
+            engine: "agy".into(),
+            state: "stopped".into(),
+            live_in: Some("desktop".into()),
+            config_dir: String::new(),
+            permissions: CliSessionPermission::Unknown,
+            effort: Some("high".into()),
+        };
+        for action in [Inherit::Continue, Inherit::Fork, Inherit::DesktopTakeover] {
+            let mut args = json!({});
+            assert!(inherit_settings(&mut args, &meta, &cap, true, action).is_err());
+            assert!(args.get("permissions").is_none());
+        }
+        let mut args = json!({"permissions":"ask"});
+        inherit_settings(&mut args, &meta, &cap, true, Inherit::DesktopTakeover).unwrap();
+        assert_eq!(args, json!({"permissions":"ask","effort":"high"}));
+
+        meta.engine = "codex".into();
+        meta.permissions = CliSessionPermission::Unrecorded;
+        let mut args = json!({});
+        inherit_settings(&mut args, &meta, &cap, true, Inherit::Continue).unwrap();
+        assert_eq!(args["permissions"], "full");
+        meta.permissions = CliSessionPermission::Recovered("readonly".into());
+        let mut args = json!({"permissions":"full"});
+        inherit_settings(&mut args, &meta, &cap, true, Inherit::Continue).unwrap();
+        assert_eq!(args["permissions"], "full");
+        cap.features = Some(vec!["permissions".into()]);
+        for action in [Inherit::Continue, Inherit::Fork] {
+            assert!(inherit_settings(&mut json!({}), &meta, &cap, true, action).is_err());
+        }
+    }
+
+    #[test]
+    fn agy_desktop_takeover_and_unrecorded_permission_match_node_policy() {
+        assert!(is_agy_desktop_config_dir(
+            r"C:\Users\Administrator\.gemini\antigravity"
+        ));
+        assert!(is_agy_desktop_config_dir(
+            "/Users/darren/.gemini/antigravity/"
+        ));
+        assert!(is_agy_desktop_config_dir(".gemini/antigravity"));
+        assert!(!is_agy_desktop_config_dir(
+            r"C:\Users\Administrator\.gemini\antigravity-cli"
+        ));
+        assert!(!is_agy_desktop_config_dir("/tmp/foo.gemini/antigravity"));
+
+        let cap_full = CliAgentsCapability::parse(&json!({
+            "version": 1,
+            "engines": ["agy", "claude", "codex"],
+            "features": ["permissions", "permissionModes", "launchOptions"],
+            "terminal": {"name": "herdr-core", "version": "1", "ready": true}
+        }))
+        .unwrap();
+        let cap_old = CliAgentsCapability::parse(&json!({
+            "version": 1,
+            "engines": ["agy"],
+            "features": [],
+            "terminal": {"name": "herdr-core", "version": "1", "ready": true}
+        }))
+        .unwrap();
+
+        let stopped_agy = CliSessionMeta {
+            engine: "agy".into(),
+            state: "stopped".into(),
+            live_in: None,
+            config_dir: r"C:\Users\Administrator\.gemini\antigravity".into(),
+            permissions: CliSessionPermission::Unrecorded,
+            effort: None,
+        };
+        assert!(is_agy_desktop_takeover(
+            true,
+            &stopped_agy,
+            false,
+            false,
+            "continue"
+        ));
+        assert!(!is_agy_desktop_takeover(
+            true,
+            &stopped_agy,
+            false,
+            false,
+            "send"
+        ));
+        assert!(is_agy_desktop_takeover(
+            true,
+            &stopped_agy,
+            false,
+            true,
+            "send"
+        ));
+        assert!(!is_agy_desktop_takeover(
+            false,
+            &stopped_agy,
+            false,
+            true,
+            "continue"
+        ));
+        assert!(!is_agy_desktop_takeover(
+            true,
+            &stopped_agy,
+            true,
+            true,
+            "continue"
+        ));
+
+        let desktop_agy = CliSessionMeta {
+            engine: "agy".into(),
+            state: "idle".into(),
+            live_in: Some("desktop".into()),
+            config_dir: String::new(),
+            permissions: CliSessionPermission::Unrecorded,
+            effort: None,
+        };
+        assert!(is_agy_desktop_takeover(
+            true,
+            &desktop_agy,
+            false,
+            false,
+            "send"
+        ));
+
+        let stopped_cli_agy = CliSessionMeta {
+            engine: "agy".into(),
+            state: "stopped".into(),
+            live_in: None,
+            config_dir: r"C:\Users\Administrator\.gemini\antigravity-cli".into(),
+            permissions: CliSessionPermission::Unrecorded,
+            effort: None,
+        };
+        assert_eq!(
+            unrecorded_permission(true, &stopped_cli_agy, &cap_full),
+            Some("full")
+        );
+        assert_eq!(
+            unrecorded_permission(false, &stopped_cli_agy, &cap_full),
+            None
+        );
+        assert_eq!(
+            unrecorded_permission(true, &stopped_cli_agy, &cap_old),
+            None
+        );
+
+        let running_nexbot = CliSessionMeta {
+            engine: "agy".into(),
+            state: "idle".into(),
+            live_in: Some("nexbot".into()),
+            config_dir: String::new(),
+            permissions: CliSessionPermission::Unrecorded,
+            effort: None,
+        };
+        assert_eq!(
+            unrecorded_permission(true, &running_nexbot, &cap_full),
+            None
+        );
+
+        let running_ext = CliSessionMeta {
+            engine: "agy".into(),
+            state: "running".into(),
+            live_in: None,
+            config_dir: String::new(),
+            permissions: CliSessionPermission::Unrecorded,
+            effort: None,
+        };
+        assert_eq!(unrecorded_permission(true, &running_ext, &cap_full), None);
     }
 }
 

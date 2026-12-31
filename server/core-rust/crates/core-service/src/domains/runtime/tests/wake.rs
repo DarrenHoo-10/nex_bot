@@ -11,7 +11,7 @@ async fn wake_uses_only_a_read_snapshot_then_send_rechecks_under_lock() {
         let peer = bridge();
         let mut tx = d.tx().await;
         let locked = peer.prepare(&mut tx, &op.call_id).await.unwrap();
-        // The same rows and workflow advisory lock are held by a distinct
+        // The same rows are held by a distinct
         // writer throughout the read. PgRead is REPEATABLE READ, READ ONLY.
         let mut read = d.store.read(&d.ctx).await.unwrap();
         let snapshot = peer.wake_operation(&mut read, &op.call_id).await.unwrap();

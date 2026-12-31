@@ -47,11 +47,12 @@ impl PgWrite {
          ON CONFLICT(wid,key) DO UPDATE SET value_json=$2,updated_at=$3,version=user_preferences.version+1 WHERE user_preferences.version=$4 RETURNING version")
             .bind(self.context().wid()).bind(state.encode(cipher)?).bind(at).bind(state.version).fetch_optional(self.connection()).await.map_err(db_error)?;
         state.version = new.ok_or_else(stale)?;
+        self.notify_on_commit("library.reminders");
         Ok(())
     }
 }
 impl PgWrite {
-    /// The workflow lock serializes the local scans. An absent cursor
+    /// An absent cursor
     /// starts at the first ID. A delayed lane yields to other projects.
     pub async fn library_batch_after(&mut self, lane: &str, at: i64) -> Result<Option<String>> {
         let row = sqlx::query_as::<_, (String, i64)>(
@@ -67,19 +68,27 @@ impl PgWrite {
             None => Some(String::new()),
         })
     }
-    pub async fn library_batch_mark(&mut self, lane: &str, after: &str, due: i64) -> Result<()> {
-        if after.is_empty() {
-            sqlx::query("DELETE FROM app.library_batch_cursor WHERE wid=$1 AND lane=$2")
-                .bind(self.context().wid())
-                .bind(lane)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-        } else {
+    pub async fn library_batch_mark(
+        &mut self,
+        lane: &str,
+        expected: &str,
+        after: &str,
+        due: i64,
+    ) -> Result<()> {
+        let wid = self.context().wid();
+        let changed = if after.is_empty() {
+            sqlx::query("DELETE FROM app.library_batch_cursor WHERE wid=$1 AND lane=$2 AND after_id=$3")
+                .bind(wid).bind(lane).bind(expected).execute(self.connection()).await
+        } else if expected.is_empty() {
             sqlx::query("INSERT INTO app.library_batch_cursor(wid,lane,after_id,next_at) VALUES($1,$2,$3,$4)
-                ON CONFLICT(wid,lane) DO UPDATE SET after_id=$3,next_at=$4")
-                .bind(self.context().wid()).bind(lane).bind(after).bind(due)
-                .execute(self.connection()).await.map_err(db_error)?;
+                ON CONFLICT(wid,lane) DO NOTHING")
+                .bind(wid).bind(lane).bind(after).bind(due).execute(self.connection()).await
+        } else {
+            sqlx::query("UPDATE app.library_batch_cursor SET after_id=$3,next_at=$4 WHERE wid=$1 AND lane=$2 AND after_id=$5")
+                .bind(wid).bind(lane).bind(after).bind(due).bind(expected).execute(self.connection()).await
+        }.map_err(db_error)?;
+        if changed.rows_affected() != 1 {
+            return Err(CoreError::Busy);
         }
         Ok(())
     }
@@ -93,13 +102,54 @@ impl PgWrite {
         bot: &str,
         at: i64,
     ) -> Result<Option<(i64, uuid::Uuid)>> {
+        self.library_draft_checked(c, bot, at, None).await
+    }
+    pub async fn library_draft_guarded(
+        &mut self,
+        c: &Chapter,
+        bot: &str,
+        at: i64,
+        settings_version: i64,
+        privacy_epoch: i64,
+    ) -> Result<Option<(i64, uuid::Uuid)>> {
+        self.library_draft_checked(c, bot, at, Some((settings_version, privacy_epoch)))
+            .await
+    }
+    async fn library_draft_checked(
+        &mut self,
+        c: &Chapter,
+        bot: &str,
+        at: i64,
+        guard: Option<(i64, i64)>,
+    ) -> Result<Option<(i64, uuid::Uuid)>> {
         let wid = self.context().wid();
         let previous=sqlx::query_as::<_,(String,i64,i64,bool,uuid::Uuid)>("SELECT fingerprint,failures,next_at,ciphertext IS NOT NULL,ticket FROM app.library_drafts WHERE wid=$1 AND chapter_id=$2 FOR UPDATE")
             .bind(wid).bind(&c.id).fetch_optional(self.connection()).await.map_err(db_error)?;
         if let Some((f, n, next, ready, ticket)) = previous
             && f == c.fingerprint
         {
-            return Ok((!ready && n <= 2 && next <= at).then_some((n, ticket)));
+            if ready || n > 2 || next > at {
+                return Ok(None);
+            }
+            if let Some((settings_version, privacy_epoch)) = guard {
+                let updated = sqlx::query(
+                    "UPDATE app.library_drafts SET settings_version=$4,check_privacy_epoch=$5
+                     WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
+                )
+                .bind(wid)
+                .bind(&c.id)
+                .bind(ticket)
+                .bind(settings_version)
+                .bind(privacy_epoch)
+                .execute(self.connection())
+                .await
+                .map_err(draft_guard_error)?
+                .rows_affected();
+                if updated != 1 {
+                    return Err(CoreError::Conflict);
+                }
+            }
+            return Ok(Some((n, ticket)));
         }
         sqlx::query("DELETE FROM app.library_drafts WHERE wid=$1 AND chapter_id=$2")
             .bind(wid)
@@ -107,7 +157,19 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        let ticket=sqlx::query_scalar("INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,failures,next_at) VALUES($1,$2,$3,0,$4) RETURNING ticket").bind(wid).bind(&c.id).bind(&c.fingerprint).bind(at).fetch_one(self.connection()).await.map_err(db_error)?;
+        let ticket = sqlx::query_scalar(
+            "INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,failures,next_at,settings_version,check_privacy_epoch)
+             VALUES($1,$2,$3,0,$4,$5,$6) RETURNING ticket",
+        )
+        .bind(wid)
+        .bind(&c.id)
+        .bind(&c.fingerprint)
+        .bind(at)
+        .bind(guard.map(|g| g.0))
+        .bind(guard.map(|g| g.1))
+        .fetch_one(self.connection())
+        .await
+        .map_err(draft_guard_error)?;
         sqlx::query(
             "INSERT INTO app.library_inputs(wid,chapter_id,source) SELECT $1,$2,unnest($3::text[])",
         )
@@ -127,6 +189,19 @@ impl PgWrite {
         encrypted: Option<String>,
         at: i64,
     ) -> Result<()> {
+        self.library_apply_edition(c, n, ticket, encrypted, at, None)
+            .await
+            .map(|_| ())
+    }
+    pub async fn library_apply_edition(
+        &mut self,
+        c: &Chapter,
+        n: i64,
+        ticket: uuid::Uuid,
+        encrypted: Option<String>,
+        at: i64,
+        guard: Option<(i64, i64)>,
+    ) -> Result<bool> {
         let (failures, due) = if encrypted.is_some() {
             (0, 0)
         } else {
@@ -139,9 +214,28 @@ impl PgWrite {
                 },
             )
         };
-        sqlx::query("UPDATE app.library_drafts SET failures=$4,next_at=$5,ciphertext=$6,inflight='{}',review_cipher='' WHERE wid=$1 AND chapter_id=$2 AND fingerprint=$3 AND ciphertext IS NULL AND failures=$7 AND ticket=$8")
-         .bind(self.context().wid()).bind(&c.id).bind(&c.fingerprint).bind(failures).bind(due).bind(encrypted).bind(n).bind(ticket).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        let changed = sqlx::query(
+            "UPDATE app.library_drafts
+             SET failures=$4,next_at=$5,ciphertext=$6,inflight='{}',review_cipher='',
+                 settings_version=coalesce($9,settings_version),
+                 check_privacy_epoch=coalesce($10,check_privacy_epoch)
+             WHERE wid=$1 AND chapter_id=$2 AND fingerprint=$3 AND ciphertext IS NULL AND failures=$7 AND ticket=$8",
+        )
+        .bind(self.context().wid())
+        .bind(&c.id)
+        .bind(&c.fingerprint)
+        .bind(failures)
+        .bind(due)
+        .bind(encrypted)
+        .bind(n)
+        .bind(ticket)
+        .bind(guard.map(|g| g.0))
+        .bind(guard.map(|g| g.1))
+        .execute(self.connection())
+        .await
+        .map_err(draft_guard_error)?
+        .rows_affected();
+        Ok(changed == 1)
     }
     pub async fn library_folders(
         &mut self,
@@ -155,39 +249,143 @@ impl PgWrite {
         SELECT $1,unnest($2::text[]),$3,$4,0,0,0,'' ON CONFLICT DO NOTHING").bind(wid).bind(&keys).bind(legacy.0).bind(&legacy.1).execute(self.connection()).await.map_err(db_error)?;
         // A locked folder still reserves its own ordered lane. Do not wait
         // on it, and do not remove it from the lane and overtake it either.
-        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64,Value,bool)>(
+        let rows=sqlx::query_as::<_,(String,i64,String,i64,String,i64,i64,Value,i64,bool)>(
             "WITH available AS (
                 SELECT project_key FROM app.matter_state WHERE wid=$1 AND project_key=ANY($2)
                 AND (next_at<=$3 OR inflight<>'{}') ORDER BY project_key LIMIT 32 FOR UPDATE SKIP LOCKED)
              SELECT m.project_key,covered_until,covered_turn,retry_until,retry_turn,failures,
-                    coalesce(last_success,0),inflight,next_at>$3 OR a.project_key IS NULL
+                    coalesce(last_success,0),inflight,next_at,a.project_key IS NULL
              FROM app.matter_state m LEFT JOIN available a USING(project_key)
              WHERE m.wid=$1 AND m.project_key=ANY($2) AND (next_at<=$3 OR inflight<>'{}')
              ORDER BY coalesce(last_success,0),m.project_key LIMIT 32")
          .bind(wid).bind(keys).bind(at).fetch_all(self.connection()).await.map_err(db_error)?;
-        rows.into_iter()
+        let mut entries = rows
+            .into_iter()
             .map(
-                |(key, start, first, end, last, failures, last_success, raw, waiting)| {
+                |(
+                    key,
+                    start,
+                    first,
+                    end,
+                    last,
+                    failures,
+                    last_success,
+                    raw,
+                    next_at,
+                    locked_out,
+                )| {
                     let bot = folders
                         .iter()
                         .find(|v| v.0 == key)
                         .ok_or(CoreError::Invalid)?
                         .1
                         .clone();
-                    Ok(Cursor {
+                    let cursor = Cursor {
                         flight: flight(raw)?,
-                        waiting,
+                        waiting: next_at > at || locked_out,
                         key,
                         bot,
                         last_success,
                         covered: (start, first),
                         retry: (end, last),
                         failures,
+                        recoveries: 0,
                         limit: if failures >= 3 { 1 } else { 12 },
-                    })
+                    };
+                    Ok((cursor, next_at, locked_out))
                 },
             )
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let digests = entries
+            .iter()
+            .map(|(c, _, _)| recovery_cursor_digest(&c.key, c.covered.0, &c.covered.1))
+            .collect::<Vec<_>>();
+        let counts: HashMap<String, i64> = sqlx::query_as(
+            "SELECT cursor_digest, count(*)::bigint
+             FROM app.library_recoveries
+             WHERE wid = $1 AND kind = 'matters' AND cursor_digest = ANY($2)
+             GROUP BY cursor_digest",
+        )
+        .bind(wid)
+        .bind(&digests)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .collect();
+        let mut parked_reqs = Vec::new();
+        let mut parked_attempts = Vec::new();
+        let mut parked_authors = Vec::new();
+        for ((c, next_at, locked_out), digest) in entries.iter_mut().zip(digests) {
+            c.recoveries = counts.get(&digest).copied().unwrap_or(0);
+            if !*locked_out
+                && *next_at == i64::MAX
+                && let Some(f) = c.flight.as_ref()
+                && f.unknown
+                && f.is_local_readonly_matters()
+                && let Some(binding) = f.binding.as_ref()
+            {
+                parked_reqs.push(f.key.clone());
+                parked_attempts.push(f.started);
+                parked_authors.push(binding.author.clone());
+            }
+        }
+        if !parked_reqs.is_empty()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT to_regclass('app.memory_model_results') IS NOT NULL",
+            )
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?
+        {
+            // Wake a parked local flight if a terminal model receipt already
+            // arrived so `organize()` consumes it instead of re-planning.
+            let settled: std::collections::HashSet<(String, i64)> =
+                sqlx::query_as::<_, (String, i64)>(
+                    "SELECT q.request, q.attempt
+                     FROM unnest($2::text[], $3::bigint[], $4::text[]) k(request, attempt, author)
+                     JOIN app.memory_model_results q
+                       ON q.wid = $1 AND q.request = k.request
+                      AND q.attempt = k.attempt AND q.author = k.author
+                     WHERE q.status IN ('ready', 'failed', 'dropped')
+                       AND NOT EXISTS (
+                         SELECT FROM app.library_actions a
+                         WHERE a.wid = $1 AND a.request_key = q.request AND a.started = q.attempt
+                       )
+                       AND NOT EXISTS (
+                         SELECT FROM app.organizer_requests r
+                         WHERE r.wid = $1 AND r.domain = 'library'
+                           AND r.source_id = q.request AND r.version = q.attempt
+                           AND r.status IN ('waiting', 'open', 'accepted')
+                       )
+                       AND NOT EXISTS (
+                         SELECT FROM app.library_closed cl
+                         WHERE cl.wid = $1 AND cl.request_key = q.request AND cl.kind <> 'index'
+                       )",
+                )
+                .bind(wid)
+                .bind(&parked_reqs)
+                .bind(&parked_attempts)
+                .bind(&parked_authors)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?
+                .into_iter()
+                .collect();
+            for (c, next_at, locked_out) in &mut entries {
+                if !*locked_out
+                    && *next_at == i64::MAX
+                    && let Some(f) = c.flight.as_ref()
+                    && settled.contains(&(f.key.clone(), f.started))
+                {
+                    c.waiting = false;
+                }
+            }
+        }
+        Ok(entries.into_iter().map(|(c, _, _)| c).collect())
     }
     pub async fn library_progress(
         &mut self,

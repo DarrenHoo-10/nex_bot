@@ -44,18 +44,24 @@ pub(super) fn install(
     auth: Arc<WorkspaceAuth>,
     job: WorkspaceContext,
     network: core_domain::domains::models::network::Network,
+    stats: Option<Arc<stats::Client>>,
 ) -> Result<http::AppState> {
     let gateway = state.service::<domains::devices::Gateway>()?;
     hub.bind(&gateway)?;
+    if let Some(sync) = state.optional_service::<domains::sync_push::Sync>() {
+        hub.bind_sync(&sync);
+    }
     hub.bind_nex_scope(Arc::new(Scope))?;
     let cipher = state.service::<core_domain::legacy_crypto::WorkspaceCipher>()?;
     let chat = state.service::<domains::conversations::Links>()?.0.clone();
+    let workspace = state.service::<Arc<core_store::domains::runtime::bridge::Workspace>>()?;
     hub.bind_assistance(Arc::new(super::summary::translation::CliAssistance::new(
         state.store()?.clone(),
         job,
         cipher.clone(),
         network,
         chat,
+        &workspace.workspace_core,
     )))?;
     let audit = Arc::new(domains::runtime::Audit);
     let turns = core_store::domains::cli_sessions::OrganizerTurns::new(cipher);
@@ -70,7 +76,7 @@ pub(super) fn install(
                 audit: audit.clone(),
             }),
             flows: Default::default(),
-            stats: stats::Client::from_env()?,
+            stats,
             identity: Arc::new(stats::GatewayIdentity {
                 directory: Arc::new(Directory { auth, gateway }),
             }),
@@ -239,6 +245,11 @@ impl Extensions for Delivery {
                 facts.managed = session["managed"] == true;
                 facts.cwd = session["cwd"].as_str().unwrap_or_default().into();
                 facts.automation_paused = app.store()?.read(&ctx).await?.cli_paused().await?;
+                let hub = app.service::<Hub>()?;
+                hub.enrich_team_snapshot(&ctx, &call, &mut facts).await?;
+                if !hub.link_current(device, socket) {
+                    return Err(CoreError::Forbidden);
+                }
                 domains::teams::team_frame(&app, &ctx, &fence, &call, &facts).await
             } else {
                 let call = Call {

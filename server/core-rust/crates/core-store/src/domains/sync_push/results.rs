@@ -25,7 +25,6 @@ impl PgWrite {
         id: Uuid,
         input: &serde_json::Value,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         let key = id.to_string();
         let digest = RequestHash::of(&serde_json::to_vec(input).map_err(|_| CoreError::Invalid)?);
         Ok(self
@@ -94,15 +93,143 @@ impl Registration for PushResult<'_> {
     }
 }
 
-/// Snapshot the affected bindings before the remote ownership transfer.
-/// A delayed registration must not restore an unregistered or newer token.
+/// The read transaction snapshots all three kinds of change together. A
+/// device replacement also matching the activity is deleted, never detached.
+#[derive(Default)]
+pub(super) struct PriorBindings {
+    pub token: Option<Uuid>,
+    pub replaced: Vec<Uuid>,
+    pub detached: Vec<Uuid>,
+    session: (String, i64),
+    activity: Option<(String, i64)>,
+}
+
+pub(super) fn session_key(session: &str) -> String {
+    format!("apns-session:{}", hash(session))
+}
+
+// A logged-out session id is never reissued. Explicit APNs unregister, in
+// contrast, only invalidates operations already in flight.
+pub(super) const REVOKED: i64 = i64::MAX;
+
+impl<M: Send> PgTx<M> {
+    pub async fn push_session_revision(&mut self, session: &str) -> Result<i64> {
+        let revision = self.push_revision(&session_key(session)).await?;
+        if revision == REVOKED {
+            return Err(CoreError::Unauthorized);
+        }
+        Ok(revision)
+    }
+
+    async fn push_revision(&mut self, key: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT revision FROM app.capacity_revisions WHERE wid=$1 AND budget=$2",
+        )
+        .bind(self.context().wid())
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .unwrap_or(0))
+    }
+}
+
+impl PriorBindings {
+    pub(super) async fn read<M: Send>(
+        tx: &mut PgTx<M>,
+        session: &str,
+        c: &Client,
+        r: &Settings,
+    ) -> Result<Self> {
+        let device = c
+            .device_id
+            .as_deref()
+            .filter(|_| c.owner)
+            .ok_or(CoreError::Forbidden)?;
+        let mut prior = Self {
+            session: (
+                session_key(session),
+                tx.push_session_revision(session).await?,
+            ),
+            ..Self::default()
+        };
+        let activity = r.activity.as_deref().map(hash);
+        // There is no UNIQUE constraint on activity_hash in legacy imports.
+        // Two first claims on different devices must not both succeed.
+        if let Some(digest) = &activity {
+            let key = format!("apns-activity:{digest}");
+            let revision = tx.push_revision(&key).await?;
+            prior.activity = Some((key, revision));
+        }
+        let rows = sqlx::query_as::<_, (Uuid, bool, bool, bool)>(
+            "SELECT binding,token_hash=$2,device_id=$4 AND bundle_id=$5 AND environment=$6,
+                    workspace_id=$7 AND owner_user_id=$8
+             FROM app.apns_devices WHERE wid=$1 AND
+             (token_hash=$2 OR activity_hash=$3 OR (device_id=$4 AND bundle_id=$5 AND environment=$6))",
+        )
+        .bind(tx.context().wid())
+        .bind(hash(&r.token))
+        .bind(activity)
+        .bind(device)
+        .bind(&r.topic)
+        .bind(&r.environment)
+        .bind(&c.workspace_id)
+        .bind(&c.user_id)
+        .fetch_all(tx.connection()).await.map_err(db_error)?;
+        for (binding, same_token, same_device, same_owner) in rows {
+            if !same_owner {
+                return Err(CoreError::Forbidden);
+            }
+            if same_token {
+                prior.token = Some(binding);
+            } else if same_device {
+                prior.replaced.push(binding);
+            } else {
+                prior.detached.push(binding);
+            }
+        }
+        Ok(prior)
+    }
+
+    pub(super) async fn advance(&self, tx: &mut PgWrite) -> Result<()> {
+        for (key, expected) in std::iter::once(&self.session).chain(&self.activity) {
+            let result = if *expected == 0 {
+                sqlx::query(
+                    "INSERT INTO app.capacity_revisions(wid,budget,revision)
+                             VALUES ($1,$2,1) ON CONFLICT (wid,budget) DO NOTHING",
+                )
+                .bind(tx.context().wid())
+                .bind(key)
+                .execute(tx.connection())
+                .await
+            } else {
+                sqlx::query(
+                    "UPDATE app.capacity_revisions SET revision=revision+1
+                             WHERE wid=$1 AND budget=$2 AND revision=$3",
+                )
+                .bind(tx.context().wid())
+                .bind(key)
+                .bind(expected)
+                .execute(tx.connection())
+                .await
+            };
+            if result.map_err(db_error)?.rows_affected() != 1 {
+                return Err(CoreError::Conflict);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Capture the expected rows before transferring ownership. Database retries
+/// always use this same snapshot, even if the first COMMIT lost its reply.
 pub struct PushBindingResult<'a> {
     session: &'a str,
     client: &'a Client,
     settings: &'a Settings,
     cipher: &'a WorkspaceCipher,
     version: Uuid,
-    prior: Vec<Uuid>,
+    prior: PriorBindings,
 }
 impl<'a> PushBindingResult<'a> {
     pub async fn prepare(
@@ -113,29 +240,27 @@ impl<'a> PushBindingResult<'a> {
         cipher: &'a WorkspaceCipher,
         version: Uuid,
     ) -> Result<Self> {
-        let mut record = Self {
+        Ok(Self {
             session,
             client,
             settings,
             cipher,
             version,
-            prior: vec![],
-        };
-        record.prior = record.bindings(tx).await?;
-        Ok(record)
+            prior: PriorBindings::read(tx, session, client, settings).await?,
+        })
     }
-    async fn bindings<M: Send>(&self, tx: &mut PgTx<M>) -> Result<Vec<Uuid>> {
-        let r = self.settings;
-        sqlx::query_scalar("SELECT binding FROM app.apns_devices WHERE wid=$1 AND
-            (token_hash=$2 OR activity_hash=$3 OR (device_id=$4 AND bundle_id=$5 AND environment=$6)) ORDER BY binding")
-            .bind(tx.context().wid()).bind(hash(&r.token)).bind(r.activity.as_deref().map(hash))
-            .bind(&self.client.device_id).bind(&r.topic).bind(&r.environment)
-            .fetch_all(tx.connection()).await.map_err(db_error)
+
+    pub fn session_revision(&self) -> i64 {
+        self.prior.session.1
     }
 }
 impl sealed::Sealed for PushBindingResult<'_> {}
 impl Registration for PushBindingResult<'_> {
     type Output = ();
+    // A successful device registration must already have a visible cursor.
+    // Ordinary provider delivery receipts can use the batched publisher.
+    const IMMEDIATE_SYNC: bool = true;
+
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
         let c = self.client;
         let r = self.settings;
@@ -164,10 +289,7 @@ impl Registration for PushBindingResult<'_> {
         {
             return Ok(());
         }
-        if self.bindings(tx).await? != self.prior {
-            return Err(CoreError::Conflict);
-        }
-        tx.register_push(self.session, c, r, self.cipher, self.version)
+        tx.apply_push(self.session, c, r, self.cipher, self.version, &self.prior)
             .await?;
         if r.activity.is_some() {
             tx.notify_push_activity();

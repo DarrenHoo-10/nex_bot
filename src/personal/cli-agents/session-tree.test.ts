@@ -762,11 +762,11 @@ describe("time view", () => {
     expect(titles()).toEqual(["等待处理", "后创建运行中", "先创建运行中", "最近活跃空闲", "较早活跃空闲"]);
   });
 
-  it("splits non-live unread branches into 未读 between 进行中 and 已读 (including collapsed unread children)", async () => {
+  it("splits non-live unread root sessions into 未读 between 进行中 and 已读 without bubbling unread children", async () => {
     localStorage.removeItem("nexagent.timeSort");
     const running = session({ nativeId: "run", title: "运行中任务", cwd: String.raw`D:\work\alpha`, state: "running", createdAt: recent(10), lastActivityAt: recent(5) });
     const unreadA = session({ nativeId: "u1", title: "未读新结果", cwd: String.raw`D:\work\beta`, state: "idle", createdAt: recent(20), lastActivityAt: recent(2) });
-    const unreadParent = session({ nativeId: "up", title: "父会话", cwd: String.raw`D:\work\gamma`, state: "idle", createdAt: recent(30), lastActivityAt: recent(8) });
+    const readParent = session({ nativeId: "up", title: "父会话", cwd: String.raw`D:\work\gamma`, state: "idle", createdAt: recent(30), lastActivityAt: recent(8) });
     const unreadChild = forked("up", { nativeId: "uc", title: "未读子会话", cwd: String.raw`D:\work\gamma`, state: "idle", createdAt: recent(25), lastActivityAt: recent(4) });
     const read = session({ nativeId: "read", title: "已读旧会话", cwd: String.raw`D:\work\delta`, state: "idle", createdAt: recent(5), lastActivityAt: recent(1) });
     const attention: AttentionSnapshot = {
@@ -776,12 +776,12 @@ describe("time view", () => {
         [unreadChild.key, { key: unreadChild.key, phase: "asked", rank: 20, since: recent(4), counted: false }],
       ]),
       needsYou: 0,
-      unread: 3,
+      unread: 1,
     };
-    await mount([running, unreadA, unreadParent, unreadChild, read], { attention });
-    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "未读 · 2", "已读 · 1"]);
-    // Live session stays only in 进行中 (not duplicated into 未读); unread branches stay ordered by recency.
-    expect(titles()).toEqual(["运行中任务", "未读新结果", "父会话", "已读旧会话"]);
+    await mount([running, unreadA, readParent, unreadChild, read], { attention });
+    expect([...container.querySelectorAll(".na-section-label")].map((el) => el.textContent)).toEqual(["进行中 · 1", "未读 · 1", "已读 · 2"]);
+    // Live session stays only in 进行中; child unread never promotes a read parent into 未读.
+    expect(titles()).toEqual(["运行中任务", "未读新结果", "已读旧会话", "父会话"]);
 
     // When no sessions are running, 未读 and 已读 still render without a 进行中 header.
     await mount([unreadA, read], { attention });

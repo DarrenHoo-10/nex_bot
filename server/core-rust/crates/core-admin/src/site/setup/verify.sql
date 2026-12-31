@@ -9,6 +9,7 @@ SELECT (SELECT count(*)=2 FROM control.workspace)
  AND NOT EXISTS (
    SELECT FROM control.principal p CROSS JOIN (VALUES
      ('app.session_metadata(text,jsonb)',ARRAY['nex_workspace','nex_import_workspace']),
+     ('app.memory_source_hash(text)',ARRAY['nex_workspace','nex_import_workspace']),
      ('app.library_retire_matters(uuid,text[],boolean)',ARRAY['nex_workspace']),
      ('app.library_automatic_content(uuid,text)',ARRAY['nex_workspace']),
      ('app.chat_group_execution(text)',ARRAY['nex_workspace','nex_shadow'])
@@ -16,6 +17,11 @@ SELECT (SELECT count(*)=2 FROM control.workspace)
    WHERE (f.signature <> 'app.chat_group_execution(text)' OR to_regprocedure(f.signature) IS NOT NULL)
      AND has_function_privilege(p.role_oid,to_regprocedure(f.signature),'EXECUTE')
          IS DISTINCT FROM (p.login::text=ANY(f.allowed)))
+ AND has_table_privilege('nex_workspace','app.assistant_memory_refs','SELECT')
+ AND NOT EXISTS (
+   SELECT FROM control.principal p CROSS JOIN pg_catalog.pg_partition_tree('app.assistant_memory_refs') t
+   WHERE has_any_column_privilege(p.role_oid,t.relid,'INSERT,UPDATE')
+      OR has_table_privilege(p.role_oid,t.relid,'DELETE,TRUNCATE,TRIGGER'))
  AND pg_has_role('nex_controller','pg_signal_backend','MEMBER')
  AND has_function_privilege('nex_controller','control.freeze(uuid,uuid,bigint)','EXECUTE')
  AND NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace

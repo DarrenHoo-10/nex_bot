@@ -16,7 +16,6 @@ async fn mobile_batch_matches_legacy_roots_and_turn_routing() {
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &fence, HEAD).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let fixture = &legacy_cases()["mobile"];
         for w in fixture["workers"].as_array().unwrap() {
             sqlx::query("INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at) VALUES(app.current_wid(),$1,'dev:pi:lead-'||$1,'dev','work','/src','{}',$1,1,50)").bind(s(w,"run")).execute(tx.connection()).await.unwrap();
@@ -41,10 +40,13 @@ async fn mobile_batch_matches_legacy_roots_and_turn_routing() {
             assert_eq!(v, expected);
         }
         tx.commit().await.unwrap();
-        // Rechecking at enqueue time must not lock the workflow, drop unrelated
+        // Rechecking at enqueue time must not block on a worker, drop unrelated
         // desktop requests, or coalesce different turns sharing the same key.
-        let mut writer = store.write(&ctx, &fence).await.unwrap();
-        writer.lock_workflow().await.unwrap();
+        let mut writer = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT FROM app.cli_team_workers LIMIT 1 FOR UPDATE")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
         let mut read = store.read(&ctx).await.unwrap();
         let mut v = frame(
             &[json!("dev:pi:bot-accepted"), json!("dev:pi:bot-accepted")],
@@ -113,7 +115,6 @@ async fn mobile_enqueue_rechecks_a_full_batch_after_a_dispatch_starts() {
         for start in (0..10_000_i32).step_by(250) {
             store.renew(&ctx, &fence).await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) SELECT app.current_wid(),i::text,'b','dev:pi:row'||i,'title','running',220,220,220 FROM generate_series($1::integer,$2::integer) i")
                 .bind(start).bind(start+249).execute(tx.connection()).await.unwrap();
             tx.commit().await.unwrap();

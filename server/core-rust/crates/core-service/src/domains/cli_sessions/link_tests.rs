@@ -145,6 +145,7 @@ async fn bad_frames_do_not_kill_lane_and_unsent_dispatch_is_released() {
                 installed: true,
                 ready: true,
                 cap,
+                meta: DeviceMeta::default(),
                 tx,
                 sessions: HashMap::new(),
             },
@@ -241,9 +242,6 @@ async fn linked(db: &Database) -> (Hub, Uuid) {
         VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
     let mut tx = store.write(job, &f).await.unwrap();
     tx.cli_link("d", socket).await.unwrap();
-    tx.cli_set("next-step/settings", &json!({"enabled":true}))
-        .await
-        .unwrap();
     tx.commit().await.unwrap();
     let cap=CliAgentsCapability::parse(&json!({"version":1,"engines":["pi"],"terminal":{"name":"herdr-core","version":"1","ready":true}})).unwrap();
     let mut link = Link {
@@ -252,6 +250,7 @@ async fn linked(db: &Database) -> (Hub, Uuid) {
         installed: true,
         ready: true,
         cap,
+        meta: DeviceMeta::default(),
         tx: mpsc::channel(2).0,
         sessions: HashMap::new(),
         generations: HashMap::new(),
@@ -277,7 +276,7 @@ async fn lost_writer_preserves_queue_until_the_original_receipt_arrives() {
         let key = "d:pi:test";
         let c = &h.0.cipher;
         let job = &h.0.job;
-        let mut tx = h.write_workflow(job, &call()).await.unwrap();
+        let mut tx = h.write(job, &call()).await.unwrap();
         tx.cli_submit(key,&json!({"delivery":"queue","text":"synthetic","clientMessageId":"one","requestId":"one"}),c).await.unwrap();
         let op = tx.cli_claim(key, socket, None, c).await.unwrap().unwrap();
         let id = op.id.clone();
@@ -287,7 +286,7 @@ async fn lost_writer_preserves_queue_until_the_original_receipt_arrives() {
             h.commit_dispatch(tx, op, socket, &call()).await,
             Err(CoreError::UnknownEffect)
         );
-        let mut tx = h.write_workflow(job, &call()).await.unwrap();
+        let mut tx = h.write(job, &call()).await.unwrap();
         assert_eq!(
             tx.cli_op_status(&id).await.unwrap().as_deref(),
             Some("unknown")
@@ -348,7 +347,7 @@ async fn committed_team_send_survives_queue_notification_failure_without_redispa
 
         // This failed sibling is visible in a snapshot but cannot be claimed.
         // Corrupting only its ciphertext makes the post-commit read fail.
-        let mut tx = h.write_workflow(job, &call()).await.unwrap();
+        let mut tx = h.write(job, &call()).await.unwrap();
         tx.cli_submit(
             key,
             &json!({"delivery":"queue","text":"old","requestId":"old","clientMessageId":"old"}),
@@ -416,8 +415,7 @@ async fn environment_receipts_require_an_active_generation_and_definitive_result
                 .unwrap()
         };
         assert!(matches!(lookup(socket).await, ReceiptStatus::Unavailable));
-        let mut tx = h.write_workflow(job, &call()).await.unwrap();
-        tx.lock_workflow().await.unwrap();
+        let mut tx = h.write(job, &call()).await.unwrap();
         fn reserve(source: &str, socket: Uuid) -> Operation<'_> {
             Operation {
                 source,
@@ -460,8 +458,7 @@ async fn environment_receipts_require_an_active_generation_and_definitive_result
             ReceiptStatus::Unavailable
         ));
         let other = Uuid::new_v4();
-        let mut tx = h.write_workflow(job, &call()).await.unwrap();
-        tx.lock_workflow().await.unwrap();
+        let mut tx = h.write(job, &call()).await.unwrap();
         let Reservation::New(op) = tx
             .cli_reserve(
                 &reserve(&format!("environment:d:{other}"), socket),
@@ -644,7 +641,7 @@ async fn turn_events_reject_clock_outliers_and_duplicate_digests_preserve_time()
 }
 
 #[tokio::test]
-async fn native_suggestion_is_persisted_before_watchers_see_it() {
+async fn legacy_suggestions_are_ignored_without_persisting_or_forwarding() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
         let key = "d:pi:test";
@@ -657,9 +654,7 @@ async fn native_suggestion_is_persisted_before_watchers_see_it() {
             json!({"type":"cli.suggestion","sourceTurnId":"t:ended","text":"next"}),
         )
         .await;
-        let v = events.try_recv().unwrap();
-        assert_eq!(v["source"], "native");
-        assert_eq!(v["sourceTurnId"], "t");
+        assert!(events.try_recv().is_err());
         for text in ["next", "conflicting"] {
             history(
                 &h,
@@ -670,7 +665,7 @@ async fn native_suggestion_is_persisted_before_watchers_see_it() {
         }
         assert!(events.try_recv().is_err());
         assert!(
-            h.0.store
+            !h.0.store
                 .read(&h.0.job)
                 .await
                 .unwrap()
@@ -1018,8 +1013,7 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
         );
         assert_eq!(hooks.0.lock().unwrap().len(), 2);
         assert_eq!(hooks.0.lock().unwrap()[1], json!([key, "card"]));
-        let mut tx = h.write_workflow(job, &call()).await.unwrap();
-        tx.lock_workflow().await.unwrap();
+        let mut tx = h.write(job, &call()).await.unwrap();
         let wake = json!({"op":"wake","id":"wake:original","deviceId":"d"});
         tx.cli_bind_team_effect(&wake, None, None, false)
             .await
@@ -1107,8 +1101,7 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
 }
 
 async fn rename_after_change(h: &Hub) -> Result<Value> {
-    let mut tx = h.write_workflow(&h.0.job, &call()).await?;
-    tx.lock_workflow().await?;
+    let mut tx = h.write(&h.0.job, &call()).await?;
     let result = tx
         .cli_mark(
             "sessions/rename",
@@ -1124,8 +1117,7 @@ async fn stop_unknown_holds_only_until_the_exact_late_success() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
         let job = &h.0.job;
-        let mut tx = h.write_workflow(job, &call()).await.unwrap();
-        tx.lock_workflow().await.unwrap();
+        let mut tx = h.write(job, &call()).await.unwrap();
         let id = tx.cli_board_id("d:pi:test").await.unwrap();
         tx.commit().await.unwrap();
         let (frames, mut rx) = mpsc::channel(2);
@@ -1262,6 +1254,8 @@ async fn full_outbound_channel_unwinds_supervision_before_admission() {
     }).await;
 }
 
+#[path = "permission_tests.rs"]
+mod permission_tests;
 #[path = "link_review.rs"]
 mod review;
 
@@ -1342,6 +1336,119 @@ async fn fresh_queue_notice_resets_retries_and_success_cancels_the_pending_notic
         .await;
         assert_eq!(events.try_recv().unwrap()["type"], "queue");
         assert!(events.try_recv().is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_request_snapshot_cannot_reannounce_a_closed_question() {
+    isolated(|db| async move {
+        let (h, _) = linked(&db).await;
+        let mut events = h.0.events.subscribe();
+        let recent = Resolutions::default();
+        let key = "d:codex:01900000-0000-7000-8000-000000000042";
+        let live = json!({"id":"live","kind":"question"});
+        let permission = json!({"id":"approve","kind":"permission"});
+        let rows = vec![json!({"id":"old"}), live.clone(), permission.clone()];
+        recent.remember("old").unwrap();
+        recent.record("live", true).unwrap();
+        recent.record("old", true).unwrap();
+        recent.publish(&h, key, rows, Some("live")).unwrap();
+        assert_eq!(
+            *events.try_recv().unwrap(),
+            json!({"type":"requests","key":key,"requests":[live,permission]})
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_codex_async_answer_emits_terminal_resolution_and_closes_card() {
+    isolated(|db| async move {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        let key = "d:codex:01900000-0000-7000-8000-000000000042";
+        let card_id = "codex-ask:01900000-0000-7000-8000-000000000042:call_1";
+        let mut tx = h.0.store.write(job, &f).await.unwrap();
+        tx.cli_directory(
+            "d",
+            &json!({"full":false,"seq":2,"removes":[],"upserts":[
+                {"engine":"codex","nativeId":"01900000-0000-7000-8000-000000000042","cwd":"/demo","configDir":"","state":"idle","title":"codex","lastActivityAt":1000}
+            ]}),
+        )
+        .await
+        .unwrap();
+        tx.cli_event(
+            key,
+            &json!({
+                "type":"cli.request",
+                "kind":"question",
+                "tool":"request_user_input_async",
+                "id":card_id,
+                "summary":"choose",
+                "questions":[{"question":"choose","options":[{"label":"A"}]}],
+                "expiresAt":now_ms()+60_000
+            }),
+            &h.0.cipher,
+            "ws",
+            "user",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (frames, mut rx) = mpsc::channel(2);
+        h.0.test_frames.set(frames).unwrap();
+        let mut events = h.0.events.subscribe();
+        let body = json!({"id":card_id,"decision":"allow","answers":{"choose":"A"}});
+        let request = async { h.change(job, "answer", body, &call()).await };
+        let respond = async {
+            let (_, g, frame) = rx.recv().await.unwrap();
+            assert_eq!(g, socket);
+            assert_eq!(frame["op"], "answer");
+            let mut reply = json!({
+                "type":"cli.reply",
+                "opId":frame["opId"],
+                "ok":false,
+                "error":{"code":"turn_changed"}
+            });
+            h.receive_frame(
+                "d",
+                g,
+                &mut IncomingFrames::new(Round::default()),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, respond)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(CoreError::Cli {
+                code: core_wire::public::CliErrorCode::TurnChanged,
+                ..
+            })
+        ));
+        let resolved = events.recv().await.unwrap();
+        assert_eq!(
+            *resolved,
+            json!({"type":"request.resolved","key":key,"id":card_id,"by":"terminal"})
+        );
+        assert!(
+            h.0.store
+                .read(job)
+                .await
+                .unwrap()
+                .cli_requests(Some(key), &h.0.cipher)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     })
     .await;
 }

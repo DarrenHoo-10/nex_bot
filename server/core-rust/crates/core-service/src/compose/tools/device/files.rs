@@ -512,9 +512,6 @@ mod tests {
         fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a Record) -> Pending<'a, bool> {
             Box::pin(async { Ok(true) })
         }
-        fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-            Box::pin(tx.cli_bytes())
-        }
         fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, k: &'a str) -> Pending<'a, bool> {
             Box::pin(tx.cli_object(k))
         }

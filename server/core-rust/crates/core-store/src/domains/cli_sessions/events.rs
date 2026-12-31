@@ -51,6 +51,9 @@ impl PgWrite {
 
                 let created=sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'pending',$7,$8) ON CONFLICT DO NOTHING")
  .bind(id).bind(key).bind(field(v,"kind")?).bind(field(v,"tool")?).bind(cipher.encrypt_json(&json!({"summary":field(v,"summary")?}))?).bind(cipher.encrypt_json(&extra)?).bind(now).bind(expires).execute(self.connection()).await.map_err(db_error)?;
+                if created.rows_affected() == 1 {
+                    self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
+                }
                 return Ok((created.rows_affected() == 1).then_some(expires));
             }
             "cli.turns" => {
@@ -139,16 +142,91 @@ impl PgWrite {
         }
         Ok(expired)
     }
+    pub(super) fn cli_card_closed(&mut self) {
+        self.notify_push_activity();
+        self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
+        // Wake the regular claim path. It rechecks all other cards, turn
+        // waits, queue pauses and operation ownership before any dispatch.
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
+    }
+
+    /// Older versions reopened even definitive stale-question refusals.
+    /// Only the latest operation for this exact device/session/call and
+    /// request lifetime can repair a row. No inference from directory state.
+    pub async fn cli_reconcile_codex_answers(
+        &mut self,
+        device: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let closed: Vec<(String, String, String)> = sqlx::query_as(
+            "WITH evidence AS (
+                SELECT r.id,r.session_key,r.created_at,r.decision_json,o.status
+                FROM app.cli_agent_requests r
+                JOIN LATERAL (
+                    SELECT status,error_code,args_json::jsonb->>'decision' AS decision
+                    FROM app.cli_agent_ops
+                    WHERE wid=r.wid AND session_key=r.session_key AND device_id=$1
+                      AND op='answer' AND created_at>=r.created_at AND args_json::jsonb->>'id'=r.id
+                    ORDER BY created_at DESC,legacy_seq DESC LIMIT 1
+                ) o ON true
+                WHERE r.wid=app.current_wid() AND r.status='pending'
+                  AND split_part(r.session_key,':',1)=$1 AND split_part(r.session_key,':',2)='codex'
+                  AND r.kind='question' AND r.tool='request_user_input_async'
+                  AND (o.status='succeeded' OR (o.status='failed' AND
+                    (o.error_code='not_found' OR (o.error_code='turn_changed' AND o.decision='allow'))))
+            )
+            UPDATE app.cli_agent_requests r
+            SET status=CASE WHEN e.status='succeeded' THEN 'answered' ELSE 'resolved' END,
+                decided_by=CASE WHEN e.status='succeeded' THEN 'nexbot' ELSE 'terminal' END,
+                decision_json=CASE WHEN e.status='succeeded' THEN r.decision_json END
+            FROM evidence e
+            WHERE r.wid=app.current_wid() AND r.id=e.id AND r.session_key=e.session_key
+              AND r.created_at=e.created_at AND r.status='pending'
+              AND r.decision_json IS NOT DISTINCT FROM e.decision_json
+            RETURNING r.session_key,r.id,r.decided_by",
+        )
+        .bind(device)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !closed.is_empty() {
+            self.cli_card_closed();
+        }
+        Ok(closed)
+    }
+
     pub async fn cli_resolve(
         &mut self,
         id: &str,
         device: &str,
         by: &str,
     ) -> Result<Option<String>> {
-        let resolved: Option<String> = sqlx::query_scalar("UPDATE app.cli_agent_requests SET status='resolved',decided_by=$3 WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%' RETURNING session_key")
- .bind(id).bind(device).bind(by).fetch_optional(self.connection()).await.map_err(db_error)?;
+        // A locally uncertain answer suppresses retries but can still be
+        // followed by a real terminal closure. Preserve that stronger proof
+        // before a late retryable failure can reopen the question.
+        let resolved: Option<String> = sqlx::query_scalar(
+            "UPDATE app.cli_agent_requests a SET status='resolved',decided_by=$3
+             WHERE a.wid=app.current_wid() AND a.id=$1 AND split_part(a.session_key,':',1)=$2
+               AND a.tool NOT LIKE 'nexbot:%'
+               AND (a.id NOT LIKE 'codex-ask:%' OR (split_part(a.session_key,':',2)='codex'
+                    AND a.kind='question' AND a.tool='request_user_input_async'))
+               AND (a.status='pending' OR (a.status='answered' AND a.decided_by='nexbot'
+                   AND a.kind='question' AND a.tool='request_user_input_async'
+                   AND split_part(a.session_key,':',2)='codex' AND (
+                       SELECT o.status FROM app.cli_agent_ops o WHERE o.wid=a.wid
+                       AND o.session_key=a.session_key AND o.device_id=$2 AND o.op='answer'
+                       AND o.created_at>=a.created_at AND o.args_json::jsonb->>'id'=a.id
+                       ORDER BY o.created_at DESC,o.legacy_seq DESC LIMIT 1
+                   )='unknown'))
+             RETURNING a.session_key",
+        )
+        .bind(id)
+        .bind(device)
+        .bind(by)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
         if resolved.is_some() {
-            self.notify_push_activity();
+            self.cli_card_closed();
         }
         Ok(resolved)
     }
@@ -267,7 +345,9 @@ impl<M> PgTx<M> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM app.cli_agent_requests
             WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2
-              AND tool NOT LIKE 'nexbot:%')",
+              AND tool NOT LIKE 'nexbot:%'
+              AND (id NOT LIKE 'codex-ask:%' OR (kind='question' AND tool='request_user_input_async'
+                  AND split_part(session_key,':',2)='codex' AND status IN ('pending','answered'))))",
         )
         .bind(id)
         .bind(device)
@@ -276,22 +356,124 @@ impl<M> PgTx<M> {
         .map_err(db_error)
     }
 
+    async fn cli_vault_request_rows(&mut self, key: Option<&str>, now: i64) -> Result<Vec<Value>> {
+        let rows: Vec<(String, String, String, String, i64, i64, Value)> = sqlx::query_as(
+            "SELECT r.id, r.cli_request_id, r.requester, r.kind, r.created_at, r.expires_at,
+                jsonb_strip_nulls(jsonb_build_object(
+                    'requestId', r.id,
+                    'kind', r.kind,
+                    'itemId', nullif(r.item_id, ''),
+                    'scene', coalesce(nullif(r.scene, ''), v.scene, ''),
+                    'form', CASE
+                        WHEN r.form_json IS NOT NULL
+                          AND jsonb_typeof(r.form_json->'fields') = 'array'
+                          AND jsonb_array_length(r.form_json->'fields') > 0
+                            THEN r.form_json
+                        WHEN v.form_json IS NOT NULL
+                            THEN v.form_json
+                        ELSE '{\"fields\":[]}'::jsonb
+                    END,
+                    'status', 'pending',
+                    'update', r.kind = 'fill' AND nullif(r.item_id, '') IS NOT NULL,
+                    'expiresAt', r.expires_at
+                ))
+             FROM app.vault_requests r
+             LEFT JOIN app.vault_items v ON r.wid = v.wid AND r.item_id = v.id
+             WHERE r.wid = app.current_wid()
+               AND r.status = 'pending'
+               AND r.expires_at > $1
+               AND r.cli_request_id IS NOT NULL
+               AND r.cli_request_id <> ''
+               AND (($2::text IS NULL AND r.requester LIKE 'cli:%') OR r.requester = 'cli:' || $2)
+             ORDER BY r.created_at, r.id
+             LIMIT 500",
+        )
+        .bind(now)
+        .bind(key)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut views = Vec::with_capacity(rows.len());
+        for (_rid, cli_id, requester, kind, created_at, expires_at, card) in rows {
+            let Some(sess_key) = requester.strip_prefix("cli:") else {
+                continue;
+            };
+            if session_key(sess_key).is_none()
+                || cli_id.is_empty()
+                || cli_id.encode_utf16().count() > 128
+                || !card["form"]["fields"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a.len() <= 8)
+            {
+                continue;
+            }
+            let reveal = kind == "reveal";
+            let summary = card["scene"].as_str().unwrap_or("");
+            views.push(json!({
+                "id": cli_id,
+                "key": sess_key,
+                "kind": if reveal { "secret-reveal" } else { "secret-fill" },
+                "tool": if reveal { "nexbot:secret:reveal" } else { "nexbot:secret:fill" },
+                "summary": summary,
+                "secret": card,
+                "createdAt": created_at,
+                "expiresAt": expires_at,
+            }));
+        }
+        Ok(views)
+    }
+
+    pub async fn cli_vault_pending(&mut self) -> Result<Vec<(String, String, String)>> {
+        let views = self.cli_vault_request_rows(None, now_ms()).await?;
+        let mut out = Vec::with_capacity(views.len());
+        for view in views {
+            if let (Some(cli_id), Some(key), Some(rid)) = (
+                view["id"].as_str(),
+                view["key"].as_str(),
+                view["secret"]["requestId"].as_str(),
+            ) {
+                out.push((cli_id.to_owned(), key.to_owned(), rid.to_owned()));
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn cli_requests(
         &mut self,
         key: Option<&str>,
         cipher: &WorkspaceCipher,
     ) -> Result<Vec<Value>> {
+        let now = now_ms();
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.cli_agent_requests r WHERE wid=app.current_wid() AND status='pending' AND NOT team_held AND expires_at>$1 AND ($2::text IS NULL OR session_key=$2)
-          AND NOT EXISTS(SELECT FROM app.approval_reviews a WHERE (a.wid,a.source,a.request_id)=(r.wid,split_part(r.session_key,':',2),r.id) AND a.deadline>$1) ORDER BY created_at,id LIMIT 500").bind(now_ms()).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
-        rows.iter().map(|r|{
- let s:Value=cipher.decrypt_json(field(r,"summary_json")?)?;
- let mut view=json!({"id":r["id"],"key":r["session_key"],"kind":r["kind"],"tool":r["tool"],"summary":s["summary"],"createdAt":r["created_at"],"expiresAt":r["expires_at"]});
- if let Some(x)=r["options_json"].as_str(){
- let extra:Value=cipher.decrypt_json(x)?;
- for k in ["detail","options","questions","always"]{if let Some(v)=extra.get(k){view[k]=v.clone()}}
- }
- Ok(view)
- }).collect()
+          AND NOT EXISTS(SELECT FROM app.approval_reviews a WHERE (a.wid,a.source,a.request_id)=(r.wid,split_part(r.session_key,':',2),r.id) AND a.deadline>$1) ORDER BY created_at,id LIMIT 500").bind(now).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
+        let mut views: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let s: Value = cipher.decrypt_json(field(r, "summary_json")?)?;
+                let mut view = json!({"id":r["id"],"key":r["session_key"],"kind":r["kind"],"tool":r["tool"],"summary":s["summary"],"createdAt":r["created_at"],"expiresAt":r["expires_at"]});
+                if let Some(x) = r["options_json"].as_str() {
+                    let extra: Value = cipher.decrypt_json(x)?;
+                    for k in ["detail", "options", "questions", "always"] {
+                        if let Some(v) = extra.get(k) {
+                            view[k] = v.clone()
+                        }
+                    }
+                }
+                Ok(view)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let secret_views = self.cli_vault_request_rows(key, now).await?;
+        if !secret_views.is_empty() {
+            views.extend(secret_views);
+            views.sort_by(|a, b| {
+                let a_ts = a["createdAt"].as_i64().unwrap_or(0);
+                let b_ts = b["createdAt"].as_i64().unwrap_or(0);
+                let a_id = a["id"].as_str().unwrap_or("");
+                let b_id = b["id"].as_str().unwrap_or("");
+                a_ts.cmp(&b_ts).then_with(|| a_id.cmp(b_id))
+            });
+        }
+        Ok(views)
     }
     pub async fn cli_view(&mut self, id: &str) -> Result<Value> {
         sqlx::query_scalar("SELECT jsonb_build_object('id',id,'sessionKey',session_key,'deviceId',device_id,'engine',engine,'cwd',cwd,'parentId',parent_id,'kind',kind,'title',title,'archived',archived=1,'deleted',deleted_at IS NOT NULL,'version',version,'createdAt',created_at,'updatedAt',updated_at)||jsonb_strip_nulls(jsonb_build_object('activeAccountId',active_account_id,'hasPendingHandoff',CASE WHEN pending_handoff_json IS NOT NULL THEN true END)) || jsonb_strip_nulls(jsonb_build_object('segmentCount', CASE WHEN counts.n>1 THEN counts.n END)) FROM app.cli_agent_workbench w
@@ -334,14 +516,39 @@ impl<M> PgTx<M> {
         device: &str,
         op: &str,
     ) -> Result<Option<(String, String)>> {
-        sqlx::query_as("SELECT session_key,args_json::jsonb->>'id' FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1 AND device_id=$2 AND op='answer' AND session_key IS NOT NULL AND args_json::jsonb->>'id' IS NOT NULL
+        sqlx::query_as(
+            "SELECT a.session_key,a.id FROM app.cli_agent_ops o
+            JOIN app.cli_agent_requests a ON a.wid=o.wid AND a.session_key=o.session_key
+              AND a.id=o.args_json::jsonb->>'id' AND a.created_at<=o.created_at
+            WHERE o.wid=app.current_wid() AND o.id=$1 AND o.device_id=$2 AND o.op='answer'
+              AND split_part(a.session_key,':',1)=$2 AND a.tool NOT LIKE 'nexbot:%'
+              AND NOT EXISTS(SELECT FROM app.cli_agent_ops newer WHERE newer.wid=o.wid
+                  AND newer.session_key=o.session_key AND newer.op='answer'
+                  AND newer.created_at>=a.created_at AND newer.legacy_seq>o.legacy_seq AND newer.args_json::jsonb->>'id'=a.id)
             UNION ALL
             SELECT a.session_key,a.id FROM app.cli_agent_ops o
             JOIN app.cli_op_receipts r ON r.wid=o.wid AND r.op_id=o.id
             JOIN app.cli_agent_requests a ON a.wid=r.wid AND r.source_key='triage_answer:'||a.id
             WHERE o.wid=app.current_wid() AND o.id=$1 AND o.device_id=$2 AND o.status='failed'
-            AND a.status='pending' AND a.tool='nexbot:triage'")
-            .bind(op).bind(device).fetch_optional(self.connection()).await.map_err(db_error)
+            AND a.status='pending' AND a.tool='nexbot:triage'",
+        )
+        .bind(op)
+        .bind(device)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)
+    }
+    pub async fn cli_card_resolved_by(&mut self, key: &str, id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT coalesce(decided_by,'nexbot') FROM app.cli_agent_requests
+             WHERE wid=app.current_wid() AND session_key=$1 AND id=$2
+               AND status IN ('answered','resolved','expired')",
+        )
+        .bind(key)
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)
     }
 }
 
@@ -369,5 +576,24 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         Ok(())
+    }
+}
+
+impl crate::postgres::PgRead {
+    /// Use the same clocks and filters as cli_expire and vault_expire_cli.
+    pub async fn cli_expiry_delay(&mut self, now: i64) -> Result<Option<i64>> {
+        sqlx::query_scalar(
+            "SELECT least(
+          (SELECT min(expires_at) FROM app.cli_agent_requests
+            WHERE wid=app.current_wid() AND status='pending') - $1::bigint,
+          (SELECT min(expires_at) FROM app.vault_requests
+            WHERE wid=app.current_wid() AND status='pending' AND cli_request_id IS NOT NULL
+              AND cli_request_id<>'' AND requester LIKE 'cli:%')
+            - floor(extract(epoch FROM clock_timestamp())*1000)::bigint)",
+        )
+        .bind(now)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
     }
 }

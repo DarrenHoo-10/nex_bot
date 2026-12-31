@@ -26,6 +26,7 @@ fn grants() -> Grants {
         ],
         phone: false,
         avatar: false,
+        standard: false,
     }
 }
 fn prompt() -> Prompt {
@@ -257,7 +258,7 @@ INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,con
 INSERT INTO app.runtime_input_deliveries(wid,input_id,workspace_id,owner_user_id,bot_id,conversation_id,runtime_session_id,channel,status,created_at)
  VALUES(app.current_wid(),'i','personal','fixture','b','c','r','prompt','pending',100);
 ";
-async fn driver(db: &Database) -> Driver {
+pub(super) async fn driver(db: &Database) -> Driver {
     seeded_driver(db, FIXTURE).await
 }
 async fn seeded_driver(db: &Database, seed: &str) -> Driver {
@@ -280,11 +281,15 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
         maintenance_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         timeouts: Default::default(),
         grace: Duration::from_millis(300),
+        prewarm: None,
         reaper: core_runner::supervisor::Reaper::new().unwrap(),
     };
     Driver {
+        memory: None,
         engine: Arc::new(Engine::new(supervisor, Arc::new(Fake))),
         sync: None,
+        vault: None,
+        job_concurrency: None,
         store,
         ctx,
         fence,
@@ -292,6 +297,11 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
     }
 }
 impl Driver {
+    async fn run_one(&self, run: &Run, plan: StartRun) -> Result<Option<RunOutcome>> {
+        let ticket = self.engine.supervisor.reserve(plan.mode).await?;
+        self.run_reserved(run, plan, ticket).await
+    }
+
     async fn tx(&self) -> PgWrite {
         self.store.write(&self.ctx, &self.fence).await.unwrap()
     }
@@ -308,7 +318,7 @@ async fn real_supervisor_and_database_commit_before_finish() {
     isolated(|db|async move{
         let d=driver(&db).await;
         let (run,start)=d.claim(false).await;
-        assert_eq!(d.run_one(&run,start).await.unwrap(),RunOutcome::Completed);
+        assert_eq!(d.run_one(&run,start).await.unwrap(),Some(RunOutcome::Completed));
         let row:(String,i64,String,String)=sqlx::query_as("SELECT t.status,h.through,d.status,m.content FROM app.tasks t JOIN app.session_checkpoint h ON h.conversation_id=t.conversation_id
          JOIN app.runtime_input_deliveries d ON d.conversation_id=t.conversation_id JOIN app.message m ON m.task_id=t.id ORDER BY h.through DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
         assert_eq!(row,("succeeded".into(),2,"consumed".into(),"stub after start".into()));
@@ -506,7 +516,6 @@ async fn mutation_unknown_not_reissued_and_reconciled_only_once() {
         tx.propose(&run,&intent,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
@@ -519,7 +528,6 @@ async fn mutation_unknown_not_reissued_and_reconciled_only_once() {
         let mut tx=d.tx().await;
         tx.recover_runs(&Fake).await.unwrap();
         assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
-        tx.lock_workflow().await.unwrap();
         let op=tx.operation("call").await.unwrap();
         let result=ToolResult{call_id:"call".into(),outcome:ToolOutcome::Interrupted,result:json!({"error":"已中断，不得重做"}),media:vec![]};
         tx.resolve_unknown(&op,"ref:1",&result,&Fake).await.unwrap();
@@ -543,7 +551,6 @@ async fn approval_requires_version_and_original_hash() {
         tx.interrupt_run(&run,RunOutcome::AwaitingApproval,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let op=tx.operation("call").await.unwrap();
         assert!(tx.decide_tool("call","wrong",op.version,true).await.is_err());
         tx.decide_tool("call",&op.hash,op.version,false).await.unwrap();
@@ -571,7 +578,7 @@ async fn compact_proof_backoff_and_background_preemption() {
     isolated(|db|async move{
         let d=driver(&db).await;
         let (run,start)=d.claim(false).await;
-        assert_eq!(d.run_one(&run,start).await.unwrap(),RunOutcome::Completed);
+        assert_eq!(d.run_one(&run,start).await.unwrap(),Some(RunOutcome::Completed));
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_maintenance_due SET due_ms=0,reason='budget'").await;
         let (bg,bg_start)=d.claim(true).await;
         assert!(bg.task.is_none());
@@ -635,7 +642,6 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         tx.propose(&run,&intent,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
@@ -646,7 +652,6 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         d.store.register_result(&d.ctx,&d.fence,&prior).await.unwrap();
         tokio::time::sleep(Duration::from_millis(1050)).await;
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let second=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         assert_eq!(second.key.as_str(),attempt.key.as_str());
         tx.commit().await.unwrap();
@@ -752,6 +757,7 @@ fn complete_prompts_match_legacy_runtime() {
             allowed: catalog::actions().unwrap().map(str::to_owned).collect(),
             avatar: true,
             phone: true,
+            standard: false,
         };
         p.kept = "保留说明".into();
         p.history = "历史".into();
@@ -892,7 +898,6 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         tx.commit().await.unwrap();
         let (second,_)=d.claim(false).await;
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         let dispatched=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
@@ -976,7 +981,6 @@ async fn crash_between_ack_and_intent_reauthorizes_once_and_expiry_blocks_late_r
         assert!(tx.unsubmitted(&run,"call").await.unwrap().is_none());
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
@@ -994,7 +998,7 @@ async fn maintenance_requires_fresh_work_and_switches_to_budget_when_large() {
     isolated(|db|async move{
         let d=driver(&db).await;
         let (run,start)=d.claim(false).await;
-        assert_eq!(d.run_one(&run,start).await.unwrap(),RunOutcome::Completed);
+        assert_eq!(d.run_one(&run,start).await.unwrap(),Some(RunOutcome::Completed));
         for (weight,expected) in [(1,None),(10000,Some("prepare")),(150000,Some("budget"))]{
             db.seed(&d.store,&d.ctx,&d.fence,&format!("INSERT INTO app.runtime_maintenance_due(wid,conversation_id,due_ms,reason,estimate)
               VALUES(app.current_wid(),'c',0,'digest',0) ON CONFLICT(wid,conversation_id) DO UPDATE SET due_ms=0;
@@ -1137,7 +1141,6 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
             session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
         let ctx=Fixture(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
         let mut tx=d.store.write(&ctx,&d.fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let service=bridge();
         assert!(tx.lock_inbox("b").await.is_err());
         assert!(matches!(service.unread(&mut tx,"b",0).await,Err(CoreError::Forbidden)));
@@ -1212,17 +1215,16 @@ async fn selected_connection_and_limits_are_pinned_before_runner_start() {
 }
 
 #[tokio::test]
-async fn workflow_locks_task_transitions_before_inbox_and_releases_at_commit() {
+async fn task_transitions_pin_the_task_only_until_commit() {
     isolated(|db| async move {
         let d = driver(&db).await;
         let available = || async {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
-            )
-            .bind(db.wid)
-            .fetch_one(&db.admin)
-            .await
-            .unwrap()
+            sqlx::query("SELECT 1 FROM app.tasks WHERE wid=$1 AND id='t' FOR UPDATE SKIP LOCKED")
+                .bind(db.wid)
+                .fetch_optional(&db.admin)
+                .await
+                .unwrap()
+                .is_some()
         };
         let mut tx = d.tx().await;
         let (run, _) = tx.claim_run(false, &Fake).await.unwrap().unwrap();
@@ -1255,7 +1257,6 @@ async fn cancelling_unknown_mutation_detaches_pending_call_without_replay() {
         tx.propose(&run,&intent,&Fake).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
         tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
@@ -1568,7 +1569,7 @@ async fn real_pi_does_not_receive_forwarded_topic_while_erasure_is_pending() {
         assert!(requests.try_recv().is_err());
         assert!(!request.contains("WITHDRAWN-PI"));
         assert!(request.contains("NEW-QUESTION"));
-        assert_eq!(outcome.unwrap(),RunOutcome::Completed);
+        assert_eq!(outcome.unwrap(),Some(RunOutcome::Completed));
     }).await;
 }
 
@@ -1656,6 +1657,7 @@ mod wake;
 mod late_device;
 mod masking;
 mod media;
+mod stream_mask;
 
 mod batch;
 
@@ -1703,3 +1705,5 @@ async fn job_and_group_permissions_follow_the_locked_source_not_the_owner_link_a
 #[cfg(feature = "local-compose")]
 #[path = "broker_tests.rs"]
 mod broker;
+
+mod stale_start;

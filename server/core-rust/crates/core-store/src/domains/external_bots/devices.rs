@@ -61,10 +61,10 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    /// D04 calls in the device revocation transaction, after lock_workflow.
+    /// D04 calls in the device revocation transaction.
     pub async fn external_forget_device(&mut self, device: &str) -> Result<()> {
         trusted(self.context())?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let wid = self.context().wid();
         sqlx::query("UPDATE app.external_bots SET linked_device_id=NULL,updated_at=$3 WHERE wid=$1 AND linked_device_id=$2").bind(wid).bind(device).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("DELETE FROM app.external_holds WHERE wid=$1 AND device_id=$2")
@@ -79,7 +79,6 @@ impl PgWrite {
     /// D06 lifecycle hook. Does not recursively invoke the lifecycle adapter.
     pub async fn remove_external(&mut self, port: &Port, bot: &str) -> Result<bool> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         if !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM app.external_bots WHERE wid=$1 AND bot_id=$2)",

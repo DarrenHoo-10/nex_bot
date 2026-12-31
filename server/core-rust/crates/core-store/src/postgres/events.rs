@@ -22,13 +22,11 @@ impl<M: Send> ReadTx for PgTx<M> {
         &self.context
     }
     async fn cursor(&mut self) -> Result<Cursor> {
-        let sql = if self.edge {
-            "SELECT coalesce((SELECT cursor_value FROM control.edge_head WHERE wid=$1),0)"
-        } else {
-            "SELECT cursor_value FROM app.sync_head WHERE wid=$1"
-        };
+        if self.edge {
+            return Err(CoreError::Forbidden);
+        }
         cursor(
-            sqlx::query_scalar(sql)
+            sqlx::query_scalar("SELECT cursor_value FROM app.sync_head WHERE wid=$1")
                 .bind(self.context.wid())
                 .fetch_one(&mut *self.sql)
                 .await
@@ -113,7 +111,9 @@ impl WriteTx for PgWrite {
         Ok(())
     }
     async fn append_event(&mut self, change: Change) -> Result<()> {
-        sqlx::query("SELECT app.emit($1,$2,$3)")
+        // This API promises an ordered receipt, even for an explicit "state".
+        // Keep the flag in the same savepoint as the staged event.
+        sqlx::query("SELECT app.emit($1,$2,$3),set_config('app.sync_explicit','1',true)")
             .bind(self.context.wid())
             .bind(change.kind)
             .bind(change.created_ms)
@@ -155,15 +155,52 @@ impl WriteTx for PgWrite {
         Ok(key)
     }
     async fn commit(self) -> Result<Committed> {
-        self.commit_with(db_error).await
+        self.commit_with(db_error, true).await
     }
 }
 
 impl PgWrite {
+    /// For callers that need this transaction's state event immediately.
+    /// A replay or no-op still does not create an event.
+    pub async fn commit_sync(self) -> Result<Committed> {
+        self.commit_with(db_error, false).await
+    }
+
+    async fn finish_write(
+        &mut self,
+        batch: bool,
+    ) -> Result<(Option<Cursor>, bool, Option<String>, Option<String>)> {
+        let wid = self.context.wid();
+        if self.edge {
+            sqlx::query("SELECT control.check_writer($1)")
+                .bind(wid)
+                .execute(&mut *self.sql)
+                .await
+                .map_err(db_error)?;
+            sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                .execute(&mut *self.sql)
+                .await
+                .map_err(db_error)?;
+            return Ok((None, false, None, None));
+        }
+        let (seq, queued, inbox, cli): (Option<i64>, bool, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT published,queued,nullif(current_setting('app.inbox_dirty',true),''),
+                nullif(current_setting('app.cli_dirty',true),'') FROM control.finish_sync($1,$2)",
+            )
+            .bind(wid)
+            .bind(batch)
+            .fetch_one(&mut *self.sql)
+            .await
+            .map_err(db_error)?;
+        Ok((seq.map(cursor).transpose()?, queued, inbox, cli))
+    }
+
     // Only an idempotent registration may retry an ambiguous COMMIT.
     pub(super) async fn commit_with(
         mut self,
         commit_error: fn(sqlx::Error) -> CoreError,
+        batch: bool,
     ) -> Result<Committed> {
         if self.mode.broken || !self.mode.items.is_empty() {
             return Err(CoreError::Internal);
@@ -173,32 +210,60 @@ impl PgWrite {
         }
         let wid = self.context.wid();
         // No further business DML after flushing the deferred events.
-        if let Err(error) = sqlx::query("SELECT control.check_writer($1)")
-            .bind(wid)
-            .execute(&mut *self.sql)
-            .await
-        {
-            let error = db_error(error);
-            if error == CoreError::StaleFence {
+        let (cursor, queued, inbox, cli) = self.finish_write(batch).await.inspect_err(|error| {
+            if *error == CoreError::StaleFence {
                 self.mode.revoked.cancel();
             }
-            return Err(error);
-        }
-        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-            .execute(&mut *self.sql)
-            .await
-            .map_err(db_error)?;
-        let cursor = self.cursor().await?;
+        })?;
         if self.mode.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
         }
         for check in &self.mode.commit_checks {
             check()?;
         }
+        if let Some(views) = &self.mode.views {
+            views.begin(inbox.as_deref(), cli.as_deref());
+        }
+        // A cancelled/ambiguous COMMIT deliberately leaves the affected view
+        // bypassed for this boot. Its eventual visibility is unknown.
         self.sql.commit().await.map_err(commit_error)?;
-        self.mode.topics.insert("state");
+        if let Some(views) = &self.mode.views {
+            views.committed(inbox.is_some(), cli.is_some());
+        }
+        let has_effects = !self.mode.effects.is_empty();
+        if queued {
+            self.mode.sync_pending.send_replace(());
+        }
+        if let Some(seq) = cursor {
+            // COMMIT acknowledgements can reach Rust out of order.
+            self.mode.published.send_if_modified(|seen| {
+                if seen.is_some_and(|old| old >= seq) {
+                    return false;
+                }
+                *seen = Some(seq);
+                true
+            });
+            self.mode.topics.insert(super::topics::STATE);
+        } else {
+            self.mode.topics.remove(super::topics::STATE);
+        }
+        let mut emitted_outbox = false;
         for topic in self.mode.topics {
-            let _ = self.mode.notices.send(Notice { wid, topic, cursor });
+            let notice = Notice { wid, topic, cursor };
+            let _ = self.mode.notices.send(notice);
+            if topic != super::topics::STATE {
+                if topic == super::topics::OUTBOX {
+                    emitted_outbox = true;
+                }
+                let _ = self.mode.topic_notices.send(notice);
+            }
+        }
+        if has_effects && !emitted_outbox {
+            let _ = self.mode.topic_notices.send(Notice {
+                wid,
+                topic: super::topics::OUTBOX,
+                cursor,
+            });
         }
         Ok(Committed {
             wid,

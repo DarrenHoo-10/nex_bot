@@ -1,3 +1,4 @@
+use super::images::transfer_images;
 use super::*;
 use core_store::postgres::PgWrite;
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -5,32 +6,56 @@ use jobs::{Job, Owner, Phase, Run, Schedule, Stop};
 
 macro_rules! job {
     ($name:expr,$f:ident) => {
-        job!($name, $f, Stop::Cancel)
+        job!($name, $f, Schedule::Due, Stop::Cancel, &[$name])
     };
-    ($name:expr,$f:ident,$stop:expr) => {
+    ($name:expr,$f:ident,$schedule:expr,$stop:expr) => {
+        job!($name, $f, $schedule, $stop, &[$name])
+    };
+    ($name:expr,$f:ident,$schedule:expr,$stop:expr,$topics:expr) => {
         Job {
             name: $name,
             owner: Owner::Workspace,
-            schedule: Schedule::Due,
+            schedule: $schedule,
             stop: $stop,
+            wake_topics: $topics,
             run: |r| Box::pin($f(r)),
         }
     };
 }
 pub const JOBS: &[Job] = &[
-    job!(SEND, send, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
-    job!(RECEIVE_JOB, inbound),
+    job!(
+        SEND,
+        send,
+        Schedule::LongDue,
+        Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        &[SEND, core_store::postgres::topics::FEISHU]
+    ),
+    job!(RECEIVE_JOB, inbound, Schedule::LongDue, Stop::Cancel),
     job!(PUBLISH, publish),
     job!(
         AUTHORIZE,
         authorize,
+        Schedule::LongDue,
         Stop::Drain(crate::http::DRAIN_TIMEOUT)
     ),
     job!("feishu.maintenance", maintenance),
-    job!(PROFILE, profile, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
-    job!("feishu.groups", groups),
+    job!(IMAGES, transfer_images, Schedule::LongDue, Stop::Cancel),
+    job!(
+        PROFILE,
+        profile,
+        Schedule::LongDue,
+        Stop::Drain(crate::http::DRAIN_TIMEOUT)
+    ),
+    job!("feishu.groups", groups, Schedule::LongDue, Stop::Cancel),
     job!("feishu.approvals", approvals),
-    job!(PRIVATE, private, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
+    Job {
+        name: PRIVATE,
+        owner: Owner::Workspace,
+        schedule: Schedule::LongLived(Duration::from_secs(1)),
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
+        run: |r| Box::pin(private(r)),
+    },
 ];
 type Next = Result<Option<Instant>>;
 fn due(ms: i64) -> Next {
@@ -44,9 +69,17 @@ async fn write(r: &Run) -> Result<PgWrite> {
 async fn send(r: Run) -> Next {
     let cfg = r.state.service::<Feishu>()?;
     let store = r.state.store()?;
-    let mut tx = write(&r).await?;
-    let more = tx.recover_feishu_parts().await?;
-    tx.commit().await?;
+    let revoked = store.revoked();
+    let more = {
+        let _permit = crate::http::jobs::acquire_db_permit(&r.state, SEND, &revoked).await?;
+        if r.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut tx = write(&r).await?;
+        let more = tx.recover_feishu_parts().await?;
+        tx.commit().await?;
+        more
+    };
     if more {
         return due(0);
     }
@@ -54,9 +87,16 @@ async fn send(r: Run) -> Next {
         if r.stop.is_cancelled() {
             return Ok(None);
         }
-        let mut tx = write(&r).await?;
-        let a = tx.claim_feishu_part().await?;
-        tx.commit().await?;
+        let a = {
+            let _permit = crate::http::jobs::acquire_db_permit(&r.state, SEND, &revoked).await?;
+            if r.stop.is_cancelled() {
+                return Ok(None);
+            }
+            let mut tx = write(&r).await?;
+            let a = tx.claim_feishu_part().await?;
+            tx.commit().await?;
+            a
+        };
         let Some(a) = a else { break };
         // Only preparation errors escape perform. A lost send response must
         // never be classified as a retryable preflight exception.
@@ -96,11 +136,10 @@ async fn perform(r: &Run, cfg: &Feishu, p: &Part) -> Result<Outcome> {
     let upload = if p.msg_type == "upload_image" {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let meta: Value = serde_json::from_str(&p.content).map_err(|_| CoreError::Invalid)?;
-        let (bytes, _) = store
-            .read(&r.context)
-            .await?
-            .feishu_image(text(&meta["sticker"], 100)?)
-            .await?;
+        let (bytes, _) = images::read(&r.state, &r.context, text(&meta["sticker"], 100)?).await?;
+        if meta["digest"] != image_digest(&bytes) {
+            return Err(CoreError::InputMismatch);
+        }
         Some(STANDARD.encode(bytes))
     } else {
         None
@@ -193,7 +232,7 @@ async fn inbound(r: Run) -> Next {
             } else {
                 None
             };
-            let mut attachments = media::collect(&r, &cfg, &x, &mut input).await?;
+            let attachments = media::collect(&r, &cfg, &x, &mut input).await?;
             cfg.permit(&x.app_id)?;
             let scores = match &mut input {
                 Some(v) if v["imageDownloadFailed"] != true && v["skipJudge"] != true => {
@@ -245,11 +284,6 @@ async fn inbound(r: Run) -> Next {
             };
             cfg.permit(&x.app_id)?;
             let mut tx = write(&r).await?;
-            if !attachments.images.is_empty() {
-                tx.lock_workflow().await?;
-                let files = r.state.service::<crate::domains::attachments::Files>()?;
-                attachments.cli_bytes = files.references.cli_bytes(&mut tx).await?;
-            }
             tx.route_feishu_media(
                 &x,
                 None,
@@ -558,14 +592,31 @@ async fn private(r: Run) -> Next {
     }
     let cfg = r.state.service::<Feishu>()?;
     let store = r.state.store()?;
-    let mut changed = store.subscribe();
+    let revoked = store.revoked();
+    let mut changed = store.subscribe_topics();
     let mut active = std::collections::HashMap::<String, CancellationToken>::new();
     let mut sockets = FuturesUnordered::new();
-    let mut refresh = tokio::time::interval(Duration::from_secs(30));
+    let jitter =
+        crate::http::jobs::startup_jitter(r.context.wid(), PRIVATE, Duration::from_secs(5));
+    if !jitter.is_zero() {
+        tokio::select! {
+            biased;
+            _ = revoked.cancelled() => return Err(CoreError::StaleFence),
+            _ = r.stop.cancelled() => return Ok(None),
+            _ = tokio::time::sleep(jitter) => {}
+            notice = changed.recv() => {
+                if notice.is_ok_and(|n| n.topic != PRIVATE || n.wid != r.context.wid()) {
+                    // Ignore unrelated topics and finish remaining startup poll below.
+                }
+            }
+        }
+    }
+    // A fixed deadline must survive unrelated topic notifications.
+    let mut refresh = Instant::now();
     loop {
         tokio::select! {
         _=r.stop.cancelled()=>{while sockets.next().await.is_some(){}return Ok(None)}
-        _=refresh.tick()=>{}
+        _=tokio::time::sleep_until(refresh)=>{}
         Some(app)=sockets.next()=>{active.remove(&app);}
         notice=changed.recv()=>{if notice.is_ok_and(|n|n.topic!=PRIVATE||n.wid!=r.context.wid()){continue}}
         }
@@ -573,7 +624,15 @@ async fn private(r: Run) -> Next {
             while sockets.next().await.is_some() {}
             return Ok(None);
         }
-        let ids = store.read(&r.context).await?.feishu_private_ids().await?;
+        let ids = {
+            let _permit = crate::http::jobs::acquire_db_permit(&r.state, PRIVATE, &revoked).await?;
+            if r.stop.is_cancelled() {
+                while sockets.next().await.is_some() {}
+                return Ok(None);
+            }
+            store.read(&r.context).await?.feishu_private_ids().await?
+        };
+        refresh = Instant::now() + Duration::from_secs(if ids.is_empty() { 300 } else { 30 });
         for (app, cancel) in &active {
             if !ids.contains(app) {
                 cancel.cancel()
@@ -704,7 +763,6 @@ async fn private_event(r: &Run, cfg: &Feishu, app: &str, v: Value) -> Result<Opt
     };
     d.digest = channel::digest(&d);
     let mut tx = write(r).await?;
-    tx.lock_workflow().await?;
     if !tx.feishu_bound(app, None).await? {
         return Err(CoreError::Forbidden);
     }

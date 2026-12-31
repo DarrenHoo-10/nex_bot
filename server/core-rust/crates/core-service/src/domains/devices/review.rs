@@ -7,8 +7,9 @@ use tokio::net::{TcpListener, TcpStream};
 pub(super) const JOB: jobs::Job = jobs::Job {
     name: "devices.review",
     owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
+    schedule: jobs::Schedule::LongLived(Duration::from_secs(3600)),
     stop: jobs::Stop::Cancel,
+    wake_topics: &[],
     run: |run| {
         Box::pin(async move {
             let Some(endpoint) = Endpoint::configured()? else {
@@ -67,7 +68,6 @@ async fn dispatch(run: &jobs::Run, request: Request) -> Result<Reply> {
             evidence_hash,
         } => {
             let mut tx = store.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.resolve_device_review_hash(
                 &gateway.owner,
                 &review,

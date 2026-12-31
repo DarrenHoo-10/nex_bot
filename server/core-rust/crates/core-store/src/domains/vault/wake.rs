@@ -53,13 +53,12 @@ impl PgWrite {
                 WHERE wid=$1 AND request_id=$2 AND status='pending' AND EXISTS(
                     SELECT FROM app.vault_cli_receipts WHERE wid=$1 AND target=$2 AND session_key=$4 AND wait_until>$3)")
                 .bind(self.context().wid()).bind(rid).bind(now).bind(target).execute(self.connection()).await.map_err(db_error)?;
-            self.notify_on_commit("vault.cli");
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
         }
         self.notify_on_commit("vault.wake");
         Ok(())
     }
     pub async fn expedite_vault_wakeups(&mut self) -> Result<()> {
-        self.lock_workflow().await?;
         sqlx::query("UPDATE app.vault_wakeups SET next_at=floor(extract(epoch FROM clock_timestamp())*1000)
             WHERE wid=$1 AND status='pending' AND target_kind='bot' AND next_at>extract(epoch FROM clock_timestamp())*1000")
             .bind(self.context().wid()).execute(self.connection()).await.map_err(db_error)?;
@@ -68,7 +67,7 @@ impl PgWrite {
     }
     /// Port only routes to an internal inbox or prepares an outbox destination. No network I/O here.
     pub async fn vault_drain(&mut self, port: &dyn vault::Wake<PgWrite>) -> Result<i64> {
-        let now = self.vault_lock().await?;
+        let now = self.vault_now().await?;
         let wid = self.context().wid();
         let rows: Vec<Value> = sqlx::query_scalar(
             "SELECT to_jsonb(w)-'wid' FROM app.vault_wakeups w WHERE wid=$1 AND status='pending'

@@ -75,7 +75,6 @@ impl PgWrite {
         call: Option<&str>,
         tool_public: Option<bool>,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let bot = required(data, "botId", 100)?;
         self.memory_bot(owner, bot).await?;
@@ -232,7 +231,6 @@ impl PgWrite {
         key: &str,
         version: i64,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let book = self.lock_page_books(owner, key, None).await?;
         let result = self.delete_authorized_document(owner, key, version).await?;
@@ -249,7 +247,6 @@ impl PgWrite {
         key: &str,
         version: i64,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         self.delete_authorized_document(owner, key, version).await
     }
@@ -259,7 +256,6 @@ impl PgWrite {
         key: &str,
         version: i64,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let parent = self.lock_page_books(owner, key, None).await?;
         if exec!(
             self,
@@ -295,10 +291,31 @@ impl PgWrite {
         cli: bool,
         erasers: Option<&Erasers>,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         self.write_scoped_note(owner, action, data, cli, erasers, None)
             .await
+    }
+    pub(in crate::domains) async fn external_note_write(
+        &mut self,
+        bot: &str,
+        create: bool,
+        data: &Value,
+    ) -> Result<Value> {
+        if !matches!(self.context().principal(), Principal::ExternalBot(id) if id == bot)
+            || data["sourceKind"] != "external_bot"
+            || data["sourceRef"] != format!("ext-bot:{bot}")
+        {
+            return Err(CoreError::Forbidden);
+        }
+        self.write_scoped_note(
+            "local-owner",
+            if create { "create" } else { "update" },
+            data,
+            true,
+            None,
+            Some(&format!("bot:{bot}")),
+        )
+        .await
     }
     pub async fn device_note_write(
         &mut self,
@@ -307,7 +324,6 @@ impl PgWrite {
         approved: Option<(&str, i64)>,
         erasers: Option<&Erasers>,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         if !matches!(self.context().principal(), Principal::Device(_)) {
             return Err(CoreError::Forbidden);
         }
@@ -340,7 +356,6 @@ impl PgWrite {
         action: &str,
         data: &Value,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(reader.owner)?;
         if reader.public
             || !reader.search_allowed
@@ -371,8 +386,31 @@ impl PgWrite {
         let previous: Value = if create {
             Value::Null
         } else {
-            opt!(self,"SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n WHERE id=$1 AND owner_user_id=$2 AND workspace_id='personal' AND (status='active' OR ($4 AND status='superseded')) AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND (NOT $3 OR scope<>'bot') FOR UPDATE",&key,owner,cli,cli && matches!(action,"delete"|"forget")).ok_or(error("记忆不存在或已删除"))?
+            // Deletion and erasure also rewrite the supersession chain.
+            // Ordinary edits validate the observed version at UPDATE instead.
+            let destructive = matches!(action, "delete" | "forget" | "purge");
+            let mut sql=String::from("SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n
+                WHERE id=$1 AND owner_user_id=$2 AND workspace_id='personal' AND (status='active' OR ($4 AND status='superseded'))
+                AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND (NOT $3 OR scope<>'bot')");
+            if destructive {
+                sql.push_str(" FOR UPDATE");
+            }
+            opt!(
+                self,
+                &sql,
+                &key,
+                owner,
+                cli,
+                cli && matches!(action, "delete" | "forget")
+            )
+            .ok_or(error("记忆不存在或已删除"))?
         };
+        if !create
+            && matches!(self.context().principal(), Principal::ExternalBot(_))
+            && previous["sensitivity"] != "normal"
+        {
+            return Err(CoreError::Forbidden);
+        }
         let version = previous["version"].as_i64().unwrap_or(0);
         if !create
             && data
@@ -575,27 +613,27 @@ impl PgWrite {
                 exec!(self,"INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,project_key,bot_id,kind,title,content,tags_json,source_kind,source_ref,sensitivity,content_hash,created_at,updated_at)
          VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)",&key,owner,scope,project,bot,kind,&title,content,&tags,clip(source,48),clip(source_ref,240),sensitivity,&digest,now());
                 if supersede {
-                    exec!(
-                        self,
-                        "UPDATE app.workspace_memories SET status='superseded',superseded_by=$2,version=version+1,updated_at=$3 WHERE id=$1",
-                        &old_key,
-                        &key,
-                        now()
-                    );
+                    if exec!(self,"UPDATE app.workspace_memories SET status='superseded',superseded_by=$2,
+                        version=version+1,updated_at=$3 WHERE id=$1 AND status='active' AND version=$4",
+                        &old_key,&key,now(),version) != 1 { return Err(CoreError::Conflict); }
                 }
-            } else {
-                exec!(
-                    self,
-                    "UPDATE app.workspace_memories SET title=$2,content=$3,content_hash=$4,tags_json=$5,kind=$6,sensitivity=$7,updated_at=$8,version=version+1 WHERE id=$1",
-                    &key,
-                    &title,
-                    content,
-                    &digest,
-                    &tags,
-                    kind,
-                    sensitivity,
-                    now()
-                );
+            } else if exec!(
+                self,
+                "UPDATE app.workspace_memories SET title=$2,content=$3,content_hash=$4,
+                tags_json=$5,kind=$6,sensitivity=$7,updated_at=$8,version=version+1
+                WHERE id=$1 AND status='active' AND version=$9",
+                &key,
+                &title,
+                content,
+                &digest,
+                &tags,
+                kind,
+                sensitivity,
+                now(),
+                version
+            ) != 1
+            {
+                return Err(CoreError::Conflict);
             }
             exec!(
                 self,
@@ -651,51 +689,126 @@ impl PgWrite {
         vector: &Vector,
         config_version: i64,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
-        let current: bool = val!(
-            self,
-            "SELECT coalesce((SELECT enabled=1 AND version=$1 AND model=$2 AND (dimensions IS NULL OR dimensions=$3)
-             FROM app.memory_retrieval_settings WHERE kind='embedding'),$1=0)",
-            config_version, &vector.model, vector.values.len() as i64
-        );
-        if !current {
-            return Ok(false);
+        Ok(self
+            .store_embedding_batch(reader, [(row, vector)], config_version)
+            .await?
+            == 1)
+    }
+
+    pub async fn store_embeddings(
+        &mut self,
+        reader: &Reader<'_>,
+        rows: &[(Row, Vector)],
+        version: i64,
+    ) -> Result<usize> {
+        self.store_embedding_batch(reader, rows.iter().map(|(r, v)| (r, v)), version)
+            .await
+    }
+
+    async fn store_embedding_batch<'a>(
+        &mut self,
+        reader: &Reader<'_>,
+        rows: impl IntoIterator<Item = (&'a Row, &'a Vector)>,
+        version: i64,
+    ) -> Result<usize> {
+        use std::collections::{BTreeMap, HashMap};
+        let config:Option<(i64,i64,String,Option<i64>)>=sqlx::query_as(
+            "SELECT enabled,version,model,dimensions FROM app.memory_retrieval_settings WHERE kind='embedding'")
+            .fetch_optional(self.connection()).await.map_err(db_error)?;
+        let mut groups = BTreeMap::new();
+        for (row, vector) in rows {
+            let dims = vector.values.len();
+            let current = match &config {
+                None => version == 0,
+                Some((enabled, v, model, d)) => {
+                    *enabled == 1
+                        && *v == version
+                        && *model == vector.model
+                        && d.is_none_or(|n| n == dims as i64)
+                }
+            };
+            if current {
+                groups
+                    .entry((row.pool.key(), vector.model.as_str(), dims))
+                    .or_insert_with(Vec::new)
+                    .push((row, vector));
+            }
         }
-        let rows = self
-            .memory_rows(
-                reader,
-                row.pool,
-                &Filter {
-                    all: true,
-                    ids: std::slice::from_ref(&row.id),
-                    model: Some((&vector.model, vector.values.len())),
-                    exact: true,
-                    ..Default::default()
-                },
-                1,
-            )
-            .await?;
-        let Some(live) = rows.first() else {
-            return Ok(false);
-        };
-        if live.version != row.version
-            || live.updated != row.updated
-            || live.embedding() != row.embedding()
-        {
-            return Ok(false);
+        let mut count = 0;
+        for ((kind, model, dims), mut group) in groups {
+            group.sort_by_key(|(row, _)| &row.id);
+            for batch in group.chunks(100) {
+                let ids: Vec<_> = batch.iter().map(|(r, _)| r.id.clone()).collect();
+                // Use the same permission and erasure checks as a single source read.
+                let live = self
+                    .memory_rows(
+                        reader,
+                        batch[0].0.pool,
+                        &Filter {
+                            all: true,
+                            ids: &ids,
+                            model: Some((model, dims)),
+                            exact: true,
+                            ..Default::default()
+                        },
+                        ids.len() as i64,
+                    )
+                    .await?;
+                let live: HashMap<_, _> = live.iter().map(|r| (&r.id, r)).collect();
+                let mut keys = Vec::new();
+                let mut vectors: Vec<Vec<u8>> = Vec::new();
+                let mut hashes = Vec::new();
+                let mut repeats = Vec::new();
+                for &(row, vector) in batch {
+                    let Some(current) = live.get(&row.id) else {
+                        continue;
+                    };
+                    if current.version != row.version || current.updated != row.updated {
+                        continue;
+                    }
+                    let content = row.embedding();
+                    if current.embedding() != content {
+                        continue;
+                    }
+                    let packed: Vec<_> =
+                        vector.values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    if similarity(&vector.values, &packed).is_none() {
+                        return Err(CoreError::Invalid);
+                    }
+                    if current.fresh() {
+                        count += usize::from(current.vector.as_deref() == Some(packed.as_slice()));
+                    } else if keys.last() == Some(&row.id.as_str()) {
+                        // A duplicate key must not appear twice in a single INSERT.
+                        if vectors.last() == Some(&packed) {
+                            repeats.push(row.id.as_str());
+                        }
+                    } else {
+                        keys.push(row.id.as_str());
+                        vectors.push(packed);
+                        hashes.push(hash(&content));
+                    }
+                }
+                if keys.is_empty() {
+                    continue;
+                }
+                let saved:Vec<String>=sqlx::query_scalar(
+                    "INSERT INTO app.memory_vectors(wid,kind,ref_id,model,dims,vector,content_hash,updated_at)
+                     SELECT app.current_wid(),$1,k,$2,$3,bytes,digest,$4
+                     FROM unnest($5::text[],$6::bytea[],$7::text[]) AS batch(k,bytes,digest)
+                     ON CONFLICT(wid,kind,ref_id) DO UPDATE SET model=excluded.model,dims=excluded.dims,
+                       vector=excluded.vector,content_hash=excluded.content_hash,updated_at=excluded.updated_at
+                     WHERE (memory_vectors.model,memory_vectors.dims,memory_vectors.content_hash)
+                         IS DISTINCT FROM (excluded.model,excluded.dims,excluded.content_hash)
+                     RETURNING ref_id")
+                     .bind(kind).bind(model).bind(dims as i64).bind(now()).bind(&keys).bind(&vectors).bind(hashes)
+                     .fetch_all(self.connection()).await.map_err(db_error)?;
+                count += saved.len()
+                    + repeats
+                        .iter()
+                        .filter(|id| saved.iter().any(|key| key == **id))
+                        .count();
+            }
         }
-        let packed: Vec<_> = vector.values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        if similarity(&vector.values, &packed).is_none() {
-            return Err(CoreError::Invalid);
-        }
-        // Another batch can finish during provider I/O. The first valid
-        // vector for the current model, dimensions and content wins.
-        if live.fresh() {
-            return Ok(live.vector.as_deref() == Some(packed.as_slice()));
-        }
-        exec!(self,"INSERT INTO app.memory_vectors VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7)
-     ON CONFLICT(wid,kind,ref_id) DO UPDATE SET model=excluded.model,dims=excluded.dims,vector=excluded.vector,content_hash=excluded.content_hash,updated_at=excluded.updated_at",
-     row.pool.key(),&row.id,&vector.model,vector.values.len() as i64,packed,hash(&row.embedding()),now());
-        Ok(true)
+        Ok(count)
     }
 }

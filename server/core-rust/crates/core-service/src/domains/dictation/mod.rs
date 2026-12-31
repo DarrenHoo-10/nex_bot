@@ -36,12 +36,17 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "dictation.warm",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(60)),
+        schedule: jobs::Schedule::LongLived(Duration::from_secs(60)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 let service = run.state.service::<Dictation>()?;
                 if let Some(p) = &service.provider {
+                    if matches!(run.phase, jobs::Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let _warmup = run.effect_permit().await?;
                     timeout(HANDSHAKE, p.warmup())
                         .await
                         .map_err(|_| CoreError::Timeout)??;
@@ -55,6 +60,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["dictation.recover"],
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;

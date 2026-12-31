@@ -34,6 +34,207 @@ fn binding(wid: Uuid) -> Value {
     json!({"target":wid,"version":Uuid::new_v4(),"hashes":[hash("local-device")]})
 }
 
+fn from_account(g: &Gateway, wid: Uuid, path: &str, role: &str, data: &Value) -> Request {
+    let mut e = signed(g, path, role, data);
+    e.wid = wid;
+    request(path, &e, data)
+}
+
+#[tokio::test]
+async fn unified_services_require_the_active_sender_and_its_own_target() {
+    isolated(|db| async move {
+        let (f, other) = super::unified_edge::setup(&db, None).await;
+        let primary = f.auth.wid;
+        let sender = |path, role, body: &Value| from_account(&f.g, other, path, role, body);
+        let query = json!({"target":other});
+        let owner = || sender(COLLECTOR_OWNER, "collector", &query);
+        let (_, result) = run(&f.private, owner(), 200).await;
+        assert_eq!(result["owner"], json!({"subject":"new","display":null}));
+        run(
+            &f.private,
+            sender(COLLECTOR_OWNER, "collector", &json!({"target":primary})),
+            403,
+        )
+        .await;
+
+        let b = binding(other);
+        run(&f.private, sender(BIND, "push", &binding(primary)), 403).await;
+        run(&f.private, sender(BIND, "push", &b), 200).await;
+        assert_eq!(
+            run(&f.private, sender(CURRENT, "push", &b), 200).await.1["current"],
+            true
+        );
+        run(
+            &f.private,
+            from_account(&f.g, primary, CURRENT, "push", &b),
+            403,
+        )
+        .await;
+        run(
+            &f.private,
+            from_account(&f.g, Uuid::new_v4(), CURRENT, "push", &b),
+            503,
+        )
+        .await;
+        for state in [AccountRouteState::Draining, AccountRouteState::Disabled] {
+            let mut tx = f.g.write(&call()).await.unwrap();
+            tx.set_account_route_state(other, state).await.unwrap();
+            tx.commit().await.unwrap();
+            run(&f.private, owner(), 503).await;
+            run(&f.private, sender(CURRENT, "push", &b), 503).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn native_unified_registry_enrolls_each_sender_without_resetting_other_bots() {
+    isolated(|db| async move {
+        let (f, other) = super::unified_edge::setup(&db, None).await;
+        let op = |wid, action: &str, bot: &str| {
+            from_account(
+                &f.g,
+                wid,
+                REGISTRY,
+                "wecom",
+                &json!({
+                    "action":action, "botId":bot, "connectorId":"same", "target":f.auth.wid
+                }),
+            )
+        };
+        for (wid, bot) in [(other, "second"), (f.auth.wid, "first")] {
+            for action in ["claim", "verify", "held"] {
+                run(&f.private, op(wid, action, bot), 200).await;
+            }
+        }
+        for (wid, bot) in [(other, "second"), (f.auth.wid, "first")] {
+            let (_, answer) = run(&f.private, op(wid, "verified", bot), 200).await;
+            assert_eq!(answer["items"], json!([[bot, "same"]]));
+        }
+        run(&f.private, op(f.auth.wid, "claim", "second"), 400).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unified_scan_registers_only_the_signing_workspace() {
+    use crate::composition::feishu::SharedFeishu;
+    use core_domain::domains::shared_feishu::{Link, sign};
+    use core_wire::domains::shared_feishu::{REGISTER_SCAN, ScanRoute};
+    isolated(|db| async move {
+        let (f, other) = super::unified_edge::setup(&db, None).await;
+        let mut target = f.g.network.main();
+        let link = Link::new(target, 1, key(1), key(3), "127.0.0.1:1").unwrap();
+        let (_, internal) = f.g.clone().install(CancellationToken::new());
+        let router = crate::internal_router(
+            internal
+                .with_shared_feishu(Arc::new(SharedFeishu { link }))
+                .unwrap(),
+        );
+        target.wid = other;
+        let scan = ScanRoute {
+            digest: hash("private-scan"),
+            expires: now() + 60_000,
+        };
+        let packet = sign(&key(3), target, 1, REGISTER_SCAN, &scan).unwrap();
+        let post = |packet| {
+            HttpRequest::post(REGISTER_SCAN)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(packet).unwrap()))
+                .unwrap()
+        };
+        run(&router, post(&packet), 200).await;
+        assert_eq!(
+            f.g.read()
+                .await
+                .unwrap()
+                .lookup_account_resource("feishu_scan", &scan.digest)
+                .await
+                .unwrap()
+                .unwrap()
+                .account_wid,
+            other
+        );
+        let mut tx = f.g.write(&call()).await.unwrap();
+        tx.set_account_route_state(other, AccountRouteState::Disabled)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let denied = sign(&key(3), target, 1, REGISTER_SCAN, &scan).unwrap();
+        run(&router, post(&denied), 403).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unified_directory_uses_the_signed_account_for_overlapping_client_ids() {
+    isolated(|db| async move {
+        let (f, other) = super::unified_edge::setup(&db, None).await;
+        let mut tx = f.g.write(&call()).await.unwrap();
+        for (wid, subject, digit) in [(f.auth.wid, "one", "1"), (other, "new", "4")] {
+            let upstream = Upstream {
+                cookie: format!("nexbot_{}", digit.repeat(64)),
+                csrf: "csrf".into(),
+                display_name: subject.into(),
+                email: None,
+                subject: subject.into(),
+                expires_at: now() + MONTH,
+                is_internal: false,
+            };
+            tx.issue_account_session(
+                wid,
+                IssueAccountSession {
+                    issuer: &f.g.provider.base,
+                    upstream: &upstream,
+                    vault: &f.g.vault,
+                    session_id: "same",
+                    token_hash: &hash(subject),
+                    workspace_id: "personal",
+                    user_id: "local-owner",
+                    external_identity_id: subject,
+                    expires_at: now() + MONTH,
+                    client: Some(AccountClient {
+                        name: subject,
+                        last_seen_at: now(),
+                        client_instance_hash: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let command = |op| {
+            let data = serde_json::to_value(op).unwrap();
+            let mut e = signed(&f.g, DIRECTORY, "directory", &data);
+            e.wid = other;
+            e.session_id = Some("same".into());
+            e.session_version = Some(1);
+            request(DIRECTORY, &e, &data)
+        };
+        let rename = DirectoryOp::Rename {
+            session: Some("same".into()),
+            machine: None,
+            name: "Laptop".into(),
+        };
+        assert_eq!(
+            run(&f.private, command(rename), 200).await.1["name"],
+            "Laptop"
+        );
+        assert_eq!(
+            run(&f.private, command(DirectoryOp::Offline), 200).await.1["offline"],
+            json!([{"deviceId":other,"sessionId":null}])
+        );
+        let mut read = f.g.read().await.unwrap();
+        assert_eq!(read.account_clients(other).await.unwrap()[0].name, "Laptop");
+        assert_eq!(
+            read.account_clients(f.auth.wid).await.unwrap()[0].name,
+            "one"
+        );
+    })
+    .await
+}
+
 #[tokio::test]
 async fn push_grant_is_bound_to_sender_body_and_one_request() {
     isolated(|db| async move {

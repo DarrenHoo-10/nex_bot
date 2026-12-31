@@ -59,6 +59,9 @@ pub trait Resources: Send + Sync {
         Ok(None)
     }
     fn object(&self, id: &str) -> Result<String>;
+    fn archived_image_object(&self, id: &str) -> Result<String> {
+        self.object(&core_store::domains::attachments::ObjectOwner::Cli.object_id(id))
+    }
     fn form(&self, object: &str, size: usize, expires: i64) -> Result<Option<(String, Value)>>;
     /// Verify object length, fetch only the requested first record by Range,
     /// and return its strong ETag. Never fall back to a full download.

@@ -32,6 +32,9 @@ impl PgWrite {
             .execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n==0&&!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.assistant_usage WHERE wid=app.current_wid() AND id=$1 AND bot_id=$2 AND task_id IS NOT DISTINCT FROM $3 AND conversation_id IS NOT DISTINCT FROM $4 AND purpose=$5 AND model=$6 AND reserved_tokens=$7)")
             .bind(r.request).bind(r.bot).bind(r.task).bind(r.conversation).bind(r.purpose).bind(r.model).bind(r.tokens).fetch_one(self.connection()).await.map_err(db_error)?{return Err(CoreError::InputMismatch)}
+        if n == 1 {
+            self.notify_on_commit("models.recover");
+        }
         Ok(n == 1)
     }
     pub async fn recover_model_usage(&mut self) -> Result<u64> {
@@ -262,7 +265,6 @@ impl PgWrite {
     /// The run is alive while another call of the same turn waits for approval,
     /// and while a message the owner added meanwhile is queued for it.
     pub async fn image_target(&mut self, task: String) -> Result<ImageTarget> {
-        self.lock_workflow().await?;
         let (bot, conversation, memory_epoch, run_generation) = sqlx::query_as::<_, (String, String, i64, i64)>(
             "SELECT b.id,c.id,b.memory_epoch,t.run_generation FROM app.tasks t
             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
@@ -321,5 +323,26 @@ impl PgWrite {
             "running" | "awaiting_approval" | "queued" => None,
             _ => Some("inactive"),
         })
+    }
+}
+
+impl crate::postgres::PgRead {
+    /// Previous owners are immediately recoverable. Same-owner requests keep
+    /// their original lease and 24-hour usage-reservation window.
+    pub async fn model_recovery_delay(
+        &mut self,
+        fence: &core_domain::access::WriteFence,
+    ) -> Result<Option<i64>> {
+        let epoch = i64::try_from(fence.epoch()).map_err(|_| CoreError::Internal)?;
+        sqlx::query_scalar("SELECT least(
+            (SELECT min(CASE WHEN owner_boot IS DISTINCT FROM $1 THEN 0::bigint
+                             ELSE 86400000::bigint - ($2::bigint - created_at) END)
+             FROM app.assistant_usage WHERE wid=app.current_wid() AND status='running'),
+            (SELECT min(CASE WHEN claim_epoch<>$3 THEN 0::bigint
+                             ELSE ceil(extract(epoch FROM (claim_until-clock_timestamp()))*1000)::bigint END)
+             FROM app.outbox WHERE wid=app.current_wid() AND kind LIKE 'models.%'
+               AND state IN ('claimed','sending')))")
+            .bind(fence.owner_boot()).bind(now()).bind(epoch)
+            .fetch_one(self.connection()).await.map_err(db_error)
     }
 }

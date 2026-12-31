@@ -56,7 +56,7 @@ fn selections(settings: &Value) -> impl Iterator<Item = Value> + '_ {
 }
 
 // A sizing hint only. Resolve version, permissions and actual limits again
-// under the workflow lock before any paid call. No API key needs opening here.
+// in the write transaction before any paid call. No API key needs opening here.
 pub(super) async fn window(tx: &mut PgRead) -> Result<usize> {
     use core_domain::domains::models::{Use, limits::Scope};
     let settings = tx.memory_settings(OWNER).await?;
@@ -211,10 +211,22 @@ impl Model {
         let send = knowledge::prepare(&cfg, &self.network, &req.instruction, &req.content).await?;
         Ok((cfg, send))
     }
-    async fn execute(&self, req: Request, fence: &WriteFence) -> Result<Option<Value>> {
+    async fn execute(
+        &self,
+        req: Request,
+        fence: &WriteFence,
+        run: Option<&Run>,
+    ) -> Result<Option<Value>> {
+        let effects = match run {
+            Some(r) => r.effect_permit().await?,
+            None => None,
+        };
         let prepared = self.prepare(&req).await;
+        let db = match run {
+            Some(r) => r.db_permit("knowledge.model").await?,
+            None => None,
+        };
         let mut tx = self.store.write(&self.job, fence).await?;
-        tx.lock_workflow().await?;
         let current = self.valid(&mut tx, &req).await?;
         let (config, send) = match prepared {
             Ok(value) if current => value,
@@ -287,12 +299,18 @@ impl Model {
         tx.commit().await?;
         drop(config);
         drop(fresh);
+        drop(db);
         self.store.validate(&self.job, fence).await?;
         let revoked = self.store.revoked();
         let result = tokio::select! {
             biased;
             ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
             v=send.send()=>v
+        };
+        drop(effects);
+        let _receipt = match run {
+            Some(r) => r.db_permit("knowledge.model").await?,
+            None => None,
         };
         let unknown = result.usage.status == "unknown";
         self.store
@@ -346,7 +364,9 @@ impl MemoryPorts<PgRead, PgWrite> for Model {
             let req=Request{bot:bot.into(),target:Target::Reflect(facts),purpose:"reflect".into(),content,
                 instruction:r#"只根据提供的事实回答问题。只返回 JSON {"text":"答案","sources":["事实中 refs 的原始编号"]}，不得捏造来源。"#.into(),
                 settings:self.store.read(&self.job).await?.memory_settings(OWNER).await?};
-            self.execute(req, &fence).await?.ok_or(CoreError::Invalid)
+            self.execute(req, &fence, None)
+                .await?
+                .ok_or(CoreError::Invalid)
         })
     }
 }
@@ -405,6 +425,7 @@ impl Dispatch {
     }
 }
 pub(super) async fn pump(r: Run) -> Result<Option<Instant>> {
+    let db = r.db_permit("knowledge.model").await?;
     let dispatch = r.state.service::<Dispatch>()?;
     dispatch.refresh(r.state.store()?, &r.context).await?;
     let first = dispatch
@@ -416,7 +437,8 @@ pub(super) async fn pump(r: Run) -> Result<Option<Instant>> {
             return Ok(None);
         }
         if let Some(request) = dispatch.pending(&r, lane).await? {
-            dispatch.model.execute(request, &r.fence).await?;
+            drop(db);
+            dispatch.model.execute(request, &r.fence, Some(&r)).await?;
             return Ok(Some(Instant::now()));
         }
     }

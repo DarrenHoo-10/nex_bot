@@ -1,10 +1,9 @@
 use super::*;
 impl PgWrite {
-    /// D23 calls lock_workflow() first, then locks the dispatch row. Only the current sent_at can claim
+    /// D23 locks the dispatch row. Only the current sent_at can claim
     /// a review. The corresponding D23 update is in this very same transaction.
     pub async fn queue_group_dispatch(&mut self, port: &Port, dispatch: &Value) -> Result<bool> {
         trusted(self.context())?;
-        self.require_workflow().await?;
         let group = get(dispatch, "group_id")?;
         let bot = get(dispatch, "bot_id")?;
         let message = get(dispatch, "group_message_id")?;
@@ -60,7 +59,6 @@ impl PgWrite {
         messages: &[String],
     ) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         for id in messages {
             let (root, owner): (String, bool) = sqlx::query_as(
@@ -191,7 +189,6 @@ impl PgWrite {
     }
     pub async fn retire_group_lead(&mut self, port: &Port, bot: &str) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let groups: Vec<String> = sqlx::query_scalar(
             "SELECT group_id FROM app.group_members WHERE wid=$1 AND bot_id=$2 ORDER BY group_id",
         )
@@ -227,7 +224,6 @@ impl PgWrite {
         client_id: &str,
         answer: &str,
     ) -> Result<String> {
-        self.lock_workflow().await?;
         match self.context().principal() {
             Principal::User(id) if id == "local-owner" => {
                 self.context().session().ok_or(CoreError::Unauthorized)?;
@@ -285,7 +281,7 @@ impl PgWrite {
     /// A card belongs to the lead's live delivery. Quiet progress must not
     /// trigger another delivery or consume the lead's eventual reply.
     pub async fn group_dispatch_card(&mut self, svc: &Services<'_>, v: &Value) -> Result<String> {
-        let now = self.group_lock().await?;
+        let now = self.group_now().await?;
         let group = get(v, "groupId")?;
         let task = get(v, "taskId")?;
         let bot = get(v, "botId")?;

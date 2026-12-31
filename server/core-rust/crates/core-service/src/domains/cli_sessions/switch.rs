@@ -214,7 +214,7 @@ impl Hub {
         let change = format!("switch:{source}");
         let _producer;
         if matches!(mode.as_str(), "native" | "handoff") || plan["provisional"] == key {
-            let mut tx = self.write_workflow(ctx, call).await?;
+            let mut tx = self.write(ctx, call).await?;
             tx.cli_connected(d, socket).await?;
             _producer = self
                 .guard_boards(
@@ -241,11 +241,17 @@ impl Hub {
             }
             plan["stoppedKey"] = json!(key);
         }
-        let mut tx = self.write_workflow(ctx, call).await?;
+        let mut tx = self.write(ctx, call).await?;
         tx.cli_connected(d, socket).await?;
         tx.cli_release_boards(&change).await?;
         let v = tx.cli_switch(&plan, &self.0.cipher).await?;
         tx.commit().await?;
+        self.forget_fresh_auto_context(&key);
+        if let Some(stopped) = plan["stoppedKey"].as_str() {
+            self.forget_fresh_auto_context(stopped);
+        }
+        self.overview_mark_workbench_dirty();
+        self.sync_overview_best_effort(ctx).await;
         self.publish_board().await?;
         Ok(v)
     }
@@ -257,7 +263,11 @@ impl Hub {
         mut args: Value,
         call: &Call,
     ) -> Result<Value> {
-        let mut tx = self.write_workflow(ctx, call).await?;
+        let human = matches!(ctx.principal(), Principal::User(_));
+        if args["permissions"] == "full" && !human {
+            return Err(CoreError::Forbidden);
+        }
+        let mut tx = self.write(ctx, call).await?;
         let board = if let Some(board) = tx.cli_resolve_board(key).await? {
             board
         } else {
@@ -274,17 +284,61 @@ impl Hub {
             self.publish_board().await?;
             return Ok(json!({"key":current,"pendingHandoff":true}));
         }
-        tx.commit().await?;
         let (d, r) = split(current)?;
+        let online = self.links()?.contains_key(d);
+        let meta = if online {
+            tx.cli_session_meta(current).await?
+        } else {
+            None
+        };
+        tx.commit().await?;
         args["ref"] = json!(r);
         if args["accountId"].is_null() && board["active_account_id"].is_string() {
             args["accountId"] = board["active_account_id"].clone()
         }
+        self.awake(ctx, d, source, call).await?;
+        // An awakened device may have just restored its directory.
+        let meta = match meta {
+            Some(meta) => meta,
+            None => self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_session_meta(current)
+                .await?
+                .ok_or(CoreError::NotFound)?,
+        };
+        let (cap, action) = {
+            let links = self.links()?;
+            let link = links.get(d).ok_or(err(CliErrorCode::DeviceOffline))?;
+            let live = link.sessions.get(current);
+            let has_send_via = live.is_some_and(|s| !s["sendVia"].is_null());
+            let writer_unknown = live.is_some_and(|s| s["writerUnknown"] == true);
+            let takeover = launch::is_agy_desktop_takeover(
+                human,
+                &meta,
+                has_send_via,
+                writer_unknown,
+                "continue",
+            );
+            (
+                link.cap.clone(),
+                if takeover {
+                    launch::Inherit::DesktopTakeover
+                } else {
+                    launch::Inherit::Continue
+                },
+            )
+        };
+        launch::inherit_settings(&mut args, &meta, &cap, human, action)?;
         let account = args["accountId"].as_str().map(str::to_owned);
         let result = self.op(ctx, source, d, "continue", args, call).await?;
         let new = string(&result, "key")?;
+        self.forget_fresh_auto_context(current);
         if current != new {
-            let mut tx = self.write_workflow(ctx, call).await?;
+            self.forget_fresh_auto_context(new);
+            let mut tx = self.write(ctx, call).await?;
             tx.cli_continue_board(
                 id,
                 board["version"].as_i64().ok_or(CoreError::Conflict)?,
@@ -295,8 +349,11 @@ impl Hub {
             )
             .await?;
             tx.commit().await?;
+            self.overview_mark_workbench_dirty();
+            self.sync_overview_best_effort(ctx).await;
             self.publish_board().await?;
         }
+        let _ = self.touch_worktree_for_session(ctx, new, call).await;
         Ok(json!({"key":new}))
     }
 }

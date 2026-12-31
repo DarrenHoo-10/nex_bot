@@ -67,7 +67,6 @@ impl PgWrite {
         group: &str,
         file: crate::domains::groups::PreparedUpload,
     ) -> Result<Response> {
-        self.lock_workflow().await?;
         self.credentials(hash, false, false).await?;
         let mut f = self.store_group_upload(&svc.group()?, group, file).await?;
         f["groupId"] = json!(group);
@@ -86,7 +85,6 @@ impl PgWrite {
     ) -> Result<Response> {
         let op = r.op;
         let (object, v) = (r.object.as_str(), &r.data);
-        self.lock_workflow().await?;
         let row = self.credentials(digest, false, false).await?;
         if op == Mcp {
             return Ok(Response::Json(Value::Null));
@@ -314,6 +312,13 @@ impl<M: Send> PgTx<M> {
         object: &str,
         mut response: Response,
     ) -> Result<Response> {
+        if op == Start
+            && let Response::Json(v) = &response
+        {
+            let key = v["key"].as_str().ok_or(CoreError::Forbidden)?;
+            let hidden = self.cli_exclusions(port, Session).await?;
+            self.scope_external(Session, key, &Value::Null, &hidden)?;
+        }
         let excluded = self.cli_exclusions(port, op).await?;
         if matches!(op, Session | SendCli | Interrupt) {
             self.scope_external(op, object, &Value::Null, &excluded)?;
@@ -324,7 +329,13 @@ impl<M: Send> PgTx<M> {
             return Err(CoreError::Forbidden);
         }
         if let Response::Json(ref mut v) = response {
-            if matches!(op, Memory | EditMemory) && !memory_visible(v) {
+            if matches!(op, Memory | EditMemory)
+                && !memory_visible(if op == EditMemory {
+                    v.get("item").unwrap_or(v)
+                } else {
+                    v
+                })
+            {
                 return Err(error(
                     403,
                     if op == EditMemory {

@@ -174,35 +174,33 @@ async fn change(
 const CHANNEL_STOP: Duration = Duration::from_secs(5);
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
-        name: "wecom.collect",
+        name: "wecom.delivery",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(3)),
+        schedule: jobs::Schedule::Every(Duration::from_secs(300)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[core_store::postgres::topics::WECOM],
         run: |run| {
             Box::pin(async move {
-                let db = run.state.store()?;
-                let mut queued = false;
-                loop {
-                    let mut more = false;
+                if matches!(run.phase, jobs::Phase::Recover) {
+                    let db = run.state.store()?;
                     for approvals in [true, false] {
-                        if db
-                            .read(&run.context)
-                            .await?
-                            .wecom_new_candidates(approvals)
-                            .await?
-                        {
+                        loop {
+                            if run.stop.is_cancelled() {
+                                return Ok(None);
+                            }
                             let mut tx = db.write(&run.context, &run.fence).await?;
-                            more |= tx.wecom_collect(approvals).await?;
+                            let more = tx.wecom_collect(approvals).await?;
                             tx.commit().await?;
-                            queued = true;
+                            if !more {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
                         }
                     }
-                    if !more || run.stop.is_cancelled() {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
                 }
-                if queued && let Ok(api) = run.state.service::<Wecom>() {
+                // Receiver startup and its retry timer both read the durable
+                // queue, so an in-process wake is only a latency optimization.
+                if let Ok(api) = run.state.service::<Wecom>() {
                     api.outbound.notify_waiters();
                 }
                 Ok(None)
@@ -212,8 +210,9 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "wecom.channels",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(1)),
+        schedule: jobs::Schedule::LongLived(Duration::from_secs(1)),
         stop: jobs::Stop::Drain(CHANNEL_STOP),
+        wake_topics: &[],
         run: |run| Box::pin(supervise(run)),
     },
 ];
@@ -507,6 +506,15 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
         return Err(CoreError::StaleFence);
     }
     let recover = matches!(run.phase, jobs::Phase::Recover);
+    let jitter = jobs::startup_jitter(run.context.wid(), "wecom.channels", Duration::from_secs(5));
+    if !jitter.is_zero() {
+        tokio::select! {
+            biased;
+            () = revoked.cancelled() => return Err(CoreError::StaleFence),
+            () = run.stop.cancelled() => return Ok(None),
+            () = sleep(jitter) => {}
+        }
+    }
     let mut active = Active::new();
     let slots = Arc::new(Semaphore::new(4));
     let mut prune = Instant::now();
@@ -517,48 +525,57 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             stop_obsolete(workers, &mut active, &HashMap::new()).await?;
             return Err(CoreError::StaleFence);
         }
+        let mut delay = Duration::from_secs(15);
         let pass = async {
-            if Instant::now() >= prune {
+            let desired = {
+                let _permit =
+                    jobs::acquire_db_permit(&run.state, "wecom.channels", &revoked).await?;
+                if run.stop.is_cancelled() {
+                    return Ok(false);
+                }
+                if Instant::now() >= prune {
+                    loop {
+                        let mut tx = db.write(&run.context, &run.fence).await?;
+                        let more = tx.wecom_maintain(recover).await?;
+                        tx.commit().await?;
+                        if !more {
+                            break;
+                        }
+                    }
+                    prune = Instant::now() + Duration::from_secs(60);
+                }
+                let mut cursor = String::new();
+                let mut desired = HashMap::new();
                 loop {
-                    let mut tx = db.write(&run.context, &run.fence).await?;
-                    let more = tx.wecom_maintain(recover).await?;
-                    tx.commit().await?;
-                    if !more {
+                    let page = db.read(&run.context).await?.wecom_page(&cursor).await?;
+                    let (run, api) = (&run, &api);
+                    collect_receivers(&page, &mut desired, recover, |r, disable| async move {
+                        let mut tx = db.write(&run.context, &run.fence).await?;
+                        if disable {
+                            tx.wecom_change(
+                                "toggle",
+                                &r.id,
+                                &json!({"id":r.id,"version":r.version,"enabled":false}),
+                                &api.key,
+                                api.chat.as_ref(),
+                            )
+                            .await?;
+                        } else {
+                            tx.wecom_status(&r, "idle", None).await?;
+                        }
+                        tx.commit().await?;
+                        Ok(())
+                    })
+                    .await?;
+                    if let Some(row) = page.last() {
+                        cursor = s(&row["connector_id"]).into();
+                    }
+                    if page.len() < 64 {
                         break;
                     }
                 }
-                prune = Instant::now() + Duration::from_secs(60);
-            }
-            let mut cursor = String::new();
-            let mut desired = HashMap::new();
-            loop {
-                let page = db.read(&run.context).await?.wecom_page(&cursor).await?;
-                let (run, api) = (&run, &api);
-                collect_receivers(&page, &mut desired, recover, |r, disable| async move {
-                    let mut tx = db.write(&run.context, &run.fence).await?;
-                    if disable {
-                        tx.wecom_change(
-                            "toggle",
-                            &r.id,
-                            &json!({"id":r.id,"version":r.version,"enabled":false}),
-                            &api.key,
-                            api.chat.as_ref(),
-                        )
-                        .await?;
-                    } else {
-                        tx.wecom_status(&r, "idle", None).await?;
-                    }
-                    tx.commit().await?;
-                    Ok(())
-                })
-                .await?;
-                if let Some(row) = page.last() {
-                    cursor = s(&row["connector_id"]).into();
-                }
-                if page.len() < 64 {
-                    break;
-                }
-            }
+                desired
+            };
             stop_obsolete(workers, &mut active, &desired).await?;
             if recover {
                 return Ok(false);
@@ -647,6 +664,11 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
                 )
                 .await?;
             }
+            if active.is_empty() && batch.len() < 32 {
+                let ms = db.read(&run.context).await?.wecom_idle_delay(now()).await?;
+                delay =
+                    Duration::from_millis(ms).min(audit.saturating_duration_since(Instant::now()));
+            }
             Ok::<_, CoreError>(batch.len() == 32)
         };
         // Include the registry audit, the whole release page and its receipt
@@ -679,7 +701,7 @@ async fn manage(run: jobs::Run, workers: &mut JoinSet<Result<()>>) -> Result<Opt
             }
             _=run.stop.cancelled()=>break,
             _=api.changed.notified()=>(),
-            _=sleep(Duration::from_secs(15))=>()
+            _=sleep(delay)=>()
         }
     }
     let deadline = Instant::now() + CHANNEL_STOP;

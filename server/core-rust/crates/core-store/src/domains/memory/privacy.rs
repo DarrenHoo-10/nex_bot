@@ -43,6 +43,7 @@ impl<M: Send> PgTx<M> {
         // starter cannot compose with the remainder. For any uncertain
         // boundary (including combining marks) check the complete field.
         let mut matches = Vec::new();
+        let mut doc_matches = Vec::new();
         if doc.is_none() {
             let mut after = i64::MIN;
             loop {
@@ -68,6 +69,79 @@ impl<M: Send> PgTx<M> {
                 matches.extend(ids);
                 after = next;
             }
+            let mut doc_after: Option<String> = None;
+            loop {
+                let (count, end, ids): (i64, Option<String>, Vec<String>) = sqlx::query_as(
+                    "WITH page AS MATERIALIZED (
+                       SELECT d.id,d.title,c.content,d.summary,d.page_slug
+                       FROM app.memory_documents d
+                       JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+                       WHERE d.wid=app.current_wid()
+                         AND d.workspace_id='personal' AND d.owner_user_id=$1
+                         AND (d.scope='workspace' OR d.bot_id=$2)
+                         AND ($4::text IS NULL OR d.id>$4)
+                       ORDER BY d.id LIMIT 256
+                     ), needle AS MATERIALIZED (SELECT lower(normalize($3,NFKC)) AS q)
+                     SELECT count(*),max(id),coalesce(array_agg(id) FILTER(WHERE
+                       strpos(lower(normalize(concat_ws(E'\n',title,content,summary,page_slug),NFKC)),q)>0
+                     ),'{}'::text[]) FROM page,needle",
+                )
+                .bind(owner)
+                .bind(bot)
+                .bind(q)
+                .bind(doc_after.as_deref())
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                doc_matches.extend(ids);
+                if count < 256 {
+                    break;
+                }
+                let Some(next) = end else { break };
+                doc_after = Some(next);
+            }
+            let mut ver_doc: Option<String> = None;
+            let mut ver_num: i64 = 0;
+            loop {
+                let (count, next_doc, next_ver, ids): (i64, Option<String>, Option<i64>, Vec<String>) =
+                    sqlx::query_as(
+                        "WITH page AS MATERIALIZED (
+                           SELECT v.document_id,v.version,v.title,v.content
+                           FROM app.memory_document_versions v
+                           JOIN app.memory_documents d ON d.wid=v.wid AND d.id=v.document_id
+                           JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+                           WHERE v.wid=app.current_wid()
+                             AND d.workspace_id='personal' AND d.owner_user_id=$1
+                             AND (d.scope='workspace' OR d.bot_id=$2)
+                             AND NOT (v.document_id=ANY($6::text[]))
+                             AND ($4::text IS NULL OR (v.document_id,v.version)>($4,$5))
+                           ORDER BY v.document_id,v.version LIMIT 256
+                         ), needle AS MATERIALIZED (SELECT lower(normalize($3,NFKC)) AS q),
+                         tail AS (SELECT document_id,version FROM page ORDER BY document_id DESC,version DESC LIMIT 1)
+                         SELECT count(*),(SELECT document_id FROM tail),(SELECT version FROM tail),
+                           coalesce(array_agg(DISTINCT document_id) FILTER(WHERE
+                             strpos(lower(normalize(title||E'\n'||content,NFKC)),q)>0
+                           ),'{}'::text[]) FROM page,needle",
+                    )
+                    .bind(owner)
+                    .bind(bot)
+                    .bind(q)
+                    .bind(ver_doc.as_deref())
+                    .bind(ver_num)
+                    .bind(&doc_matches)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                doc_matches.extend(ids);
+                if count < 256 {
+                    break;
+                }
+                let (Some(d), Some(v)) = (next_doc, next_ver) else {
+                    break;
+                };
+                ver_doc = Some(d);
+                ver_num = v;
+            }
         }
         let result: Vec<(String, Vec<String>)> = sqlx::query_as(include_str!("closure.sql"))
             .bind(owner)
@@ -75,6 +149,7 @@ impl<M: Send> PgTx<M> {
             .bind(q)
             .bind(doc)
             .bind(&matches)
+            .bind(&doc_matches)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
@@ -162,7 +237,6 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     pub async fn memory_consume(&mut self, task: &str, documents: &[String]) -> Result<()> {
-        self.lock_workflow().await?;
         exec!(self,"INSERT INTO app.assistant_memory_uses SELECT app.current_wid(),t.id,'document:'||d.id FROM app.tasks t JOIN app.memory_documents d
       ON d.owner_user_id=t.owner_user_id AND d.status='active' AND d.id=ANY($2) WHERE t.id=$1 ON CONFLICT DO NOTHING",task,documents);
         exec!(self,"INSERT INTO app.assistant_memory_uses SELECT app.current_wid(),t.id,m.id FROM app.tasks t JOIN app.chat_visible m ON t.bot_id=m.bot_id
@@ -233,7 +307,6 @@ impl PgWrite {
         key: &str,
         deleted: bool,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         self.invalidate_authorized_document(owner, key, deleted)
             .await
@@ -253,7 +326,6 @@ impl PgWrite {
         ids: &[String],
         deleted: bool,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.drop_refs(ids, &[]).await?;
         exec!(
             self,
@@ -283,7 +355,6 @@ impl PgWrite {
         version: Option<i64>,
         explicit_nexbot_request: bool,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         if !explicit_nexbot_request
             || matches!(
@@ -398,8 +469,7 @@ impl PgWrite {
         }
         Ok(())
     }
-    /// Imports the legacy encrypted journal under the same workflow lock used
-    /// for normal previews. A duplicate id with different contents is corruption.
+    /// Import the encrypted journal. A repeated ID must have the same contents.
     pub async fn import_forget_journal(
         &mut self,
         cipher: &WorkspaceCipher,
@@ -408,7 +478,6 @@ impl PgWrite {
         hooks: Option<&Erasers>,
     ) -> Result<usize> {
         let journal: Journal = cipher.decrypt_json(encrypted)?;
-        self.lock_workflow().await?;
         self.check_internal()?;
         for entry in &journal {
             self.queue_forget(entry, chat, hooks).await?;
@@ -428,7 +497,6 @@ impl PgWrite {
         Ok(())
     }
     async fn insert_forget_rule(&mut self, entry: &JournalEntry) -> Result<bool> {
-        self.lock_workflow().await?;
         self.check_internal()?;
         if self.has_forget_rule(entry).await? {
             return Ok(false);
@@ -476,7 +544,6 @@ impl PgWrite {
         chat: Option<&Services>,
         hooks: Option<&Erasers>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.check_internal()?;
         let digest = RequestHash::of(canonical(&json!([false, entry.plan])).as_bytes());
         if val!(
@@ -489,7 +556,10 @@ impl PgWrite {
         }
         self.queue_forget(entry, chat, hooks).await
     }
-
+}
+impl<M: Send> PgTx<M> {
+    // A hint only. The former FOR UPDATE was released before processing
+    // started. apply_forget rechecks the journal and current progress.
     pub async fn pending_forget(&mut self) -> Result<Vec<String>> {
         Ok(self
             .pending_forget_pages()
@@ -500,7 +570,6 @@ impl PgWrite {
     }
 
     pub async fn pending_forget_pages(&mut self) -> Result<Vec<(String, i64)>> {
-        self.lock_workflow().await?;
         self.check_internal()?;
         sqlx::query_as(
             "SELECT f.id,coalesce(p.pages,0) FROM app.memory_forget_rules f
@@ -511,13 +580,16 @@ impl PgWrite {
                     SELECT FROM unnest(f.chat_jobs) x(id)
                     JOIN app.message_deletion_jobs j ON j.wid=f.wid AND j.id=x.id WHERE j.completed_at IS NULL))
                 AND f.status<>'completed' AND coalesce(r.attempts,0)<8 AND coalesce(r.due,0)<=$1
-              ORDER BY coalesce(p.updated_at,f.created_at),f.id LIMIT 16 FOR UPDATE OF f",
+              ORDER BY coalesce(p.updated_at,f.created_at),f.id LIMIT 16",
         )
         .bind(now())
         .fetch_all(self.connection())
         .await
         .map_err(db_error)
     }
+}
+
+impl PgWrite {
     #[cfg(test)]
     pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
         self.defer_forget_page(key, 0, &CoreError::Busy).await
@@ -540,7 +612,6 @@ impl PgWrite {
             CoreError::Invalid => "invalid",
             _ => "internal",
         };
-        self.lock_workflow().await?;
         self.check_internal()?;
         exec!(
             self,
@@ -564,13 +635,28 @@ mod pages;
 mod steps;
 impl PgWrite {
     pub(super) async fn retire_memories(&mut self, keys: &[String]) -> Result<()> {
+        self.retire_tree(keys, None).await
+    }
+    pub(super) async fn retire_reviewed_memory(&mut self, key: &str, version: i64) -> Result<()> {
+        self.retire_tree(&[key.to_owned()], Some(&[version])).await
+    }
+    pub(super) async fn retire_tree(
+        &mut self,
+        keys: &[String],
+        expected: Option<&[i64]>,
+    ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
         let ids:Vec<String>=vals!(self,"WITH RECURSIVE relation(a,b) AS (SELECT memory_id,topic_id FROM app.assistant_topic_evidence
     UNION SELECT topic_id,parent_id FROM app.assistant_topics WHERE parent_id IS NOT NULL),
     stale(id) AS (SELECT unnest($1::text[]) UNION SELECT b FROM stale JOIN relation ON id=a)
-    UPDATE app.assistant_memories SET status='retired',updated_at=$2 WHERE id IN (SELECT id FROM stale) AND status='active' RETURNING id",keys,now());
+    UPDATE app.assistant_memories SET status='retired',updated_at=$2 WHERE id IN (SELECT id FROM stale) AND status='active'
+       AND ($3::bigint[] IS NULL OR id<>ALL($1) OR version=($3::bigint[])[array_position($1,id)]) RETURNING id",keys,now(),expected);
+        if expected.is_some() && !keys.iter().all(|key| ids.contains(key)) {
+            // The caller rolls back this item, including its derived topics.
+            return Err(CoreError::Conflict);
+        }
         exec!(
             self,
             "DELETE FROM app.assistant_topic_evidence WHERE topic_id=ANY($1) OR memory_id=ANY($1)",
@@ -602,13 +688,14 @@ impl<M: Send> PgTx<M> {
             .collect()
     }
 }
-/// Only the store can create a review. It binds a live preview to the
-/// exact workspace revision of its repeatable-read snapshot. Never accept
-/// a revision or an ID list supplied by the client as that proof.
+/// This proof is private to the short gap between previewing the frozen
+/// targets and recording their erasure. Never persist it or accept it from
+/// a caller. Client notification revisions can lag behind database commits.
 pub struct ForgetReview {
     wid: Uuid,
     owner: String,
-    epoch: (i64, i64),
+    bot: String,
+    targets: Vec<(i32, String, String)>,
     entry: JournalEntry,
 }
 impl ForgetReview {
@@ -617,13 +704,30 @@ impl ForgetReview {
     }
 }
 impl<M: Send> PgTx<M> {
-    async fn forget_epoch(&mut self) -> Result<(i64, i64)> {
-        sqlx::query_as(
-            "SELECT revision,privacy_epoch FROM app.sync_head WHERE wid=app.current_wid()",
-        )
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
+    async fn forget_targets(
+        &mut self,
+        bot: &str,
+        plan: &ForgetPlan,
+    ) -> Result<Vec<(i32, String, String)>> {
+        // xmin is an opaque, short-lived row identity here, never a cursor
+        // or a transaction ordering. It also covers edits to unversioned
+        // messages. Fetch only keys and stamps in one statement snapshot.
+        let mut rows =
+            sqlx::query_as::<_, (i32, String, String)>(include_str!("forget_targets.sql"))
+                .bind(bot)
+                .bind(&plan.bots)
+                .bind(&plan.documents)
+                .bind(&plan.workspace_memories)
+                .bind(&plan.memories)
+                .bind(&plan.kb_books)
+                .bind(plan.matched_books())
+                .bind(&plan.tasks)
+                .bind(&plan.messages)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+        rows.sort_unstable();
+        Ok(rows)
     }
 }
 impl PgRead {
@@ -632,10 +736,12 @@ impl PgRead {
         if plan.revision != string(selector, "revision") {
             return Err(error("清理范围已变化，请重新预览"));
         }
+        let bot = required(selector, "botId", 100)?;
         Ok(ForgetReview {
             wid: self.context().wid(),
             owner: owner.into(),
-            epoch: self.forget_epoch().await?,
+            bot: bot.to_owned(),
+            targets: self.forget_targets(bot, &plan).await?,
             entry: JournalEntry { id: id(), plan },
         })
     }
@@ -647,12 +753,12 @@ impl PgWrite {
         chat: Option<&Services>,
         hooks: Option<&Erasers>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.check_manager(&review.owner)?;
         if self.context().wid() != review.wid {
             return Err(CoreError::Forbidden);
         }
-        if self.forget_epoch().await? != review.epoch {
+        self.memory_bot(&review.owner, &review.bot).await?;
+        if self.forget_targets(&review.bot, &review.entry.plan).await? != review.targets {
             return Err(error("清理范围已变化，请重新预览"));
         }
         self.stage_memory_intent(&review.entry, chat, hooks).await
@@ -668,7 +774,6 @@ impl PgWrite {
         chat: Option<&Services>,
         hooks: Option<&Erasers>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let current = self.memory_preview(owner, selector).await?;
         if current.revision != string(selector, "revision")
@@ -688,6 +793,7 @@ impl PgWrite {
         if !self.insert_forget_rule(entry).await? {
             return Err(CoreError::Conflict);
         }
+        self.invalidate_runtime();
         self.bind_forget_chat(&entry.id, chat, hooks).await?;
         exec!(
             self,
@@ -710,7 +816,6 @@ impl Registration for JournalResult<'_> {
     type Output = ();
 
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.lock_workflow().await?;
         tx.check_internal()?;
         let (entries, published) = match *self {
             Self::Published(entries) => (entries, true),

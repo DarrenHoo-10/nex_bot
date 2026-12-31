@@ -1,9 +1,20 @@
 use super::{AppState, CoreError};
+use core_store::postgres::ActivationError;
 use std::{
     io,
     time::{Duration, SystemTime},
 };
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+/// Covers a full 15s fencing lease TTL plus margin so a clean restart or crash
+/// takeover waits out an expiring predecessor instead of failing immediately.
+const CLAIM_RETRY_BUDGET: Duration = Duration::from_secs(20);
+const CLAIM_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+const CLAIM_MAX_BACKOFF: Duration = Duration::from_secs(1);
+/// Keeps worst-case 16s job drain + lease release safely inside multi-workspace
+/// STOP_LIMIT (18s) and supervisor stop timeout (20s).
+const RELEASE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// The controller supplies a new Permit on the next process start. Never
 /// replace the boot or revive a cancelled generation inside this process.
@@ -40,36 +51,146 @@ pub async fn supervise_checked(
         return server.await;
     };
     let now = config.now;
-    let start = now();
-    if store.activate().await.is_err() {
-        store.revoke();
-        state.shutdown.cancel();
-        return Err(io::Error::other("workspace lease unavailable"));
-    }
+    let revoked = store.revoked();
+    let start = match activate_with_backoff(
+        &state.shutdown,
+        &revoked,
+        CLAIM_RETRY_BUDGET,
+        CLAIM_INITIAL_BACKOFF,
+        CLAIM_MAX_BACKOFF,
+        now,
+        || store.try_activate(),
+    )
+    .await
+    {
+        Ok(start) => start,
+        Err(error) => {
+            store.revoke();
+            if state.shutdown.is_cancelled() {
+                return Err(io::Error::other("startup cancelled"));
+            }
+            state.shutdown.cancel();
+            eprintln!(
+                "ERROR: workspace lease activation failed ({})",
+                activation_label(&error)
+            );
+            let kind = if error.retryable() {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::Other
+            };
+            return Err(io::Error::new(kind, "workspace lease unavailable"));
+        }
+    };
     // Listeners are bound, the whole registry was validated, and this
     // generation owns the writer. No jobs or request handlers run yet.
     if let Some(log) = state.protection_log()
         && (log.activate(store).await.is_err() || store.renew_current().await.is_err())
     {
-        store.revoke();
         state.shutdown.cancel();
+        release_best_effort(store).await;
         return Err(io::Error::other("protection log unavailable"));
     }
     if let Err(e) = ready.await {
-        store.revoke();
         state.shutdown.cancel();
+        release_best_effort(store).await;
         return Err(e);
     }
-    let revoked = store.revoked();
     tokio::pin!(server);
     let lease = monitor(start, now, || store.renew_current());
     if let Some(result) = while_held(server.as_mut(), revoked.cancelled(), lease).await {
+        release_best_effort(store).await;
         return result;
     }
     store.revoke();
     state.shutdown.cancel();
-    server.await?;
+    let drained = server.await;
+    release_best_effort(store).await;
+    drained?;
     Err(io::Error::other("workspace lease lost"))
+}
+
+fn activation_label(error: &ActivationError) -> &'static str {
+    match error {
+        ActivationError::Occupied => "P7001 occupied",
+        ActivationError::Transient(err) | ActivationError::Fatal(err) => super::jobs::category(err),
+    }
+}
+
+async fn activate_with_backoff<F, Fut>(
+    shutdown: &CancellationToken,
+    revoked: &CancellationToken,
+    budget: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    now: impl Fn() -> SystemTime,
+    mut attempt: F,
+) -> std::result::Result<SystemTime, ActivationError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<(), ActivationError>>,
+{
+    let deadline = Instant::now() + budget;
+    let mut delay = initial_backoff;
+    let mut attempts = 0usize;
+    loop {
+        if shutdown.is_cancelled() || revoked.is_cancelled() {
+            return Err(ActivationError::Fatal(CoreError::StaleFence));
+        }
+        attempts += 1;
+        let attempt_start = now();
+        match attempt().await {
+            Ok(()) => {
+                if attempts > 1 {
+                    eprintln!("INFO: workspace lease activated after {attempts} attempts");
+                }
+                return Ok(attempt_start);
+            }
+            Err(error) if !error.retryable() => return Err(error),
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                if attempts == 1 {
+                    eprintln!(
+                        "WARN: workspace lease busy on startup ({}), retrying up to {}s",
+                        activation_label(&error),
+                        budget.as_secs()
+                    );
+                }
+                let wait = delay.min(remaining);
+                delay = delay.saturating_mul(2).min(max_backoff);
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return Err(error),
+                    () = revoked.cancelled() => {
+                        return Err(ActivationError::Fatal(CoreError::StaleFence));
+                    }
+                    () = sleep(wait) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn release_best_effort(store: &core_store::postgres::PgStore) {
+    store.revoke();
+    match timeout(RELEASE_TIMEOUT, store.release()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            eprintln!(
+                "WARN: workspace lease release failed ({})",
+                super::jobs::category(&error)
+            );
+        }
+        Err(_) => {
+            eprintln!(
+                "WARN: workspace lease release timed out after {}ms",
+                RELEASE_TIMEOUT.as_millis()
+            );
+        }
+    }
 }
 
 /// Keeps the lease until the server has finished, draining included: the last
@@ -247,5 +368,106 @@ mod tests {
         )
         .await;
         assert_eq!(start.elapsed(), Duration::from_secs(15));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activate_with_backoff_retries_occupied_and_busy_then_returns_winning_timestamp() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(500);
+        let origin = Instant::now();
+        let attempts = Cell::new(0usize);
+        let shutdown = CancellationToken::new();
+        let revoked = CancellationToken::new();
+        let start = activate_with_backoff(
+            &shutdown,
+            &revoked,
+            Duration::from_secs(5),
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+            || base + origin.elapsed(),
+            || async {
+                attempts.set(attempts.get() + 1);
+                match attempts.get() {
+                    1 => Err(ActivationError::Occupied),
+                    2 => Err(ActivationError::Transient(CoreError::Busy)),
+                    _ => Ok(()),
+                }
+            },
+        )
+        .await
+        .expect("activates after transient occupied and busy");
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(origin.elapsed(), Duration::from_millis(750));
+        assert_eq!(start, base + Duration::from_millis(750));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activate_with_backoff_fails_immediately_on_fatal_error() {
+        let origin = Instant::now();
+        let attempts = Cell::new(0usize);
+        let shutdown = CancellationToken::new();
+        let revoked = CancellationToken::new();
+        let err = activate_with_backoff(
+            &shutdown,
+            &revoked,
+            Duration::from_secs(20),
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+            || SystemTime::UNIX_EPOCH,
+            || async {
+                attempts.set(attempts.get() + 1);
+                Err(ActivationError::Fatal(CoreError::StaleFence))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ActivationError::Fatal(CoreError::StaleFence));
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(origin.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activate_with_backoff_stops_at_budget_and_on_shutdown() {
+        let origin = Instant::now();
+        let attempts = Cell::new(0usize);
+        let shutdown = CancellationToken::new();
+        let revoked = CancellationToken::new();
+        let err = activate_with_backoff(
+            &shutdown,
+            &revoked,
+            Duration::from_secs(2),
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+            || SystemTime::UNIX_EPOCH,
+            || async {
+                attempts.set(attempts.get() + 1);
+                Err(ActivationError::Occupied)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ActivationError::Occupied);
+        assert_eq!(origin.elapsed(), Duration::from_secs(2));
+        assert!(attempts.get() >= 4);
+
+        let shutdown_abort = CancellationToken::new();
+        let trigger = shutdown_abort.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        let abort_start = Instant::now();
+        let err = activate_with_backoff(
+            &shutdown_abort,
+            &revoked,
+            Duration::from_secs(20),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            || SystemTime::UNIX_EPOCH,
+            || async { Err(ActivationError::Occupied) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, ActivationError::Occupied);
+        assert_eq!(abort_start.elapsed(), Duration::from_millis(100));
     }
 }

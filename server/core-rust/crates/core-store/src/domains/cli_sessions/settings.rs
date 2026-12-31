@@ -17,9 +17,7 @@ impl<M> PgTx<M> {
     pub async fn cli_settings(&mut self, path: &str) -> Result<Value> {
         match path {
             "pause" => Ok(json!({"paused":self.cli_paused().await?})),
-            "next-step/settings" => Ok(
-                json!({"enabled":sqlx::query_scalar::<_,bool>("SELECT enabled=1 FROM app.cli_next_step_settings WHERE wid=app.current_wid() AND id=1").fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(false)}),
-            ),
+            "next-step/settings" => Ok(json!({"enabled": false})),
             "supervision" => {
                 let rows:Vec<(String,Value)>=sqlx::query_as("SELECT scope,settings_json::jsonb FROM app.cli_agent_supervision WHERE wid=app.current_wid() AND scope<>'__pause__' ORDER BY scope LIMIT 1000").fetch_all(self.connection()).await.map_err(db_error)?;
                 let mut global = json!({});
@@ -168,14 +166,6 @@ impl PgWrite {
                 }
                 if path == "supervision" {
                     self.cancel_disabled(&scope, now).await?;
-                }
-            }
-            "next-step/settings" => {
-                let enabled = b["enabled"].as_bool().ok_or(CoreError::Invalid)?;
-                sqlx::query("INSERT INTO app.cli_next_step_settings(wid,id,enabled,updated_at) VALUES(app.current_wid(),1,$1,$2) ON CONFLICT(wid,id) DO UPDATE SET enabled=$1,updated_at=$2")
- .bind(i64::from(enabled)).bind(now).execute(self.connection()).await.map_err(db_error)?;
-                if !enabled {
-                    sqlx::query("DELETE FROM app.cli_tasks WHERE wid=app.current_wid() AND kind='next_step' AND state='pending'").execute(self.connection()).await.map_err(db_error)?;
                 }
             }
             "summary-settings" | "translation-settings" => {

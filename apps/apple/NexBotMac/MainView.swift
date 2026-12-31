@@ -588,6 +588,9 @@ struct MainView: View {
             workspace.recoverAfterWake()
             if ui.agentsVisible || agents.notificationsOn { agents.reconnect() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            workspace.handleForegroundResume(fromBackground: false)
+        }
         .onChange(of: ui.page == .conversation, initial: true) { _, visible in
             if !visible {
                 AgentUI.shared.reader = nil

@@ -5,9 +5,9 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { WebSocket } from "ws";
-import { pathToFileURL } from "node:url";
-import { startFakeIdentity } from "../server/personal-os/testing/fake-identity.ts";
+import { startFakeIdentity } from "./testing/fake-identity.ts";
 import { startFakeModel } from "../server/runtime/pi/p0/fake-model.ts";
+import { createMockCore } from "./mock-core.mjs";
 
 const root = mkdtempSync(path.join(os.tmpdir(), "nex-login-")), profile = path.join(root, "profile"), readyFile = path.join(root, "ready.json");
 const appData = path.join(root, "AppData", "Roaming"), localAppData = path.join(root, "AppData", "Local");
@@ -39,17 +39,25 @@ function stopFixtureRuntimes() {
     ["-NoProfile", "-NonInteractive", "-Command", command],
     { env: { ...process.env, NEX_SMOKE_TEMP: runtime(root), NEX_SMOKE_LOCAL: runtime(localAppData) }, windowsHide: true, timeout: 20_000 });
 }
-const provider = await startFakeIdentity(), catalogModel = await startFakeModel(), instances = [], cases = [], failures = [], key = randomBytes(32);
+const provider = await startFakeIdentity(), catalogModel = await startFakeModel(), instances = [], cases = [], failures = [], key = randomBytes(32), coreSecret = randomBytes(32);
 // Email registration uses the same NexBot-scoped routes as the deployed provider.
 provider.state.nexbotSessions = true;
+provider.state.coreSecret = coreSecret;
 const endpoint = catalogModel.origin + "/v1";
 const accountWorkspaces = process.argv.includes("--account-workspaces");
-const bundle = await import(pathToFileURL(path.resolve(`dist-personal/server/core/${accountWorkspaces ? "workspaces" : "index"}.js`)).href);
-const createPersonalApp = accountWorkspaces ? bundle.createWorkspaceService : bundle.createPersonalApp;
-let core = await createPersonalApp({ dir: path.join(root, "core"), key, token: "synthetic-bootstrap", uiDir: path.resolve(process.argv.find(arg => arg.startsWith("--ui-dir="))?.slice(9) ?? "dist-personal/server/ui"), identity: { fixtureOrigin: provider.origin } });
-const operator = core.store.get("SELECT * FROM user_sessions WHERE id=?", core.store.session);
-const transaction = core.identity.start({ account: "owner@example.test", name: "Service initialization" }, operator);
-const initial = await core.identity.respond({ ...transaction, password: " synthetic password " }, operator); await core.identity.logout(initial.token);
+const startCore = (port = 0) => createMockCore({
+  dir: path.join(root, "core"),
+  key,
+  port,
+  token: "synthetic-bootstrap",
+  uiDir: path.resolve(process.argv.find(arg => arg.startsWith("--ui-dir="))?.slice(9) ?? "dist-personal/server/ui"),
+  userServiceSecret: coreSecret,
+  identity: { fixtureOrigin: provider.origin },
+  accountWorkspaces,
+});
+let core = await startCore();
+const transaction = core.identity.start({ account: "owner@example.test", name: "Service initialization" });
+const initial = await core.identity.respond({ ...transaction, password: " synthetic password " }); await core.identity.logout(initial.token);
 const executable = process.argv.find((arg) => arg.startsWith("--exe="))?.slice(6);
 async function until(check, timeout = 30_000) { const end = Date.now() + timeout; const ready = async () => { try { return await check(); } catch (error) { if (/Inspected target navigated|Execution context was destroyed|Cannot find context/.test(error.message)) return false; throw error; } }; while (!await ready()) { if (Date.now() > end) throw new Error("Shell login fixture timed out"); await new Promise((resolve) => setTimeout(resolve, 80)); } }
 async function launch() {
@@ -320,9 +328,9 @@ try {
   if (await second.evaluate("/生成配对令牌|文件读取|选择文件夹|终端与文件操作|开启所需能力/.test(document.querySelector('.ds-settings-page').textContent)")) throw new Error("Removed device controls remain");
   if (await second.evaluate("/暂停本机控制|恢复控制|已暂停/.test(document.querySelector('.ds-settings-page').textContent)")) throw new Error("Device pause controls remain");
   for (const [name, age] of [["示例笔记本", 0], ["示例 Mac", 180_000]]) {
-    const transaction = core.identity.start({ account: "owner@example.test", name }, operator);
-    const session = await core.identity.respond({ ...transaction, password: " synthetic password " }, operator);
-    core.store.run("UPDATE client_sessions SET last_seen_at=? WHERE session_id=?", Date.now() - age, session.sessionId);
+    const transaction = core.identity.start({ account: "owner@example.test", name });
+    const session = await core.identity.respond({ ...transaction, password: " synthetic password " });
+    core.store.touchClientSession(session.sessionId, Date.now() - age);
   }
   await until(() => second.evaluate("document.querySelector('.nb-client-list')?.textContent.includes('示例笔记本')"));
   if (!await second.evaluate("(()=>{const rows=[...document.querySelectorAll('.nb-client-row')];const mac=rows.find(r=>r.textContent.includes('示例 Mac')),book=rows.find(r=>r.textContent.includes('示例笔记本'));const current=[...document.querySelectorAll('.nb-dev-tag.is-brand')].filter(t=>t.textContent==='本机'||t.textContent==='当前设备').length;return rows.length===1&&!mac&&!!book&&book.textContent.includes('在线')&&current===1})()")) throw new Error("Login device list/presence/current marker mismatch");
@@ -372,8 +380,8 @@ try {
   await login(third, " synthetic password "); await until(() => third.evaluate("!!document.querySelector('.workspace-brand')")); await third.quit();
   const port = Number(new URL(core.origin).port); await core.close();
   for (const session of provider.sessions.values()) session.active = false;
-  core = await createPersonalApp({ dir: path.join(root, "core"), key, port, token: "synthetic-bootstrap", uiDir: path.resolve(process.argv.find(arg => arg.startsWith("--ui-dir="))?.slice(9) ?? "dist-personal/server/ui"), identity: { fixtureOrigin: provider.origin } });
-  const fourth = await launch(); await until(() => fourth.evaluate("!!document.querySelector('#connection')&&document.querySelector('#error').textContent.length>0"));
+  core = await startCore(port);
+  const fourth = await launch(); await until(async () => savedFiles().length === 0 && await fourth.evaluate("!!document.querySelector('body.ready #checking[hidden]') && !!document.querySelector('#connection:not([hidden])') && !document.querySelector('.workspace-brand')"));
   if (savedFiles().length > 0) throw new Error("Invalid resumed token retained"); await fourth.quit();
   for (const file of ["personal-os", "core.db", "memory"]) if (existsSync(path.join(profile, file))) throw new Error("Thin shell created backend state: " + file);
   cases.push("relogin-preserves-backend-data", "upstream-revocation-on-restart", "no-local-Agent-or-Core-database");

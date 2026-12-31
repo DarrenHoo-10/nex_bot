@@ -33,27 +33,35 @@ pub(super) async fn register(
     else {
         return Ok(ok(json!({"enabled":false})));
     };
+    // A slow request body may span an explicit unregister. Do not take a
+    // fresh baseline for that request once the body has finally arrived.
+    let unregister = uri.path().ends_with("/unregister");
+    let store = app.store()?;
+    let admitted = if unregister {
+        None
+    } else {
+        Some(store.read(&ctx).await?.push_session_revision(id).await?)
+    };
     let data: Value =
         serde_json::from_slice(&body.read().await?).map_err(|_| CoreError::MalformedBody)?;
     if !data.is_object() {
         return Err(CoreError::MalformedBody.into());
     }
-    let client = sync.access.verify(&ctx, "", "", &call).await.map_err(|e| {
-        if e == CoreError::Unauthorized {
-            error(401, "登录已失效")
-        } else {
-            e
+    let verify = async || {
+        let client = sync.access.verify(&ctx, "", "", &call).await.map_err(|e| {
+            if e == CoreError::Unauthorized {
+                error(401, "登录已失效")
+            } else {
+                e
+            }
+        })?;
+        if !client.owner || client.device_id.is_none() {
+            return Err(CoreError::Forbidden);
         }
-    })?;
-    if !client.owner || client.device_id.is_none() {
-        return Err(CoreError::Forbidden.into());
-    }
-    if uri.path().ends_with("/unregister") {
-        let mut tx = app.store()?.write(&ctx, &fence).await?;
-        tx.lock_workflow().await?;
-        tx.unregister_push(id).await?;
-        tx.commit().await?;
-    } else {
+        Ok(client)
+    };
+    let client = verify().await?;
+    if let Some(admitted) = admitted {
         let r = Registration::parse(&data, topic)?;
         let mut hashes = vec![hash(&r.token)];
         hashes.extend(r.activity.as_deref().map(hash));
@@ -63,7 +71,6 @@ pub(super) async fn register(
             hashes,
         };
         // Transfer first, so even a failed local commit disables the old owner.
-        let store = app.store()?;
         let record = PushBindingResult::prepare(
             &mut store.read(&ctx).await?,
             id,
@@ -73,8 +80,27 @@ pub(super) async fn register(
             binding.version,
         )
         .await?;
+        if record.session_revision() != admitted {
+            return Err(CoreError::Conflict.into());
+        }
         push.directory.bind(&binding, &call).await?;
+        // Only the local receipt is retryable. Both checks after the
+        // transfer are read-only and run outside any database transaction.
+        let current = verify().await?;
+        if current.device_id != client.device_id
+            || current.user_id != client.user_id
+            || current.workspace_id != client.workspace_id
+        {
+            return Err(CoreError::Forbidden.into());
+        }
+        if !push.directory.current(&binding, &call).await? {
+            return Err(CoreError::Conflict.into());
+        }
         store.register_result(&ctx, &fence, &record).await?;
+    } else {
+        let mut tx = store.write(&ctx, &fence).await?;
+        tx.unregister_push(id).await?;
+        tx.commit().await?;
     }
     Ok(ok(json!({"enabled":true})))
 }
@@ -155,7 +181,6 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             break;
         }
         let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.lock_workflow().await?;
         let full = tx
             .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Push)
             .await?;
@@ -179,7 +204,6 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
         };
         let checked = timeout_at(call.deadline, preflight(&run, push, &p, &call)).await;
         let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.lock_workflow().await?;
         let delivery = match checked {
             Ok(Ok(Preflight::Send(d)))
                 if p.expires_ms > now_ms()
@@ -208,7 +232,6 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             // The provider has not been polled. Release the unsent attempt
             // as an ordinary transaction, outside receipt registration.
             let mut tx = store.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.finish(&attempt, Outcome::RetryNotExecuted).await?;
             tx.commit().await?;
             continue;

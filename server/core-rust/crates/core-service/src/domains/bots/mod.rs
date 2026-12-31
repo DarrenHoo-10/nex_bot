@@ -201,7 +201,6 @@ async fn recheck(
         .transpose()?;
     let bots = state.service::<Bots>()?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
-    tx.lock_workflow().await?;
     bots.links
         .authorize(&mut tx, Action::Status, None)
         .await?
@@ -240,7 +239,6 @@ async fn command(
             .await
             .map_err(|_| CoreError::Internal)??;
         let mut tx = store.write(&ctx, &fence).await?;
-        tx.lock_workflow().await?;
         hooks
             .authorize(&mut tx, action, None)
             .await?
@@ -255,15 +253,13 @@ async fn command(
         Action::Preview => data["botId"].as_str(),
         _ => data["id"].as_str(),
     };
-    let history = if action == Action::Preview {
+    let history = if action == Action::Preview && data["includeCounts"] != false {
         let mut read = authorized_read(&state, &ctx, &method, action, target).await?;
         Some(read.bot_preview_history(text(&data["botId"], 100)?).await?)
     } else {
         None
     };
     let mut tx = store.write(&ctx, &fence).await?;
-    // Authorizers may take row locks too. Always enter the shared queue first.
-    tx.lock_workflow().await?;
     let access = hooks.authorize(&mut tx, action, target).await?;
     access.check(action, method.as_str(), target)?;
     let reply = match action {
@@ -278,15 +274,10 @@ async fn command(
         Action::Preview => {
             let id = text(&data["botId"], 100)?;
             let kind = data["action"].as_str().unwrap_or_default();
+            let locale = data["locale"].as_str().unwrap_or("zh");
             ok(json!(
-                tx.preview_bot(
-                    hooks,
-                    &access,
-                    kind,
-                    id,
-                    history.ok_or(CoreError::Internal)?
-                )
-                .await?
+                tx.preview_bot(hooks, &access, kind, id, history, locale)
+                    .await?
             ))
         }
         Action::Execute => {
@@ -342,6 +333,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+    wake_topics: &[SWEEP],
     run: |run| Box::pin(sweep(run)),
 }];
 
@@ -368,8 +360,8 @@ async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
     }
     let mut more = tx.recover_bot_objects().await?;
     tx.commit().await?;
-    // Check for work without entering the workflow queue on idle wakeups.
-    // next_cleanup rechecks eligibility under the workflow lock.
+    // Check for work without opening a write transaction on idle wakeups.
+    // next_cleanup rechecks eligibility in the write transaction.
     let pending = store.read(&run.context).await?.bot_cleanup_due().await?;
     for step in 0..if pending { 16 } else { 0 } {
         if run.stop.is_cancelled() {

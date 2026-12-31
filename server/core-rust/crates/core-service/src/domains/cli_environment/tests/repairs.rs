@@ -281,11 +281,11 @@ async fn slow_device_cancel_reconnect_and_disconnect() {
 }
 
 #[tokio::test]
-async fn device_reads_skip_journal_and_workflow_lock() {
+async fn device_reads_skip_journal_and_journal_locks() {
     isolated(|db|async move{
         let f=setup(&db).await;
-        let mut blocker=f.fake.store.write(&f.run.context,&f.run.fence).await.unwrap();
-        blocker.lock_workflow().await.unwrap();
+        let mut blocker=db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_environment_ops IN SHARE MODE").execute(&mut *blocker).await.unwrap();
         for path in ["models?deviceId=a&engine=pi","skills?deviceId=a&engine=pi","branches?deviceId=a&cwd=/tmp","dirs?deviceId=a","sessions/git?key=a:pi:s"] {
             let (status,v)=request(&f.app,path,None).await;
             assert_eq!(status,200,"{path} {v}");
@@ -604,10 +604,13 @@ async fn approved_nex_write_checks_live_session_after_waiting_and_before_commit(
             "normal",
         ] {
             let mut c = call();
-            let mut blocker = store.write(&ctx, &f.run.fence).await.unwrap();
-            blocker.lock_workflow().await.unwrap();
+            let mut blocker = db.admin.begin().await.unwrap();
+            sqlx::query("LOCK TABLE app.inbound_receipt IN SHARE MODE")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
             if stage == "timeout" {
-                c.deadline = Instant::now() + Duration::from_millis(900);
+                c.deadline = Instant::now() + Duration::from_millis(120);
             }
             let frame = json!({"type":"cli.kb.call","command":"delete","ref":"pi:s","callId":stage,
                 "args":{"id":alias["id"],"expectedVersion":3,"fixture":stage}});
@@ -625,11 +628,11 @@ async fn approved_nex_write_checks_live_session_after_waiting_and_before_commit(
                 timeout(Duration::from_secs(1),async {
                     loop {
                         if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks
-                            WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
+                            WHERE locktype='relation' AND relation='app.inbound_receipt'::regclass AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
                             .fetch_one(&db.admin).await.unwrap(){break}
                         sleep(Duration::from_millis(5)).await;
                     }
-                }).await.expect("the approved writer must queue for the workflow lock");
+                }).await.expect("the approved writer must queue for its receipt");
                 assert_eq!(fake.cards.load(Ordering::SeqCst), cards + 1);
                 match stage {
                     "generation" => {

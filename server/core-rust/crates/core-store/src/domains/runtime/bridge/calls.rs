@@ -8,7 +8,6 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
         remember: bool,
     ) -> Pending<'a, approvals::Call> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let op = tx.operation(call).await?;
             let (bot,live,device):(String,bool,bool)=get!(tx,"SELECT c.bot_id,t.ended_at IS NULL AND t.status IN ('running','awaiting_approval')
                AND c.status='awaiting_approval', c.target_kind='device' FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
@@ -37,7 +36,6 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
         d: &'a approvals::Decision<'a>,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let op = tx.operation(call).await?;
             tx.decide_tool(call, d.hash, op.version, d.allow).await?;
             if d.discuss && !d.allow {
@@ -55,7 +53,6 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
     }
     fn expired<'a>(&'a self, tx: &'a mut PgWrite, call: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let row: Option<(String, i64)> = get!(
                 tx,
                 "SELECT argument_hash,version FROM app.tool_calls WHERE id=$1 AND status='awaiting_approval' FOR UPDATE",
@@ -96,7 +93,6 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
     }
     fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, devices::Operation> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let epoch = number(tx.fence().epoch())?;
             self.device_operation(tx, id, Some(epoch)).await
         })
@@ -180,7 +176,6 @@ impl devices::Runtime<PgWrite> for DeviceRecovery {
     }
     fn unknown<'a>(&'a self, tx: &'a mut PgWrite, ids: &'a [String]) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             for id in ids {
                 let live: bool = val!(
                     tx,

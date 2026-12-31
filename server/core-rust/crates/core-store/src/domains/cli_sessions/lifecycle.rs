@@ -174,6 +174,9 @@ impl PgWrite {
 }
 impl PgWrite {
     pub async fn cli_hold_boards(&mut self, source: &str, plan: &[Value]) -> Result<()> {
+        if !plan.is_empty() {
+            self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
+        }
         for step in plan {
             let id = field(step, "id")?;
             let version = counter(&step["version"])?;
@@ -283,20 +286,16 @@ impl<M> PgTx<M> {
         device: &str,
         frame: &Value,
     ) -> Result<std::collections::HashMap<String, Value>> {
-        let keys = list(frame, "upserts", 1000)?
-            .iter()
-            .map(|item| {
-                Ok(format!(
-                    "{device}:{}:{}",
-                    field(item, "engine")?,
-                    field(item, "nativeId")?
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let accepted:Vec<(String,Value)>=sqlx::query_as("SELECT key,jsonb_strip_nulls(jsonb_build_object('hidden',hidden=1,'sortOrder',sort_order,'createdAt',coalesce(created_at,first_seen_at),'accountId',account_id,
-            'turn',coalesce((SELECT turn FROM app.cli_turn_end t WHERE (t.wid,t.session_key)=(s.wid,s.key)),0)))
-            FROM app.cli_agent_sessions s WHERE wid=app.current_wid() AND device_id=$1 AND key=ANY($2)")
-        .bind(device).bind(keys).fetch_all(self.connection()).await.map_err(db_error)?;
+        let keys = settings_lookup::visible_upsert_keys(device, frame)?;
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let accepted: Vec<(String, Value)> = sqlx::query_as(settings_lookup::VISIBLE_UPSERTS_QUERY)
+            .bind(device)
+            .bind(keys)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(accepted.into_iter().collect())
     }
 }

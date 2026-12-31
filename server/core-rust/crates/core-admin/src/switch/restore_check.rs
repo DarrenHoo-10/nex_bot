@@ -229,6 +229,10 @@ async fn restore_checks_every_table_key_content_and_real_restricted_roles() {
             "control.protection_commit",
             "app.tasks",
             "app.message",
+            "app.conversation_episodes",
+            // The audit digests physical leaves once, never the parent again.
+            "app.assistant_memory_refs_short",
+            "app.assistant_memory_refs_long",
             "app.session_event",
             "app.protection_commit",
             "app.vault_items",

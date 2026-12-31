@@ -30,7 +30,8 @@ impl PgWrite {
             if failed { "failed" } else { "stopped" }
         ) == 0
         {
-            return Ok(());
+            // A seat can already be released while its device is still busy.
+            return self.team_stop_process(cipher, w, now).await;
         }
         exec!(
             self,
@@ -59,10 +60,7 @@ impl PgWrite {
             run,
             now
         );
-        if !w["session_key"].is_null() {
-            self.team_stage(cipher,json!({"op":"stop","id":format!("stop:{worker}"),"workerId":worker,"runId":run,"sessionKey":w["session_key"],"withdrawTeamOutbox":true}),now).await?;
-        }
-        Ok(())
+        self.team_stop_process(cipher, w, now).await
     }
     pub(super) async fn team_end_review(
         &mut self,
@@ -121,7 +119,7 @@ impl PgWrite {
             format!(
                 "已停止 {name}（{reason}）。{}",
                 if released {
-                    "已释放名额，交付结果已保留。"
+                    "已释放名额，保留交付结果，进程空闲后回收。"
                 } else {
                     ""
                 }
@@ -164,16 +162,21 @@ impl PgWrite {
                     .join(", ")
             )));
         }
-        exec!(
+        if exec!(
             self,
-            "UPDATE app.cli_team_runs SET status='finished',summary=$2,updated_at=$3,finished_at=$3 WHERE wid=app.current_wid() AND id=$1",
+            "UPDATE app.cli_team_runs SET status='finished',summary=$2,updated_at=$3,finished_at=$3
+             WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$4 AND status IN ('active','paused')",
             run,
             c.cipher.encrypt(&summary)?,
-            c.now
-        );
+            c.now,
+            s(&c.run,"_version")
+        ) != 1 {
+            return Err(CoreError::Conflict);
+        }
         self.team_release_run(c.cipher, run, None, c.now).await?;
+        self.team_finish_workers(c.cipher, run, c.now).await?;
         Ok(success(
-            "协作已结束并保存交付摘要。你现在可以直接向用户汇报最终结果。",
+            "协作已结束，交付摘要已保存。工人进程将在空闲后自动回收。",
             json!({"runId":run,"status":"finished"}),
         ))
     }

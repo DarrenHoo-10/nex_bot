@@ -46,13 +46,13 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
-| Windows x64 · 0.9.119 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.119-preview.1/NexBot-0.9.119-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录。旧版若提示更新已延后，请在任务结束后重试 |
-| Android 8.0+ · 0.2.118 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.119-preview.1/nexbot-0.2.118-debug.apk) | 可覆盖安装同签名的 0.2.117 / 0.2.116 |
-| Mac（Apple 芯片）· 0.2.108 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.118-preview.1/NexBot-0.2.108-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
-| iPhone（iOS 17+）· 0.2.108 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.118-preview.1/NexBot-0.2.108-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
-| 校验文件 | [Windows 0.9.119 和 Android 0.2.118](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.119-preview.1/SHA256SUMS.txt) · [Mac 和 iPhone 0.2.108](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.118-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
+| Windows x64 · 0.9.122 | [下载 EXE](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.122-preview.1/NexBot-0.9.122-x64-Client-Setup.exe) | 运行安装向导，升级沿用原目录。旧版若提示更新已延后，请在任务结束后重试 |
+| Android 8.0+ · 0.2.121 | [下载 APK](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.122-preview.1/nexbot-0.2.121-debug.apk) | 可覆盖安装同签名的 0.2.120 / 0.2.119 |
+| Mac（Apple 芯片）· 0.2.111 | [下载 DMG](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.122-preview.1/NexBot-0.2.111-mac-arm64.dmg) | 打开已通过 Apple 公证的 DMG，把 NexBot 拖入「应用程序」 |
+| iPhone（iOS 17+）· 0.2.111 预览版 | [App Store（外区）](https://apps.apple.com/app/id6842043105) · [TestFlight（国区）](https://testflight.apple.com/join/HZTgGRER) · [侧载 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.122-preview.1/NexBot-0.2.111-ios-unsigned.ipa) | 正式版见 App Store，预览版以 TestFlight 邀请页为准，侧载 IPA 需自行重签 |
+| 校验文件 | [SHA256SUMS.txt](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.122-preview.1/SHA256SUMS.txt) | 用 SHA-256 核对安装包 |
 
-当前最新预览版：[Windows 0.9.119 和 Android 0.2.118 发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.119-preview.1) · [Mac 和 iPhone 0.2.108 发布说明](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.118-preview.1)。Windows 安装包尚无发布者签名。Android 自行构建见 [Android 说明](android/README.md)。
+当前最新预览版：[v0.9.122 预览版发布说明（全量四端 · 核心列表缓存与按需唤醒、设备心跳防超时踢断、iOS 通知主线程回调修复及 GCP 台湾 4c16g 源站迁移）](https://github.com/DarrenHoo-10/nex_bot/releases/tag/nexbot-v0.9.122-preview.1)。Windows 安装包尚无发布者签名。Android 自行构建见 [Android 说明](android/README.md)。
 
 ### Windows
 1. 下载并运行 `NexBot-<版本>-x64-Client-Setup.exe`（从便携版迁移前先退出旧进程）。
@@ -67,7 +67,7 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 ### iPhone
 - **App Store（非中国大陆区）**：在商店搜索 **Nexbot** 或打开 [App Store 页面](https://apps.apple.com/app/id6842043105) 安装。
 - **TestFlight（中国大陆区与预览版）**：安装 Apple 官方 **TestFlight** 后打开 [NexBot TestFlight 邀请链接](https://testflight.apple.com/join/HZTgGRER)。
-- **侧载**：可使用发布页中的 [无签名 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.118-preview.1/NexBot-0.2.108-ios-unsigned.ipa) 自行重签安装。
+- **侧载**：可使用发布页中的 [无签名 IPA](https://github.com/DarrenHoo-10/nex_bot/releases/download/nexbot-v0.9.122-preview.1/NexBot-0.2.111-ios-unsigned.ipa) 自行重签安装。
 
 ### Android
 1. 下载 `nexbot-<版本>-debug.apk`，在浏览器下载列表或文件管理器中打开并允许「安装未知应用」。
@@ -108,14 +108,14 @@ NexAgent 会话同样支持按运行工具切换权限模式（如计划模式�
 
 | 命令 | 用途 |
 | --- | --- |
-| `pnpm dev` | 启动本地 Core 与热更新网页（内置演示账号与模拟模型） |
-| `pnpm build` | 类型检查并构建 Core 与网页产物到 `dist-personal/server/` |
-| `pnpm preview` | 用临时数据预览构建产物 |
-| `pnpm package` | 打包当前平台 Core（输出到 `release/core/`） |
+| `pnpm dev` | 启动轻量本地模拟后端与热更新网页（内置演示账号与模拟模型） |
+| `pnpm build` | 类型检查并构建网页产物到 `dist-personal/server/ui/` |
+| `pnpm preview` | 用轻量本地模拟后端预览已构建的网页产物 |
 | `pnpm package:client:win` | 构建 Windows 桌面客户端安装包 |
 
 更多开发与部署文档：
 - [服务端部署说明](deploy/core/README.md)
+- [平台用户管理](server/bot-admin/README.md)（用户中心管理员专用）
 - [Android 构建说明](android/README.md)
 - [Mac／iPhone 原生客户端构建](apps/apple/README.md) 与 [验证记录](docs/verification/native-clients.md)
 - [Windows／Mac 客户端构建与验证](docs/verification/client-device-executor.md)

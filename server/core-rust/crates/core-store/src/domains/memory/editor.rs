@@ -105,7 +105,14 @@ pub(super) fn render_core(
 
 impl<M: Send> PgTx<M> {
     pub(super) async fn residents(&mut self, owner: &str, bot: &str) -> Result<Vec<Value>> {
-        let permitted = read::permitted_memories();
+        let has_residents: bool = val!(
+            self,
+            "SELECT EXISTS(SELECT 1 FROM app.assistant_topics WHERE wid=app.current_wid() AND owner='user' AND resident=1 AND special IS NULL)"
+        );
+        if !has_residents {
+            return Ok(Vec::new());
+        }
+        let permitted = read::permitted_residents();
         let sql=format!("WITH visible AS ({permitted}) SELECT jsonb_build_object('id',v.id,'title',v.title,'text',v.content,'summary',t.summary,'at',t.resident_at,'shortened',s.topic_id IS NOT NULL)
             FROM visible v JOIN app.assistant_topics t ON v.id=t.topic_id LEFT JOIN app.resident_shortened s ON s.topic_id=v.id AND s.bot_id=$3
             WHERE t.owner='user' AND t.resident=1 AND t.special IS NULL ORDER BY t.legacy_seq");
@@ -135,12 +142,37 @@ fn editor_normalization_and_shortening() {
 // The index is for the owner editor and explicit retrieval, never for chat.
 impl PgWrite {
     pub(super) async fn index_fresh_topics(&mut self, owner: &str, bot: &str) -> Result<()> {
+        if !val!(
+            self,
+            "SELECT EXISTS(
+               SELECT 1 FROM app.assistant_topics t
+               JOIN app.assistant_memories m ON m.wid=t.wid AND m.id=t.topic_id
+               LEFT JOIN app.user_topic_indexed u ON u.wid=t.wid AND u.bot_id=$1 AND u.topic_id=t.topic_id
+               WHERE t.wid=app.current_wid() AND m.status='active'
+                 AND t.parent_id IS NULL AND t.special IS NULL AND t.resident=0
+                 AND length(trim(t.summary))>0
+                 AND CASE WHEN t.owner='user' THEN u.indexed_at IS NULL ELSE t.indexed_at IS NULL END
+             )",
+            bot
+        ) {
+            return Ok(());
+        }
         let sql=format!("WITH visible AS ({}) SELECT jsonb_build_object('id',t.topic_id,'title',v.title,'summary',t.summary,'owner',t.owner)
             FROM visible v JOIN app.assistant_topics t ON t.topic_id=v.id
             LEFT JOIN app.user_topic_indexed u ON u.bot_id=$3 AND u.topic_id=t.topic_id
             WHERE t.parent_id IS NULL AND t.special IS NULL AND t.resident=0 AND length(trim(t.summary))>0
               AND CASE WHEN t.owner='user' THEN u.indexed_at IS NULL ELSE t.indexed_at IS NULL END
-            ORDER BY v.updated_at DESC,v.id LIMIT 100",read::permitted_memories());
+            ORDER BY v.updated_at DESC,v.id LIMIT 100",
+            read::permitted_memories_for(
+                "SELECT t.wid,t.topic_id AS id
+                 FROM app.assistant_topics t
+                 JOIN app.assistant_memories m ON m.wid=t.wid AND m.id=t.topic_id
+                 LEFT JOIN app.user_topic_indexed u ON u.wid=t.wid AND u.bot_id=$3 AND u.topic_id=t.topic_id
+                 WHERE t.wid=app.current_wid() AND m.status='active'
+                   AND t.parent_id IS NULL AND t.special IS NULL AND t.resident=0
+                   AND length(trim(t.summary))>0
+                   AND CASE WHEN t.owner='user' THEN u.indexed_at IS NULL ELSE t.indexed_at IS NULL END"
+            ));
         let rows: Vec<Value> = vals!(self, &sql, owner, false, bot);
         if rows.is_empty() {
             return Ok(());

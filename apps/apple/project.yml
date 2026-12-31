@@ -8,8 +8,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.2.108"
-    CURRENT_PROJECT_VERSION: "113"
+    MARKETING_VERSION: "0.2.111"
+    CURRENT_PROJECT_VERSION: "117"
     CODE_SIGN_STYLE: Automatic
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 packages:
@@ -236,6 +236,12 @@ targets:
         buildPhase: resources
       - path: ../../public/companions/plush/slate.webp
         buildPhase: resources
+      - path: ../../public/companions/plush/gold.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/lagoon.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/berry.webp
+        buildPhase: resources
       - path: ../../public/companions/plush/blue-eyes.webp
         buildPhase: resources
       - path: ../../public/companions/plush/green-eyes.webp
@@ -283,6 +289,12 @@ targets:
       - path: ../../public/companions/plush/petal.webp
         buildPhase: resources
       - path: ../../public/companions/plush/slate.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/gold.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/lagoon.webp
+        buildPhase: resources
+      - path: ../../public/companions/plush/berry.webp
         buildPhase: resources
       - path: ../../public/companions/plush/blue-eyes.webp
         buildPhase: resources

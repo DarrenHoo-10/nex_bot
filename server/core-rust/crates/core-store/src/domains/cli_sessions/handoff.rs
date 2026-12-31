@@ -1,6 +1,7 @@
 //! The target segment remains provisional until its first input is
 //! acknowledged. Every transition is bound to an operation and a generation.
 use super::*;
+use core_domain::domains::cli_environment::{parse_key, sessions::launch};
 
 pub(super) fn pending(board: &Value, c: &WorkspaceCipher) -> Result<Value> {
     let mut p: Value = c.decrypt_json(field(board, "pending_handoff_json")?)?;
@@ -11,6 +12,25 @@ pub(super) fn pending(board: &Value, c: &WorkspaceCipher) -> Result<Value> {
         p["handoffGen"] = json!(Uuid::new_v4())
     }
     Ok(p)
+}
+
+/// A saved launch may contain an old grant or an automatic terminal default.
+/// Only a new choice staged for the next launch can override damaged history.
+pub(super) fn recover_permission(
+    p: &mut Value,
+    history: &CliSessionPermission,
+    key: &str,
+) -> Result<()> {
+    if p["permissionSelected"] == true && p["permissions"].is_string() {
+        return Ok(());
+    }
+    let _ = history.inherited()?;
+    if let CliSessionPermission::Recovered(mode) = history {
+        let (_, engine, _) = parse_key(key)?;
+        launch(engine, &json!({"permissions":mode}))?;
+        p["permissions"] = json!(mode);
+    }
+    Ok(())
 }
 
 impl PgWrite {
@@ -87,6 +107,7 @@ impl PgWrite {
                 if input["expectedStartOpId"] != op {
                     return Err(device_busy());
                 }
+                self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
                 let n=sqlx::query("INSERT INTO app.cli_agent_abandoned_starts(wid,op_id,workbench_id,device_id,created_at)
                 SELECT wid,id,$2,device_id,$3 FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1 AND op='start' AND status='unknown' AND finished_at IS NOT NULL FOR UPDATE")
                 .bind(op).bind(id).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
@@ -177,6 +198,25 @@ impl PgWrite {
             }
             let (_, r) = session_key(current).ok_or(CoreError::Invalid)?;
             args = json!({"ref":r,"accountId":p["targetAccountId"]});
+        }
+        // Only probe on an actual launch, never while polling an in-flight
+        // operation or delivering to an already running session.
+        let selected = p
+            .as_object_mut()
+            .ok_or(CoreError::Conflict)?
+            .remove("permissionSelected");
+        if selected != Some(json!(true)) || !p["permissions"].is_string() {
+            let key = field(board, "session_key")?;
+            let history = self.cli_session_permission(key).await?;
+            if let Err(error) = recover_permission(&mut p, &history, key) {
+                if entry.is_none() {
+                    return Err(error);
+                }
+                // Leave the first message pending, without reserving an op.
+                // The queue pump must not retry this every second.
+                self.cli_pause_issue(id, "failed").await?;
+                return Ok(None);
+            }
         }
         for k in ["model", "permissions", "effort"] {
             if let Some(v) = p.get(k) {
@@ -528,7 +568,27 @@ impl PgWrite {
         if p["firstSendOpId"].is_string() {
             return Err(device_busy());
         }
+        let key = field(&board, "session_key")?;
         let mut changed = false;
+        if let Some(mode) = args.get("permissions") {
+            let (_, engine, _) = parse_key(key)?;
+            launch(engine, args)?;
+            if p["permissionSelected"] != true
+                && (p["permissions"] != *mode
+                    || matches!(
+                        self.cli_session_permission(key).await?,
+                        CliSessionPermission::Recovered(_) | CliSessionPermission::Unknown
+                    ))
+            {
+                p["permissionSelected"] = json!(true);
+                changed = true;
+            }
+        } else if p["permissionSelected"] != true {
+            let previous = p["permissions"].clone();
+            let history = self.cli_session_permission(key).await?;
+            recover_permission(&mut p, &history, key)?;
+            changed = p["permissions"] != previous;
+        }
         for k in ["model", "effort", "permissions"] {
             if let Some(v) = args.get(k)
                 && p[k] != *v

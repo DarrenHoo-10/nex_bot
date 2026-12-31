@@ -133,8 +133,9 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "approvals.expire",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::ExactDue,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["approvals.expire"],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<Execution>()?;
@@ -148,23 +149,31 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: REVIEW,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[REVIEW, core_store::postgres::topics::OUTBOX],
         run: |run| Box::pin(run_reviews(run)),
     },
 ];
 async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
     use futures_util::{StreamExt, stream};
     let store = run.state.store()?;
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    let restart = matches!(run.phase, jobs::Phase::Recover);
-    let released = tx.recover_reviews(restart).await?;
-    if run.stop.is_cancelled() {
-        return Ok(None);
-    }
-    let attempts = tx.claim_due(REVIEW, 12).await?;
-    let full = attempts.len() == 12;
-    tx.commit().await?;
+    let (released, attempts, full) = {
+        let _permit = jobs::acquire_db_permit(&run.state, REVIEW, &store.revoked()).await?;
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        let restart = matches!(run.phase, jobs::Phase::Recover);
+        let released = tx.recover_reviews(restart).await?;
+        if run.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let attempts = tx.claim_due(REVIEW, 12).await?;
+        let full = attempts.len() == 12;
+        tx.commit().await?;
+        (released, attempts, full)
+    };
     let hub = run.state.optional_service::<super::cli_sessions::Hub>();
     if let Some(h) = &hub {
         for key in released {
@@ -183,7 +192,6 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
         let process = |attempt: core_store::postgres::Attempt| async {
             let attempt = attempt;
             let mut tx = store.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
             if run.stop.is_cancelled() {
                 return Ok(());
             }

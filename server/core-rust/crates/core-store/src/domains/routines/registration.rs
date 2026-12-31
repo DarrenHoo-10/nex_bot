@@ -20,7 +20,6 @@ impl PgWrite {
             WAKE => "app.external_wakes",
             _ => return Err(CoreError::Invalid),
         };
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::StaleFence)?;
         let (state, stored): (String,Option<Vec<u8>>) = sqlx::query_as(&format!(

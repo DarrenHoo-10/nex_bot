@@ -1,13 +1,19 @@
 //! Only broker fields go through normalization. The ledger supplies task,
 //! bot, audience, approval and write identity at dispatch.
 use super::*;
+use crate::domains::memory::retrieval_input;
 use core_domain::domains::memory::{self as d27, Filter, Pool, Reader, Row, error, string};
 use core_domain::domains::runtime::source::Source;
 
 const OWNER: &str = "local-owner";
 
 pub(super) const ENTRIES: &[Entry] = &[
-    local("memory.find", Task, Direct, run),
+    Entry {
+        name: "memory.find",
+        scope: Task,
+        gate: Direct,
+        handler: Handler::Find,
+    },
     local("memory.open", Task, Direct, run),
     local("memory.source", Task, Direct, run),
     local("memory.save", Task, Direct, run),
@@ -21,7 +27,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     },
     local("memory.core.update", Task, Direct, run),
     local("memory.topic", Task, Direct, run),
-    local("memory.delete", Task, Direct, run),
+    local("memory.delete", Task, ToolGate::Standard, run),
 ];
 
 use core_domain::domains::library::wiki::{fence, text, units};
@@ -314,7 +320,7 @@ fn normalize(name: &str, args: &Value) -> Result<Value> {
 // The tool counts UTF-16 units and returns complete lines. D26 search
 // chunks have different boundaries and must not be used for open(chunk).
 fn document(r: &Row, args: &Value) -> Result<Value> {
-    let mut out = json!({"id":r.id,"ref":r.reference(),"documentId":r.id,"title":r.title,
+    let mut out = json!({"id":r.id,"ref":r.reference(),"documentId":r.id,"source":"文档","title":r.title,
         "version":r.version,"scope":r.extra["scope"],"updatedAt":r.updated,
         "accessLevel":r.extra["accessLevel"]});
     let body = r.content.replace("\r\n", "\n").replace('\r', "\n");
@@ -589,6 +595,13 @@ async fn open(
         } else {
             format!("memory:{}", row.id)
         });
+        item["source"] = json!(match pool {
+            Pool::Episode => "对话档案",
+            Pool::Note => "笔记",
+            Pool::Memory => "助手记忆",
+            Pool::Document => "文档",
+            Pool::Message => return Err(CoreError::Invalid),
+        });
         if pool == Pool::Memory {
             item["refs"] = row.extra["refs"]
                 .as_array()
@@ -649,7 +662,7 @@ fn hit(r: &Row, q: &str, zone: &core_domain::zone::Zone) -> Result<Value> {
     }
     Ok(v)
 }
-async fn find(
+async fn find_lexical(
     tx: &mut PgWrite,
     reader: &BrokerReader<'_>,
     task: &str,
@@ -659,63 +672,124 @@ async fn find(
     let query = string(args, "query");
     let project = args["project"].as_str();
     let enabled = tx.memory_enabled(reader.owner, reader.bot).await?;
-    let filter = Filter {
-        query: Some(query),
-        project,
-        project_only: project.is_some(),
-        all: project.is_none() && reader.local_notes,
-        ..Default::default()
-    };
-    let mut all = if let Some(project) = project {
+    let mut groups = Vec::new();
+    let mut msg_rows = Vec::new();
+    if let Some(project) = project {
         if !reader.local_notes {
             return Err(CoreError::Forbidden);
         }
-        tx.memory_project_pages(reader, project, query).await?
-    } else {
-        Vec::new()
-    };
-    for pool in [
-        Pool::Document,
-        Pool::Note,
-        Pool::Memory,
-        Pool::Episode,
-        Pool::Message,
-    ] {
-        if (project.is_some() && pool != Pool::Note) || (!enabled && pool == Pool::Memory) {
-            continue;
-        }
-        all.extend(
+        let mut pages = tx.memory_project_pages(reader, project, query).await?;
+        pages.retain(|row| in_scope(reader, row));
+        groups.push(pages);
+        groups.push(
             tx.memory_rows(
                 reader,
-                pool,
+                Pool::Note,
                 &Filter {
-                    unified: pool == Pool::Note && !reader.local_notes,
-                    ..filter
+                    query: Some(query),
+                    project: Some(project),
+                    project_only: true,
+                    ..Default::default()
                 },
-                64,
+                200,
             )
             .await?,
         );
+    } else {
+        let scoped_ids = tx
+            .memory_tool_scoped_document_ids(reader, query, 200)
+            .await?;
+        let mut docs = if scoped_ids.is_empty() {
+            Vec::new()
+        } else {
+            tx.memory_rows(
+                reader,
+                Pool::Document,
+                &Filter {
+                    ids: &scoped_ids,
+                    ..Default::default()
+                },
+                200,
+            )
+            .await?
+        };
+        docs.retain(|row| in_scope(reader, row));
+        groups.push(docs);
+        if !reader.public && reader.search_allowed {
+            groups.push(
+                tx.memory_rows(
+                    reader,
+                    Pool::Note,
+                    &Filter {
+                        query: Some(query),
+                        all: reader.local_notes,
+                        unified: !reader.local_notes,
+                        ..Default::default()
+                    },
+                    200,
+                )
+                .await?,
+            );
+        }
+        if enabled && reader.search_allowed {
+            groups.push(
+                tx.memory_rows(
+                    reader,
+                    Pool::Memory,
+                    &Filter {
+                        query: Some(query),
+                        ..Default::default()
+                    },
+                    200,
+                )
+                .await?,
+            );
+        }
+        if reader.search_allowed {
+            groups.push(
+                tx.memory_rows(
+                    reader,
+                    Pool::Episode,
+                    &Filter {
+                        query: Some(query),
+                        ..Default::default()
+                    },
+                    200,
+                )
+                .await?,
+            );
+            msg_rows = tx
+                .memory_rows(
+                    reader,
+                    Pool::Message,
+                    &Filter {
+                        query: Some(query),
+                        ..Default::default()
+                    },
+                    64,
+                )
+                .await?;
+        }
     }
-    all.retain(|row| in_scope(reader, row));
-    let fields: Vec<_> = all
-        .iter()
-        .map(|r| (r.title.as_str(), r.content.as_str()))
-        .collect();
+    let mut ranked = fuse_routes(groups, query, None, &[], false);
+    complete_hits(&mut ranked, None);
+    ranked.truncate(5);
     let mut hits = Vec::new();
     let mut messages = Vec::new();
-
     let mut refs = Vec::new();
-    for (index, _) in d27::lexical(query, &fields, 4) {
-        let r = &all[index];
-        if r.pool == Pool::Message {
-            if messages.len() < 10 {
-                refs.extend(evidence(r));
-                messages.push(message(r))
-            }
-        } else if hits.len() < 5 {
+    for item in &ranked {
+        refs.extend(evidence(&item.row));
+        hits.push(hit(&item.row, query, zone)?);
+    }
+    if project.is_none() && !msg_rows.is_empty() {
+        let fields: Vec<_> = msg_rows
+            .iter()
+            .map(|r| (r.title.as_str(), r.content.as_str()))
+            .collect();
+        for (index, _) in d27::lexical(query, &fields, 4).into_iter().take(10) {
+            let r = &msg_rows[index];
             refs.extend(evidence(r));
-            hits.push(hit(r, query, zone)?);
+            messages.push(message(r));
         }
     }
     tx.memory_tool_evidence(task, &refs).await?;
@@ -957,7 +1031,7 @@ async fn core_update(
     )
 }
 
-fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
+fn run<'a>(_: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
         tx.memory_tool_attempt(c.operation).await?;
         execute(
@@ -966,7 +1040,6 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
             c.source,
             c.public || c.channel.is_some(),
             c.operation,
-            &w.zone,
         )
         .await
     })
@@ -977,11 +1050,9 @@ async fn execute(
     source: Source,
     public: bool,
     op: &Operation,
-    zone: &str,
 ) -> Result<Value> {
     let name = op.action.as_str();
     let args = normalize(name, &json!(op.args))?;
-    tx.lock_workflow().await?;
     let search = tx.memory_tool_search_allowed(bot).await?;
     let mut reader = tx.task_memory_reader(OWNER, bot, &op.task, search).await?;
     reader.public |= public || matches!(source, Source::PublicTopic | Source::ChannelOther);
@@ -994,7 +1065,7 @@ async fn execute(
         )
         && matches!(
             name,
-            "memory.open" | "memory.find" | "memory.write" | "memory.save" | "memory.delete"
+            "memory.open" | "memory.write" | "memory.save" | "memory.delete"
         )
         && tx.memory_local_request(&op.task).await?;
     let reader = BrokerReader {
@@ -1003,16 +1074,6 @@ async fn execute(
     };
     match name {
         "memory.open" => open(tx, &reader, &op.task, &args).await,
-        "memory.find" => {
-            find(
-                tx,
-                &reader,
-                &op.task,
-                &args,
-                &core_domain::zone::Zone::parse(zone)?,
-            )
-            .await
-        }
         "memory.source" => {
             let Some(id) = string(&args, "ref").strip_prefix("message:") else {
                 if !reader.search_allowed {
@@ -1087,9 +1148,945 @@ async fn execute(
     }
 }
 
-use crate::domains::memory::{Config, Results};
+use crate::domains::memory::{Config, FindHit, Providers, Results, complete_hits, fuse_routes};
 use core_domain::{access::WriteFence, domains::runtime::ToolRecheck};
-use core_store::{Store, WriteTx, postgres::PgStore};
+use core_store::{
+    Store, WriteTx,
+    postgres::{PgStore, PgTx},
+};
+use std::collections::HashSet;
+use tokio::time::Instant;
+
+fn clone_operation(op: &Operation) -> Operation {
+    Operation {
+        call_id: op.call_id.clone(),
+        task: op.task.clone(),
+        action: op.action.clone(),
+        args: op.args.clone(),
+        hash: op.hash.clone(),
+        target: op.target.clone(),
+        version: op.version,
+    }
+}
+
+fn merge_vector_winners(rows: &mut Vec<Row>, winners: Vec<Row>) {
+    for winner in winners.into_iter().filter(Row::fresh) {
+        if let Some(existing) = rows.iter_mut().find(|r| r.id == winner.id) {
+            *existing = winner;
+        } else {
+            rows.push(winner);
+        }
+    }
+}
+
+async fn refresh_hits<M: Send>(
+    tx: &mut PgTx<M>,
+    reader: &BrokerReader<'_>,
+    enabled: bool,
+    project: Option<&str>,
+    hits: &mut Vec<FindHit>,
+) -> Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let mut doc_ids = Vec::new();
+    let mut note_ids = Vec::new();
+    let mut mem_ids = Vec::new();
+    let mut ep_ids = Vec::new();
+    for item in hits.iter() {
+        match item.row.pool {
+            Pool::Document => doc_ids.push(item.row.id.clone()),
+            Pool::Note => note_ids.push(item.row.id.clone()),
+            Pool::Memory => mem_ids.push(item.row.id.clone()),
+            Pool::Episode => ep_ids.push(item.row.id.clone()),
+            Pool::Message => {}
+        }
+    }
+    let mut live: HashMap<(&'static str, String), Row> = HashMap::new();
+    if let Some(project) = project {
+        if !reader.local_notes || reader.public || !reader.search_allowed {
+            hits.clear();
+            return Ok(());
+        }
+        if !doc_ids.is_empty() {
+            let allowed: HashSet<String> = tx
+                .memory_project_page_ids(reader, project)
+                .await?
+                .into_iter()
+                .collect();
+            let ids: Vec<String> = doc_ids
+                .into_iter()
+                .filter(|id| allowed.contains(id))
+                .collect();
+            if !ids.is_empty() {
+                let rows = tx
+                    .memory_rows(
+                        reader,
+                        Pool::Document,
+                        &Filter {
+                            unified: true,
+                            ids: &ids,
+                            ..Default::default()
+                        },
+                        ids.len() as i64,
+                    )
+                    .await?;
+                for row in rows {
+                    if in_scope(reader, &row) {
+                        live.insert((row.pool.key(), row.id.clone()), row);
+                    }
+                }
+            }
+        }
+        if !note_ids.is_empty() {
+            let rows = tx
+                .memory_rows(
+                    reader,
+                    Pool::Note,
+                    &Filter {
+                        ids: &note_ids,
+                        project: Some(project),
+                        project_only: true,
+                        ..Default::default()
+                    },
+                    note_ids.len() as i64,
+                )
+                .await?;
+            for row in rows {
+                live.insert((row.pool.key(), row.id.clone()), row);
+            }
+        }
+    } else {
+        if !doc_ids.is_empty() {
+            let rows = tx
+                .memory_rows(
+                    reader,
+                    Pool::Document,
+                    &Filter {
+                        ids: &doc_ids,
+                        ..Default::default()
+                    },
+                    doc_ids.len() as i64,
+                )
+                .await?;
+            for row in rows {
+                if in_scope(reader, &row) {
+                    live.insert((row.pool.key(), row.id.clone()), row);
+                }
+            }
+        }
+        if !note_ids.is_empty() && !reader.public && reader.search_allowed {
+            let rows = tx
+                .memory_rows(
+                    reader,
+                    Pool::Note,
+                    &Filter {
+                        ids: &note_ids,
+                        all: reader.local_notes,
+                        unified: !reader.local_notes,
+                        ..Default::default()
+                    },
+                    note_ids.len() as i64,
+                )
+                .await?;
+            for row in rows {
+                live.insert((row.pool.key(), row.id.clone()), row);
+            }
+        }
+        if !mem_ids.is_empty() && enabled && reader.search_allowed {
+            let rows = tx
+                .memory_rows(
+                    reader,
+                    Pool::Memory,
+                    &Filter {
+                        ids: &mem_ids,
+                        ..Default::default()
+                    },
+                    mem_ids.len() as i64,
+                )
+                .await?;
+            for row in rows {
+                live.insert((row.pool.key(), row.id.clone()), row);
+            }
+        }
+        if !ep_ids.is_empty() && reader.search_allowed {
+            let rows = tx
+                .memory_rows(
+                    reader,
+                    Pool::Episode,
+                    &Filter {
+                        ids: &ep_ids,
+                        ..Default::default()
+                    },
+                    ep_ids.len() as i64,
+                )
+                .await?;
+            for row in rows {
+                live.insert((row.pool.key(), row.id.clone()), row);
+            }
+        }
+    }
+    let mut verified = Vec::new();
+    for mut item in hits.drain(..) {
+        if let Some(row) = live.remove(&(item.row.pool.key(), item.row.id.clone()))
+            && row.version == item.row.version
+            && row.updated == item.row.updated
+            && row.content == item.row.content
+            && row.title == item.row.title
+            && row.extra == item.row.extra
+        {
+            item.row = row;
+            verified.push(item);
+        }
+    }
+    *hits = verified;
+    Ok(())
+}
+
+async fn refresh_messages<M: Send>(
+    tx: &mut PgTx<M>,
+    reader: &BrokerReader<'_>,
+    messages: &mut Vec<Row>,
+) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    if !reader.search_allowed {
+        messages.clear();
+        return Ok(());
+    }
+    let ids: Vec<String> = messages.iter().map(|r| r.id.clone()).collect();
+    let mut live: HashMap<String, Row> = tx
+        .memory_rows(
+            reader,
+            Pool::Message,
+            &Filter {
+                ids: &ids,
+                ..Default::default()
+            },
+            ids.len() as i64,
+        )
+        .await?
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
+    let mut verified = Vec::new();
+    for msg in messages.drain(..) {
+        if let Some(row) = live.remove(&msg.id)
+            && row.updated == msg.updated
+            && row.content == msg.content
+            && row.title == msg.title
+        {
+            verified.push(row);
+        }
+    }
+    *messages = verified;
+    Ok(())
+}
+
+enum FindBinding {
+    Memory {
+        store: PgStore,
+        config: Arc<Config>,
+    },
+    Store {
+        store: PgStore,
+        cipher: Arc<WorkspaceCipher>,
+    },
+}
+
+impl FindBinding {
+    fn store(&self) -> &PgStore {
+        match self {
+            Self::Memory { store, .. } | Self::Store { store, .. } => store,
+        }
+    }
+}
+
+struct FindScope {
+    workspace: Workspace,
+    fence: WriteFence,
+    op: Operation,
+    attempt: (String, Uuid),
+}
+
+fn find_dispatch(call_id: String, value: Result<Value>) -> Dispatch {
+    let (outcome, result) = match value {
+        Ok(answer) => (ToolOutcome::Succeeded, answer),
+        Err(CoreError::Timeout | CoreError::UnknownEffect | CoreError::StaleFence) => {
+            return Dispatch::Unknown;
+        }
+        Err(e) => {
+            let public = e.public();
+            (
+                ToolOutcome::Failed,
+                json!({"code": public.code, "error": public.message}),
+            )
+        }
+    };
+    Dispatch::Delivered(ToolResult {
+        call_id,
+        outcome,
+        result,
+        media: vec![],
+    })
+}
+
+async fn find_local_fallback(w: &Workspace, tx: &mut PgWrite, op: &Operation) -> Result<Value> {
+    w.recheck(tx, op).await?;
+    if !matches!(
+        tx.check_group_tool(&w.bridge(), &op.task, &op.action, &json!(op.args))
+            .await?,
+        core_store::domains::groups::ToolPermission::Allowed
+    ) {
+        return Err(CoreError::Forbidden);
+    }
+    let (bot, source, public, search_allowed, local_notes) =
+        tx.memory_tool_find_actor(&op.task).await?;
+    let args = normalize("memory.find", &json!(op.args))?;
+    guard(source, public, "memory.find", &args)?;
+    let reader = BrokerReader {
+        inner: Reader {
+            owner: OWNER,
+            bot: &bot,
+            public,
+            search_allowed,
+        },
+        local_notes,
+    };
+    let output = find_lexical(
+        tx,
+        &reader,
+        &op.task,
+        &args,
+        &core_domain::zone::Zone::parse(&w.zone)?,
+    )
+    .await?;
+    let (_, masks) = tx.vault_mask_snapshot(&w.vault).await?;
+    Ok(masks.mask_deep(&output).0)
+}
+
+async fn run_find(
+    binding: &FindBinding,
+    ctx: &WorkspaceContext,
+    scope: &FindScope,
+) -> Result<Value> {
+    let store = binding.store();
+    // Phase 1: short read transaction for live task authorization, argument
+    // validation, Vault mask snapshot, and measured provider loading.
+    let mut read = store.read(ctx).await?;
+    scope.workspace.recheck(&mut read, &scope.op).await?;
+    let (bot, source, public, search_allowed, local_notes) =
+        read.memory_tool_find_actor(&scope.op.task).await?;
+    let args = normalize("memory.find", &json!(scope.op.args))?;
+    guard(source, public, "memory.find", &args)?;
+    let query = string(&args, "query").to_owned();
+    let project = args["project"].as_str().map(str::to_owned);
+    if project.is_some() && !local_notes {
+        return Err(CoreError::Forbidden);
+    }
+    let enabled = read.memory_enabled(OWNER, &bot).await?;
+    let (_, initial_masks) = read.vault_mask_snapshot(&scope.workspace.vault).await?;
+    let providers_res = match binding {
+        FindBinding::Memory { store, config } => Providers::load(&mut read, OWNER, config)
+            .await
+            .map(|p| p.measured(store, ctx, &bot, "memory_find")),
+        FindBinding::Store { store, cipher } => {
+            Providers::configured(&mut read, OWNER, cipher, false)
+                .await
+                .map(|p| p.measured(store, ctx, &bot, "memory_find"))
+        }
+    };
+    let providers = match providers_res {
+        Ok(p) => p,
+        Err(CoreError::Legacy { .. } | CoreError::Invalid) => Providers::default(),
+        Err(e) => return Err(e),
+    };
+    drop(read);
+
+    // Phase 2: optional query embedding outside any database transaction.
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(4);
+    let utf: Vec<u16> = query.encode_utf16().collect();
+    let clipped = String::from_utf16_lossy(&utf[utf.len().saturating_sub(2000)..]);
+    let safe = retrieval_input::query_allowed(&initial_masks, &query);
+    let mut vector = None;
+    if safe
+        && providers.model().is_some()
+        && let Ok(Ok(Some(mut vectors))) = Providers::timeout_at(
+            start + Duration::from_secs(2),
+            d27::Retrieval::embed(&providers, std::slice::from_ref(&clipped)),
+        )
+        .await
+    {
+        vector = vectors.pop();
+    }
+
+    // Phase 3a: bounded scoped candidate reads on fresh read snapshots.
+    let mut groups = Vec::new();
+    let mut members = Vec::new();
+    let mut msg_candidates = Vec::new();
+    {
+        let reader = Reader {
+            owner: OWNER,
+            bot: &bot,
+            public,
+            search_allowed,
+        };
+        let model = vector.as_ref().map(|v| (v.model.as_str(), v.values.len()));
+        if let Some(project_key) = project.as_deref() {
+            let doc_vec_ids = if let Some(v) = &vector {
+                store
+                    .read(ctx)
+                    .await?
+                    .memory_tool_document_vector_ids(&reader, v, Some(project_key))
+                    .await?
+            } else {
+                Vec::new()
+            };
+            let note_filter = Filter {
+                project: Some(project_key),
+                project_only: true,
+                query: Some(&query),
+                model,
+                ..Default::default()
+            };
+            let note_vec_ids = if let Some(v) = &vector {
+                store
+                    .read(ctx)
+                    .await?
+                    .memory_vector_ids(&reader, Pool::Note, &note_filter, v)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            let mut tx = store.read(ctx).await?;
+            let project_ids = tx.memory_project_page_ids(&reader, project_key).await?;
+            if !project_ids.is_empty() {
+                let mut docs = tx
+                    .memory_rows(
+                        &reader,
+                        Pool::Document,
+                        &Filter {
+                            unified: true,
+                            ids: &project_ids,
+                            query: Some(&query),
+                            ..Default::default()
+                        },
+                        200,
+                    )
+                    .await?;
+                if !doc_vec_ids.is_empty() {
+                    let allowed: HashSet<&str> = project_ids.iter().map(String::as_str).collect();
+                    let winner_ids: Vec<String> = doc_vec_ids
+                        .into_iter()
+                        .filter(|id| allowed.contains(id.as_str()))
+                        .collect();
+                    if !winner_ids.is_empty() {
+                        let winners = tx
+                            .memory_rows(
+                                &reader,
+                                Pool::Document,
+                                &Filter {
+                                    unified: true,
+                                    ids: &winner_ids,
+                                    model,
+                                    ..Default::default()
+                                },
+                                50,
+                            )
+                            .await?;
+                        let winners = winners
+                            .into_iter()
+                            .filter(|r| in_scope(&reader, r))
+                            .collect();
+                        merge_vector_winners(&mut docs, winners);
+                    }
+                }
+                docs.retain(|r| in_scope(&reader, r));
+                groups.push(docs);
+            }
+            let mut notes = tx
+                .memory_rows(
+                    &reader,
+                    Pool::Note,
+                    &Filter {
+                        model: None,
+                        ..note_filter
+                    },
+                    200,
+                )
+                .await?;
+            if !note_vec_ids.is_empty() {
+                let winners = tx
+                    .memory_rows(
+                        &reader,
+                        Pool::Note,
+                        &Filter {
+                            ids: &note_vec_ids,
+                            query: None,
+                            ..note_filter
+                        },
+                        50,
+                    )
+                    .await?;
+                merge_vector_winners(&mut notes, winners);
+            }
+            groups.push(notes);
+        } else {
+            // Pool::Document (strictly scoped to workspace + this bot in SQL and Rust)
+            let doc_vec_ids = if let Some(v) = &vector {
+                store
+                    .read(ctx)
+                    .await?
+                    .memory_tool_document_vector_ids(&reader, v, None)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            {
+                let mut tx = store.read(ctx).await?;
+                let scoped_ids = tx
+                    .memory_tool_scoped_document_ids(&reader, &query, 200)
+                    .await?;
+                let mut docs = if scoped_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    tx.memory_rows(
+                        &reader,
+                        Pool::Document,
+                        &Filter {
+                            ids: &scoped_ids,
+                            ..Default::default()
+                        },
+                        200,
+                    )
+                    .await?
+                };
+                if !doc_vec_ids.is_empty() {
+                    let winners = tx
+                        .memory_rows(
+                            &reader,
+                            Pool::Document,
+                            &Filter {
+                                ids: &doc_vec_ids,
+                                model,
+                                ..Default::default()
+                            },
+                            50,
+                        )
+                        .await?;
+                    let winners = winners
+                        .into_iter()
+                        .filter(|r| in_scope(&reader, r))
+                        .collect();
+                    merge_vector_winners(&mut docs, winners);
+                }
+                docs.retain(|r| in_scope(&reader, r));
+                groups.push(docs);
+            }
+
+            // Pool::Note (private only; local_notes controls restricted + project notes)
+            if !public && search_allowed {
+                let note_filter = Filter {
+                    all: local_notes,
+                    unified: !local_notes,
+                    query: Some(&query),
+                    model,
+                    ..Default::default()
+                };
+                let note_vec_ids = if let Some(v) = &vector {
+                    store
+                        .read(ctx)
+                        .await?
+                        .memory_vector_ids(&reader, Pool::Note, &note_filter, v)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let mut tx = store.read(ctx).await?;
+                let mut notes = tx
+                    .memory_rows(
+                        &reader,
+                        Pool::Note,
+                        &Filter {
+                            model: None,
+                            ..note_filter
+                        },
+                        200,
+                    )
+                    .await?;
+                if !note_vec_ids.is_empty() {
+                    let winners = tx
+                        .memory_rows(
+                            &reader,
+                            Pool::Note,
+                            &Filter {
+                                ids: &note_vec_ids,
+                                query: None,
+                                ..note_filter
+                            },
+                            50,
+                        )
+                        .await?;
+                    merge_vector_winners(&mut notes, winners);
+                }
+                groups.push(notes);
+            }
+
+            // Pool::Memory (only when automatic memory is enabled & search allowed)
+            if enabled && search_allowed {
+                let mem_filter = Filter {
+                    query: Some(&query),
+                    model,
+                    ..Default::default()
+                };
+                let mem_vec_ids = if let Some(v) = &vector {
+                    store
+                        .read(ctx)
+                        .await?
+                        .memory_vector_ids(&reader, Pool::Memory, &mem_filter, v)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let mut tx = store.read(ctx).await?;
+                let mut memories = tx
+                    .memory_rows(
+                        &reader,
+                        Pool::Memory,
+                        &Filter {
+                            model: None,
+                            ..mem_filter
+                        },
+                        200,
+                    )
+                    .await?;
+                if !mem_vec_ids.is_empty() {
+                    let winners = tx
+                        .memory_rows(
+                            &reader,
+                            Pool::Memory,
+                            &Filter {
+                                ids: &mem_vec_ids,
+                                query: None,
+                                ..mem_filter
+                            },
+                            50,
+                        )
+                        .await?;
+                    merge_vector_winners(&mut memories, winners);
+                }
+                groups.push(memories);
+            }
+
+            // Pool::Episode (only when search allowed)
+            if search_allowed {
+                let ep_filter = Filter {
+                    query: Some(&query),
+                    model,
+                    ..Default::default()
+                };
+                let ep_vec_ids = if let Some(v) = &vector {
+                    store
+                        .read(ctx)
+                        .await?
+                        .memory_vector_ids(&reader, Pool::Episode, &ep_filter, v)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let mut tx = store.read(ctx).await?;
+                let mut episodes = tx
+                    .memory_rows(
+                        &reader,
+                        Pool::Episode,
+                        &Filter {
+                            model: None,
+                            ..ep_filter
+                        },
+                        200,
+                    )
+                    .await?;
+                if !ep_vec_ids.is_empty() {
+                    let winners = tx
+                        .memory_rows(
+                            &reader,
+                            Pool::Episode,
+                            &Filter {
+                                ids: &ep_vec_ids,
+                                query: None,
+                                ..ep_filter
+                            },
+                            50,
+                        )
+                        .await?;
+                    merge_vector_winners(&mut episodes, winners);
+                }
+                groups.push(episodes);
+            }
+
+            if !public && enabled && search_allowed {
+                let targets: Vec<String> = groups
+                    .iter()
+                    .flatten()
+                    .filter(|r| matches!(r.pool, Pool::Document | Pool::Episode))
+                    .map(|r| r.id.clone())
+                    .collect();
+                if !targets.is_empty() {
+                    members = store
+                        .read(ctx)
+                        .await?
+                        .routing_members(&reader, &targets)
+                        .await?;
+                }
+            }
+
+            // Pool::Message (lexical-only original chat messages, bounded to 64)
+            if search_allowed {
+                let raw_messages = store
+                    .read(ctx)
+                    .await?
+                    .memory_rows(
+                        &reader,
+                        Pool::Message,
+                        &Filter {
+                            query: Some(&query),
+                            ..Default::default()
+                        },
+                        64,
+                    )
+                    .await?;
+                if !raw_messages.is_empty() {
+                    let fields: Vec<_> = raw_messages
+                        .iter()
+                        .map(|r| (r.title.as_str(), r.content.as_str()))
+                        .collect();
+                    let order: Vec<usize> = d27::lexical(&query, &fields, 4)
+                        .into_iter()
+                        .take(20)
+                        .map(|(i, _)| i)
+                        .collect();
+                    for idx in order {
+                        msg_candidates.push(raw_messages[idx].clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let route = !public && project.is_none();
+    let query_owned = query.clone();
+    let mut hits = tokio::task::spawn_blocking(move || {
+        fuse_routes(groups, &query_owned, vector.as_ref(), &members, route)
+    })
+    .await
+    .map_err(|_| CoreError::Internal)?;
+
+    // Phase 3b: pre-rerank live permission recheck + secret sanitization,
+    // followed by optional remote reranking outside any DB transaction.
+    let mut scores = None;
+    if safe && providers.ranked() && !hits.is_empty() && Instant::now() < deadline {
+        let mut read = store.read(ctx).await?;
+        scope.workspace.recheck(&mut read, &scope.op).await?;
+        let (live_bot, live_source, live_public, live_search, live_local_notes) =
+            read.memory_tool_find_actor(&scope.op.task).await?;
+        if live_bot != bot {
+            return Err(CoreError::Forbidden);
+        }
+        guard(live_source, live_public, "memory.find", &args)?;
+        if project.is_some() && !live_local_notes {
+            return Err(CoreError::Forbidden);
+        }
+        let live_enabled = read.memory_enabled(OWNER, &live_bot).await?;
+        let live_reader = BrokerReader {
+            inner: Reader {
+                owner: OWNER,
+                bot: &live_bot,
+                public: live_public,
+                search_allowed: live_search,
+            },
+            local_notes: live_local_notes,
+        };
+        refresh_hits(
+            &mut read,
+            &live_reader,
+            live_enabled,
+            project.as_deref(),
+            &mut hits,
+        )
+        .await?;
+        let (_, rerank_masks) = read.vault_mask_snapshot(&scope.workspace.vault).await?;
+        drop(read);
+        if !hits.is_empty() && retrieval_input::query_allowed(&rerank_masks, &query) {
+            let docs: Vec<String> = hits
+                .iter()
+                .map(|h| retrieval_input::document(&rerank_masks, &h.row))
+                .collect();
+            if docs.iter().any(|s| !s.is_empty())
+                && Instant::now() < deadline
+                && let Ok(Ok(Some(v))) = Providers::timeout_at(
+                    deadline,
+                    d27::Retrieval::rerank(&providers, &clipped, &docs),
+                )
+                .await
+            {
+                scores = Some(v);
+            }
+        }
+    }
+    complete_hits(&mut hits, scores);
+
+    // Phase 4: final short write transaction re-verifies attempt, live
+    // permissions, and immutable row state before recording evidence.
+    let zone = core_domain::zone::Zone::parse(&scope.workspace.zone)?;
+    let mut tx = store.write(ctx, &scope.fence).await?;
+    let op = tx.operation(&scope.op.call_id).await?;
+    if op.task != scope.op.task
+        || op.version != scope.op.version
+        || op.hash != scope.op.hash
+        || op.target != scope.op.target
+        || op.action != "memory.find"
+    {
+        return Err(CoreError::Forbidden);
+    }
+    if tx.memory_tool_attempt(&op).await? != scope.attempt {
+        return Err(CoreError::Forbidden);
+    }
+    scope.workspace.recheck(&mut tx, &op).await?;
+    if !matches!(
+        tx.check_group_tool(
+            &scope.workspace.bridge(),
+            &op.task,
+            &op.action,
+            &json!(op.args)
+        )
+        .await?,
+        core_store::domains::groups::ToolPermission::Allowed
+    ) {
+        return Err(CoreError::Forbidden);
+    }
+    let (live_bot, live_source, live_public, live_search, live_local_notes) =
+        tx.memory_tool_find_actor(&op.task).await?;
+    if live_bot != bot {
+        return Err(CoreError::Forbidden);
+    }
+    guard(live_source, live_public, "memory.find", &args)?;
+    if project.is_some() && !live_local_notes {
+        return Err(CoreError::Forbidden);
+    }
+    let live_enabled = tx.memory_enabled(OWNER, &live_bot).await?;
+    let live_reader = BrokerReader {
+        inner: Reader {
+            owner: OWNER,
+            bot: &live_bot,
+            public: live_public,
+            search_allowed: live_search,
+        },
+        local_notes: live_local_notes,
+    };
+    refresh_hits(
+        &mut tx,
+        &live_reader,
+        live_enabled,
+        project.as_deref(),
+        &mut hits,
+    )
+    .await?;
+    hits.truncate(5);
+    if project.is_none() {
+        refresh_messages(&mut tx, &live_reader, &mut msg_candidates).await?;
+        msg_candidates.truncate(10);
+    } else {
+        msg_candidates.clear();
+    }
+
+    let mut formatted_hits = Vec::with_capacity(hits.len());
+    let mut formatted_messages = Vec::with_capacity(msg_candidates.len());
+    let mut refs = Vec::new();
+    for item in &hits {
+        refs.extend(evidence(&item.row));
+        formatted_hits.push(hit(&item.row, &query, &zone)?);
+    }
+    for msg in &msg_candidates {
+        refs.extend(evidence(msg));
+        formatted_messages.push(message(msg));
+    }
+    tx.memory_tool_evidence(&op.task, &refs).await?;
+    let (_, live_masks) = tx.vault_mask_snapshot(&scope.workspace.vault).await?;
+    let output = if let Some(project_key) = project.as_deref() {
+        json!({"project":{"name":project_key,"source":"编码代理的项目记忆（只读）","items":formatted_hits}})
+    } else {
+        json!({"hits":formatted_hits,"messages":formatted_messages,"hint":"用 memory.open(ref) 打开正文，memory.source(ref) 查看原文。"})
+    };
+    let output = live_masks.mask_deep(&output).0;
+    tx.commit().await?;
+    Ok(output)
+}
+
+// Runs hybrid retrieval only after D08 has committed the sending lease.
+// No database transaction is held across embedding or rerank network I/O.
+pub(super) async fn find_outbound(
+    memory: Option<&(PgStore, std::sync::Weak<Config>)>,
+    services: Option<&Services>,
+    w: &Workspace,
+    tx: &mut PgWrite,
+    op: &Operation,
+) -> Result<Outbound> {
+    let attempt = tx.memory_tool_attempt(op).await?;
+    let id = op.call_id.clone();
+    let binding = if let Some((store, weak)) = memory {
+        let config = weak.upgrade().ok_or(CoreError::StaleFence)?;
+        FindBinding::Memory {
+            store: store.clone(),
+            config,
+        }
+    } else if let Some(svc) = services {
+        FindBinding::Store {
+            store: svc.store.clone(),
+            cipher: w.cipher.clone(),
+        }
+    } else {
+        let value = match find_local_fallback(w, tx, op).await {
+            Err(
+                e @ (CoreError::Busy
+                | CoreError::Timeout
+                | CoreError::StaleFence
+                | CoreError::Internal),
+            ) => return Err(e),
+            other => other,
+        };
+        return Ok(Box::new(move |call| {
+            Box::pin(async move {
+                call.check()?;
+                Ok(find_dispatch(id, value))
+            })
+        }));
+    };
+    let ctx = tx.context().clone();
+    let scope = FindScope {
+        workspace: w.clone(),
+        fence: tx.fence().clone(),
+        op: clone_operation(op),
+        attempt,
+    };
+    Ok(Box::new(move |call| {
+        Box::pin(async move {
+            call.check()?;
+            let value = tokio::select! {
+                biased;
+                _ = call.cancel.cancelled() => return Ok(Dispatch::Unknown),
+                result = Providers::timeout_at(call.deadline,run_find(&binding, &ctx, &scope)) => match result {
+                    Ok(value)=>value, Err(_)=>return Ok(Dispatch::Unknown),
+                },
+            };
+            if call.check().is_err() {
+                return Ok(Dispatch::Unknown);
+            }
+            Ok(find_dispatch(id, value))
+        })
+    }))
+}
 
 #[derive(Clone)]
 pub(super) struct Reflector {
@@ -1143,7 +2140,6 @@ impl Reflector {
         facts: &[Value],
     ) -> Result<()> {
         let mut tx = self.store.write(ctx, &scope.fence).await?;
-        tx.lock_workflow().await?;
         let op = tx.operation(&scope.call_id).await?;
         if op.task != task || op.version != scope.version || op.action != "memory.reflect" {
             return Err(CoreError::Forbidden);
@@ -1303,3 +2299,7 @@ pub(super) async fn reflection(
         })
     }))
 }
+
+#[cfg(test)]
+#[path = "memory_find_tests.rs"]
+mod find_tests;

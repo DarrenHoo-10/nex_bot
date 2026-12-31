@@ -61,9 +61,28 @@ fn alias_normalization_stable_live_before_stale() {
     assert_eq!(path_key("X:"), "x:/");
     assert!(absolute(&json!("//host")).is_err());
     let rows = vec![json!({"path":"C:/OLD"}), json!({"path":"C:/repo"})];
-    let a = replies::aliases(rows, &json!([{"path":"c:\\REPO\\","branch":"main"}]));
+    let a = replies::aliases(
+        rows.clone(),
+        &json!([{"path":"c:\\REPO\\","branch":"main"}]),
+        false,
+    );
     assert_eq!(a[0]["branch"], "main");
     assert_eq!(a[1]["stale"], true);
+    let truncated = replies::aliases(rows, &json!([{"path":"c:\\REPO\\","branch":"main"}]), true);
+    assert!(truncated[0].get("stale").is_none());
+    assert_eq!(truncated[1]["branch"], "main");
+    let wide: Vec<Value> = (0..260)
+        .map(|i| json!({"path": format!("/repo/wt-{i}"), "branch": format!("b-{i}")}))
+        .collect();
+    let parsed = replies::result(
+        "d",
+        "branches",
+        None,
+        &json!({"git":true,"branches":["main"],"worktrees":wide,"worktreesTruncated":true}),
+    )
+    .unwrap();
+    assert_eq!(parsed["worktrees"].as_array().unwrap().len(), 260);
+    assert_eq!(parsed["worktreesTruncated"], true);
 }
 fn board() -> Snapshot {
     Snapshot {
@@ -327,7 +346,11 @@ fn nex_wire_commands_match_device_and_typed_provider() {
             "secret",
             "list show request ack reveal material put rename delete",
         ),
-        (Family::Todo, "todo", "list show get linux.command"),
+        (
+            Family::Todo,
+            "todo",
+            "list show get create update done delete linux.command",
+        ),
         (
             Family::Memory,
             "memory",
@@ -357,6 +380,14 @@ fn nex_wire_commands_match_device_and_typed_provider() {
         Command::parse(Family::Todo, "get"),
         Some(Command::Todo(Todo::Show))
     );
+    assert!(Command::Todo(Todo::Delete).deletes_target());
+    assert!(!Command::Todo(Todo::Create).read_only());
+    assert!(!Command::Todo(Todo::Update).read_only());
+    assert!(!Command::Todo(Todo::Done).read_only());
+    assert!(!Command::Todo(Todo::Delete).read_only());
+    let del_frame = json!({"type":"cli.todo.call","ref":"pi:s","callId":"c","command":"delete","args":{"todoId":"t1"}});
+    let del_req = calls::Request::parse("a", &del_frame).unwrap();
+    assert_eq!(del_req.confirmation_tool(), Some("nexbot:todo:confirm"));
     for (family, name) in [
         (Family::Memory, "save"),
         (Family::Secret, "run"),

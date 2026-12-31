@@ -236,11 +236,15 @@ impl files::References<PgRead, PgWrite> for Links {
     ) -> Pending<'a, bool> {
         Box::pin(super::attachments::visible(tx, row, bot))
     }
+    fn sweep_retained<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        row: &'a files::Record,
+    ) -> Pending<'a, bool> {
+        Box::pin(tx.attachment_retained(row))
+    }
     fn retained<'a>(&'a self, tx: &'a mut PgWrite, row: &'a files::Record) -> Pending<'a, bool> {
         Box::pin(super::bot_lifecycle::retained(tx, row))
-    }
-    fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-        Box::pin(tx.cli_bytes())
     }
     fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
         Box::pin(tx.cli_object(key))
@@ -368,14 +372,23 @@ impl bots::Links<PgWrite> for Links {
                     ("bot.approval", json!({"mode":mode}))
                 }
                 bots::Update::Created { external } => {
-                    tx.lock_inbox(bot).await?;
+                    // create_bot already anchored the inbox. Pair callbacks
+                    // have no owner session and cannot lock arbitrary inboxes.
+                    if !external
+                        || !matches!(tx.context().principal(), Principal::Callback(name) if name=="external.pair")
+                    {
+                        tx.lock_inbox(bot).await?;
+                    }
                     ("bot.create", json!({"external":external}))
                 }
                 bots::Update::Bootstrap => {
                     tx.lock_inbox(bot).await?;
                     ("bot.bootstrap", json!({}))
                 }
-                bots::Update::ProfileChanged => ("bot.profile", json!({})),
+                bots::Update::ProfileChanged => {
+                    tx.feishu_queue_profile(bot).await?;
+                    ("bot.profile", json!({}))
+                }
                 bots::Update::Archive => {
                     self.runtime
                         .get()

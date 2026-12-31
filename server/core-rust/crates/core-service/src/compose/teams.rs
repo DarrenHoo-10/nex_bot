@@ -34,7 +34,6 @@ impl Inputs {
         source: &str,
         content: &str,
     ) -> Result<String> {
-        tx.lock_workflow().await?;
         tx.check_team_destination(bot, conv).await?;
         let masked = tx.vault_redact(&self.0.adjacent.vault, content).await?;
         tx.accept_chat(conv, &masked, source, session, None, &*self.0.chat)

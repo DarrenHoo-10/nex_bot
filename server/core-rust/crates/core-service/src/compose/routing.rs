@@ -367,13 +367,15 @@ async fn an_inactive_store_cannot_be_treated_as_an_ordinary_login() {
 fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
     for registry in [JOBS, APPLE_JOBS, FINANCE_JOBS, BOTH_JOBS] {
         for name in [
+            "memory.health",
             "cli.translation",
-            "cli.next_step",
+            "cli.supervision",
             "cli.fork",
             "cli.queue",
             "cli.attention",
             "cli.requests",
             "cli.image_sweep",
+            "queue.prune",
         ] {
             assert_eq!(
                 registry
@@ -385,7 +387,7 @@ fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
                 "{name}"
             );
         }
-        for unscheduled in ["cli.summary", "cli.supervision"] {
+        for unscheduled in ["cli.summary", "cli.next_step"] {
             assert_eq!(
                 registry
                     .iter()
@@ -455,4 +457,34 @@ fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
     }
     assert!(!absent.contains_key(&(Method::GET, "/api/wecom")));
     assert!(absent.contains_key(&(Method::PUT, "/api/cli-agents/summary-settings")));
+}
+
+#[test]
+fn unavailable_d25_audit_only_disables_retired_summary_settings_put_with_precise_label() {
+    let absent = unavailable();
+    let cli_paths: std::collections::HashSet<&'static str> = domains::cli_sessions::ROUTES
+        .iter()
+        .map(Route::path)
+        .collect();
+    let disabled_cli: Vec<(Method, &'static str, &'static str)> = absent
+        .iter()
+        .filter(|((_, path), _)| cli_paths.contains(path))
+        .map(|((method, path), label)| (method.clone(), *path, *label))
+        .collect();
+    assert_eq!(
+        disabled_cli,
+        vec![(
+            Method::PUT,
+            "/api/cli-agents/summary-settings",
+            "D25 retired: PUT /api/cli-agents/summary-settings",
+        )],
+        "every active D25 route must be enabled; only retired PUT /summary-settings may stay disabled"
+    );
+    let labels: std::collections::BTreeSet<&'static str> = absent.values().copied().collect();
+    assert!(
+        !labels.contains("D25 CLI assistance"),
+        "startup unavailable label must not misleadingly claim D25 CLI assistance is unavailable"
+    );
+    assert!(labels.contains("D21 finance / Stock"));
+    assert!(labels.contains("D25 retired: PUT /api/cli-agents/summary-settings"));
 }

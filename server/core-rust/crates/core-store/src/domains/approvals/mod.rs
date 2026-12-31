@@ -79,7 +79,6 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     pub async fn approval_rule(&mut self, call: &Call) -> Result<Option<String>> {
-        self.lock_workflow().await?;
         self.match_rule(call, true).await
     }
     async fn approval_now(&mut self) -> Result<i64> {
@@ -89,7 +88,6 @@ impl PgWrite {
             .map_err(db_error)
     }
     pub async fn set_approval_mode(&mut self, bot: &str, mode: &str, version: i64) -> Result<()> {
-        self.lock_workflow().await?;
         if !matches!(mode, "standard" | "full") {
             return Err(invalid("权限模式无效"));
         }
@@ -111,7 +109,6 @@ impl PgWrite {
         id: &str,
         bot: &str,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let status:Option<String>=sqlx::query_scalar("SELECT status FROM app.bots WHERE wid=$1 AND id=$2 AND owner_user_id='local-owner' FOR SHARE")
             .bind(wid).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -142,7 +139,6 @@ impl PgWrite {
         hash: &str,
         policy: i64,
     ) -> Result<String> {
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let now = self.approval_now().await?;
         let id = Uuid::new_v4().to_string();
@@ -168,6 +164,7 @@ impl PgWrite {
             .bind(wid).bind(&id).bind(call).bind(hash).bind(policy).bind(now).bind(now+86400000).execute(self.connection()).await.map_err(db_error)?;
         self.notify_on_commit("approvals.expire");
         self.notify_on_commit("feishu.approvals");
+        self.queue_wecom_approval(&id, call).await?;
         Ok(id)
     }
     pub async fn decide_approval(
@@ -175,22 +172,22 @@ impl PgWrite {
         port: &dyn Runtime<PgWrite>,
         d: &Decision<'_>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         d.validate()?;
         let wid = self.context().wid();
-        let (call, policy, expires, imported): (String, i64, i64, bool) = sqlx::query_as(
-            "SELECT tool_call_id,bot_policy_version,expires_at,EXISTS(
+        let (call, policy, expires, observed, imported): (String, i64, i64, i64, bool) =
+            sqlx::query_as(
+                "SELECT tool_call_id,bot_policy_version,expires_at,version,EXISTS(
                 SELECT FROM app.legacy_approval_proof l WHERE l.wid=$1 AND l.approval_id=$2)
                 FROM app.approvals
-            WHERE wid=$1 AND id=$2 AND status='pending' AND argument_hash=$3 FOR UPDATE",
-        )
-        .bind(wid)
-        .bind(d.id)
-        .bind(d.hash)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| invalid("审批已失效"))?;
+            WHERE wid=$1 AND id=$2 AND status='pending' AND argument_hash=$3",
+            )
+            .bind(wid)
+            .bind(d.id)
+            .bind(d.hash)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| invalid("审批已失效"))?;
         if imported {
             if !matches!(d.via, Via::Owner) || d.remember || owner(self.context())? != d.session {
                 return Err(CoreError::Forbidden);
@@ -200,6 +197,16 @@ impl PgWrite {
         let facts = port.lock_call(self, &call, d.remember).await?;
         let now = self.approval_now().await?;
         facts.check(d, policy, expires <= now)?;
+        // Claim the exact version we validated, before creating a rule or
+        // invoking callbacks. Cancellation and expiry compete on the same row.
+        let decision = if d.allow { "approved" } else { "rejected" };
+        let won = sqlx::query("UPDATE app.approvals SET status=$3,decided_by_session_id=$4,decided_at=$5,version=version+1
+            WHERE wid=$1 AND id=$2 AND status='pending' AND version=$6 AND argument_hash=$7 AND expires_at>$5")
+            .bind(wid).bind(d.id).bind(decision).bind(d.session).bind(now).bind(observed).bind(d.hash)
+            .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if won != 1 {
+            return Err(invalid("审批已失效"));
+        }
         if d.remember {
             let s = scope(&facts.args)?;
             sqlx::query("INSERT INTO app.agent_approval_rules VALUES($1,gen_random_uuid()::text,$2,$3,$4,$5,$6,$7,$8)
@@ -208,9 +215,6 @@ impl PgWrite {
                 .bind(wid).bind(&facts.bot).bind(s.action).bind(s.target).bind(s.operation).bind(policy).bind(facts.resource).bind(now)
                 .execute(self.connection()).await.map_err(db_error)?;
         }
-        sqlx::query("UPDATE app.approvals SET status=$3,decided_by_session_id=$4,decided_at=$5,version=version+1 WHERE wid=$1 AND id=$2")
-            .bind(wid).bind(d.id).bind(if d.allow{"approved"}else{"rejected"}).bind(d.session).bind(now)
-            .execute(self.connection()).await.map_err(db_error)?;
         port.apply(self, &call, d).await?;
         let mut details = json!({"allow":d.allow,"remember":d.remember,"argumentHash":d.hash});
         if d.discuss {
@@ -227,7 +231,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cancel_approval(&mut self, call: &str) -> Result<bool> {
-        self.lock_workflow().await?;
         let cancelled = sqlx::query("UPDATE app.approvals SET status='cancelled',version=version+1 WHERE wid=$1 AND tool_call_id=$2 AND status IN ('pending','approved')")
             .bind(self.context().wid()).bind(call).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
         if cancelled {
@@ -235,7 +238,7 @@ impl PgWrite {
         }
         Ok(cancelled)
     }
-    /// D08 calls lock_workflow() first, then locks the call and re-evaluates policy, grants and secrets.
+    /// D08 locks the call and re-evaluates policy, grants and secrets.
     /// Commit the transition with its local operation or durable outbox entry. Never reopen consumed.
     pub async fn consume_approval(
         &mut self,
@@ -243,7 +246,6 @@ impl PgWrite {
         facts: &Call,
         external: Option<Effect>,
     ) -> Result<()> {
-        self.require_workflow().await?;
         if facts.device && external.is_none() {
             return Err(CoreError::Forbidden);
         }
@@ -268,7 +270,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn expire_approvals(&mut self, port: &dyn Runtime<PgWrite>) -> Result<u64> {
-        self.lock_workflow().await?;
         let now = self.approval_now().await?;
         let wid = self.context().wid();
         if self.retire_unprovable_cards(port).await? {

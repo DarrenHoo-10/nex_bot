@@ -125,7 +125,8 @@ impl Gateway {
         permits: &Permits,
     ) -> Result<Subscription> {
         let session = ctx.session().ok_or(CoreError::Unauthorized)?;
-        if ctx.wid() != self.ctx.wid()
+        let account = self.is_unified().then_some(ctx.wid());
+        if (account.is_none() && ctx.wid() != self.ctx.wid())
             || !matches!(ctx.principal(),core_domain::access::Principal::User(id) if id=="local-owner")
         {
             return Err(CoreError::Forbidden);
@@ -135,20 +136,24 @@ impl Gateway {
             ctx.request_id(),
             ActiveSpeech {
                 wid: ctx.wid(),
-                workspace: self.network.primary,
+                workspace: account.unwrap_or(self.network.primary),
                 session: session.id.clone(),
                 digest: digest.clone(),
                 permits: permits.clone(),
             },
         )?;
         self.bindings.protection.check(&digest)?;
-        let live = self
-            .read()
-            .await?
-            .primary(Some(&digest), None)
-            .await?
-            .ok_or(CoreError::Unauthorized)?;
-        if live.session != *session {
+        let live = if let Some(wid) = account {
+            self.bindings.protection.check(&wid.to_string())?;
+            self.live_session(account, session).await?
+        } else {
+            self.read()
+                .await?
+                .primary(Some(&digest), None)
+                .await?
+                .ok_or(CoreError::Unauthorized)?
+        };
+        if live.session != *session || live.digest != digest {
             return Err(CoreError::Unauthorized);
         }
         Ok(subscription)

@@ -33,6 +33,7 @@ impl<M: Send> PgTx<M> {
         .and_then(|n| n.as_i64())
         .unwrap_or(i64::MIN))
     }
+    #[cfg(all(test, feature = "test-support"))]
     pub async fn wecom_new_candidates(&mut self, approvals: bool) -> Result<bool> {
         let (kind, page) = input(approvals);
         let after = self.wecom_through(kind).await?;
@@ -45,26 +46,82 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    /// Collect ids once per workspace. Lock the corresponding progress
-    /// row before the page read, including on the first post-import page.
-    /// UNION breaks cycles in legacy delegation/job chains. The final
-    /// authorization check still follows the original ordered traversal.
-    pub async fn wecom_collect(&mut self, approvals: bool) -> Result<bool> {
-        self.lock_workflow().await?;
-        let (kind, page) = input(approvals);
-        run!(
-            self,
-            "INSERT INTO app.wecom_progress(wid,kind,through) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
-            kind,
-            i64::MIN
-        );
-        let after = one!(
-            self,
-            "SELECT to_jsonb(through) FROM app.wecom_progress WHERE wid=$1 AND kind=$2 FOR UPDATE",
-            kind
+    /// Called by the producing transaction. Do not route a delegated
+    /// answer to its parent. Only job reports and approvals follow ancestry.
+    pub(crate) async fn queue_wecom_answer(
+        &mut self,
+        id: &str,
+        task: &str,
+        report: bool,
+    ) -> Result<()> {
+        let source = if report {
+            let Some(origin) = self.wecom_origin(task).await? else {
+                return Ok(());
+            };
+            s(&origin["task_id"]).to_owned()
+        } else {
+            task.to_owned()
+        };
+        let queued = run!(self,
+            "INSERT INTO app.wecom_queue(wid,kind,id,connector_id,generation,created_at,position)
+             SELECT m.wid,'answer',m.id,o.connector_id,o.receiver_generation,m.created_ms,m.legacy_seq
+               FROM app.personal_wecom_task_origins o
+               JOIN app.personal_wecom_apps a ON (a.wid,a.connector_id,a.receiver_generation,a.bot_id)
+                    =(o.wid,o.connector_id,o.receiver_generation,o.bot_id)
+               JOIN app.message m ON m.wid=o.wid AND m.id=$2 AND m.task_id=$3
+              WHERE o.wid=$1 AND o.task_id=$4 AND m.deleted_ms IS NULL
+                AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id IN ($3,$4))
+                AND NOT EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.wid=$1 AND p.kind='tasks' AND p.target_id IN ($3,$4))
+                AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=$1 AND x.source_key='answer:'||m.id AND x.state IN ('sent','closed'))
+             ON CONFLICT (wid,kind,id) DO NOTHING",id,task,source);
+        if queued != 0 {
+            self.notify_on_commit(crate::postgres::topics::WECOM);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn queue_wecom_approval(&mut self, id: &str, call: &str) -> Result<()> {
+        let Some(task) = sqlx::query_scalar::<_, String>(
+            "SELECT task_id FROM app.tool_calls WHERE wid=$1 AND id=$2
+             AND EXISTS(SELECT FROM app.personal_wecom_apps WHERE wid=$1)",
         )
-        .and_then(|v| v.as_i64())
-        .ok_or(CoreError::Internal)?;
+        .bind(self.context().wid())
+        .bind(call)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        else {
+            return Ok(());
+        };
+        let Some(origin) = self.wecom_origin(&task).await? else {
+            return Ok(());
+        };
+        let queued = run!(self,
+            "INSERT INTO app.wecom_queue(wid,kind,id,connector_id,generation,created_at,position)
+             SELECT p.wid,'approval',p.id,o.connector_id,o.receiver_generation,p.created_at,p.legacy_seq
+               FROM app.approvals p JOIN app.personal_wecom_task_origins o ON o.wid=p.wid AND o.task_id=$3
+               JOIN app.personal_wecom_apps a ON (a.wid,a.connector_id,a.receiver_generation,a.bot_id)
+                    =(o.wid,o.connector_id,o.receiver_generation,o.bot_id)
+              WHERE p.wid=$1 AND p.id=$2 AND p.status='pending' AND p.tool_call_id=$5
+                AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id IN ($3,$4))
+                AND NOT EXISTS(SELECT FROM app.memory_pending_targets d WHERE d.wid=$1 AND d.kind='tasks' AND d.target_id IN ($3,$4))
+                AND NOT EXISTS(SELECT FROM app.personal_wecom_outbound x WHERE x.wid=$1 AND x.source_key='approval:'||p.id AND x.state IN ('sent','closed'))
+             ON CONFLICT (wid,kind,id) DO NOTHING",id,s(&origin["task_id"]),task,call);
+        if queued != 0 {
+            self.notify_on_commit(crate::postgres::topics::WECOM);
+        }
+        Ok(())
+    }
+
+    /// Recover a bounded page from an older build or import. Once sealed,
+    /// all producers register directly, including late commits. No publisher
+    /// touches the legacy cursor. The page and its CAS commit together.
+    pub async fn wecom_collect(&mut self, approvals: bool) -> Result<bool> {
+        let (kind, page) = input(approvals);
+        let after = self.wecom_through(kind).await?;
+        if after == i64::MAX {
+            return Ok(false);
+        }
         let sql=format!("WITH RECURSIVE page(id,task,created,seq,follow,visible) AS MATERIALIZED ({page}),
             links(id,task) AS (
                 SELECT id,task FROM page
@@ -100,15 +157,26 @@ impl PgWrite {
             .fetch_one(self.connection())
             .await
             .map_err(db_error)?;
-        if let Some(through) = through {
-            run!(
-                self,
-                "INSERT INTO app.wecom_progress(wid,kind,through) VALUES($1,$2,$3)
-                       ON CONFLICT(wid,kind) DO UPDATE SET through=excluded.through",
-                kind,
-                through
-            );
+        let more = count == 128;
+        let next = if more {
+            through.ok_or(CoreError::Internal)?
+        } else {
+            i64::MAX
+        };
+        let changed = run!(
+            self,
+            "INSERT INTO app.wecom_progress AS p(wid,kind,through) VALUES($1,$2,$3)
+             ON CONFLICT(wid,kind) DO UPDATE SET through=excluded.through WHERE p.through=$4",
+            kind,
+            next,
+            after
+        );
+        if changed != 1 {
+            return Err(CoreError::Busy);
         }
-        Ok(count == 128)
+        if count != 0 {
+            self.notify_on_commit(crate::postgres::topics::WECOM);
+        }
+        Ok(more)
     }
 }

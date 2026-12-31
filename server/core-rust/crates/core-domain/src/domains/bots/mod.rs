@@ -107,48 +107,62 @@ impl Access {
         Ok(())
     }
 }
-/// Counts contributed by other domains, read inside the locked transaction.
-/// revision also covers tables installed after D06, e.g. attachment revisions.
+/// Live work only. Display history never participates in confirmation.
 #[derive(Default)]
 pub struct Impact {
-    pub revision: String,
-    pub pending: i64,
-    pub unknown: i64,
-    pub attachments: i64,
-    pub memories: i64,
-    pub routines: i64,
+    pub open: Option<(String, String)>,
+    pub pending: bool,
+    pub unknown: bool,
+    pub attachments: bool,
 }
 impl Impact {
-    pub fn blockers(&self, open: i64, status: &str, objective: &str) -> Vec<String> {
+    pub fn blocked(&self) -> bool {
+        self.open.is_some() || self.pending || self.unknown || self.attachments
+    }
+
+    pub fn stoppable(&self) -> bool {
+        (self.open.is_some() || self.pending) && !self.attachments
+    }
+
+    pub fn blockers(&self, locale: &str) -> Vec<String> {
+        let english = locale == "en";
+        let label = |zh, en| if english { en } else { zh };
         let mut out = Vec::new();
-        if open > 0 {
-            let label = match status {
-                "queued" => "排队中",
-                "running" => "执行中",
-                "awaiting_approval" => "等你批准",
-                "paused" => "已暂停",
-                "needs_reconciliation" => "需核对结果",
-                "cancelling" => "停止中",
+        if let Some((status, objective)) = &self.open {
+            let state = match status.as_str() {
+                "queued" => label("排队中", "Queued"),
+                "running" => label("执行中", "Running"),
+                "awaiting_approval" => label("等你批准", "Awaiting approval"),
+                "paused" => label("已暂停", "Paused"),
+                "needs_reconciliation" => label("需核对结果", "Needs review"),
+                "cancelling" => label("停止中", "Stopping"),
                 s => s,
             };
             let s = objective.split_whitespace().collect::<Vec<_>>().join(" ");
             let phrase = String::from_utf16_lossy(&s.encode_utf16().take(28).collect::<Vec<_>>());
-            let detail = if !phrase.is_empty() {
-                format!("（如「{phrase}」· {label}）")
-            } else if !label.is_empty() {
-                format!("（{label}）")
-            } else {
-                String::new()
-            };
-            out.push(format!("{open} 个未结束任务{detail}"));
+            out.push(match (english, phrase.is_empty()) {
+                (true, true) => format!("Unfinished task ({state})"),
+                (true, false) => format!("Unfinished task (“{phrase}” · {state})"),
+                (false, true) => format!("未结束任务（{state}）"),
+                (false, false) => format!("未结束任务（「{phrase}」· {state}）"),
+            });
         }
-        for (n, label) in [
-            (self.pending, "条排队中的话题消息"),
-            (self.unknown, "项待核对的工具调用"),
-            (self.attachments, "个处理中的附件"),
+        for (blocked, reason) in [
+            (
+                self.pending,
+                label("排队中的话题消息", "Queued topic messages"),
+            ),
+            (
+                self.unknown,
+                label("待核对的工具调用", "Tool calls awaiting review"),
+            ),
+            (
+                self.attachments,
+                label("处理中的附件", "Attachment uploads in progress"),
+            ),
         ] {
-            if n > 0 {
-                out.push(format!("{n} {label}"))
+            if blocked {
+                out.push(reason.to_owned())
             }
         }
         out
@@ -429,18 +443,21 @@ mod tests {
             );
         }
         let impact = Impact {
-            pending: 1,
-            unknown: 2,
-            attachments: 3,
-            ..Default::default()
+            open: Some(("running".into(), " first\n  task ".into())),
+            pending: true,
+            unknown: true,
+            attachments: true,
         };
+        assert!(impact.blocked());
+        assert!(!impact.stoppable());
+        assert_eq!(impact.blockers("en")[2], "Tool calls awaiting review");
         assert_eq!(
-            impact.blockers(1, "running", " first\n  task "),
+            impact.blockers("zh"),
             vec![
-                "1 个未结束任务（如「first task」· 执行中）",
-                "1 条排队中的话题消息",
-                "2 项待核对的工具调用",
-                "3 个处理中的附件"
+                "未结束任务（「first task」· 执行中）",
+                "排队中的话题消息",
+                "待核对的工具调用",
+                "处理中的附件"
             ]
         );
     }

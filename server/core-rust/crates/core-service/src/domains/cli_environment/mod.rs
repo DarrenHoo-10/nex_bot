@@ -33,7 +33,7 @@ pub struct Services {
     pub executor: Arc<dyn Executor>,
     pub sessions: Arc<dyn Sessions<PgRead, PgWrite>>,
     pub flows: Flows,
-    pub stats: Option<stats::Client>,
+    pub stats: Option<Arc<stats::Client>>,
     pub identity: Arc<dyn stats::Identity>,
     pub audit: Arc<dyn Audit>,
 }
@@ -55,6 +55,7 @@ macro_rules! route {
 pub const ROUTES: &[Route] = &[
     route!("accounts", get),
     route!("accounts/default", post),
+    route!("accounts/pool-scan", post, read_post, Normal).authenticate_only(),
     route!("accounts/probe", post),
     route!("accounts/remove", post),
     route!("accounts/shell-import", post),
@@ -214,7 +215,7 @@ impl Request<'_> {
             .await?;
         let l = self.link(dev);
         Ok(
-            json!({"accounts":a,"api":l.as_ref().is_some_and(|l|l.has("accountApi")),"shell":l.as_ref().is_some_and(|l|l.has("accountShell"))}),
+            json!({"accounts":a,"api":l.as_ref().is_some_and(|l|l.has("accountApi")),"shell":l.as_ref().is_some_and(|l|l.has("accountShell")),"pool":l.as_ref().is_some_and(|l|l.has("agyPool"))}),
         )
     }
     async fn edit_tree(&self, route: &str, v: &Value) -> Result<Value> {
@@ -281,7 +282,6 @@ impl Request<'_> {
         if route == "sessions/branch" {
             let req = sessions::branch(v)?;
             let mut tx = store.write(self.ctx, self.write_fence()?).await?;
-            tx.lock_workflow().await?;
             self.svc
                 .audit
                 .record(
@@ -328,9 +328,16 @@ impl Request<'_> {
             check(dev == d && engine == e)?;
             return Ok(fields(&reply, &["key", "permissions", "applied"]));
         }
-        accounts::id(&v["accountId"])?;
+        let target = accounts::id(&v["accountId"])?;
         let link = self.link(dev).ok_or_else(|| cli(Code::DeviceOffline, ""))?;
         link.ready()?;
+        // Reject a known mutation before stopping a session. The binding
+        // trigger also checks at commit after any device I/O.
+        store
+            .read(self.ctx)
+            .await?
+            .cli_check_account_available(dev, target)
+            .await?;
         let request = sessions::SwitchRequest {
             key,
             actor: self.actor,

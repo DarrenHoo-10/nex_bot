@@ -1,4 +1,4 @@
-//! Assemble D08 review material under the same workflow lock as the card.
+//! Assemble D08 review material in the card transaction.
 use super::*;
 
 impl PgWrite {
@@ -12,7 +12,6 @@ impl PgWrite {
         id: &str,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<Option<Review>> {
-        self.lock_workflow().await?;
         let row:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object(
           'call',c.id,'tool',c.tool_name,'summary',c.arguments_json,'hash',a.argument_hash,'policy',a.bot_policy_version,
           'expires',a.expires_at,'task',t.id,'bot',b.name,'objective',t.objective,'session',t.authorized_session_id)

@@ -141,6 +141,7 @@ interface SelectedSessionPaneHostProps {
   sideCount: number;
   stream: SessionPaneProps["stream"];
   requests: SessionPaneProps["requests"];
+  answerError: string | undefined;
   now: number;
   echo: SessionPaneProps["echo"];
   onEchoSettled: SessionPaneProps["onEchoSettled"];
@@ -169,6 +170,7 @@ interface SelectedSessionPaneHostProps {
     restoreSide(tabId: string): void;
     openFloat?: (key: CliSessionKey) => Promise<void>;
     answer(key: CliSessionKey, id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean): Promise<void>;
+    clearAnswerError(key: CliSessionKey): void;
     dismissRequests(key: CliSessionKey, ids: string[]): void;
     forkCliSession(session: CliSessionView, at?: CliForkPoint): Promise<void>;
     retryLaunch(id: string): void;
@@ -182,7 +184,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
     paneSession, rawPaneAttention, selectedDevice, selectedWorker, selectedTeamRuns,
     leadTitle, meta, title, bots, onOpenBot, onCancelDispatch, reportDraft, review,
     launching, statusConnected, dark, paneVisible, transcriptPaneVisible, canSidePane,
-    canBranchReply, canOpenFloat, collapsedTabId, sideCount, stream, requests, now,
+    canBranchReply, canOpenFloat, collapsedTabId, sideCount, stream, requests, answerError, now,
     echo, onEchoSettled, onBack, backLabel, back, onSelectSession, onTeamPause,
     onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer,
     permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, autoFocusComposer,
@@ -280,6 +282,10 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
       handlersRef.current.answer(requestTargetKey, id, decision, answers, always),
     [requestTargetKey],
   );
+  const handleDismissAnswerError = useCallback(
+    () => handlersRef.current.clearAnswerError(requestTargetKey),
+    [requestTargetKey],
+  );
   const handleDismissRequests = useCallback(
     (ids: string[]) => handlersRef.current.dismissRequests(requestTargetKey, ids),
     [requestTargetKey],
@@ -338,6 +344,8 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
       requests={requests}
       now={now}
       onAnswer={handleAnswer}
+      answerError={answerError}
+      onDismissAnswerError={handleDismissAnswerError}
       onDismissRequests={handleDismissRequests}
       onBranchReply={canBranchReply ? handleBranchReply : undefined}
       features={selectedDevice?.cliAgents?.features}
@@ -1567,6 +1575,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   sideCount={sideChats.selected || collapsedTab ? 0 : sideChats.tabs.filter(t=>t.id!==sideChats.executionId && !t.pinned).length}
                   stream={stream}
                   requests={requests.store.get(launching?.target ?? paneSession.key)}
+                  answerError={requests.errors.get(launching?.target ?? paneSession.key)}
                   now={requests.now}
                   echo={launcher.echo(paneSession.key)}
                   onEchoSettled={launcher.clearEcho}
@@ -1595,6 +1604,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                     restoreSide: (tabId) => sideChats.select(tabId),
                     openFloat,
                     answer,
+                    clearAnswerError: requests.clearError,
                     dismissRequests: requests.dismiss,
                     forkCliSession,
                     retryLaunch: (id) => launcher.retry(id),

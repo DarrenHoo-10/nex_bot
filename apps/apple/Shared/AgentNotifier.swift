@@ -311,11 +311,22 @@ final class AgentNotifier: NSObject, CliNotifying {
     }
 }
 
+/// Transfers an Objective-C notification completion handler across a main-queue hop.
+private struct NotificationCallbackBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 extension AgentNotifier: UNUserNotificationCenterDelegate {
+    // `UNUserNotificationCenterDelegate` is an Objective-C protocol whose Swift `async`
+    // bridge returns on the cooperative pool when declared `nonisolated`, invoking UIKit's
+    // completion handler off the main thread and crashing snapshot/state restoration.
+    // Implement the completion-handler methods directly and finish on the main queue.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        let finish = NotificationCallbackBox(value: completionHandler)
         #if os(iOS)
         let content = notification.request.content
         let info = content.userInfo
@@ -332,28 +343,32 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
         case .critical: level = .critical
         @unknown default: level = .active
         }
-        return await MainActor.run {
-            AgentNotifier.shared.foregroundPresentationOptions(
-                session: session,
-                cliKey: cliKey,
-                botID: botID,
-                kind: kind,
-                interruptionLevel: level,
-                hasSound: hasSound
-            )
+        DispatchQueue.main.async {
+            let options = MainActor.assumeIsolated {
+                AgentNotifier.shared.foregroundPresentationOptions(
+                    session: session,
+                    cliKey: cliKey,
+                    botID: botID,
+                    kind: kind,
+                    interruptionLevel: level,
+                    hasSound: hasSound
+                )
+            }
+            finish.value(options)
         }
         #else
-        if notification.request.content.userInfo["kind"] as? String == BotNotificationKind.knowledgeReminder.rawValue {
-            return []
+        let suppress = notification.request.content.userInfo["kind"] as? String == BotNotificationKind.knowledgeReminder.rawValue
+        DispatchQueue.main.async {
+            finish.value(suppress ? [] : [.banner, .sound])
         }
-        return [.banner, .sound]
         #endif
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
         let info = response.notification.request.content.userInfo
         let cliKey = info["cliSessionKey"] as? String
         let botID = info["botID"] as? String
@@ -366,8 +381,12 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
             key: cliKey, botID: botID, requestID: info["requestID"] as? String,
             preview: kind == nil ? response.notification.request.content.body : nil
         ) : nil
-        await MainActor.run {
-            AgentNotifier.shared.open(session: session, cliKey: cliKey, botID: botID, waiting: waiting)
+        let finish = NotificationCallbackBox(value: completionHandler)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                AgentNotifier.shared.open(session: session, cliKey: cliKey, botID: botID, waiting: waiting)
+            }
+            finish.value()
         }
     }
 }

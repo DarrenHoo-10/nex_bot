@@ -571,7 +571,7 @@ struct AuthFieldContainer<Content: View>: View {
     #if os(macOS)
     private static var labelFont: Font { Theme.font(12, weight: .medium) }
     #else
-    private static var labelFont: Font { .footnote.weight(.semibold) }
+    private static var labelFont: Font { Font.footnote.weight(.semibold) }
     #endif
 }
 

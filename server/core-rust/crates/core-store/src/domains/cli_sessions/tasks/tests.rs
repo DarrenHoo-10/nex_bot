@@ -16,7 +16,6 @@ async fn scenario(db: Database) {
         VALUES(app.current_wid(),'d:pi:sample','d','pi','sample','','/demo','idle',1,1,1);
         INSERT INTO app.cli_summary_settings(wid,id,connection_id,model,version) VALUES(app.current_wid(),1,'provider','model',1);").await;
     let mut tx = store.write(&ctx, &f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let now = now_ms();
     tx.cli_event(KEY,&json!({"type":"cli.turns","deviceNow":now,"turns":[{"turnId":"t1","startedAt":now-500,"endedAt":now-100,"outcome":"end","events":[]}]}),&c,"ws","owner").await.unwrap();
     let meta = tx.cli_timeline_sessions(&[KEY], true, false).await.unwrap();
@@ -140,7 +139,6 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let socket = Uuid::new_v4();
         super::super::postgres_tests::connect(&mut tx, socket).await;
         let keys = ["d:pi:sample", "d:pi:other", "d:pi:seen", "d:pi:gone"];
@@ -151,6 +149,12 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         )
         .await
         .unwrap();
+        let mut notices = store.subscribe_topics();
+        assert!(tx.cli_task_deadline("attention").await.unwrap().is_none());
+        assert!(!tx.cli_queue_active().await.unwrap());
+        // A saved legacy opt-in must not enqueue a prediction after retirement.
+        sqlx::query("INSERT INTO app.cli_next_step_settings(wid,id,enabled,updated_at) VALUES(app.current_wid(),1,1,1)")
+            .execute(tx.connection()).await.unwrap();
         let early = now_ms();
         for (i, key) in keys.iter().enumerate() {
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
@@ -160,6 +164,9 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
             tx.cli_plan_turn(key, &event, &c).await.unwrap();
             tx.cli_plan_turn(key, &event, &c).await.unwrap();
         }
+        assert!(tx.cli_task_deadline("attention").await.unwrap().unwrap() >= early + 300);
+        assert!(tx.cli_task_deadline("next_step").await.unwrap().is_none());
+        assert!(tx.cli_mobile_deadline().await.unwrap().is_some());
         let snapshot = tx.cli_attention().await.unwrap();
         assert_eq!(snapshot["unread"], 0);
         assert_eq!(snapshot["needsYou"], 0);
@@ -222,10 +229,21 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         let Reservation::New(id) = tx.cli_reserve(&req, &c).await.unwrap() else {
             panic!("fresh intent")
         };
+        assert!(tx.cli_queue_active().await.unwrap());
+        assert!(notices.try_recv().is_err());
         tx.commit().await.unwrap();
+        let mut topics = Vec::new();
+        while let Ok(notice) = notices.try_recv() {
+            topics.push(notice.topic);
+        }
+        assert!(topics.contains(&"cli.attention"));
+        assert!(topics.contains(&"cli.supervision"));
         db.seed(&store,&ctx,&fence,"UPDATE app.cli_tasks SET updated_at=0 WHERE wid=app.current_wid() AND kind='supervision'").await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
+        assert_eq!(
+            tx.cli_task_deadline("supervision").await.unwrap(),
+            Some(120001)
+        );
         let resumed = tx
             .cli_take_task("supervision", None, &c)
             .await
@@ -280,7 +298,6 @@ async fn verdicts_are_versioned_and_aborted_replies_are_not_automatic() {
            INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
            VALUES(app.current_wid(),'d:pi:sample','d','pi','sample','','/demo','running',1,1,1);").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let frame = json!({"items":[{"id":"a","kind":"assistant","text":"test","replyPhase":"final","ts":1,"seq":1},{"id":"b","kind":"turn","phase":"aborted","ts":2,"seq":2}],"epoch":1});
         tx.cli_history(KEY, &frame, &c).await.unwrap();
         assert!(!tx.cli_translatable(KEY, "a", &c).await.unwrap());
@@ -304,6 +321,59 @@ async fn verdicts_are_versioned_and_aborted_replies_are_not_automatic() {
         assert!(tx.cli_verdict(KEY, "a", "h").await.unwrap().is_none());
         assert!(tx.cli_verdict(KEY, "a", "new").await.unwrap().is_none());
         tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
+async fn child_sessions_never_report_unread_attention() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let old = now_ms() - 60_000;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!(
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,derived,last_activity_at,first_seen_at,updated_at) VALUES
+                   (app.current_wid(),'d:pi:root','d','pi','root','','/demo','idle',false,1,1,1),
+                   (app.current_wid(),'d:pi:fork','d','pi','fork','','/demo','idle',false,1,1,1),
+                   (app.current_wid(),'d:pi:worker','d','pi','worker','','/demo','idle',false,1,1,1),
+                   (app.current_wid(),'d:pi:derived','d','pi','derived','','/demo','idle',true,1,1,1);
+                 INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,parent_id,kind,title,created_at,updated_at) VALUES
+                   (app.current_wid(),'wb-root','d:pi:root','d','pi',NULL,'main','root',1,1),
+                   (app.current_wid(),'wb-fork','d:pi:fork','d','pi','wb-root','fork','fork',1,1);
+                 INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                   VALUES(app.current_wid(),'run-1','d:pi:root','d','team','/demo','{{}}','active',1,1);
+                 INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+                   VALUES(app.current_wid(),'w-1','run-1','w1','pi','d','d:pi:worker','/demo','full','active',1,1);
+                 INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,seen_at) VALUES
+                   (app.current_wid(),'d:pi:root','ws','owner','done',{old},{old},{old},'end',0),
+                   (app.current_wid(),'d:pi:fork','ws','owner','done',{old},{old},{old},'end',0),
+                   (app.current_wid(),'d:pi:worker','ws','owner','done',{old},{old},{old},'end',0),
+                   (app.current_wid(),'d:pi:derived','ws','owner','done',{old},{old},{old},'end',0);"
+            ),
+        )
+        .await;
+        let mut tx = store.read(&ctx).await.unwrap();
+        let snap = tx.cli_attention().await.unwrap();
+        assert_eq!(snap["unread"], 1);
+        let sessions = snap["sessions"].as_array().unwrap();
+        let phase_of = |key: &str| {
+            sessions
+                .iter()
+                .find(|s| s["key"] == key)
+                .and_then(|s| s["phase"].as_str())
+                .unwrap()
+        };
+        assert_eq!(phase_of("d:pi:root"), "done");
+        assert_eq!(phase_of("d:pi:fork"), "idle");
+        assert_eq!(phase_of("d:pi:worker"), "idle");
+        assert_eq!(phase_of("d:pi:derived"), "idle");
+        assert!(sessions.iter().all(|s| s.get("isChild").is_none()));
     }
     isolated(run).await
 }

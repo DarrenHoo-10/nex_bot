@@ -167,7 +167,6 @@ impl PgWrite {
     }
     /// Returns the connection to bind in D06 and the legacy response.
     pub async fn save_bot_model(&mut self, bot: &Bot<'_>, v: &Value) -> Result<(String, Value)> {
-        self.lock_workflow().await?;
         let book = self.selection_book(Some(bot.id)).await?;
         let current = book
             .bot_connection(bot)

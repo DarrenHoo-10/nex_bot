@@ -61,19 +61,10 @@ pub fn sources(action: &str) -> Option<Rule> {
             ],
             scoped: &[Group],
         },
+        // Reserved for old Stock report proposals. No private D19 operation
+        // consumes these subscriptions, even when the destination was a DM.
         "agent.feishuDelivery" => Rule {
-            allowed: &[
-                OwnerChat,
-                PrivateTopic,
-                PublicTopic,
-                ChannelOwner,
-                Group,
-                Job,
-                Routine,
-                Delegated,
-                ExternalBot,
-                Finance,
-            ],
+            allowed: &[],
             scoped: &[],
         },
         "tool.search" | "todo.list" | "todo.save" | "todo.delete" | "secret.list"

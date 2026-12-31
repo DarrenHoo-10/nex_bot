@@ -157,7 +157,7 @@ async fn seed_runtime_projections(
         ..Default::default()
     };
     let mut tx = store.write(ctx, fence).await.unwrap();
-    tx.library_lock().await.unwrap();
+    tx.ensure_library_settings().await.unwrap();
     for id in ["a", "b", "c", "d", "e"] {
         let page = Page {
             id: id.into(),

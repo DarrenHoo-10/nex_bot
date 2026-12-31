@@ -96,6 +96,7 @@ fn cli_capability(v: &Value) -> Option<Value> {
         "harnessInstall",
         "accountApi",
         "accountShell",
+        "agyPool",
     ];
     fn list(data: &Value, known: &[&str], max: usize, strict: bool) -> Option<Value> {
         let rows = data.as_array().filter(|a| a.len() <= max)?;

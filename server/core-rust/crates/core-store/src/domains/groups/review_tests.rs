@@ -140,7 +140,6 @@ async fn bot_retirement_queues_before_group_write_while_history_remains_readable
             port: &p,
         };
         let mut archive = store.write(&ctx, &f).await.expect("archive");
-        archive.lock_workflow().await.expect("D06");
         sqlx::query("SELECT id FROM app.bots WHERE wid=$1 AND id='b' FOR UPDATE")
             .bind(db.wid)
             .execute(archive.connection())
@@ -194,7 +193,6 @@ async fn bad_delivery_does_not_rollback_other_bot_or_delay_full_cleanup() {
             port: &p,
         };
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("lock");
         sqlx::query("INSERT INTO app.group_projection_cleanup(wid,runtime_id) SELECT $1,'cleanup:'||n FROM generate_series(1,25)n").bind(db.wid).execute(tx.connection()).await.expect("cleanup");
         for (bot, content) in [("b", "bad item"), ("c", "ok")] {
             tx.group_command(
@@ -225,7 +223,6 @@ async fn returns_choose_a_live_local_fallback_and_continue_full_batches() {
         let (store, ctx, f) = setup(&db).await;
         let p = Adapter::default();
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("workflow");
         sqlx::query("UPDATE app.native_groups SET lead_bot_id=NULL WHERE wid=$1")
             .bind(db.wid)
             .execute(tx.connection())
@@ -308,7 +305,6 @@ async fn external_summary_matches_preview_and_respects_previous_round_upper_boun
             SELECT app.current_wid(),task,'one','root',msg,bot,stage,status,'',task,1,1 FROM
             (VALUES('v','old','b','opinion','done'),('f','old','c','opinion','failed'),('s','old','b','summary','done'),('a','next','b','respond','done'),('ext:1:delivery','next','d','summary','running')) x(task,msg,bot,stage,status);").await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("workflow");
         let msg: Value = sqlx::query_scalar(
             "SELECT to_jsonb(m) FROM app.group_messages m WHERE m.wid=$1 AND id='next'",
         )
@@ -359,7 +355,6 @@ async fn busy_delivery_stays_queued_while_sibling_commits() {
             port: &p,
         };
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("lock");
         sqlx::query("INSERT INTO app.group_projection_cleanup(wid,runtime_id) SELECT $1,'cleanup:'||n FROM generate_series(1,25)n").bind(db.wid).execute(tx.connection()).await.expect("cleanup");
         for (bot, content) in [("b", "busy item"), ("c", "ok")] {
             tx.group_command(
@@ -405,7 +400,6 @@ async fn concurrent_invites_append_under_the_parent_lock() {
         let adapter = Adapter::default();
         let invite = async |bot: &str| {
             let mut tx = store.write(&ctx, &f).await?;
-            tx.lock_workflow().await?;
             let room = tx.room(&adapter, "one").await?;
             let mut ids = room.members.into_iter().map(|m| m.id).collect::<Vec<_>>();
             ids.push(bot.into());
@@ -564,6 +558,41 @@ async fn file_access_checks_identity_membership_and_archive_before_upload() {
             tx.check_external_group_upload(&p, &hash, "two").await,
             Err(CoreError::Forbidden)
         );
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn remote_group_files_keep_membership_boundary_and_no_workspace_size_limit() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        let key = VaultKey::from_root(&[1; 32], None).unwrap();
+        let svc = Services {
+            port: &p,
+            key: &key,
+        };
+        let encrypted = key.encrypt("YWJj").unwrap();
+        let digest = core_domain::legacy_digest::hash(&encrypted);
+        db.seed(&store,&ctx,&f,&format!("INSERT INTO app.group_files(wid,id,group_id,message_id,session_id,name,size,mime,ciphertext,created_at,object_key,ciphertext_hash)
+            VALUES(app.current_wid(),'remote','one','old','owner','old.txt',3,'text/plain','',1,'key','{digest}'),
+                  (app.current_wid(),'archive','one','old','owner','existing.zip',209715200,'application/zip','local',1,NULL,NULL)")).await;
+        let upload =
+            PreparedUpload::prepare(&svc, &json!({"name":"new.txt","data":"dGVzdA=="})).unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.store_group_upload(&svc, "one", upload).await.unwrap();
+        tx.commit().await.unwrap();
+        let bot = principal(db.wid, Principal::ExternalBot("d".into()), false)
+            .await
+            .unwrap();
+        let mut read = store.read(&bot).await.unwrap();
+        let file = read.group_file_snapshot(&p, "one", "remote").await.unwrap();
+        let (_, object, hash, size) = file.remote().unwrap().unwrap();
+        assert_eq!((object, hash, size), ("key", digest.as_str(), 3));
+        assert_eq!(file.open(&key, Some(encrypted)).unwrap()["data"], "YWJj");
+        p.boundary.store(i64::MAX, Ordering::Relaxed);
+        assert!(read.group_file_snapshot(&p, "one", "remote").await.is_err());
+        assert!(read.group_file_snapshot(&p, "two", "remote").await.is_err());
     }
     isolated(scenario).await;
 }

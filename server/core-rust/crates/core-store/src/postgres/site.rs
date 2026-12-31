@@ -232,6 +232,74 @@ impl PgStore {
         Ok(self)
     }
 
+    /// Verify and activate a shared-database workspace (`W`) store on its exact
+    /// `RUST_ACTIVE` lease for `(app_wid, cut_id, cut_epoch)`.
+    /// Keeps every security check from `pin_forward_workspace` plus explicit
+    /// non-superuser / non-bypassrls validation, omitting only the per-cut
+    /// database name requirement because one shared database hosts multiple `cut_id`s.
+    pub async fn pin_shared_workspace(
+        self,
+        expected_key: &str,
+        workspace_core_id: &str,
+    ) -> Result<Self> {
+        use core_domain::site::account::valid_workspace_key;
+        let wid = self.permit.wid;
+        let cut_id = self.permit.cut_id;
+        let cut_epoch = self.permit.cut_epoch;
+        if self.edge
+            || self.has_owner_pin()
+            || wid.is_nil()
+            || cut_id.is_nil()
+            || cut_epoch == 0
+            || wid == cut_id
+            || !valid_workspace_key(expected_key)
+            || workspace_core_id.trim().is_empty()
+            || workspace_core_id != workspace_core_id.trim()
+            || workspace_core_id == "personal"
+            || workspace_core_id.chars().any(char::is_control)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        // Claims and proves exact active `RUST_ACTIVE` lease for `(app_wid, cut_id, cut_epoch)`
+        // and runs `bind_writer` + outbox recovery + `app.sync_head` boot registration.
+        self.activate().await?;
+
+        let mut tx = self.scoped(true).await?;
+        sqlx::query("SELECT control.check_read($1,$2,$3)")
+            .bind(cut_id)
+            .bind(number(cut_epoch)?)
+            .bind(self.boot)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let ok: bool = sqlx::query_scalar(
+            "SELECT current_user=session_user
+              AND NOT pg_is_in_recovery()
+              AND EXISTS(SELECT FROM pg_catalog.pg_roles r
+                         WHERE r.rolname=session_user AND NOT r.rolsuper AND NOT r.rolbypassrls)
+              AND control.allowed($1,ARRAY['runtime'::text])
+              AND NOT control.import_open($1)
+              AND NOT (CASE WHEN to_regclass('control.forward_stream') IS NOT NULL
+                       THEN has_table_privilege(current_user,to_regclass('control.forward_stream'),'SELECT')
+                       ELSE false END)
+              AND EXISTS(SELECT FROM app.sync_head WHERE wid=$1)
+              AND (SELECT count(*) FROM app.users WHERE wid=$1)=1
+              AND EXISTS(SELECT FROM app.users WHERE wid=$1 AND id='local-owner' AND status='active')
+              AND EXISTS(SELECT FROM app.memberships WHERE wid=$1 AND workspace_id='personal' AND user_id='local-owner' AND status='active')
+              AND NOT EXISTS(SELECT FROM app.feishu_shared_apps WHERE wid=$1)
+              AND NOT EXISTS(SELECT FROM app.stock_finance_bindings WHERE wid=$1)",
+        )
+        .bind(wid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if !ok {
+            return Err(CoreError::Forbidden);
+        }
+        tx.rollback().await.map_err(db_error)?;
+        Ok(self)
+    }
+
     async fn bound_owner(&self, primary: Uuid) -> Result<core_domain::site::account::SiteOwner> {
         use core_domain::site::account::SiteOwner;
         let edge = self.permit.wid;
@@ -280,7 +348,11 @@ impl PgStore {
             .username(&cfg.role)
             .database(&cfg.database)
             .ssl_mode(PgSslMode::Disable)
-            .options([("statement_timeout", "5000"), ("lock_timeout", "1000")]);
+            .options([
+                ("statement_timeout", "5000"),
+                ("lock_timeout", "1000"),
+                ("jit", "off"),
+            ]);
         let pool = PgPoolOptions::new()
             .max_connections(role.pool())
             .acquire_timeout(Duration::from_secs(2))

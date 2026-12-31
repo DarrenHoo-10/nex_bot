@@ -2,10 +2,14 @@ mod payloads;
 mod push;
 mod results;
 use crate::{
-    ReadTx,
-    postgres::{PgTx, PgWrite, db_error},
+    ReadTx, Store,
+    postgres::{PgStore, PgTx, PgWrite, db_error},
 };
-use core_domain::{Result, domains::sync_push::Head};
+use core_domain::{
+    Result,
+    access::{WorkspaceContext, WriteFence},
+    domains::sync_push::Head,
+};
 use core_wire::domains::sync_push::{Removed, Retention, Snapshot};
 pub use payloads::*;
 pub use push::*;
@@ -91,25 +95,54 @@ impl<M: Send> PgTx<M> {
         })
     }
 }
+impl PgStore {
+    /// Timer recovery only. Drop the scoped read before opening a fenced
+    /// write, including on single-connection pools. The claim stays authoritative.
+    pub async fn has_pending_sync(&self, ctx: &WorkspaceContext) -> Result<bool> {
+        let mut tx = self.read(ctx).await?;
+        sqlx::query_scalar("SELECT control.sync_pending()")
+            .fetch_one(tx.connection())
+            .await
+            .map_err(db_error)
+    }
+
+    /// One bounded transaction per batch. The claim, cursor and event are
+    /// atomic. Even when COMMIT is ambiguous we can just list again.
+    pub async fn publish_sync(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<bool> {
+        let mut tx = self.write(ctx, fence).await?;
+        let count: i32 = sqlx::query_scalar("SELECT control.publish_sync()")
+            .fetch_one(tx.connection())
+            .await
+            .map_err(db_error)?;
+        if count > 0 {
+            // Requeueing the publisher's own state event would never drain.
+            tx.commit_sync().await?;
+        }
+        Ok(count == 512)
+    }
+}
+
 impl PgWrite {
     pub async fn prune_sync(&mut self) -> Result<bool> {
         let wid = self.context().wid();
         let deleted=sqlx::query("DELETE FROM app.sync_event WHERE wid=$1 AND seq IN (
           SELECT seq FROM app.sync_event WHERE wid=$1 AND seq<(SELECT cursor_value-10000 FROM app.sync_head WHERE wid=$1)
-          ORDER BY seq LIMIT 512 FOR UPDATE SKIP LOCKED)")
+          ORDER BY seq LIMIT 512)")
             .bind(wid).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         Ok(deleted == 512)
     }
-    /// Called last by the isolated D08 retention transaction. Holding the head
-    /// until commit proves no intervening non-retention epoch can be skipped.
+    /// Called last by the isolated D08 retention transaction. At publication
+    /// the writer checks that no other privacy epoch intervened.
     pub async fn record_call_retention(&mut self, tasks: &[String]) -> Result<()> {
         let wid = self.context().wid();
-        let previous: i64 =
-            sqlx::query_scalar("SELECT privacy_epoch FROM app.sync_head WHERE wid=$1 FOR UPDATE")
-                .bind(wid)
-                .fetch_one(self.connection())
-                .await
-                .map_err(db_error)?;
+        let previous: i64 = sqlx::query_scalar(
+            "SELECT privacy_epoch,set_config('app.retention_epoch',(privacy_epoch+1)::text,true)
+                FROM app.sync_head WHERE wid=$1",
+        )
+        .bind(wid)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
         sqlx::query(
             "INSERT INTO app.sync_retention AS r(wid,epoch,since,tasks) VALUES($1,$2+1,$2,$3)
  ON CONFLICT(wid) DO UPDATE SET epoch=excluded.epoch,tasks=excluded.tasks,
@@ -170,3 +203,6 @@ impl crate::postgres::PgRead {
             .map_err(db_error)
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests;

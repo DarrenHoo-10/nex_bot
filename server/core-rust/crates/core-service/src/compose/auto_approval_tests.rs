@@ -220,7 +220,6 @@ async fn bot_reviews(
              INSERT INTO app.personal_feishu_messages(wid,message_id,app_id,chat_id,chat_type,sender_open_id,created_at,state,task_id,conversation_id)
              VALUES(app.current_wid(),'{name}','app','chat','p2p','owner',1,'routed','{name}','{name}');")).await;
         let mut tx = store.write(ctx, f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let operation = tx.operation(name).await.unwrap();
         workspace.approval(&mut tx, &operation).await.unwrap();
         tx.commit().await.unwrap();

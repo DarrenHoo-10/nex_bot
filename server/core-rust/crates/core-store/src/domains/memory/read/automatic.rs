@@ -23,20 +23,39 @@ const AGENT_RIGHTS: &str = r#"
  )
 "#;
 
-// Hash each authorized source once, irrespective of how many facts cite it.
-// The map is a scalar InitPlan. A missing or malformed reference fails closed.
+// Fetch only current refs for the candidate page. Every element contributes
+// a vote, including duplicates and malformed refs. IS TRUE turns NULL into a
+// rejection before bool_and, and an empty array cannot form a group.
 const VERIFIED_REFS: &str = r#"
-    jsonb_array_length(m.refs_json::jsonb)>0 AND NOT EXISTS (
-        SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
-        WHERE (
-            ((SELECT msgs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
-             AND ((SELECT msgs FROM source_hashes)->(ref->>'id')->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
-            OR
-            ((SELECT briefs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
-             AND ((SELECT briefs FROM source_hashes)->(ref->>'id')->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
-        ) IS NOT TRUE
+    page_refs AS MATERIALIZED (
+      SELECT m.wid,m.id,m.bot_id,m.topic_owner,r.ref_id,r.ref_hash
+      FROM candidates m JOIN LATERAL (
+        SELECT ref_id,ref_hash FROM app.assistant_memory_refs
+        WHERE wid=m.wid AND memory_id=m.id AND history_version IS NULL OFFSET 0
+      ) r ON true
+    ), source_ids AS MATERIALIZED (
+      SELECT DISTINCT ref_id AS id FROM page_refs WHERE ref_id IS NOT NULL
+    ), source_hashes AS MATERIALIZED (
+      SELECT
+        (SELECT jsonb_object_agg(s.id,jsonb_build_array(s.bot_id,s.content_hash))
+         FROM originals s WHERE s.id=ANY(ARRAY(SELECT id FROM source_ids))) AS msgs,
+        (SELECT jsonb_object_agg('episode:'||e.id,jsonb_build_array(e.bot_id,e.content_hash))
+         FROM episodes e WHERE e.id=ANY(ARRAY(SELECT substr(id,9) FROM source_ids WHERE starts_with(id,'episode:')))) AS briefs
+    ), leaves AS MATERIALIZED (
+      SELECT m.wid,m.id FROM page_refs m GROUP BY m.wid,m.id
+      HAVING bool_and((
+        ((SELECT msgs FROM source_hashes)->m.ref_id->>1=m.ref_hash
+         AND ((SELECT msgs FROM source_hashes)->m.ref_id->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
+        OR
+        ((SELECT briefs FROM source_hashes)->m.ref_id->>1=m.ref_hash
+         AND ((SELECT briefs FROM source_hashes)->m.ref_id->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
+      ) IS TRUE)
     )
 "#;
+
+pub(in crate::domains::memory) fn owner_verified_refs() -> String {
+    VERIFIED_REFS.replace("$3", "m.bot_id")
+}
 
 const BOT_FILTER: &str = r#"
  WHERE b.status<>'deleted' AND coalesce(((SELECT jsonb_object_agg(id,allowed) FROM
@@ -65,36 +84,80 @@ const CONTAINERS: &str = r#"
    FROM children GROUP BY parent_id) children_ok) @> jsonb_build_object(c.id,true)
 "#;
 
-pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: &str) -> String {
-    let (rights, policy, containers, verified, extra) = match access {
+// An exact check needs grants for the candidates *and* every user topic
+// that cites one of them, even outside the selected page. Limit only the
+// roots, never the ancestor walk (sensitivity propagates beyond grant depth).
+// Reuse TOPIC_CTES so the order of grants and the cycle guard stay identical.
+fn scoped_rights() -> String {
+    TOPIC_CTES
+        .replace("active_topics AS (", "active_topics AS NOT MATERIALIZED (")
+        .replace(
+            "FROM active_topics",
+            "FROM active_topics WHERE topic_id=ANY(ARRAY(
+                SELECT id FROM needed
+                UNION SELECT e.topic_id FROM needed n JOIN LATERAL (
+                  SELECT topic_id FROM app.assistant_topic_evidence
+                  WHERE wid=n.wid AND memory_id=n.id OFFSET 0
+                ) e ON true))",
+        )
+        .replace(
+            "JOIN active_topics p ON p.wid=a.wid AND p.topic_id=a.parent_id",
+            "JOIN LATERAL (SELECT * FROM active_topics p
+               WHERE p.wid=a.wid AND p.topic_id=a.parent_id LIMIT 1) p ON true",
+        )
+        .replace(
+            "WHERE e.wid=app.current_wid()",
+            "WHERE e.wid=app.current_wid() AND e.memory_id=ANY(ARRAY(SELECT id FROM needed))",
+        )
+}
+
+// Append to the caller's WITH RECURSIVE after SOURCES. Only keys and
+// authorization inputs cross the materialization boundary. Callers needing
+// headers or resident text can fetch those by winner key after authorization.
+pub(super) fn exact_keys(seed: &str) -> String {
+    graph(seed, Access::Bot, "true", true)
+}
+
+pub(super) fn graph(seed: &str, access: Access, exact: &str, keys_only: bool) -> String {
+    let (rights, policy, containers, verified) = match access {
         Access::Bot => (
-            TOPIC_CTES,
+            if keys_only {
+                scoped_rights()
+            } else {
+                TOPIC_CTES.to_owned()
+            },
             BOT_FILTER.to_string(),
             CONTAINERS,
             VERIFIED_REFS.to_string(),
-            "'assertedBy',m.asserted_by,'sensitivity',m.sensitivity,'role',m.role,'anchor',m.anchor,'parent',m.parent_id,'summary',m.summary,'special',m.special",
         ),
         Access::Agent { external } => {
             let mut policy = AGENT_FILTER.to_string();
             if external {
                 policy.push_str(" AND NOT EXISTS(SELECT FROM app.external_bots x WHERE x.wid=m.wid AND x.bot_id=m.bot_id)");
             }
-            (
-                AGENT_RIGHTS,
-                policy,
-                "",
-                VERIFIED_REFS.replace("$3", "m.bot_id"),
-                "'source','assistant','botName',m.bot_name",
-            )
+            (AGENT_RIGHTS.to_owned(), policy, "", owner_verified_refs())
         }
     };
     let suppression = match access {
         Access::Bot => "permitted",
         Access::Agent { .. } => "visible",
     };
+    let (memory, topic, fields) = if keys_only {
+        (
+            "wid,id,bot_id,status,kind",
+            "owner,role,overview_stale",
+            "m.wid,m.id,m.bot_id,t.owner AS topic_owner,t.role,t.overview_stale",
+        )
+    } else {
+        (
+            "*",
+            "*",
+            "m.*,t.owner AS topic_owner,t.role,t.overview_stale,t.parent_id,t.summary,t.aliases_json,t.anchor,t.special,
+               coalesce(to_jsonb(b)->>'name',b.id) AS bot_name",
+        )
+    };
     format!(
-        r#"WITH RECURSIVE {SOURCES}, {rights},
-      requested AS MATERIALIZED ({seed}),
+        r#"requested AS MATERIALIZED ({seed}),
       targets AS MATERIALIZED (
         SELECT wid,id FROM requested
         UNION SELECT e.wid,e.topic_id FROM requested r JOIN LATERAL (
@@ -112,29 +175,19 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
         ) e ON true
       ), needed AS MATERIALIZED (
         SELECT wid,id FROM targets UNION SELECT wid,topic_id FROM children UNION SELECT wid,memory_id FROM evidence
-      ), eligible AS MATERIALIZED (
-        SELECT m.*,t.owner AS topic_owner,t.role,t.overview_stale,t.parent_id,t.summary,t.aliases_json,t.anchor,t.special,
-               coalesce(to_jsonb(b)->>'name',b.id) AS bot_name
+      ), {rights}, eligible AS MATERIALIZED (
+        SELECT {fields}
         FROM needed n
-        JOIN LATERAL (SELECT * FROM app.assistant_memories a WHERE a.wid=n.wid AND a.id=n.id LIMIT 1) m ON true
+        JOIN LATERAL (SELECT {memory} FROM app.assistant_memories a WHERE a.wid=n.wid AND a.id=n.id LIMIT 1) m ON true
         JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
-        LEFT JOIN LATERAL (SELECT * FROM app.assistant_topics a WHERE a.wid=m.wid AND a.topic_id=m.id LIMIT 1) t ON true
+        LEFT JOIN LATERAL (SELECT {topic} FROM app.assistant_topics a WHERE a.wid=m.wid AND a.topic_id=m.id LIMIT 1) t ON true
         {policy}
         AND b.owner_user_id=$1 AND m.status='active' AND m.kind IN ('topic','fact','experience')
         AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE wid=app.current_wid() AND id=1 AND enabled=1)
         AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
-      ), source_ids AS MATERIALIZED (
-        SELECT DISTINCT ref->>'id' AS id FROM eligible m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref
-        WHERE m.role IS DISTINCT FROM 'container'
-      ), source_hashes AS MATERIALIZED (
-        SELECT
-          (SELECT jsonb_object_agg(s.id,jsonb_build_array(s.bot_id,encode(sha256(convert_to(s.content,'UTF8')),'hex')))
-           FROM originals s WHERE s.id=ANY(ARRAY(SELECT id FROM source_ids))) AS msgs,
-          (SELECT jsonb_object_agg('episode:'||e.id,jsonb_build_array(e.bot_id,encode(sha256(convert_to(e.body,'UTF8')),'hex')))
-           FROM episodes e WHERE e.id=ANY(ARRAY(SELECT substr(id,9) FROM source_ids WHERE starts_with(id,'episode:')))) AS briefs
-      ), leaves AS MATERIALIZED (
-        SELECT wid,id FROM eligible m WHERE role IS DISTINCT FROM 'container' AND {verified}
-      ), leaf_keys AS MATERIALIZED (
+      ), candidates AS (
+        SELECT wid,id,bot_id,topic_owner FROM eligible WHERE role IS DISTINCT FROM 'container'
+      ), {verified}, leaf_keys AS MATERIALIZED (
         SELECT coalesce(jsonb_object_agg(id,true),'{{}}') ids FROM leaves
       ), complete_leaves AS MATERIALIZED (
         SELECT wid,id FROM leaves
@@ -150,14 +203,27 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
         SELECT wid,id FROM requested INTERSECT SELECT wid,id FROM visible
         EXCEPT SELECT e.wid,e.memory_id FROM evidence e
           WHERE NOT {exact} AND (SELECT jsonb_object_agg(id,true) FROM {suppression}) ? e.topic_id
-      )
+      )"#
+    )
+}
+
+pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: &str) -> String {
+    let extra = match access {
+        Access::Bot => {
+            "'assertedBy',m.asserted_by,'sensitivity',m.sensitivity,'role',m.role,'anchor',m.anchor,'parent',m.parent_id,'summary',m.summary,'special',m.special"
+        }
+        Access::Agent { .. } => "'source','assistant','botName',m.bot_name",
+    };
+    let graph = graph(seed, access, exact, false);
+    format!(
+        r#"WITH RECURSIVE {SOURCES}, {graph}
       SELECT m.wid,m.id,m.title,m.content,m.version,m.updated_at,
          jsonb_build_object('botId',m.bot_id,'kind',m.kind,'refs',CASE WHEN m.role='container' THEN (
-           SELECT jsonb_agg(DISTINCT ref ORDER BY ref)
+           SELECT jsonb_agg(DISTINCT obj.ref ORDER BY obj.ref)
            FROM children c JOIN eligible child ON child.id=c.topic_id AND child.wid=c.wid
-           JOIN complete_leaves ok ON ok.id=child.id AND ok.wid=child.wid
-           CROSS JOIN LATERAL jsonb_array_elements(child.refs_json::jsonb) ref
-           WHERE c.parent_id=m.id AND c.wid=m.wid
+           JOIN app.assistant_memory_refs r ON r.wid=child.wid AND r.memory_id=child.id AND r.history_version IS NULL
+           CROSS JOIN LATERAL (SELECT child.refs_json::jsonb -> ((r.ord-1)::int) AS ref) obj
+           WHERE c.parent_id=m.id AND c.wid=m.wid AND (SELECT ids FROM complete_keys) ? child.id
          ) ELSE m.refs_json::jsonb END,'aliases',m.aliases_json::jsonb,{extra}) extra
       FROM eligible m WHERE (SELECT jsonb_object_agg(id,true) FROM winners) ? m.id"#
     )
@@ -193,6 +259,15 @@ impl Page {
         } else {
             "AND (cardinality($1)=0 OR m.id=ANY($1)) AND m.id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind='memory' AND gram=ANY($2))"
         };
+        // The projection uses ->>, which also stringifies numbers. Preserve
+        // the old JSON string match before applying the candidate limit.
+        let source = if message.is_some() {
+            "AND EXISTS (SELECT FROM app.assistant_memory_refs r
+              WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL AND r.ref_id=$6
+                AND m.refs_json::jsonb -> ((r.ord-1)::int) -> 'id'=to_jsonb($6::text))"
+        } else {
+            ""
+        };
         let boost = if agent { "m.id=ANY($1)" } else { "false" };
         let absent = if missing.is_some() {
             "AND NOT EXISTS(SELECT FROM app.memory_vectors v WHERE v.wid=m.wid AND v.kind='memory' AND v.ref_id=m.id AND v.model=$7 AND ($8=0 OR v.dims=$8)) AND trim(m.title||m.content)<>''"
@@ -202,7 +277,7 @@ impl Page {
         let sql=format!("WITH params AS (SELECT $1::text[],$2::text[],$3::boolean,$4::bigint,$5::text,$6::text,$7::text,$8::bigint)
          SELECT ({boost}) AS priority,m.updated_at,m.id FROM app.assistant_memories m
          WHERE m.wid=app.current_wid() AND m.status='active' AND m.kind IN ('topic','fact','experience') {restrict} {absent}
-          AND ($6 IS NULL OR m.refs_json::jsonb @>jsonb_build_array(jsonb_build_object('id',$6::text)))
+          {source}
           AND ($3 IS NULL OR ({boost})<$3 OR (({boost})=$3 AND (m.updated_at<$4 OR (m.updated_at=$4 AND m.id>$5))))
          ORDER BY priority DESC,m.updated_at DESC,m.id LIMIT 512");
         let (model, dims) = missing.unwrap_or_default();

@@ -91,7 +91,7 @@ const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 28] {
         if apple {
             domains::sync_push::JOBS
         } else {
-            domains::sync_push::JOBS.split_at(1).0
+            domains::sync_push::JOBS.split_at(2).0
         },
         domains::identity::JOBS,
         domains::dictation::JOBS,
@@ -117,7 +117,7 @@ const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 28] {
         domains::groups::JOBS,
         domains::cli_environment::JOBS,
         domains::cli_sessions::TRANSLATION_JOBS,
-        domains::cli_sessions::NEXT_STEP_JOBS,
+        domains::cli_sessions::SUPERVISION_JOBS,
         domains::cli_sessions::FORK_JOBS,
         domains::cli_sessions::QUEUE_JOBS,
     ]
@@ -225,7 +225,11 @@ impl Application {
                 .await
                 .map_err(|_| io::Error::other("workspace memory journal unavailable"))
         };
-        http::supervise_checked(state, registry, admitted, server).await
+        runtime::supervise(
+            state,
+            http::supervise_checked(state, registry, admitted, server),
+        )
+        .await
     }
 }
 
@@ -321,107 +325,16 @@ fn unavailable() -> http::UnavailableRoutes {
     use axum::http::Method;
     use domains::*;
     let mut map = HashMap::new();
-    for (routes, why) in [
-        (finance::ROUTES, "D21 finance / Stock"),
-        (cli_sessions::ROUTES, "D25 CLI assistance"),
-    ] {
-        for r in routes {
-            disable_route(&mut map, r.path(), why);
-        }
+    for r in finance::ROUTES {
+        disable_route(&mut map, r.path(), "D21 finance / Stock");
     }
-    for path in [
-        "/api/cli-agents/stream",
-        "/api/cli-agents/timeline",
-        "/api/cli-agents/items",
-        "/api/cli-agents/search",
-        "/api/cli-agents/file",
-        "/api/cli-agents/file/raw",
-        "/api/cli-agents/site/{*path}",
-        "/api/cli-agents/images/{id}",
-        "/api/cli-agents",
-        "/api/agents/topics",
-        "/api/agents/tasks",
-        "/api/cli-agents/auto-approval/history",
-        "/api/cli-agents/auto-approval",
-        "/api/cli-agents/translation-settings",
-        // Legacy client probes: return disabled state without reading saved summaries.
-        "/api/cli-agents/summary-settings",
-        "/api/cli-agents/session-summary",
-        "/api/todos",
-        "/dcp/v1/connect",
-    ] {
-        map.remove(&(Method::GET, path));
-    }
-    // The Hub, device writer, file directory, translation and fork Assistance
-    // are bound before W starts. PUT /summary-settings stays disabled because
-    // session auto-summaries are retired. Automatic supervision (`cli.supervision`)
-    // remains unscheduled until a cross-backend exclusivity lease exists.
-    for path in [
-        "/api/cli-agents/translation-settings",
-        "/api/cli-agents/translate",
-        "/api/cli-agents/fork",
-        "/api/cli-agents/fork-message",
-        "/api/cli-agents/start",
-        "/api/cli-agents/continue",
-        "/api/cli-agents/regenerate",
-        "/api/cli-agents/compact",
-        "/api/cli-agents/steer-waiting",
-        "/api/cli-agents/probe",
-        "/api/cli-agents/open-local", // D25 returns the legacy 410.
-        "/api/cli-agents/draft",
-        "/api/cli-agents/queue/edit",
-        "/api/cli-agents/queue/withdraw",
-        "/api/cli-agents/queue/resume",
-        "/api/cli-agents/queue/steer",
-        "/api/cli-agents/sessions/archive",
-        "/api/cli-agents/sessions/restore",
-        "/api/cli-agents/sessions/delete",
-        "/api/cli-agents/attach",
-        "/api/cli-agents/images",
-        "/api/cli-agents/file/site",
-        "/api/cli-agents/uploads/prepare",
-        "/api/cli-agents/uploads/complete",
-        "/api/cli-agents/send",
-        "/api/cli-agents/interrupt",
-        "/api/cli-agents/answer",
-    ] {
-        map.remove(&(Method::POST, path));
-    }
-    // These operations use D25's own stored data. They require neither a
-    // device command nor an automation lease.
-    for path in [
-        "/api/cli-agents/dispatch-defaults",
-        "/api/cli-agents/supervision",
-        "/api/cli-agents/pause",
-        "/api/cli-agents/next-step/settings",
-    ] {
-        for method in [Method::GET, Method::PUT] {
-            map.remove(&(method, path));
-        }
-    }
-    for path in [
-        "/api/cli-agents/requests",
-        "/api/cli-agents/queue",
-        "/api/cli-agents/send-receipt",
-        "/api/cli-agents/notes",
-    ] {
-        map.remove(&(Method::GET, path));
-    }
-    for path in [
-        "/api/cli-agents/seen",
-        "/api/cli-agents/hide",
-        "/api/cli-agents/sessions/rename",
-        "/api/cli-agents/sessions/reorder",
-        "/api/cli-agents/notes",
-        "/api/cli-agents/notes/update",
-        "/api/cli-agents/notes/delete",
-    ] {
-        map.remove(&(Method::POST, path));
-    }
-    for path in ["/api/bots/dispatches/accept", "/api/bots/dispatches/cancel"] {
-        map.remove(&(Method::POST, path));
-    }
-    map.remove(&(Method::POST, "/api/bots/collaborations/decide"));
+    // All active D25 CLI assistance routes are bound before W starts. Only the
+    // retired session auto-summary write endpoint stays rejected with 503; GET
+    // remains enabled as a legacy disabled-state probe.
+    map.insert(
+        (Method::PUT, "/api/cli-agents/summary-settings"),
+        "D25 retired: PUT /api/cli-agents/summary-settings",
+    );
     map
 }
 // Only the integration fixture supplies an already seeded store. An
@@ -461,6 +374,21 @@ async fn compose_checked(
     store: PgStore,
     settings: Settings,
     shutdown: CancellationToken,
+) -> Result<Application> {
+    compose_checked_with_concurrency(
+        store,
+        settings,
+        shutdown,
+        http::jobs::JobConcurrency::for_pool_and_cpus(16),
+    )
+    .await
+}
+
+async fn compose_checked_with_concurrency(
+    store: PgStore,
+    settings: Settings,
+    shutdown: CancellationToken,
+    job_concurrency: http::jobs::JobConcurrency,
 ) -> Result<Application> {
     let Settings {
         protection,
@@ -558,7 +486,16 @@ async fn compose_checked(
     ))));
     let delivery = Arc::new(cli::Delivery::default());
     let hub = cli::hub(&state, job.clone(), delivery.clone())?;
-    let mut gateway = devices::gateway(owner, links.clone(), collector, delivery.clone(), &ports);
+    // The collector grant and the dashboard must use the same workspace
+    // configuration, including when the embedding host supplies it directly.
+    let stats = collector.map(Arc::new);
+    let mut gateway = devices::gateway(
+        owner,
+        links.clone(),
+        stats.clone(),
+        delivery.clone(),
+        &ports,
+    );
     gateway.ports.cli = Some(Arc::new(hub.clone()));
     sync.push = apple.map(|apple| {
         apple.install(
@@ -569,6 +506,7 @@ async fn compose_checked(
     });
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
+        .with_service(job_concurrency)
         .with_service(domains::identity::Publisher(links.auth.clone()))
         .with_service(domains::groups::Directory(|| {
             Box::<group_views::Directory>::default()
@@ -610,7 +548,14 @@ async fn compose_checked(
     };
     // All D24 routes require this exact Hub. Installation binds the DCP
     // writer, translation Assistance and the receipt reader before serving HTTP.
-    let state = cli::install(state, hub, auth.clone(), job.clone(), model_network.clone())?;
+    let state = cli::install(
+        state,
+        hub,
+        auth.clone(),
+        job.clone(),
+        model_network.clone(),
+        stats,
+    )?;
     let state = auto_approval::install(state, auth, job.clone(), model_network)
         .inspect_err(|_| eprintln!("W missing D09 automatic review dependencies"))?;
     let registry = state.service::<Arc<tools::Registry>>()?;

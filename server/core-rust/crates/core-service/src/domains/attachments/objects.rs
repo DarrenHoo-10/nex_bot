@@ -7,12 +7,31 @@ pub(super) async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
         return Ok(None);
     }
     let files = run.state.service::<Files>()?;
-    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
+    let store = run.state.store()?;
+    let mut more = false;
     let at = now_ms();
-    let mut more = files.objects.is_some() && tx.recover_object_intents(at).await?;
-    more |= sweep_page(&mut tx, &files, at, files.objects.as_ref()).await?;
-    tx.commit().await?;
+    let chat = store
+        .read(&run.context)
+        .await?
+        .plan_attachment_sweep(at, files.objects.is_some(), files.references.as_ref())
+        .await?;
+    if !chat.is_empty() {
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        more |= sweep_page(&mut tx, chat, files.objects.as_ref()).await?;
+        tx.commit().await?;
+    }
+    let media = {
+        let mut read = store.read(&run.context).await?;
+        match &files.objects {
+            Some(oss) => read.plan_media_sweep(at, Some(&|id| oss.key(id))).await?,
+            None => read.plan_media_sweep(at, None).await?,
+        }
+    };
+    if !media.is_empty() {
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        more |= tx.sweep_media(media).await?;
+        tx.commit().await?;
+    }
     if let Some(oss) = &files.objects {
         more |= reconcile(&run, &files, oss).await?;
     }
@@ -27,42 +46,16 @@ pub(super) async fn sweep(run: jobs::Run) -> Result<Option<Instant>> {
 }
 pub(super) async fn sweep_page(
     tx: &mut PgWrite,
-    files: &Files,
-    at: i64,
+    page: AttachmentSweep,
     oss: Option<&oss::Oss>,
 ) -> Result<bool> {
-    if tx.batch_full() {
-        return Ok(true);
+    match oss {
+        Some(oss) => {
+            tx.apply_attachment_sweep(page, Some(&|id| oss.key(id)))
+                .await
+        }
+        None => tx.apply_attachment_sweep(page, None).await,
     }
-    let rows = tx.sweep_attachments(at, oss.is_some()).await?;
-    let mut more = rows.len() == 20;
-    let mut attempted = Vec::with_capacity(rows.len());
-    for row in rows {
-        if tx.batch_full() {
-            more = true;
-            break;
-        }
-        tx.begin_item().await?;
-        let result = async {
-            if row.message.is_none()
-                && tx.attachment_expired(&row.file.id, at).await?
-                && !files.references.retained(tx, &row).await?
-            {
-                tx.withdraw_attachment(&row.file.id).await?;
-            } else if let Some(oss) = oss {
-                tx.stage_object(&row.file.id, &oss.key(&row.file.id)?, at)
-                    .await?;
-            }
-            Ok(())
-        }
-        .await;
-        if tx.end_item(result).await?.is_err() {
-            eprintln!("attachment sweep deferred one record");
-        }
-        attempted.push(row.file.id);
-    }
-    tx.finish_attachment_sweep(&attempted, at).await?;
-    Ok(more)
 }
 
 pub(super) async fn persist(
@@ -96,14 +89,12 @@ pub(super) async fn persist(
         if unknown {
             // Only restart read-only receipt discovery on explicit demand.
             let mut tx = store.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
             tx.resume_object_probe(&effect).await?;
             tx.commit().await?;
             return Err(bad("附件上传结果待核对，请稍后重试"));
         }
         if due {
             let mut tx = store.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
             if let Some(attempt) = tx.claim_object(&effect).await? {
                 tx.commit().await?;
                 execute(app, ctx, fence, files, oss, attempt, &app.shutdown).await?;
@@ -114,6 +105,48 @@ pub(super) async fn persist(
     }
     Err(bad("附件上传校验失败"))
 }
+enum VerifiedMedia {
+    Valid(String, String),
+    Corrupt(&'static str),
+}
+
+// Decode locally before uploading, including recovery after a lost reply.
+// The digest is over the exact encrypted envelope subsequently read from OSS.
+async fn verified_media(
+    files: &Arc<Files>,
+    ciphertext: String,
+    size: i64,
+) -> Result<VerifiedMedia> {
+    let files = files.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(n) = usize::try_from(size)
+            .ok()
+            .filter(|n| (1..=MAX_ARCHIVE).contains(n))
+        else {
+            return VerifiedMedia::Corrupt("invalid_size");
+        };
+        if ciphertext.len() != ciphertext_bound(n) {
+            return VerifiedMedia::Corrupt("ciphertext_length");
+        }
+        let Ok(clear) = files.key.decrypt(&ciphertext) else {
+            return VerifiedMedia::Corrupt("decrypt_failed");
+        };
+        let Ok(raw) = STANDARD
+            .decode(clear.as_bytes())
+            .map(zeroize::Zeroizing::new)
+        else {
+            return VerifiedMedia::Corrupt("invalid_base64");
+        };
+        if raw.len() != n {
+            return VerifiedMedia::Corrupt("size_mismatch");
+        }
+        let digest = hash(&ciphertext);
+        VerifiedMedia::Valid(ciphertext, digest)
+    })
+    .await
+    .map_err(|_| CoreError::Internal)
+}
+
 async fn attempt_io(
     app: &AppState,
     ctx: &WorkspaceContext,
@@ -125,7 +158,31 @@ async fn attempt_io(
 ) -> Result<Applied> {
     let store = app.store()?;
     let key = &a.payload_ref;
-    oss.validate(key)?;
+    if oss.validate(key).is_err() {
+        if a.kind == DELETE {
+            eprintln!("attachment delete dropped: invalid_key");
+            return Ok(Applied::InvalidKey);
+        }
+        let mut read = store.read(ctx).await?;
+        if let Some((owner, id)) = read.upload_target(key).await?
+            && oss.key(&owner.object_id(&id)).is_err()
+        {
+            let revision = if owner == ObjectOwner::Chat {
+                read.attachment_archive_revision(&id).await?.unwrap_or(0)
+            } else {
+                0
+            };
+            eprintln!("attachment media quarantined: {owner:?} invalid_key");
+            return Ok(Applied::Corrupt {
+                owner,
+                id,
+                revision,
+                reason: "invalid_key",
+            });
+        }
+        eprintln!("attachment upload dropped: invalid_key");
+        return Ok(Applied::InvalidKey);
+    }
     if a.kind == DELETE {
         store.validate(ctx, fence).await?;
         *issued = true;
@@ -139,65 +196,140 @@ async fn attempt_io(
     static LARGE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _permit = LARGE.acquire().await.map_err(|_| CoreError::Busy)?;
     let mut read = store.read(ctx).await?;
-    let Some(id) = read.object_pending(key).await? else {
+    let Some((owner, id)) = read.upload_target(key).await? else {
         return Ok(Applied::Failed);
     };
-    if oss.key(&id)? != *key {
-        return Ok(Applied::Failed);
-    }
-    let (ciphertext, digest) = if let Some(digest) = read.sealed_hash(&id).await? {
-        let frozen = read.wire_bytes(&id).await?;
-        drop(read);
-        tokio::task::spawn_blocking(move || {
-            if hash(&frozen) != digest {
-                return Err(bad("附件完整性校验失败"));
-            }
-            Ok((frozen, digest))
-        })
-        .await
-        .map_err(|_| CoreError::Internal)??
-    } else {
-        let Blob::Local(chunks) = read.attachment_blob(&id).await? else {
+    let revision = if owner == ObjectOwner::Chat {
+        let Some(rev) = read.attachment_archive_revision(&id).await? else {
             return Ok(Applied::Failed);
         };
-        drop(read);
-        let count = chunks.len();
-        let files = files.clone();
-        let (frozen, digest) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let frozen = if count == 1 {
-                chunks.into_iter().next().ok_or(CoreError::Internal)?
-            } else {
-                let mut encoded = zeroize::Zeroizing::new(String::new());
-                for c in chunks {
-                    encoded.push_str(&files.key.decrypt(&c)?)
-                }
-                files.key.encrypt(&encoded)?
-            };
-            let digest = hash(&frozen);
-            Ok((frozen, digest))
-        })
-        .await
-        .map_err(|_| CoreError::Internal)??;
-        if count > 1 {
-            // A new IV after a lost reply would change the object. Freeze
-            // the exact wire envelope before allowing any PUT.
-            for i in 0..count {
-                let piece = &frozen[i * frozen.len() / count..(i + 1) * frozen.len() / count];
-                let mut tx = store.write(ctx, fence).await?;
-                tx.lock_workflow().await?;
-                tx.freeze_piece(
-                    a,
-                    &id,
-                    i as i32,
-                    piece,
-                    (i + 1 == count).then_some(digest.as_str()),
-                )
-                .await?;
-                tx.commit().await?;
-            }
-        }
-        (frozen, digest)
+        rev
+    } else {
+        0
     };
+    match oss.key(&owner.object_id(&id)) {
+        Ok(expected) if expected == *key => {}
+        Ok(_) => {
+            eprintln!("attachment upload dropped: {owner:?} key_mismatch");
+            return Ok(Applied::InvalidKey);
+        }
+        Err(_) => {
+            eprintln!("attachment media quarantined: {owner:?} invalid_key");
+            return Ok(Applied::Corrupt {
+                owner,
+                id,
+                revision,
+                reason: "invalid_key",
+            });
+        }
+    }
+    let (ciphertext, digest) =
+        if let Some((payload, size)) = read.media_payload(owner, &id, key).await? {
+            drop(read);
+            match verified_media(files, payload, size).await? {
+                VerifiedMedia::Valid(ciphertext, digest) => (ciphertext, digest),
+                VerifiedMedia::Corrupt(reason) => {
+                    eprintln!("attachment media quarantined: {owner:?} {reason}");
+                    return Ok(Applied::Corrupt {
+                        owner,
+                        id,
+                        revision,
+                        reason,
+                    });
+                }
+            }
+        } else if let Some(digest) = read.sealed_hash(&id).await? {
+            let frozen = read.wire_bytes(&id).await?;
+            drop(read);
+            let verified = tokio::task::spawn_blocking(move || {
+                (hash(&frozen) == digest).then_some((frozen, digest))
+            })
+            .await
+            .map_err(|_| CoreError::Internal)?;
+            let Some(pair) = verified else {
+                eprintln!("attachment media quarantined: {owner:?} sealed_hash_mismatch");
+                return Ok(Applied::Corrupt {
+                    owner,
+                    id,
+                    revision,
+                    reason: "sealed_hash_mismatch",
+                });
+            };
+            pair
+        } else {
+            let chunks = match read.attachment_blob(&id).await {
+                Ok(Blob::Local(chunks)) => chunks,
+                Ok(Blob::Remote { .. }) => return Ok(Applied::Failed),
+                Err(CoreError::Legacy { status: 400, .. }) => {
+                    eprintln!("attachment media quarantined: {owner:?} missing_local_bytes");
+                    return Ok(Applied::Corrupt {
+                        owner,
+                        id,
+                        revision,
+                        reason: "missing_local_bytes",
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+            drop(read);
+            let count = chunks.len();
+            let files = files.clone();
+            let sealed = tokio::task::spawn_blocking(move || -> Result<VerifiedMedia> {
+                if chunks.is_empty() {
+                    return Ok(VerifiedMedia::Corrupt("missing_local_bytes"));
+                }
+                let frozen = if count == 1 {
+                    let chunk = chunks.into_iter().next().ok_or(CoreError::Internal)?;
+                    if !files.key.verify(&chunk) {
+                        return Ok(VerifiedMedia::Corrupt("decrypt_failed"));
+                    }
+                    chunk
+                } else {
+                    let mut encoded = zeroize::Zeroizing::new(String::new());
+                    for c in chunks {
+                        let Ok(plain) = files.key.decrypt(&c) else {
+                            return Ok(VerifiedMedia::Corrupt("decrypt_failed"));
+                        };
+                        encoded.push_str(&plain);
+                    }
+                    files.key.encrypt(&encoded)?
+                };
+                let digest = hash(&frozen);
+                Ok(VerifiedMedia::Valid(frozen, digest))
+            })
+            .await
+            .map_err(|_| CoreError::Internal)??;
+            let (frozen, digest) = match sealed {
+                VerifiedMedia::Valid(frozen, digest) => (frozen, digest),
+                VerifiedMedia::Corrupt(reason) => {
+                    eprintln!("attachment media quarantined: {owner:?} {reason}");
+                    return Ok(Applied::Corrupt {
+                        owner,
+                        id,
+                        revision,
+                        reason,
+                    });
+                }
+            };
+            if count > 1 {
+                // A new IV after a lost reply would change the object. Freeze
+                // the exact wire envelope before allowing any PUT.
+                for i in 0..count {
+                    let piece = &frozen[i * frozen.len() / count..(i + 1) * frozen.len() / count];
+                    let mut tx = store.write(ctx, fence).await?;
+                    tx.freeze_piece(
+                        a,
+                        &id,
+                        i as i32,
+                        piece,
+                        (i + 1 == count).then_some(digest.as_str()),
+                    )
+                    .await?;
+                    tx.commit().await?;
+                }
+            }
+            (frozen, digest)
+        };
     store.validate(ctx, fence).await?;
     *issued = true;
     match oss.put(key, ciphertext.into_bytes()).await? {
@@ -221,7 +353,6 @@ pub(super) async fn execute(
 ) -> Result<()> {
     let store = app.store()?;
     let mut tx = store.write(ctx, fence).await?;
-    tx.lock_workflow().await?;
     if stop.is_cancelled() || app.shutdown.is_cancelled() {
         tx.release_object_claim(&a).await?;
         tx.commit().await?;
@@ -268,11 +399,22 @@ pub(super) async fn execute(
 async fn reconcile(run: &jobs::Run, files: &Arc<Files>, oss: &oss::Oss) -> Result<bool> {
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
     let full = tx
         .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Attachments)
         .await?;
-    let batch = tx.unknown_objects(now_ms()).await?;
+    tx.commit().await?;
+    // Include attempts just recovered from a previous boot. Drop the
+    // read snapshot before reserving probes and the writer before OSS.
+    let probes = store
+        .read(&run.context)
+        .await?
+        .unknown_objects(now_ms())
+        .await?;
+    if probes.is_empty() {
+        return Ok(full);
+    }
+    let mut tx = store.write(&run.context, &run.fence).await?;
+    let batch = tx.reserve_object_probes(probes).await?;
     tx.commit().await?;
     let more = full || batch.len() == 16;
     for a in batch {
@@ -319,11 +461,17 @@ async fn observe(
         && let Some(digest) = &remote
     {
         let mut read = store.read(&run.context).await?;
-        if let Some(id) = read.object_pending(key).await? {
-            if oss.key(&id)? != *key {
+        if let Some((owner, id)) = read.upload_target(key).await? {
+            if oss.key(&owner.object_id(&id))? != *key {
                 return Err(CoreError::Invalid);
             }
-            if let Some(expected) = read.sealed_hash(&id).await? {
+            if let Some((payload, size)) = read.media_payload(owner, &id, key).await? {
+                drop(read);
+                match verified_media(files, payload, size).await? {
+                    VerifiedMedia::Valid(_, expected) if expected == *digest => {}
+                    _ => return Err(CoreError::Conflict),
+                }
+            } else if let Some(expected) = read.sealed_hash(&id).await? {
                 if expected != *digest {
                     return Err(CoreError::Conflict);
                 }
@@ -375,7 +523,6 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
     };
     let store = run.state.store()?;
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
     let full = tx
         .recover_delivery_page(core_store::domains::sync_push::DeliveryQueue::Attachments)
         .await?;
@@ -387,7 +534,6 @@ pub(super) async fn drain(run: jobs::Run) -> Result<Option<Instant>> {
                 return Ok(None);
             }
             let mut tx = store.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
             let Some(a) = tx.claim_due(kind, 1).await?.pop() else {
                 break;
             };

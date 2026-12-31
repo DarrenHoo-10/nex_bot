@@ -101,6 +101,26 @@ export interface CliAccountApiInput {
   model?: string;
 }
 
+/** Device-local AGY account-pool connection. The machine token never appears here. */
+export interface CliAgyPool {
+  gatewayUrl: string;
+}
+
+/** One-time connection code is accepted only on the device and is never saved. */
+export interface CliAgyPoolInput {
+  gatewayUrl: string;
+  accessCode?: string;
+  /** Import the existing `~/.config/agy-rotate-client` registration on this computer (read-only). */
+  importLocal?: boolean;
+}
+
+/** Local `agy-rotate-client` installation detected on this computer. Never contains tokens. */
+export interface CliAgyPoolLocalImport {
+  available: boolean;
+  gatewayUrl?: string;
+  added?: boolean;
+}
+
 /** One shell alias or function that starts a CLI with its own endpoint and key. */
 export interface CliShellImport {
   id: string;
@@ -130,6 +150,8 @@ export interface CliAccountView {
   weekly?: CliAccountWeeklyWindow[];
   /** Set when this account is an endpoint and key rather than a sign-in. */
   api?: CliAccountApi;
+  /** An AGY account backed by a remote account pool. */
+  agyPool?: CliAgyPool;
   /** Lead agents may pick this account for their workers. The default account is always available to them. */
   team?: boolean;
 }
@@ -157,6 +179,7 @@ export interface CliAccountUpsertInput {
   configDir?: string;
   mainDir?: string;
   api?: CliAccountApiInput;
+  agyPool?: CliAgyPoolInput;
   team?: boolean;
 }
 
@@ -219,6 +242,49 @@ export function parseCliAccountApi(value: unknown): CliAccountApi | null {
   if (!baseUrl || keyHint === null || model === null) return null;
   if (model !== undefined && !API_MODEL_RE.test(model)) return null;
   return clean({ baseUrl, keyHint, model });
+}
+
+export function cliAgyPoolGatewayUrl(value: unknown): string | null {
+  const raw = str(value, CLI_ACCOUNT_LIMITS.url, 1)?.trim();
+  if (!raw || /\s/.test(raw) || CMD_META_RE.test(raw)) return null;
+  let url: URL;
+  try { url = new URL(raw); } catch { return null; }
+  const loopback = ["localhost", "127.0.0.1", "::1"].includes(url.hostname.toLowerCase().replace(/^\[|\]$/g, ""));
+  if ((url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) || url.username || url.password || url.search || url.hash) return null;
+  return url.href.replace(/\/+$/, "");
+}
+
+export function parseCliAgyPool(value: unknown): CliAgyPool | null {
+  if (!isRec(value)) return null;
+  const gatewayUrl = cliAgyPoolGatewayUrl(value.gatewayUrl);
+  return gatewayUrl ? { gatewayUrl } : null;
+}
+
+function parseCliAgyPoolInput(value: unknown): CliAgyPoolInput | null {
+  if (!isRec(value)) return null;
+  const gatewayUrl = cliAgyPoolGatewayUrl(value.gatewayUrl);
+  const accessCode = optStr(value, "accessCode", CLI_ACCOUNT_LIMITS.apiKey, 1);
+  if (!gatewayUrl || accessCode === null) return null;
+  if (has(value, "importLocal") && typeof value.importLocal !== "boolean") return null;
+  if (accessCode !== undefined && !/^[\x21-\x7e]+$/.test(accessCode.trim())) return null;
+  return clean({
+    gatewayUrl,
+    accessCode: accessCode?.trim(),
+    importLocal: value.importLocal === true ? true : undefined,
+  });
+}
+
+export function parseCliAgyPoolLocalImport(value: unknown): CliAgyPoolLocalImport | null {
+  if (!isRec(value) || typeof value.available !== "boolean") return null;
+  if (!value.available) return { available: false };
+  const gatewayUrl = cliAgyPoolGatewayUrl(value.gatewayUrl);
+  if (!gatewayUrl) return null;
+  if (has(value, "added") && typeof value.added !== "boolean") return null;
+  return clean({
+    available: true,
+    gatewayUrl,
+    added: typeof value.added === "boolean" ? value.added : undefined,
+  });
 }
 
 function parseApiInput(value: unknown): CliAccountApiInput | null {
@@ -302,7 +368,8 @@ export function parseCliAccountView(value: unknown): CliAccountView | null {
     }
   }
   const api = has(value, "api") ? parseCliAccountApi(value.api) : undefined;
-  if (api === null || (has(value, "team") && typeof value.team !== "boolean")) return null;
+  const agyPool = has(value, "agyPool") ? parseCliAgyPool(value.agyPool) : undefined;
+  if (api === null || agyPool === null || (api && agyPool) || (engine !== "agy" && agyPool) || (has(value, "team") && typeof value.team !== "boolean")) return null;
   return clean({
     id: value.id,
     deviceId,
@@ -317,6 +384,7 @@ export function parseCliAccountView(value: unknown): CliAccountView | null {
     statusDetail,
     weekly,
     api,
+    agyPool,
     team: value.team === true ? true : undefined,
   });
 }
@@ -388,7 +456,8 @@ export function parseCliAccountUpsertInput(value: unknown): CliAccountUpsertInpu
   if (has(value, "sharedHome") && typeof value.sharedHome !== "boolean") return null;
   if (has(value, "team") && typeof value.team !== "boolean") return null;
   const api = has(value, "api") ? parseApiInput(value.api) : undefined;
-  if (api === null || (api && !supportsCliApi(engine))) return null;
+  const agyPool = has(value, "agyPool") ? parseCliAgyPoolInput(value.agyPool) : undefined;
+  if (api === null || agyPool === null || (api && !supportsCliApi(engine)) || (api && agyPool) || (engine !== "agy" && agyPool)) return null;
   return clean({
     id,
     engine,
@@ -397,6 +466,7 @@ export function parseCliAccountUpsertInput(value: unknown): CliAccountUpsertInpu
     configDir,
     mainDir,
     api,
+    agyPool,
     team: value.team as boolean | undefined,
   });
 }

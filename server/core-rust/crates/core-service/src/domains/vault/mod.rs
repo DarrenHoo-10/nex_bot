@@ -109,7 +109,9 @@ async fn change(
     let key = state.service::<VaultKey>()?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
     let mut body = input.value;
-    let result = if path.as_str().starts_with("/api/secrets/") {
+    let is_secret_item = path.as_str().starts_with("/api/secrets/");
+    let mut cli_target = None;
+    let result = if is_secret_item {
         let op = match method {
             Method::PATCH => Edit::Patch,
             Method::DELETE => {
@@ -136,10 +138,22 @@ async fn change(
             Some("dismiss") => Decision::Dismiss,
             _ => Decision::Reveal,
         };
-        tx.vault_decide(&key, &id, op, &body, &session, device.as_deref())
-            .await?
+        let out = tx
+            .vault_decide(&key, &id, op, &body, &session, device.as_deref())
+            .await?;
+        cli_target = tx.vault_cli_target(&id).await?;
+        out
     };
     tx.commit().await?;
+    if let Some(hub) = state.optional_service::<crate::domains::cli_sessions::Hub>() {
+        if let Some((session_key, cli_request_id)) = cli_target {
+            let _ = hub
+                .notify_vault_cli_resolved(&session_key, &cli_request_id, "nexbot")
+                .await;
+        } else if is_secret_item {
+            let _ = hub.sync_vault_cli_requests().await;
+        }
+    }
     Ok(ok(result))
 }
 pub struct Wakeups(pub Box<dyn vault::Wake<PgWrite>>);
@@ -149,6 +163,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["vault.purge"],
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
@@ -166,6 +181,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["vault.wake"],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<Wakeups>()?;

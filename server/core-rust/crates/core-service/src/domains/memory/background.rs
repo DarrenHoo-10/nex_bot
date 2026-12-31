@@ -1,5 +1,5 @@
 use super::*;
-use core_store::domains::memory::JournalResult;
+use core_store::domains::memory::{JournalResult, MemoryProgress};
 use tokio::{
     fs,
     io::AsyncWriteExt,
@@ -89,7 +89,6 @@ pub(crate) async fn recover(
         // Wait for an in-flight Unpublished commit before reconstructing
         // the journal. Keep the publisher lock, never a SQL lock, over I/O.
         let mut tx = store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
         staged = tx.memory_intents().await?;
         tx.commit().await?;
     }
@@ -137,7 +136,6 @@ pub(crate) async fn recover(
     if initial {
         for entry in &entries[..on_disk] {
             let mut tx = store.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
             tx.replay_memory_entry(entry, config.chat.as_deref(), config.erasers.as_deref())
                 .await?;
             tx.commit().await?;
@@ -232,7 +230,7 @@ pub async fn forget(
 // received a result. The store owns its retry budget inside the drain scope.
 async fn embed_pool(
     lookup: &Search<'_>,
-    fence: &WriteFence,
+    run: &jobs::Run,
     pool: Pool,
     deadline: Instant,
 ) -> Result<()> {
@@ -240,17 +238,21 @@ async fn embed_pool(
     if now >= deadline {
         return Err(CoreError::Timeout);
     }
-    let prepared = tokio::time::timeout_at(
+    let prepared = Providers::timeout_at(
         deadline.min(now + Duration::from_secs(2)),
         lookup.prepare_embeddings(pool, 8),
     )
     .await
     .map_err(|_| CoreError::Timeout)??;
-    lookup.register_embeddings(fence, &prepared).await?;
+    if prepared.has_rows() {
+        let _receipt = run.db_permit("memory.due").await?;
+        lookup.register_embeddings(&run.fence, &prepared).await?;
+    }
     Ok(())
 }
 
 async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
+    let permit = run.db_permit("memory.due").await?;
     let config = run.state.service::<Config>()?;
     let store = run.state.store()?;
     let ctx = &run.context;
@@ -258,9 +260,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     if recover(store, ctx, fence, &config).await.is_err() {
         eprintln!("memory.due: journal replay deferred");
     }
-    let mut tx = store.write(ctx, fence).await?;
-    let pending = tx.pending_forget_pages().await?;
-    tx.commit().await?;
+    let pending = store.read(ctx).await?.pending_forget_pages().await?;
     let mut backlog = pending.len() == 16;
     if !pending.is_empty() {
         for (key, observed) in pending {
@@ -296,44 +296,109 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     if matches!(run.phase, jobs::Phase::Recover) {
         return Ok(Some(Instant::now()));
     }
-    let mut tx = store.write(ctx, fence).await?;
-    let bots = tx.memory_due(OWNER).await?;
-    tx.commit().await?;
+    // Handoffs and terminal reviews must run even without an enabled model.
+    let maintenance = store.read(ctx).await?.review_maintenance(OWNER).await?;
+    if let Some(page) = maintenance {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.maintain_reviews(OWNER, &page).await?;
+        tx.commit().await?;
+    }
+    let bots = store.read(ctx).await?.memory_candidates(OWNER).await?;
     let mut allowed = Vec::new();
-    let mut windows = std::collections::HashMap::new();
+    let mut moved = 0;
+    let mut scanned = false;
+    let mut busy = 0;
+    let mut spent = Duration::ZERO;
+    let mut last = None;
+    let mut full = false;
     for bot in &bots {
-        let mut read = store.read(ctx).await?;
-        match config.ports.allowed(&mut read, bot).await {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-            Err(_) => {
-                eprintln!("memory.due: permission check deferred");
-                continue;
+        last = Some(bot);
+        let mut retries = 0;
+        // Each committed migration transition gets a new snapshot. A stale
+        // selection may be replaced once, never replayed after submission.
+        for _ in 0..6 {
+            let mut read = store.read(ctx).await?;
+            match config.ports.allowed(&mut read, bot).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                Err(_) => {
+                    eprintln!("memory.due: permission check deferred");
+                    break;
+                }
             }
+            let started = Instant::now();
+            let prepared = read.prepare_memory(OWNER, bot).await;
+            spent += started.elapsed();
+            let plan = match prepared {
+                Ok(plan) => plan,
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                Err(_) => {
+                    eprintln!("memory.due: candidate read deferred");
+                    break;
+                }
+            };
+            drop(read);
+            if allowed.last() != Some(bot) {
+                allowed.push(bot.clone())
+            }
+            let Some(plan) = plan else { break };
+            let started = Instant::now();
+            let submitted = async {
+                let mut tx = store.write(ctx, fence).await?;
+                let progress = tx.schedule_memory(OWNER, &*config.ports, plan).await?;
+                full |= tx.batch_full();
+                tx.commit().await?;
+                Ok::<_, CoreError>(progress)
+            }
+            .await;
+            spent += started.elapsed();
+            match submitted {
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                Err(CoreError::Busy | CoreError::Timeout) | Ok(MemoryProgress::Busy) => busy += 1,
+                Err(error) => return Err(error),
+                Ok(MemoryProgress::Moved) => moved += 1,
+                // Never feed a 32-page continuation into the immediate
+                // six-transition retry loop. Rotate the bot window first.
+                Ok(MemoryProgress::Scanned) => scanned = true,
+                Ok(MemoryProgress::Continue) => {
+                    moved += 1;
+                    if !full && spent < Duration::from_millis(800) {
+                        continue;
+                    }
+                }
+                Ok(MemoryProgress::Retry)
+                    if retries == 0 && !full && spent < Duration::from_millis(800) =>
+                {
+                    retries += 1;
+                    continue;
+                }
+                Ok(MemoryProgress::Idle | MemoryProgress::Retry) => {}
+            }
+            break;
         }
-        match read.dedupe_window(OWNER, bot).await {
-            Ok(Some(pair)) => {
-                windows.insert(bot.clone(), pair);
-            }
-            Ok(None) => {}
-            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-            Err(_) => {
-                eprintln!("memory.due: candidate read deferred");
-                continue;
-            }
+        if full || busy >= 3 || spent >= Duration::from_millis(800) {
+            full = true;
+            break;
         }
-        allowed.push(bot.clone());
     }
-    let mut tx = store.write(ctx, fence).await?;
-    let moved = tx
-        .memory_batch(OWNER, &*config.ports, &bots, &allowed, &windows)
-        .await?;
-    let full = tx.batch_full();
-    tx.commit().await?;
+    if let Some(bot) = last {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.memory_visited(OWNER, bot).await?;
+        tx.commit().await?;
+    }
     if full {
-        return Ok(Some(Instant::now()));
+        return Ok(Some(
+            Instant::now()
+                + if moved > 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                },
+        ));
     }
+    drop(permit);
+    let _effects = run.effect_permit().await?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let embeddings = async {
         let providers = tokio::time::timeout_at(deadline, async {
@@ -341,6 +406,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         })
         .await
         .map_err(|_| CoreError::Timeout)??;
+        let providers = providers.measured(store, ctx, "workspace", "background");
         if providers.model().is_some() {
             let lookup = Search {
                 store,
@@ -349,7 +415,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                 providers: &providers,
             };
             for pool in [Pool::Note, Pool::Document] {
-                if embed_pool(&lookup, fence, pool, deadline).await.is_err() {
+                if embed_pool(&lookup, &run, pool, deadline).await.is_err() {
                     eprintln!("memory.due: embedding pool unavailable");
                 }
             }
@@ -366,7 +432,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                     providers: &providers,
                 };
                 for pool in [Pool::Memory, Pool::Episode] {
-                    if embed_pool(&lookup, fence, pool, deadline).await.is_err() {
+                    if embed_pool(&lookup, &run, pool, deadline).await.is_err() {
                         eprintln!("memory.due: embedding pool unavailable");
                     }
                 }
@@ -381,15 +447,21 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         Instant::now()
             + if moved > 0 {
                 Duration::ZERO
+            } else if scanned {
+                Duration::from_secs(1)
             } else {
                 Duration::from_secs(5)
             },
     ))
 }
-pub const JOBS: &[jobs::Job] = &[jobs::Job {
-    name: "memory.due",
-    owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
-    run: |run| Box::pin(pump(run)),
-}];
+pub const JOBS: &[jobs::Job] = &[
+    jobs::Job {
+        name: "memory.due",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::LongDue,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["memory.due", core_store::postgres::topics::MEMORY],
+        run: |run| Box::pin(pump(run)),
+    },
+    health::JOB,
+];

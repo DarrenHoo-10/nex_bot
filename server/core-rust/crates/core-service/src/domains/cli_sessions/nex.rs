@@ -149,10 +149,11 @@ impl Hub {
         Ok(live.allows(key, socket).then_some(live))
     }
     async fn close_card(&self, id: &str, key: &str, by: &str) -> Result<()> {
-        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
+        let mut tx = self.write(&self.0.job, &self.call()).await?;
         if tx.cli_close_nex_card(id, by).await? {
             tx.commit().await?;
             self.emit(json!({"type":"request.resolved","id":id,"key":key,"by":by}));
+            self.overview_remove_cli_request(key, id).await;
         }
         Ok(())
     }
@@ -204,7 +205,7 @@ impl Hub {
         {
             return Err(CoreError::Conflict);
         }
-        self.commit_choice(self.write_workflow(ctx, call).await?, &waiter, allow)
+        self.commit_choice(self.write(ctx, call).await?, &waiter, allow)
             .await?;
         Ok(Some(json!({"outcome":"ok"})))
     }
@@ -214,7 +215,6 @@ impl Hub {
         waiter: &Waiter,
         allow: bool,
     ) -> Result<()> {
-        tx.lock_workflow().await?;
         // Taking the sender elects the single decision owner. The mutex
         // protects only this handoff, never a database or channel wait.
         let send = waiter
@@ -232,6 +232,7 @@ impl Hub {
         tx.commit().await?;
         let _ = send.send(allow);
         self.emit(json!({"type":"request.resolved","key":card.key,"id":id,"by":"nexbot"}));
+        self.overview_remove_cli_request(&card.key, id).await;
         Ok(())
     }
     fn card_current(&self, card: &NexApproval) -> bool {
@@ -299,6 +300,7 @@ impl Hub {
         if ttl == 0 {
             return Err(CoreError::Timeout);
         }
+        let expires = now_ms() + ttl;
         let card = NexApproval {
             id: id.clone(),
             key: live.key.clone(),
@@ -308,7 +310,7 @@ impl Hub {
             receipt: input.receipt.into(),
             digest: input.digest,
             binding,
-            expires: now_ms() + ttl,
+            expires,
         };
         let mut changes = self.0.receipts.subscribe();
         let (send, mut rx) = oneshot::channel();
@@ -319,7 +321,7 @@ impl Hub {
             restricted: matches!(family, Family::Memory | Family::Kb),
             decision: Mutex::new(Some(send)),
         });
-        let mut tx = self.write_workflow(&self.0.job, call).await?;
+        let mut tx = self.write(&self.0.job, call).await?;
         tx.cli_open_nex_card(&waiter.card, &p.summary, &p.detail, &self.0.cipher)
             .await?;
         if !self.card_current(&waiter.card) {
@@ -345,6 +347,7 @@ impl Hub {
             .cli_requests(Some(&live.key), &self.0.cipher)
             .await?;
         self.emit(json!({"type":"requests","key":live.key,"requests":requests}));
+        self.overview_add_cli_request(&live.key, &id, expires).await;
         let revoked = self.0.store.revoked();
         let failure = loop {
             if !self.card_current(&waiter.card) {
@@ -395,6 +398,7 @@ impl Hub {
 fn valid_tool(command: Command, tool: &str) -> bool {
     match (command.family(), command.wire_name()) {
         (Family::Secret, "put" | "delete") => tool == "nexbot:secret:confirm",
+        (Family::Todo, "delete") => tool == "nexbot:todo:confirm",
         (Family::Memory, "delete" | "forget") => tool == "nexbot:memory:confirm",
         (Family::Kb, "delete") => tool == "nexbot:kb:confirm",
         _ => false,

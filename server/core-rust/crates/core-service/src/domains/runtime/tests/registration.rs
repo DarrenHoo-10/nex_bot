@@ -8,7 +8,6 @@ pub(super) async fn sending(d: &Driver) -> (Run, Attempt, Operation) {
     tx.propose(&run, &intent, &Fake).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = d.tx().await;
-    tx.lock_workflow().await.unwrap();
     let attempt = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
     let op = tx.begin_effect(&attempt, &Fake).await.unwrap().unwrap();
     tx.commit().await.unwrap();
@@ -155,7 +154,6 @@ async fn exhausted_tool_recovers_in_same_epoch_and_accepts_a_late_device_receipt
         );
         assert_eq!(filter.calls.load(Ordering::SeqCst), 4);
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.recover_effects().await.unwrap(), 1);
         assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
         let before: (String, String) = sqlx::query_as(
@@ -249,4 +247,50 @@ async fn usage_exhaustion_then_expiry_keeps_billing_unknown_without_automatic_re
         assert!(ok);
         assert!(d.tx().await.claim_run(false,&Fake).await.unwrap().is_none());
     }).await;
+}
+
+#[tokio::test]
+async fn a_tool_wakes_its_waiter_only_after_the_receipt_commits() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, attempt, op) = sending(&d).await;
+        let mut notices = d.store.subscribe_topics();
+        let calls = [op.call_id.clone()];
+        let mut read = d.store.read(&d.ctx).await.unwrap();
+        assert!(
+            read.live_tool_dispatch(&attempt, &run.id, &op)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !read
+                .live_tool_dispatch(&attempt, "other", &op)
+                .await
+                .unwrap()
+        );
+        assert!(read.ready_tools(&run, &calls).await.unwrap().is_empty());
+        drop(read);
+        let mut tx = d.tx().await;
+        tx.settle_tool_effect(&attempt, &op, observed("answer"), &Fake)
+            .await
+            .unwrap();
+        assert!(notices.try_recv().is_err());
+        tx.commit().await.unwrap();
+        assert!(
+            std::iter::from_fn(|| notices.try_recv().ok())
+                .any(|notice| notice.topic == "runtime.result")
+        );
+        let mut read = d.store.read(&d.ctx).await.unwrap();
+        assert!(
+            !read
+                .live_tool_dispatch(&attempt, &run.id, &op)
+                .await
+                .unwrap()
+        );
+        let ready = read.ready_tools(&run, &calls).await.unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].call_id, op.call_id);
+        assert_eq!(ready[0].result["value"], "answer");
+    })
+    .await;
 }

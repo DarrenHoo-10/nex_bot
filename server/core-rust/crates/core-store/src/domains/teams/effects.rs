@@ -238,7 +238,6 @@ impl PgWrite {
     /// reconciliation path still has to validate the receipt and current fence.
     pub async fn team_receipt_ready(&mut self, operation: &str, source: &str) -> Result<bool> {
         core_domain::domains::routines::trusted(self.context())?;
-        self.lock_workflow().await?;
         let key = EffectKey::new(TOPIC, source, operation, 0)?;
         let now = self.team_time().await?;
         let changed = exec!(
@@ -255,6 +254,33 @@ impl PgWrite {
         Ok(changed)
     }
 
+    /// Only the background drain handles worker retirement. Reuse its
+    /// in-memory directory before committing any intent to the device.
+    pub async fn team_claim_background(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        lookup: bool,
+        paused: bool,
+        facts: &Snapshot,
+    ) -> Result<Option<Work>> {
+        let job = self
+            .team_claim_with_snapshot(cipher, lookup, paused, Some(facts))
+            .await?;
+        if let Some(work) = &job
+            && !work.lookup()
+            && (retirement::worker_stop(&work.operation)
+                || retirement::late_start(&work.operation).is_some())
+            && let Some(attempt) = &work.attempt
+            && self
+                .team_wait_for_idle(attempt, &work.operation, facts)
+                .await?
+        {
+            self.notify_on_commit(TOPIC);
+            return Ok(None);
+        }
+        Ok(job)
+    }
+
     /// Claim only one item per transaction. A corrupt item cannot roll back
     /// previous results. Delay it independently before opening its envelope.
     pub async fn team_claim(
@@ -263,7 +289,17 @@ impl PgWrite {
         lookup: bool,
         paused: bool,
     ) -> Result<Option<Work>> {
-        self.lock_workflow().await?;
+        self.team_claim_with_snapshot(cipher, lookup, paused, None)
+            .await
+    }
+
+    async fn team_claim_with_snapshot(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        lookup: bool,
+        paused: bool,
+        facts: Option<&Snapshot>,
+    ) -> Result<Option<Work>> {
         let now = self.team_time().await?;
         let (key, attempt, proof) = if lookup {
             // Workspace recovery may only query an existing attempt.
@@ -300,7 +336,7 @@ impl PgWrite {
             };
             (a.key.clone(), Some(a), None)
         };
-        self.team_open_claim(cipher, paused, now, key, attempt, proof)
+        self.team_open_claim(cipher, paused, now, (key, attempt, proof), facts)
             .await
     }
 
@@ -324,7 +360,6 @@ impl PgWrite {
         }
         let caller = format!("{device}:{reference}");
         let request = call.request().unwrap_or_else(|| call.call_id.clone());
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
         let selected:Option<(String,Uuid,String)>=sqlx::query_as(
@@ -350,7 +385,7 @@ impl PgWrite {
             payload_ref,
         };
         let work = self
-            .team_open_claim(cipher, paused, now, key, Some(attempt), None)
+            .team_open_claim(cipher, paused, now, (key, Some(attempt), None), None)
             .await?;
         if let Some(w) = &work {
             let receipt = &w.operation["receipt"];
@@ -385,7 +420,6 @@ impl PgWrite {
             _ => return Err(CoreError::Invalid),
         };
         let key = EffectKey::new(TOPIC, &effect_id, op, 0)?;
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
         let selected: Option<(String, Uuid, String)> = sqlx::query_as(
@@ -417,7 +451,7 @@ impl PgWrite {
             payload_ref,
         };
         let work = self
-            .team_open_claim(cipher, paused, now, key, Some(attempt), None)
+            .team_open_claim(cipher, paused, now, (key, Some(attempt), None), None)
             .await?;
         if let Some(w) = &work
             && w.operation["toolCallId"] != request
@@ -432,9 +466,8 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         paused: bool,
         now: i64,
-        key: EffectKey,
-        attempt: Option<Attempt>,
-        proof: Option<Uuid>,
+        (key, attempt, proof): (EffectKey, Option<Attempt>, Option<Uuid>),
+        facts: Option<&Snapshot>,
     ) -> Result<Option<Work>> {
         let ciphertext:Option<String>=sqlx::query_scalar("SELECT payload FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1").bind(key.as_str()).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(op) = ciphertext
@@ -568,12 +601,26 @@ impl PgWrite {
                         "SELECT to_jsonb(true) FROM app.cli_team_reviews WHERE wid=app.current_wid() AND implementer=$1 AND action='baseline'",
                         s(&op, "workerId")
                     ) == true;
+                // A terminal pointer wakes the lead for the entire inbox. Until
+                // that wake is consumed, keep subsequent mail separately readable
+                // but do not enqueue another identical line into the terminal.
+                // Never merge direct cards, steers, worker tasks or pull receipts.
+                let lead_send =
+                    op["op"] == "send" && op["workerId"].is_null() && op["mode"] != "steer";
+                let pointer = lead_send
+                    && facts
+                        .and_then(|f| f.sessions.get(s(&op, "sessionKey")))
+                        .is_some_and(|session| action::terminal_inbox_pointer(&op, session));
                 let earlier = op["op"] == "send"
                     && op["mode"] != "steer"
                     && one!(
                         self,
-                        "SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_mail p ON (m.wid,m.run_id,m.recipient)=(p.wid,p.run_id,p.recipient) AND p.seq<m.seq WHERE m.wid=app.current_wid() AND m.id=$1 AND p.status='pending' AND p.read_at IS NULL AND p.hold_reason IS NULL AND coalesce(p.delivery_request_id,'') NOT LIKE 'team-steer:%' LIMIT 1",
-                        s(&op, "mailId")
+                        "SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_mail p ON (m.wid,m.run_id,m.recipient)=(p.wid,p.run_id,p.recipient) AND p.seq<m.seq
+                         WHERE m.wid=app.current_wid() AND m.id=$1 AND p.read_at IS NULL AND p.hold_reason IS NULL
+                         AND coalesce(p.delivery_request_id,'') NOT LIKE 'team-steer:%'
+                         AND (p.status='pending' OR ($2 AND m.recipient='lead' AND p.terminal_pointer
+                              AND p.status IN ('queued','delivered'))) LIMIT 1",
+                        s(&op, "mailId"), pointer
                     ) == true;
                 if paused || baseline || earlier || state != "active" || stopped || closed == true {
                     let next = if (state == "paused"
@@ -601,6 +648,18 @@ impl PgWrite {
                     }
                     return Ok(None);
                 }
+                if lead_send {
+                    // A retry may have switched from the terminal to direct
+                    // delivery. Only the current attempt can cover later mail.
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_mail SET terminal_pointer=$2
+                         WHERE wid=app.current_wid() AND id=$1 AND status='pending'
+                           AND read_at IS NULL AND terminal_pointer<>$2",
+                        s(&op, "mailId"),
+                        pointer
+                    );
+                }
             }
             self.sending(a).await?;
         }
@@ -622,7 +681,7 @@ impl PgWrite {
             .await
     }
 
-    // Recovery holds the workflow lock. Only a persisted *registering*
+    // Only a persisted *registering*
     // phase proves this producer could never have entered its writer.
     pub(crate) async fn team_recover_bridge(
         &mut self,
@@ -679,14 +738,13 @@ impl PgWrite {
         unsent: Option<(&str, Uuid)>,
         recovered_pending: bool,
     ) -> Result<()> {
-        // Normalize object order before entering the workspace lock. Keep
+        // Normalize object order before opening the transaction. Keep
         // array order and integer precision in the receipt comparison.
         let hash = {
             let mut ordered = reply.clone();
             ordered.sort_all_objects();
             RequestHash::of(ordered.to_string().as_bytes())
         };
-        self.lock_workflow().await?;
         let token = job
             .attempt
             .as_ref()
@@ -959,6 +1017,15 @@ impl PgWrite {
             )
             .await?;
         }
+        if !ok
+            && !uncertain
+            && op["op"] == "stop"
+            && reply["code"] == "busy"
+            && reply["status"] == "failed"
+            && receipt_matches(op, reply)
+        {
+            self.team_retry_worker_stop(cipher, op, now).await?;
+        }
         let run = s(op, "runId");
         if op["op"] == "approve" && !uncertain {
             if !ok {
@@ -1068,6 +1135,19 @@ impl PgWrite {
             }
             "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
             "send" => {
+                // A successful steer can arrive after done. Still settle its
+                // delivery, but never create work under a terminal run.
+                let follow = op["mode"] == "steer"
+                    && op["follow"] == true
+                    && ok
+                    && !uncertain
+                    && exec!(
+                        self,
+                        "UPDATE app.cli_team_runs SET updated_at=greatest(updated_at,$2)
+                        WHERE wid=app.current_wid() AND id=$1 AND status IN ('active','paused')",
+                        run,
+                        now
+                    ) == 1;
                 self.team_batch(cipher, op, reply, uncertain, now).await?;
                 if op["mode"] == "steer"
                     && op["reviveAt"].is_i64()
@@ -1082,7 +1162,6 @@ impl PgWrite {
                 }
                 if op["mode"] == "steer" && ok && !uncertain {
                     let name = s(&op["payload"], "workerName");
-                    let follow = op["follow"] == true;
                     let worker = s(op, "workerId");
                     if follow {
                         let task = self.team_task(worker).await?;
@@ -1160,7 +1239,7 @@ impl PgWrite {
         let name = s(op, "workerName");
         let row = one!(
             self,
-            "SELECT to_jsonb(d)||jsonb_build_object('run',r.status,'worker',w.status,'spec',t.spec,'cwd',w.cwd) FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id) JOIN app.cli_team_tasks t ON (t.wid,t.id,t.worker_id)=(d.wid,d.task_id,w.id) JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id) WHERE d.wid=app.current_wid() AND d.id=$1 AND d.start_op_id=$2 AND t.id=$3 AND w.id=$4 AND r.id=$5",
+            "SELECT to_jsonb(d)||jsonb_build_object('run',r.status,'lead',r.lead_key,'run_device',r.device_id,'run_cwd',r.cwd,'worker',w.status,'engine',w.engine,'device',w.device_id,'spec',t.spec,'task_title',t.title,'cwd',w.cwd) FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id) JOIN app.cli_team_tasks t ON (t.wid,t.id,t.worker_id)=(d.wid,d.task_id,w.id) JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id) WHERE d.wid=app.current_wid() AND d.id=$1 AND d.start_op_id=$2 AND t.id=$3 AND w.id=$4 AND r.id=$5",
             dispatch,
             s(op, "id"),
             task,
@@ -1194,7 +1273,7 @@ impl PgWrite {
                 {
                     return Err(CoreError::Conflict);
                 }
-                self.team_stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true}),now).await?;
+                self.team_stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true,"retireAt":now}),now).await?;
                 return Ok(fail(format!("工人 {name} 在启动期间已被停止")));
             }
             let bound = one!(
@@ -1207,6 +1286,22 @@ impl PgWrite {
                 return Err(CoreError::Conflict);
             }
             let cwd = reply["cwd"].as_str().unwrap_or_else(|| s(&row, "cwd"));
+            let wb_id = self
+                .team_attach_worker_workbench(
+                    s(&row, "lead"),
+                    s(&row, "run_device"),
+                    s(&row, "run_cwd"),
+                    worker,
+                    key,
+                    s(&row, "device"),
+                    s(&row, "engine"),
+                    cwd,
+                    s(&row, "task_title"),
+                    reply["workbenchId"].as_str(),
+                    now,
+                )
+                .await?;
+            let wb_ref = wb_id.as_deref().or_else(|| reply["workbenchId"].as_str());
             exec!(
                 self,
                 "UPDATE app.cli_team_workers SET status='active',session_key=$2,cwd=$3,base_ref=$4,workbench_id=$5,updated_at=$6 WHERE wid=app.current_wid() AND id=$1",
@@ -1214,7 +1309,7 @@ impl PgWrite {
                 key,
                 cwd,
                 reply["baseRef"].as_str(),
-                reply["workbenchId"].as_str(),
+                wb_ref,
                 now
             );
             exec!(
@@ -1370,7 +1465,6 @@ impl PgWrite {
         {
             let worker = s(op, "workerId");
             let w = self.team_member(worker).await?;
-            let run = s(op, "runId");
             // A definite task-delivery rejection releases the seat. Leave
             // uncertain attempts blocked until evidence or a user decision.
             exec!(
@@ -1398,9 +1492,7 @@ impl PgWrite {
                 self.team_review_error(cipher, &gate, "审查任务投递失败", now)
                     .await?;
             }
-            if w["session_key"].is_string() {
-                self.team_stage(cipher,json!({"op":"stop","id":format!("stop:{worker}"),"workerId":worker,"runId":run,"sessionKey":w["session_key"],"withdrawTeamOutbox":true}),now).await?;
-            }
+            self.team_stop_process(cipher, &w, now).await?;
         } else if changed > 0 && op["payload"]["cardKind"] == "task" && !op["workerId"].is_null() {
             if state == "held" {
                 exec!(
@@ -1432,5 +1524,267 @@ impl PgWrite {
             .await?
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn team_attach_worker_workbench(
+        &mut self,
+        lead_key: &str,
+        run_device: &str,
+        run_cwd: &str,
+        _worker_id: &str,
+        worker_key: &str,
+        worker_device: &str,
+        worker_engine: &str,
+        worker_cwd: &str,
+        title: &str,
+        hint_wb_id: Option<&str>,
+        now: i64,
+    ) -> Result<Option<String>> {
+        if lead_key.is_empty() || worker_key.is_empty() || lead_key == worker_key {
+            return Ok(None);
+        }
+        let split_key = |k: &str| -> (String, String) {
+            let mut parts = k.splitn(3, ':');
+            (
+                parts.next().unwrap_or_default().to_owned(),
+                parts.next().unwrap_or_default().to_owned(),
+            )
+        };
+
+        let existing_lead: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT w.id,w.parent_id FROM app.cli_agent_workbench w
+             WHERE w.wid=app.current_wid() AND w.deleted_at IS NULL
+               AND (w.session_key=$1 OR EXISTS(
+                 SELECT FROM app.cli_agent_workbench_segments g
+                 WHERE (g.wid,g.workbench_id)=(w.wid,w.id) AND g.session_key=$1
+               ))
+             ORDER BY (w.session_key=$1) DESC,w.updated_at DESC,w.legacy_seq DESC
+             LIMIT 1",
+        )
+        .bind(lead_key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+
+        let (lead_wb_id, lead_parent) = if let Some(found) = existing_lead {
+            found
+        } else {
+            let deleted_lead: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                  SELECT FROM app.cli_agent_workbench w
+                  WHERE w.wid=app.current_wid() AND w.deleted_at IS NOT NULL
+                    AND (w.session_key=$1 OR EXISTS(
+                      SELECT FROM app.cli_agent_workbench_segments g
+                      WHERE (g.wid,g.workbench_id)=(w.wid,w.id) AND g.session_key=$1
+                    ))
+                )",
+            )
+            .bind(lead_key)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if deleted_lead {
+                return Ok(None);
+            }
+            let session_meta: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT device_id,engine,cwd FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=$1 LIMIT 1",
+            )
+            .bind(lead_key)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            let (parsed_dev, parsed_eng) = split_key(lead_key);
+            let (dev, eng, cwd) = match session_meta {
+                Some((d, e, c)) => (d, e, c),
+                None => (
+                    if !run_device.is_empty() {
+                        run_device.to_owned()
+                    } else {
+                        parsed_dev
+                    },
+                    parsed_eng,
+                    run_cwd.to_owned(),
+                ),
+            };
+            let lead_id = id();
+            sqlx::query(
+                "INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,cwd,parent_id,kind,title,created_at,updated_at)
+                 VALUES(app.current_wid(),$1,$2,nullif($3,''),nullif($4,''),$5,NULL,'main','',$6,$6)",
+            )
+            .bind(&lead_id)
+            .bind(lead_key)
+            .bind(&dev)
+            .bind(&eng)
+            .bind(&cwd)
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            (lead_id, None)
+        };
+
+        let existing_worker: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT w.id,w.kind,w.parent_id FROM app.cli_agent_workbench w
+             WHERE w.wid=app.current_wid() AND w.deleted_at IS NULL
+               AND (w.session_key=$1 OR EXISTS(
+                 SELECT FROM app.cli_agent_workbench_segments g
+                 WHERE (g.wid,g.workbench_id)=(w.wid,w.id) AND g.session_key=$1
+               ))
+             ORDER BY (w.session_key=$1) DESC,w.updated_at DESC,w.legacy_seq DESC
+             LIMIT 1",
+        )
+        .bind(worker_key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+
+        if let Some((wb_id, wb_kind, wb_parent)) = existing_worker {
+            if wb_id == lead_wb_id || lead_parent.as_deref() == Some(wb_id.as_str()) {
+                return Ok(Some(wb_id));
+            }
+            if matches!(wb_kind.as_str(), "main" | "worker") && wb_parent.is_none() {
+                sqlx::query(
+                    "UPDATE app.cli_agent_workbench
+                     SET parent_id=$2,kind='worker',title=CASE WHEN title='' THEN $3 ELSE title END,version=version+1,updated_at=$4
+                     WHERE wid=app.current_wid() AND id=$1 AND deleted_at IS NULL",
+                )
+                .bind(&wb_id)
+                .bind(&lead_wb_id)
+                .bind(title)
+                .bind(now)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            }
+            return Ok(Some(wb_id));
+        }
+
+        let deleted_worker: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+              SELECT FROM app.cli_agent_workbench w
+              WHERE w.wid=app.current_wid() AND w.deleted_at IS NOT NULL
+                AND (w.session_key=$1 OR EXISTS(
+                  SELECT FROM app.cli_agent_workbench_segments g
+                  WHERE (g.wid,g.workbench_id)=(w.wid,w.id) AND g.session_key=$1
+                ))
+            )",
+        )
+        .bind(worker_key)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if deleted_worker {
+            return Ok(None);
+        }
+
+        let wb_id = match hint_wb_id.filter(|h| !h.is_empty()) {
+            Some(hint) => {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND id=$1)",
+                )
+                .bind(hint)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                if exists { id() } else { hint.to_owned() }
+            }
+            None => id(),
+        };
+        let (parsed_dev, parsed_eng) = split_key(worker_key);
+        let dev = if !worker_device.is_empty() {
+            worker_device
+        } else {
+            &parsed_dev
+        };
+        let eng = if !worker_engine.is_empty() {
+            worker_engine
+        } else {
+            &parsed_eng
+        };
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,cwd,parent_id,kind,title,created_at,updated_at)
+             VALUES(app.current_wid(),$1,$2,nullif($3,''),nullif($4,''),$5,$6,'worker',$7,$8,$8)",
+        )
+        .bind(&wb_id)
+        .bind(worker_key)
+        .bind(dev)
+        .bind(eng)
+        .bind(worker_cwd)
+        .bind(&lead_wb_id)
+        .bind(title)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(Some(wb_id))
+    }
+
+    pub(super) async fn team_repair_worker_workbenches(&mut self, now: i64) -> Result<bool> {
+        let candidates = rows!(
+            self,
+            "SELECT jsonb_build_object(
+                'workerId',w.id,'sessionKey',w.session_key,'workerDevice',w.device_id,'workerEngine',w.engine,
+                'workerCwd',w.cwd,'workerTitle',coalesce(nullif(t.title,''),w.title,''),'workerWbId',w.workbench_id,
+                'leadKey',r.lead_key,'runDevice',r.device_id,'runCwd',r.cwd
+             )
+             FROM app.cli_team_workers w
+             JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
+             LEFT JOIN LATERAL (
+                SELECT title FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id)=(w.wid,w.id) ORDER BY legacy_seq DESC LIMIT 1
+             ) t ON true
+             LEFT JOIN app.cli_agent_workbench wb ON wb.wid=w.wid AND wb.session_key=w.session_key AND wb.deleted_at IS NULL
+             WHERE w.wid=app.current_wid()
+               AND w.session_key IS NOT NULL AND w.session_key<>'' AND w.session_key<>r.lead_key
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench dw WHERE dw.wid=w.wid AND dw.session_key=w.session_key AND dw.deleted_at IS NOT NULL)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench dl WHERE dl.wid=r.wid AND dl.session_key=r.lead_key AND dl.deleted_at IS NOT NULL)
+               AND (
+                 (wb.id IS NOT NULL AND wb.kind IN ('main','worker') AND wb.parent_id IS NULL)
+                 OR (wb.id IS NULL AND NOT EXISTS(
+                   SELECT FROM app.cli_agent_workbench_segments g
+                   JOIN app.cli_agent_workbench gw ON (gw.wid,gw.id)=(g.wid,g.workbench_id)
+                   WHERE g.wid=w.wid AND g.session_key=w.session_key AND gw.deleted_at IS NULL
+                 ))
+                 OR (wb.id IS NOT NULL AND wb.kind='worker' AND wb.parent_id IS NOT NULL AND w.workbench_id IS DISTINCT FROM wb.id)
+               )
+             ORDER BY w.updated_at DESC,w.legacy_seq DESC
+             LIMIT 50"
+        );
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let mut repaired = 0usize;
+        for c in &candidates {
+            if self.batch_full() {
+                return Ok(true);
+            }
+            let worker_id = s(c, "workerId");
+            let session_key = s(c, "sessionKey");
+            if let Some(wb_id) = self
+                .team_attach_worker_workbench(
+                    s(c, "leadKey"),
+                    s(c, "runDevice"),
+                    s(c, "runCwd"),
+                    worker_id,
+                    session_key,
+                    s(c, "workerDevice"),
+                    s(c, "workerEngine"),
+                    s(c, "workerCwd"),
+                    s(c, "workerTitle"),
+                    c["workerWbId"].as_str(),
+                    now,
+                )
+                .await?
+            {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_workers SET workbench_id=$2 WHERE wid=app.current_wid() AND id=$1 AND workbench_id IS DISTINCT FROM $2",
+                    worker_id,
+                    &wb_id
+                );
+                repaired += 1;
+            }
+        }
+        Ok(repaired == 50)
     }
 }

@@ -4,6 +4,8 @@
 // `{ method, params }`, and responses are `{ id, result }` or `{ id, error }`.
 import { StringDecoder } from "node:string_decoder";
 import { killCliTree, spawnCli } from "../../procs.ts";
+import type { ProxiedProcess, StdioProxyClient } from "./stdio-proxy.ts";
+import type { StdioProxyProcSummary } from "./stdio-proxy-protocol.ts";
 
 export type ZcodeRpcId = string | number;
 export type ZcodeRecord = Record<string, unknown>;
@@ -16,6 +18,7 @@ interface Pending {
 }
 
 const MAX_LINE = 8 * 1024 * 1024;
+const PROXIED_TOKEN = Symbol("zcode-proxied");
 
 export function asZcodeRecord(value: unknown): ZcodeRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as ZcodeRecord) : {};
@@ -46,7 +49,10 @@ export interface ZcodeServerSpawn {
 }
 
 export class ZcodeAppServer {
-  private readonly child: ReturnType<typeof spawnCli>;
+  private readonly child?: ReturnType<typeof spawnCli>;
+  private proxied?: ProxiedProcess;
+  private readonly proxyClient?: StdioProxyClient;
+  private readonly pendingAttach?: StdioProxyProcSummary;
   private readonly decoder = new StringDecoder("utf8");
   private readonly pending = new Map<number, Pending>();
   private readonly exited: Promise<void>;
@@ -54,34 +60,143 @@ export class ZcodeAppServer {
   private nextId = 0;
   private stopped: Promise<void> | undefined;
   private closed = false;
+  private detached = false;
 
   constructor(
-    spawn: ZcodeServerSpawn,
+    spawn: ZcodeServerSpawn | typeof PROXIED_TOKEN,
     private readonly inbound: Inbound,
     private readonly disconnected: () => void,
+    proxiedOpts?: {
+      proxy: StdioProxyClient;
+      summary?: StdioProxyProcSummary;
+      nextRpcId?: number;
+    },
   ) {
-    this.child = spawnCli(spawn.command, spawn.args, {
-      cwd: spawn.cwd,
-      env: spawn.env,
+    if (spawn === PROXIED_TOKEN && proxiedOpts) {
+      this.proxyClient = proxiedOpts.proxy;
+      this.pendingAttach = proxiedOpts.summary;
+      this.nextId = proxiedOpts.nextRpcId ?? 0;
+      this.exited = Promise.resolve();
+      return;
+    }
+    const spec = spawn as ZcodeServerSpawn;
+    this.child = spawnCli(spec.command, spec.args, {
+      cwd: spec.cwd,
+      env: spec.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child.stderr.resume();
     this.child.stdout.on("data", (chunk: Buffer) => this.receive(this.decoder.write(chunk)));
     this.child.on("error", () => this.fail("无法启动 ZCode"));
     this.exited = new Promise((resolve) =>
-      this.child.once("close", () => {
+      this.child!.once("close", () => {
         this.fail("ZCode 已断开");
         resolve();
       }),
     );
   }
 
+  static async spawnProxied(
+    proxy: StdioProxyClient,
+    params: ZcodeServerSpawn & { metadata?: Record<string, unknown> },
+    inbound: Inbound,
+    disconnected: () => void,
+  ): Promise<ZcodeAppServer> {
+    const server = new ZcodeAppServer(PROXIED_TOKEN, inbound, disconnected, { proxy });
+    const proc = await proxy.spawn(
+      {
+        engine: "zcode",
+        command: params.command,
+        args: params.args,
+        cwd: params.cwd,
+        env: params.env,
+        metadata: params.metadata,
+      },
+      server.proxiedCallbacks(),
+    );
+    server.proxied = proc;
+    return server;
+  }
+
+  static createAttached(
+    proxy: StdioProxyClient,
+    summary: StdioProxyProcSummary,
+    opts: { nextRpcId?: number },
+    inbound: Inbound,
+    disconnected: () => void,
+  ): ZcodeAppServer {
+    return new ZcodeAppServer(PROXIED_TOKEN, inbound, disconnected, {
+      proxy,
+      summary,
+      nextRpcId: opts.nextRpcId ?? 0,
+    });
+  }
+
+  async startAttach(afterSeq?: number): Promise<void> {
+    if (!this.proxyClient || !this.pendingAttach || this.proxied) return;
+    try {
+      const proc = await this.proxyClient.attach(
+        this.pendingAttach,
+        this.proxiedCallbacks(),
+        afterSeq,
+      );
+      this.proxied = proc;
+    } catch (error) {
+      this.proxied = undefined;
+      throw error;
+    }
+  }
+
+  private proxiedCallbacks() {
+    return {
+      onBound: (proc: ProxiedProcess) => {
+        this.proxied = proc;
+      },
+      onLine: (line: string, seq: number) => {
+        try {
+          if (!this.closed && !this.detached) {
+            const trimmed = line.trim();
+            if (trimmed.startsWith("{")) this.message(trimmed);
+          }
+        } finally {
+          this.proxied?.ack(seq);
+        }
+      },
+      onExit: () => {
+        if (this.proxied) this.proxied.ack(this.proxied.lastSeq, true);
+        if (!this.detached) this.fail("ZCode 已断开");
+      },
+      onTransportClosed: () => {
+        if (!this.detached) this.fail("ZCode 已断开");
+      },
+    };
+  }
+
   get pid(): number | undefined {
-    return this.child.pid;
+    if (this.proxied) return this.proxied.pid ?? undefined;
+    if (this.pendingAttach) return this.pendingAttach.pid ?? undefined;
+    return this.child?.pid;
   }
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get isProxied(): boolean {
+    return this.proxyClient !== undefined;
+  }
+
+  get procId(): string | undefined {
+    return this.proxied?.id ?? this.pendingAttach?.id;
+  }
+
+  get nextRpcId(): number {
+    return this.nextId;
+  }
+
+  async updateMetadata(metadata: Record<string, unknown>): Promise<void> {
+    if (!this.proxied || this.closed || this.detached) return;
+    await this.proxied.updateMetadata(metadata).catch(() => {});
   }
 
   call(method: string, params?: ZcodeRecord, timeout = 15_000): { written: Promise<void>; result: Promise<ZcodeRecord> } {
@@ -140,6 +255,17 @@ export class ZcodeAppServer {
     return this.write({ id, error: { code, message } });
   }
 
+  /** Detaches from the proxy without terminating the shared ZCode app-server (used for update handoff). */
+  async detach(): Promise<void> {
+    if (this.detached) return;
+    this.detached = true;
+    this.closed = true;
+    for (const id of this.pending.keys()) this.complete(id)?.reject(new ZcodeProtocolError(undefined, "ZCode 已交接"));
+    if (this.proxied) {
+      await this.proxied.detach().catch(() => {});
+    }
+  }
+
   close(): Promise<void> {
     this.stopped ??= this.stop();
     return this.stopped;
@@ -147,6 +273,12 @@ export class ZcodeAppServer {
 
   private async stop(): Promise<void> {
     this.fail("ZCode 已断开");
+    if (this.proxied) {
+      const exited = await this.proxied.kill(750);
+      if (!exited) throw new ZcodeProtocolError(undefined, "ZCode 仍在退出");
+      return;
+    }
+    if (!this.child) return;
     this.child.stdin.end();
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([
@@ -162,8 +294,14 @@ export class ZcodeAppServer {
 
   private write(message: ZcodeRecord): Promise<void> {
     if (this.closed) return Promise.reject(new ZcodeProtocolError(undefined, "ZCode 已断开"));
+    if (this.proxied) {
+      return this.proxied.writeLine(JSON.stringify(message)).catch(() => {
+        throw new ZcodeProtocolError(undefined, "写入 ZCode 的结果未知");
+      });
+    }
+    if (!this.child) return Promise.reject(new ZcodeProtocolError(undefined, "ZCode 已断开"));
     return new Promise((resolve, reject) => {
-      this.child.stdin.write(JSON.stringify(message) + "\n", (error) => {
+      this.child!.stdin.write(JSON.stringify(message) + "\n", (error) => {
         if (error) reject(new ZcodeProtocolError(undefined, "写入 ZCode 的结果未知"));
         else resolve();
       });
@@ -227,6 +365,6 @@ export class ZcodeAppServer {
     if (this.closed) return;
     this.closed = true;
     for (const id of this.pending.keys()) this.complete(id)?.reject(new ZcodeProtocolError(undefined, message));
-    this.disconnected();
+    if (!this.detached) this.disconnected();
   }
 }

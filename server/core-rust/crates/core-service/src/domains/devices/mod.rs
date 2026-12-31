@@ -93,6 +93,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["devices.recover"],
         run: |run| {
             Box::pin(async move {
                 let g = run.state.service::<Gateway>()?;
@@ -374,7 +375,6 @@ async fn hold(
     let store = app.store()?;
     let fence = ctx.claim(store, &call).await?;
     let mut tx = store.write(&ctx, &fence).await?;
-    tx.lock_workflow().await?;
     let link = tx.device_token(bearer(&headers)?).await?;
     if link.device != *device {
         return Err(CoreError::Unauthorized.into());
@@ -475,13 +475,24 @@ impl Request<'_> {
             .await?;
         result
     }
+    // A later pairing may already have installed a valid socket before this
+    // request resumed after COMMIT. Only retire the observed stale socket,
+    // including its cached injection material.
+    async fn retire_stale_socket(&self, device: &str) {
+        if let Some(current) = self.g.connection(device)
+            && !self.devices(Some(device)).await.is_ok_and(|rows| {
+                rows.iter()
+                    .any(|row| row.status == "bound" && row.connection == Some(current.link.socket))
+            })
+        {
+            self.g.forget_socket(&current.link, None);
+            current.stop.cancel();
+        }
+    }
     async fn paired(&self, pair: core_wire::domains::devices::Paired) -> Reply {
         let device = &pair.device_id;
-        if let Some(credential) = &pair.credential_id
-            && let Some(old) = self.g.connection(device)
-            && &old.link.credential != credential
-        {
-            old.stop.cancel()
+        if pair.credential_id.is_some() {
+            self.retire_stale_socket(device).await;
         }
         self.sync_now(device).await;
         Ok(ok(json!(pair)))
@@ -497,7 +508,6 @@ impl Request<'_> {
     ) -> Result<Value> {
         let mut tx = self.write().await?;
         if let Some((caller, previous)) = offline {
-            tx.lock_workflow().await?;
             let current = tx.devices(&self.g.owner, Some(id)).await?.pop();
             if self.g.owner.host.as_deref() == Some(id)
                 || self.g.connection(id).is_some()
@@ -529,17 +539,7 @@ impl Request<'_> {
         if let Some(reason) = reason {
             return Ok(json!({"ok":true,"revoked":false,"reason":reason}));
         }
-        self.g.forget_injection(self.ctx.wid(), id, None);
-        // A socket may have finished installing while the revocation waited.
-        // Re-read after commit, without terminating a later, valid re-pair.
-        if let Some(current) = self.g.connection(id)
-            && !self.devices(Some(id)).await.is_ok_and(|rows| {
-                rows.iter()
-                    .any(|row| row.status == "bound" && row.connection == Some(current.link.socket))
-            })
-        {
-            current.stop.cancel()
-        }
+        self.retire_stale_socket(id).await;
         self.sync_now(id).await;
         Ok(json!({"ok":true,"revoked":true}))
     }
@@ -606,7 +606,7 @@ async fn binding(
         return Ok(ok(snapshot));
     }
     // Only the legacy machine rebind is a mutation. Revalidate inside
-    // device_binding under the workflow lock before publishing a change.
+    // device_binding in the write transaction before publishing a change.
     let fence = ctx.claim(store, &call).await?;
     Request {
         app: &app,
@@ -668,7 +668,6 @@ async fn manage(
                 .map(|(s, _)| s.clone())
                 .collect::<Vec<_>>();
             let mut tx = r.write().await?;
-            tx.lock_workflow().await?;
             if phone && g.ports.finance.has_session(&mut tx, sid).await? {
                 return Err(error(403, "请在 Android 客户端登录后授权").into());
             }
@@ -693,9 +692,6 @@ async fn manage(
                     .await?;
             }
             tx.commit().await?;
-            if !phone {
-                g.forget_injection(ctx.wid(), &pair.device_id, None);
-            }
             r.paired(pair).await
         }
         "/api/devices/binding" => {
@@ -734,7 +730,6 @@ async fn manage(
                     return Err(bad("请输入设备名称").into());
                 }
                 let mut tx = r.write().await?;
-                tx.lock_workflow().await?;
                 tx.rename_device(&device, &name).await?;
                 tx.commit().await?;
                 r.sync_now(&device).await;

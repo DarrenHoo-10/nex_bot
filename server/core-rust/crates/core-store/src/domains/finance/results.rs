@@ -53,7 +53,6 @@ impl sealed::Sealed for TransferResult<'_> {}
 impl Registration for TransferResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.lock_workflow().await?;
         let (pending, outcome, superseded) = match *self {
             Self::Unknown(p) => return tx.finance_complete(p.attempt, "unknown").await,
             Self::NeedResume(p, outcome) => return tx.finance_need_resume(p, outcome).await,
@@ -107,7 +106,6 @@ impl sealed::Sealed for RenewedLease<'_> {}
 impl Registration for RenewedLease<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.lock_workflow().await?;
         let b = self.binding;
         if one!(
             tx,

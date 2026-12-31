@@ -48,7 +48,6 @@ impl Registration for DeviceResult<'_> {
     type Output = Recorded;
 
     async fn record(&self, tx: &mut PgWrite) -> Result<Recorded> {
-        tx.lock_workflow().await?;
         let row = self.row;
         let dev = &row.device;
         let wid = tx.context().wid();
@@ -58,8 +57,15 @@ impl Registration for DeviceResult<'_> {
         };
         let accounts = answer
             .and_then(|v| v.get("accounts"))
-            .filter(|v| v.is_array());
+            .filter(|v| v.is_array())
+            .map(|v| super::AccountSnapshot::parse(dev, v));
         let flow = answer.and_then(|v| v.get("flow"));
+        let fingerprint = hash(&canonical(&match self.proof {
+            Evidence::Answer(v) => json!(["answer", v]),
+            Evidence::Negative(code) => json!(["failed", code]),
+            Evidence::Absent(_) | Evidence::Unsent => json!(["not_executed"]),
+            Evidence::Unknown => return Err(CoreError::Invalid),
+        }));
         // Match the D04 order even if the socket changed during backoff.
         let connected = if let Some(socket) = self.current {
             tx.cli_lock_current(dev, socket).await?
@@ -67,12 +73,6 @@ impl Registration for DeviceResult<'_> {
             false
         };
         let current = connected && self.current == Some(row.socket);
-        let fingerprint = hash(&canonical(&match self.proof {
-            Evidence::Answer(v) => json!(["answer", v]),
-            Evidence::Negative(code) => json!(["failed", code]),
-            Evidence::Absent(_) | Evidence::Unsent => json!(["not_executed"]),
-            Evidence::Unknown => return Err(CoreError::Invalid),
-        }));
         let op = sqlx::query(
             "SELECT state,error_code,flow_id,result_hash,result_id,result_projected,result_flow_until
             FROM app.cli_environment_ops WHERE wid=$1 AND op_id=$2 AND device_id=$3 AND socket=$4
@@ -179,7 +179,8 @@ impl Registration for DeviceResult<'_> {
         if result.projected
             && let Some(accounts) = accounts
         {
-            tx.cli_replace_accounts(dev, row.socket, accounts).await?;
+            // current above was established by cli_lock_current in this transaction.
+            tx.apply_accounts_locked(accounts?).await?;
         }
         Ok(result)
     }

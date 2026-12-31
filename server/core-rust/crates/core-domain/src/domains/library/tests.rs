@@ -508,3 +508,22 @@ fn reminder_zone_changes_are_atomic_and_snooze_crosses_fall_back() {
         .unwrap();
     assert!(r.due(morning).unwrap());
 }
+
+#[test]
+fn reminder_deadline_respects_local_hour_and_mid_hour_cooldown() {
+    let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+    let at = 1_772_895_600_000i64;
+    let mut r = reminders::Reminders::load(1, json!({}), &cipher).unwrap();
+    assert_eq!(r.next_check_ms(at).unwrap(), 900_000);
+    r.update(&json!({"enabled":true,"botId":"b","hour":10,"timeZone":"America/New_York","days":7,"version":1}),
+        &r.view(&[json!({"id":"b"})],&[],at).unwrap(),&Rules,at).unwrap();
+    assert_eq!(r.next_check_ms(at - 10_000).unwrap(), 10_000);
+    r.state["lastAt"] = json!(at - 72_000_000 + 30_000);
+    assert!(!r.due(at).unwrap());
+    assert_eq!(r.next_check_ms(at).unwrap(), 30_000);
+    let after_spring_forward = at + 23 * 3_600_000;
+    assert_eq!(
+        r.next_check_ms(after_spring_forward - 10_000).unwrap(),
+        10_000
+    );
+}

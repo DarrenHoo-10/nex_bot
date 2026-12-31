@@ -3,13 +3,13 @@ mod host;
 mod sync;
 use super::{
     Checkpoint, Source,
-    catalog::{Catalog, CdcTablesPolicy},
+    catalog::{Catalog, CatalogError, CdcTablesPolicy},
     progress,
     snapshot::{self, SnapshotError},
 };
 use crate::{Command, switch::files};
 use core_domain::site::config::ISSUER;
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use serde::Deserialize;
 use std::{
     ffi::OsString,
@@ -92,12 +92,16 @@ impl Selection {
             return Err(SnapshotError::Watermark);
         }
         let catalog = Catalog::production().map_err(|_| SnapshotError::Integrity)?;
+        let map_catalog = |err: CatalogError| match err {
+            CatalogError::Busy => SnapshotError::Busy,
+            _ => SnapshotError::Integrity,
+        };
         catalog
             .verify_live_core(core, !self.primary)
-            .map_err(|_| SnapshotError::Integrity)?;
+            .map_err(map_catalog)?;
         catalog
             .verify_connection(runtime, Source::Runtime, CdcTablesPolicy::Required)
-            .map_err(|_| SnapshotError::Integrity)?;
+            .map_err(map_catalog)?;
         let subject: String = core
             .query_row(
                 "SELECT e.subject FROM main.identity_provider p JOIN main.external_identities e
@@ -107,7 +111,10 @@ impl Selection {
                 [ISSUER],
                 |row| row.get(0),
             )
-            .map_err(|_| SnapshotError::Permission)?;
+            .map_err(|err| match err.sqlite_error_code() {
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => SnapshotError::Busy,
+                _ => SnapshotError::Permission,
+            })?;
         if progress::derive_workspace_key(ISSUER, &subject).as_deref()
             != Ok(self.workspace_key.as_str())
         {

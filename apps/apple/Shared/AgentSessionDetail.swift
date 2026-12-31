@@ -1580,19 +1580,6 @@ private extension CliItem {
     }
 }
 
-/// Kept out of the detail body: one more inline alert pushes its modifier chain past the type-checker budget.
-private struct AgentGuidanceAlert: ViewModifier {
-    @Binding var message: String?
-
-    func body(content: Content) -> some View {
-        content.alert("操作结果待确认", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-            Button("知道了", role: .cancel) { message = nil }
-        } message: {
-            Text(message ?? "")
-        }
-    }
-}
-
 /// Opens a CLI session inside the macOS floating panel (nil on iOS).
 private struct AgentOpenFloatKey: EnvironmentKey {
     static var defaultValue: (@MainActor (CliSessionKey) -> Void)? { nil }
@@ -1670,7 +1657,6 @@ struct AgentSessionDetail: View {
     @State private var revision: AgentRevision?
     @State private var branchingSession = false
     @State private var branchError: String?
-    @State private var guidanceError: String?
     @State private var terminalError: String?
     @State private var executionTarget: CliAgentsModel.ExecutionTarget?
     @State private var transcriptScrollPillVisible = false
@@ -2212,7 +2198,6 @@ struct AgentSessionDetail: View {
             }
         }
         #endif
-        .modifier(AgentGuidanceAlert(message: $guidanceError))
         .alert("分支会话启动失败", isPresented: Binding(get: { branchError != nil }, set: { if !$0 { branchError = nil } })) {
             Button("知道了", role: .cancel) { branchError = nil }
         } message: {
@@ -2554,7 +2539,9 @@ struct AgentSessionDetail: View {
             activeModalCard = modal
             inlineCards = visible.filter { $0.view.id != modal?.view.id }
         }
-        let modalMinimized = activeModalCard.map { minimizedRequestID == $0.view.id } ?? false
+        let modalMinimized = activeModalCard.map {
+            minimizedRequestID == $0.view.id || ($0.reopenedAfterFailure && reopenedRequestID != $0.view.id)
+        } ?? false
         #if os(iOS)
         let contextPanelBlocked = sessionInfoOpen
             || teamPanelOpen
@@ -2626,6 +2613,26 @@ struct AgentSessionDetail: View {
                     onOpenBot: openAssistant,
                     onCancelDispatch: { confirmingCancelDispatch = dispatch }
                 )
+            }
+            if let answerError = model.answerError(for: requestKey), !answerError.isEmpty {
+                HStack(spacing: 8) {
+                    Text(answerError)
+                        .font(.caption)
+                        .foregroundStyle(Theme.danger)
+                    Spacer(minLength: 4)
+                    Button {
+                        model.clearAnswerError(requestKey)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Theme.nexAgentInset)
+                .overlay(alignment: .bottom) { Rectangle().fill(Theme.nexAgentBorder).frame(height: 1) }
             }
             if !actionError.isEmpty {
                 HStack(spacing: 8) {
@@ -2726,7 +2733,6 @@ struct AgentSessionDetail: View {
                                 record: record,
                                 queueCount: model.cardState(record) == .pending ? pendingCards.count : 1,
                                 onDiscuss: { discussionFocusRequest += 1 },
-                                onGuidanceError: { guidanceError = $0 },
                                 onRetry: {
                                     dismissLapsed()
                                     sendLapsedRetry(session)
@@ -2926,8 +2932,10 @@ struct AgentSessionDetail: View {
                         minimizedRequestID = pendingCards.dropFirst().first?.view.id
                         discussionFocusRequest += 1
                     },
-                    onGuidanceError: { guidanceError = $0 },
-                    onMinimize: { minimizedRequestID = activeModalCard.view.id }
+                    onMinimize: {
+                        reopenedRequestID = nil
+                        minimizedRequestID = activeModalCard.view.id
+                    }
                 )
                 .id(activeModalCard.view.id)
                 #if os(macOS)
@@ -4548,8 +4556,13 @@ struct AgentGuide: Equatable {
         var timeline: [CliItem] = []
         var footers: [String: Footer] = [:]
         var conclusions = Set<String>()
+        var turnEndCutoffs: [String: Int] = [:]
         for turn in turns {
             timeline.append(contentsOf: turn.items)
+            if let conclusion = turn.conclusion, !turn.showsProgress, turn.info.state != .running {
+                let cutoff = max(conclusion.ts, turn.info.endedAt ?? 0)
+                if cutoff > 0 { turnEndCutoffs[conclusion.id] = cutoff }
+            }
             guard t.loaded else { continue }
             let conclusion = turn.conclusion
             if let conclusion, !turn.showsProgress, conclusion.id != turn.info.provisionalId {
@@ -4581,34 +4594,28 @@ struct AgentGuide: Equatable {
         var seenAssistant = false
         var currentTurn: String?
         var userBlocks: [CliBlock] = []
-        let eligibleDispatches: [CliTeamWorkerView] = {
-            let runs = context.runs
-            guard !runs.isEmpty else { return [] }
-            var seen = Set<String>()
-            var out: [CliTeamWorkerView] = []
-            for run in runs {
-                for worker in run.visibleWorkers where worker.createdAt > 0 && seen.insert(worker.id).inserted {
-                    out.append(worker)
-                }
-            }
-            let sorted = out.sorted { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt }
-            guard t.more, let firstTs = timeline.first(where: { $0.ts > 0 })?.ts else { return sorted }
-            return sorted.filter { $0.createdAt >= firstTs }
-        }()
-        var dispatchIndex = 0
-        func flushDispatches(before untilTs: Int?) {
-            while dispatchIndex < eligibleDispatches.count {
-                let worker = eligibleDispatches[dispatchIndex]
-                if let untilTs, worker.createdAt >= untilTs { break }
+        var dispatchCursor = CliTeamDispatchCursor(
+            runs: context.runs,
+            firstBlockTs: timeline.first(where: { $0.ts > 0 })?.ts,
+            hasMoreOlder: t.more
+        )
+        @discardableResult
+        func flushDispatches(before untilTs: Int?, inclusive: Bool = false) -> Int {
+            let batch = dispatchCursor.take(before: untilTs, inclusive: inclusive)
+            for worker in batch {
                 rows.append(DisplayRow(id: "team-dispatch:" + worker.id, byline: false, ts: worker.createdAt,
                                        block: nil, teamDispatch: worker))
-                dispatchIndex += 1
             }
+            return batch.count
         }
         for item in timeline {
             if currentTurn != item.turnId {
-                if item.ts > 0 { flushDispatches(before: item.ts) }
+                if item.ts > 0 { flushDispatches(before: item.ts, inclusive: false) }
                 currentTurn = item.turnId
+                seenAssistant = false
+            }
+            if let cutoff = CliTeamDispatchCursor.cutoff(for: item, conclusionEndCutoff: turnEndCutoffs[item.id]),
+               flushDispatches(before: cutoff.ts, inclusive: cutoff.inclusive) > 0 {
                 seenAssistant = false
             }
             let footer = footers[item.id]
@@ -4630,7 +4637,9 @@ struct AgentGuide: Equatable {
             rows.append(DisplayRow(id: block.id, byline: byline, ts: item.ts > 0 ? item.ts : nil,
                                    block: block, footer: footer))
         }
-        flushDispatches(before: nil)
+        if flushDispatches(before: nil, inclusive: true) > 0 {
+            seenAssistant = false
+        }
         let queuedRows = rowsWithQueue(rows, items: t.items, context: context)
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: context.running) : []
         let resolvedTurns = timelineCache.resolve(from: userBlocks)

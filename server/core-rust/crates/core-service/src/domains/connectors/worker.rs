@@ -8,6 +8,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &[TICK],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<Connectors>()?;
@@ -24,25 +25,34 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: WORK,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[WORK, core_store::postgres::topics::OUTBOX],
         run: |run| {
             Box::pin(async move {
                 if run.stop.is_cancelled() {
                     return Ok(None);
                 }
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.lock_workflow().await?;
-                tx.recover_effects().await?;
-                if run.stop.is_cancelled() {
-                    return Ok(None);
-                }
-                let tasks = tx.claim_due(WORK, 4).await?;
-                let full = tasks.len() == 4;
-                if run.stop.is_cancelled() {
-                    return Ok(None);
-                }
-                tx.commit().await?;
+                let store = run.state.store()?;
+                let (tasks, full) = {
+                    let _permit =
+                        jobs::acquire_db_permit(&run.state, WORK, &store.revoked()).await?;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let mut tx = store.write(&run.context, &run.fence).await?;
+                    tx.recover_effects().await?;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let tasks = tx.claim_due(WORK, 4).await?;
+                    let full = tasks.len() == 4;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    tx.commit().await?;
+                    (tasks, full)
+                };
                 let results = stream::iter(tasks)
                     .map(|a| dispatch(&run, a))
                     .buffer_unordered(4)

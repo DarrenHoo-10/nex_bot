@@ -23,6 +23,12 @@ pub enum Outcome {
     NotSent,
     Unknown,
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum WecomDeliveryCheck {
+    Allowed(Value),
+    Defer,
+    PermanentInvalid,
+}
 const ORIGIN: &str = "SELECT to_jsonb(o)-'wid' FROM app.personal_wecom_task_origins o WHERE o.wid=$1 AND o.task_id=ANY($2) ORDER BY array_position($2,o.task_id) LIMIT 1";
 const APPROVAL: &str = "SELECT jsonb_build_object('id',a.id,'status',a.status,'expires',a.expires_at,'argument_hash',a.argument_hash,'task_id',t.task_id,'tool_name',t.tool_name,'arguments_json',t.arguments_json,'policy',t.authorization_snapshot_json) FROM app.approvals a JOIN app.tool_calls t ON t.wid=a.wid AND t.id=a.tool_call_id WHERE a.wid=$1 AND a.id=$2 AND NOT EXISTS
     (SELECT FROM app.approval_reviews r WHERE r.wid=a.wid AND r.request_id=a.id AND r.source='NexBot' AND r.deadline>$3)";
@@ -110,7 +116,6 @@ impl PgWrite {
         m: &Incoming,
         key: &WorkspaceCipher,
     ) -> Result<Intake> {
-        self.lock_workflow().await?;
         let row = self.wecom_live(r).await?;
         let binding = row["owner_userid"].is_null();
         if if binding {
@@ -187,7 +192,6 @@ impl PgWrite {
         session: &str,
         hooks: &Services,
     ) -> Result<String> {
-        self.lock_workflow().await?;
         if self.wecom_live(r).await?["owner_userid"] != m.sender {
             return Err(CoreError::Forbidden);
         }
@@ -277,25 +281,104 @@ impl PgWrite {
             .await?;
         Ok(message)
     }
+    pub async fn wecom_check_delivery(
+        &mut self,
+        r: &Receiver,
+        task: &str,
+        row: Option<&Value>,
+    ) -> Result<WecomDeliveryCheck> {
+        let app = self.wecom_live(r).await?;
+        let Some(o) = self.wecom_origin(task).await? else {
+            return Ok(WecomDeliveryCheck::PermanentInvalid);
+        };
+        if o["connector_id"] != r.id
+            || o["bot_id"] != r.bot
+            || o["receiver_generation"] != r.generation
+        {
+            return Ok(WecomDeliveryCheck::PermanentInvalid);
+        }
+        if o["sender_userid"] != app["owner_userid"] {
+            return Ok(
+                if o["sender_userid"].is_null() || app["owner_userid"].is_string() {
+                    WecomDeliveryCheck::PermanentInvalid
+                } else {
+                    WecomDeliveryCheck::Defer
+                },
+            );
+        }
+        if !self.wecom_visible(task).await? || !self.wecom_visible(s(&o["task_id"])).await? {
+            return Ok(WecomDeliveryCheck::PermanentInvalid);
+        }
+        if let Some(v) = row {
+            if v["report"].is_string() && o["chat_type"] == "group" && v["audience"] != "public" {
+                return Ok(WecomDeliveryCheck::PermanentInvalid);
+            }
+            let live = one!(
+                self,
+                "SELECT to_jsonb(m.content)
+                 FROM app.message m
+                 LEFT JOIN app.conversations c ON c.wid=m.wid AND c.id=m.conversation_id
+                 WHERE m.wid=$1 AND m.id=$2
+                   AND m.content<>'[已遗忘]'
+                   AND m.deleted_ms IS NULL
+                   AND (m.conversation_id IS NULL OR c.status<>'deleted')
+                   AND NOT EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=m.id)",
+                s(&v["id"])
+            );
+            let Some(current) = live else {
+                return Ok(WecomDeliveryCheck::PermanentInvalid);
+            };
+            if current != v["content"] {
+                return Ok(WecomDeliveryCheck::Defer);
+            }
+        }
+        Ok(WecomDeliveryCheck::Allowed(o))
+    }
     pub async fn wecom_allowed(
         &mut self,
         r: &Receiver,
         task: &str,
         row: Option<&Value>,
     ) -> Result<Value> {
-        let app = self.wecom_live(r).await?;
-        let o = self.wecom_origin(task).await?.ok_or(CoreError::Forbidden)?;
-        if o["connector_id"] != r.id
-            || o["bot_id"] != r.bot
-            || o["receiver_generation"] != r.generation
-            || o["sender_userid"] != app["owner_userid"]
-            || !self.wecom_visible(task).await?
-            || !self.wecom_visible(s(&o["task_id"])).await?
-        {
-            return Err(CoreError::Forbidden);
+        match self.wecom_check_delivery(r, task, row).await? {
+            WecomDeliveryCheck::Allowed(o) => Ok(o),
+            WecomDeliveryCheck::Defer | WecomDeliveryCheck::PermanentInvalid => {
+                Err(CoreError::Forbidden)
+            }
         }
-        if let Some(v)=row && (v["report"].is_string() && o["chat_type"]=="group" && v["audience"]!="public" || one!(self,"SELECT to_jsonb(m.id) FROM app.message m LEFT JOIN app.conversations c ON c.wid=m.wid AND c.id=m.conversation_id WHERE m.wid=$1 AND m.id=$2 AND m.content=$3 AND m.content<>'[已遗忘]' AND m.deleted_ms IS NULL AND (m.conversation_id IS NULL OR c.status<>'deleted') AND NOT EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=m.id)",s(&v["id"]),s(&v["content"])).is_none()){return Err(CoreError::Forbidden)}
-        Ok(o)
+    }
+    pub async fn wecom_approval_missing(&mut self, id: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT FROM app.approvals a
+                 JOIN app.tool_calls t ON t.wid=a.wid AND t.id=a.tool_call_id
+                 WHERE a.wid=$1 AND a.id=$2
+             )",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+    pub async fn wecom_dequeue_invalid(
+        &mut self,
+        r: &Receiver,
+        kind: &str,
+        id: &str,
+    ) -> Result<bool> {
+        if !matches!(kind, "answer" | "approval") {
+            return Err(CoreError::Invalid);
+        }
+        Ok(run!(
+            self,
+            "DELETE FROM app.wecom_queue
+             WHERE wid=$1 AND kind=$2 AND id=$3 AND connector_id=$4 AND generation=$5",
+            kind,
+            id,
+            &r.id,
+            r.generation
+        ) == 1)
     }
     pub async fn wecom_card(&mut self, r: &Receiver, user: &str, id: &str) -> Result<()> {
         one!(self,"SELECT to_jsonb(source_key) FROM app.personal_wecom_outbound WHERE wid=$1 AND source_key=$2 AND wecom_bot_id=$3 AND chat_id=$4 AND actionable AND state IN ('sent','unknown','sending') AND (receiver_generation IS NULL OR receiver_generation=$5)",format!("approval:{id}"),&r.account,user,r.generation).ok_or(CoreError::Forbidden)?;
@@ -380,6 +463,31 @@ impl PgWrite {
             at - 86400000,
             at
         );
-        Ok(n == 256 || m == 256)
+        let k = run!(
+            self,
+            "DELETE FROM app.wecom_queue q
+             USING (
+               SELECT q.kind,q.id FROM app.wecom_queue q
+               JOIN app.personal_wecom_apps w ON w.wid=q.wid AND w.connector_id=q.connector_id
+               LEFT JOIN app.message m ON q.kind='answer' AND m.wid=q.wid AND m.id=q.id
+               LEFT JOIN app.approvals a ON q.kind='approval' AND a.wid=q.wid AND a.id=q.id
+               WHERE q.wid=$1 AND (
+                 q.generation<w.receiver_generation
+                 OR (q.kind='answer' AND (
+                   m.id IS NULL OR m.deleted_ms IS NOT NULL OR m.content='[已遗忘]'
+                   OR (m.conversation_id IS NOT NULL AND EXISTS(
+                     SELECT FROM app.conversations c WHERE c.wid=m.wid AND c.id=m.conversation_id AND c.status='deleted'))
+                   OR (m.task_id IS NOT NULL AND EXISTS(
+                     SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id))
+                   OR EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=m.id)
+                 ))
+                 OR (q.kind='approval' AND (a.id IS NULL OR a.status<>'pending' OR a.expires_at<=$2))
+               )
+               ORDER BY q.kind,q.id LIMIT 256
+             ) dead
+             WHERE q.wid=$1 AND q.kind=dead.kind AND q.id=dead.id",
+            at
+        );
+        Ok(n == 256 || m == 256 || k == 256)
     }
 }

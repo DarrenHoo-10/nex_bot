@@ -13,7 +13,9 @@ use core_domain::{
     },
     ports::{Call, RunCommand, RunEvent, RunHandle, RunOutcome},
 };
-use core_runner::{Runner, supervisor::Supervisor};
+#[cfg(test)]
+use core_runner::Runner;
+use core_runner::supervisor::{Reservation, Supervisor};
 use core_store::{
     Store, WriteTx,
     domains::runtime::{BatchProgress, Ports, Reply, ToolReceipt, UsageReceipt},
@@ -29,6 +31,21 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
+
+mod active;
+mod completion;
+mod dispatch;
+mod events;
+mod tool_job;
+use dispatch::dispatch;
+use tool_job::tools;
+#[cfg(test)]
+use tool_job::{Preparation, prepare_outbound};
+mod run_mask;
+mod streaming;
+#[cfg(test)]
+use run_mask::RunMasks;
+use run_mask::{ActiveToolPorts, RunMaskPorts, RunMaskRegistry, RunStream};
 
 /// D24 supplies an allowlisted audit projection, never the raw CLI arguments.
 pub struct Audit;
@@ -62,25 +79,37 @@ async fn control(
     body: LegacyJson<Task>,
 ) -> std::result::Result<Response, ApiError> {
     user(&ctx)?;
+    let task = text(&body.value.task_id, 100)?;
+    let resume = uri.path() == "/api/resume";
+    // Capture exactly the observed generation. A delayed HTTP completion
+    // must never cancel a replacement runner registered after COMMIT.
+    let observed = if resume {
+        None
+    } else {
+        state
+            .service::<Engine>()
+            .ok()
+            .and_then(|engine| engine.run_masks.for_task(ctx.wid(), task))
+    };
     let mut tx = state.store()?.write(&ctx, &fence).await?;
-    tx.control_task(
-        text(&body.value.task_id, 100)?,
-        uri.path() == "/api/resume",
-        &*state.service::<Links>()?.0,
-    )
-    .await?;
+    tx.control_task(task, resume, &*state.service::<Links>()?.0)
+        .await?;
     tx.commit().await?;
+    if let Some(active) = observed {
+        active.cancelled.cancel();
+    }
     Ok(legacy(LegacyResponse {
         status: 200,
         body: json!({"ok":true}),
     }))
 }
 
-type Startup = Mutex<HashMap<(WorkspaceId, u64), Arc<OnceCell<()>>>>;
+type Startup = Mutex<HashMap<(WorkspaceId, u64), Arc<completion::Scope>>>;
 pub struct Engine {
     supervisor: Supervisor,
     ports: Arc<Ports>,
     recovery: Startup,
+    run_masks: Arc<RunMaskRegistry>,
 }
 impl Engine {
     pub fn new(supervisor: Supervisor, ports: Arc<Ports>) -> Self {
@@ -88,6 +117,7 @@ impl Engine {
             supervisor,
             ports,
             recovery: Default::default(),
+            run_masks: Arc::new(RunMaskRegistry::default()),
         }
     }
 }
@@ -186,7 +216,10 @@ impl MediaCache {
 #[derive(Clone)]
 struct Driver {
     engine: Arc<Engine>,
+    memory: Option<Arc<crate::domains::memory::Config>>,
     sync: Option<Arc<crate::domains::sync_push::Sync>>,
+    vault: Option<Arc<core_domain::domains::vault::VaultKey>>,
+    job_concurrency: Option<Arc<jobs::JobConcurrency>>,
     store: PgStore,
     ctx: WorkspaceContext,
     fence: WriteFence,
@@ -211,118 +244,49 @@ pub fn declarations() -> Result<Vec<ToolDefinition>> {
     Ok(tools)
 }
 impl Driver {
+    async fn db_permit(&self, name: &str) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let Some(limit) = &self.job_concurrency else {
+            return Ok(None);
+        };
+        limit
+            .acquire_permit(name, &self.store.revoked(), &self.stop)
+            .await
+    }
+
     async fn new(job: jobs::Run) -> Result<Self> {
         let driver = Self {
             engine: job.state.service::<Engine>()?,
+            memory: job.state.service::<crate::domains::memory::Config>().ok(),
             sync: job.state.service::<crate::domains::sync_push::Sync>().ok(),
+            // A production runner must never stream without a masker.
+            vault: Some(
+                job.state
+                    .service::<core_domain::domains::vault::VaultKey>()?,
+            ),
+            job_concurrency: job.state.optional_service::<jobs::JobConcurrency>(),
             store: job.state.store()?.clone(),
             ctx: job.context,
             fence: job.fence,
             stop: job.stop,
         };
-        let key = (driver.ctx.wid(), driver.fence.epoch());
-        let once = {
-            let mut startup = driver.engine.recovery.lock().await;
-            startup.retain(|(wid, epoch), _| *wid != key.0 || *epoch >= key.1);
-            startup.entry(key).or_default().clone()
-        };
-        once.get_or_try_init(|| async {
-            let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-            tx.recover_runs(&*driver.engine.ports).await?;
-            tx.commit().await?;
-            Ok::<(), CoreError>(())
-        })
-        .await?;
+        driver
+            .scope()
+            .await
+            .ready
+            .get_or_try_init(|| async {
+                // No caller holds a DB permit while waiting for this OnceCell.
+                let _permit = driver.db_permit(DISPATCH).await?;
+                if driver.stop.is_cancelled() {
+                    return Ok(());
+                }
+                let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
+                tx.recover_runs(&*driver.engine.ports).await?;
+                tx.commit().await?;
+                Ok::<(), CoreError>(())
+            })
+            .await?;
         Ok(driver)
     }
-    async fn run_one(&self, run: &Run, mut start: StartRun) -> Result<RunOutcome> {
-        let mut read = self.store.read(&self.ctx).await?;
-        if start.tools.is_empty() {
-            start.tools = declarations()?;
-        }
-        let spec = read.load_run(run, start).await?;
-        drop(read);
-        let mut sent = spec.start.inputs.iter().map(|i| i.seq).max().unwrap_or(0);
-        let call = Call {
-            cancel: self.stop.child_token(),
-            deadline: Instant::now()
-                + Duration::from_millis(run.deadline.saturating_sub(now()).max(0) as u64),
-        };
-        let mut handle = self.engine.supervisor.start(spec, &call).await?;
-        let mut pending = HashMap::<String, String>::new();
-        let mut media_cache = MediaCache::new();
-        let mut awaiting = false;
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut finished = false;
-        loop {
-            tokio::select! {
-                biased;
-                ()=self.stop.cancelled()=>{handle.cancel.cancel();break}
-                _=tick.tick(),if !finished=>{
-                    let mut read=self.store.read(&self.ctx).await?;
-                    if !read.run_alive(run).await?{handle.cancel.cancel();break}
-                    // A proposal can contain several parallel calls. Do not tear
-                    // down the runner on the first approval request. Wait until
-                    // every committed call has a durable disposition.
-                    if awaiting && read.parkable(run).await? {
-                        handle.cancel.cancel();
-                        let _=handle.outcome.await;
-                        return Ok(RunOutcome::AwaitingApproval)
-                    }
-                    let inputs=read.live_inputs(run,sent).await?;
-                    let mut ready=Vec::new();
-                    for (call_id,key) in &pending{
-                        if let Reply::Result(result)=read.lookup_tool(run,call_id).await?{
-                            ready.push((key.clone(),result));
-                        }
-                    }
-                    drop(read);
-                    for input in inputs{
-                        sent=input.seq;
-                        send(&handle,None,Message::AddInput(input)).await?;
-                    }
-                    for (key,mut result) in ready{
-                        self.deliver_pairing(run,&mut result);
-                        pending.remove(&result.call_id);
-                        send(&handle,Some(key),Message::ToolResult(result)).await?;
-                    }
-                }
-                next=handle.events.recv()=>{
-                    let Some(event)=next else{break};
-                    let terminal=matches!(&event,RunEvent::Message(Frame{message:Message::Finish{..},..}));
-                    let response=match self.process_with_cache(run,event,&call,&mut media_cache).await {
-                        Ok(response)=>response,
-                        Err(error)=>{
-                            // A failed registration cannot ACK the runner.
-                            // Cancel out of band and reap it before leaving work.
-                            handle.cancel.cancel();
-                            let _=handle.outcome.await;
-                            return Err(error);
-                        }
-                    };
-                    if let Some(mut command)=response{
-                        if let Message::ToolResult(result)=&mut command.message{
-                            self.deliver_pairing(run,result);
-                        }
-                        if let Message::ToolPending{call_id,state}= &command.message{
-                            pending.insert(call_id.clone(),command.request_id.clone().ok_or(CoreError::Invalid)?);
-                            awaiting |= *state==PendingState::Approval;
-                        }
-                        finished=terminal;
-                        if send(&handle,command.request_id,command.message).await.is_err(){break}
-                    }
-                }
-            }
-        }
-        let outcome = handle.outcome.await.map_err(|_| CoreError::Internal)?;
-        Ok(if finished {
-            RunOutcome::Completed
-        } else {
-            outcome
-        })
-    }
-
     fn deliver_pairing(&self, run: &Run, result: &mut ToolResult) {
         let Some(sealed) = result.result["command"]["sealedLinuxInstallation"].as_str() else {
             return;
@@ -399,6 +363,7 @@ impl Driver {
         self.process_with_cache(run, event, call, &mut cache).await
     }
 
+    #[cfg(test)]
     async fn process_with_cache(
         &self,
         run: &Run,
@@ -406,196 +371,9 @@ impl Driver {
         call: &Call,
         media_cache: &mut MediaCache,
     ) -> Result<Option<RunCommand>> {
-        let ports = &*self.engine.ports;
-        if let RunEvent::Message(Frame {
-            message:
-                Message::MediaRead {
-                    attachment_ref,
-                    offset,
-                    limit,
-                },
-            request_id,
-            ..
-        }) = &event
-        {
-            let result = if let Some((call_id, index)) =
-                core_domain::domains::runtime::media::parse_tool_image_ref(attachment_ref)
-            {
-                self.read_tool_image(run, call_id, index, *offset, *limit, media_cache)
-                    .await
-            } else {
-                ports
-                    .media(run, attachment_ref, *offset, *limit, call)
-                    .await
-            };
-            let message = match result {
-                Ok((data, eof)) => Message::MediaChunk {
-                    offset: *offset,
-                    data,
-                    eof,
-                },
-                Err(CoreError::NotFound) => Message::Failure {
-                    code: FailureCode::MediaUnavailable,
-                },
-                Err(e) => return Err(e),
-            };
-            return Ok(Some(RunCommand {
-                request_id: request_id.clone(),
-                message,
-            }));
-        }
-        // Usage is the definitive observation for an already issued model
-        // permit. No permit, stream or checkpoint is replayed with it.
-        if let RunEvent::Message(Frame {
-            seq,
-            request_id,
-            message: Message::Usage(usage),
-            ..
-        }) = &event
-        {
-            let through = self
-                .store
-                .register_result(&self.ctx, &self.fence, &UsageReceipt { run, usage })
-                .await?;
-            return Ok(request_id.as_ref().map(|id| RunCommand {
-                request_id: Some(id.clone()),
-                message: Message::Ack {
-                    seq: *seq,
-                    committed_through: through as u64,
-                },
-            }));
-        }
-        let mut tx = self.store.write(&self.ctx, &self.fence).await?;
-        let (request_id, reply) = match event {
-            RunEvent::Checkpoint {
-                seq,
-                request_id,
-                id,
-                mut snapshot,
-            } => {
-                let n = tx.checkpoint_run(run, &id, &mut snapshot, ports).await?;
-                (
-                    Some(request_id),
-                    Some(Message::Ack {
-                        seq,
-                        committed_through: n as u64,
-                    }),
-                )
-            }
-            RunEvent::Message(Frame {
-                seq,
-                request_id,
-                message,
-                ..
-            }) => {
-                let ack = |n: i64| {
-                    Some(Message::Ack {
-                        seq,
-                        committed_through: n as u64,
-                    })
-                };
-                let reply = match message {
-                    Message::ModelPermitRequest {
-                        model,
-                        purpose,
-                        max_tokens,
-                    } => Some(
-                        tx.model_permit(
-                            run,
-                            request_id.as_deref().ok_or(CoreError::Invalid)?,
-                            purpose,
-                            &model,
-                            max_tokens,
-                            ports,
-                        )
-                        .await?,
-                    ),
-                    Message::ToolIntent { entry_id, proposal } => {
-                        let intent = map_intent(entry_id, proposal)?;
-                        Some(tool_reply(
-                            intent.call.call_id.clone(),
-                            tx.propose(run, &intent, ports).await?,
-                        ))
-                    }
-                    Message::ToolLookup { call_id } => {
-                        if let Some((entry, proposal)) = tx.unsubmitted(run, &call_id).await? {
-                            let result = tx
-                                .propose(run, &map_intent(entry, proposal)?, ports)
-                                .await?;
-                            tx.commit().await?;
-                            return Ok(Some(RunCommand {
-                                request_id,
-                                message: tool_reply(call_id, result),
-                            }));
-                        }
-                        drop(tx);
-                        let result = self
-                            .store
-                            .read(&self.ctx)
-                            .await?
-                            .lookup_tool(run, &call_id)
-                            .await?;
-                        return Ok(Some(RunCommand {
-                            request_id,
-                            message: tool_reply(call_id, result),
-                        }));
-                    }
-                    Message::TextDelta { offset, text } => {
-                        let visible = tx.stream_run(run, offset, &text, ports).await?;
-                        tx.commit().await?;
-                        if let (Some(sync), Some((topic, delta))) = (&self.sync, visible) {
-                            sync.streams.publish(
-                                self.ctx.wid(),
-                                &run.bot,
-                                &run.conversation,
-                                topic,
-                                false,
-                                &delta,
-                            );
-                        }
-                        return Ok(None);
-                    }
-                    Message::HandoverContext { covered_ids } => {
-                        tx.assert_run(run).await?;
-                        Some(Message::HandoverInfo(
-                            ports.context(&mut tx, run, &covered_ids).await?,
-                        ))
-                    }
-                    Message::HandoverDiscard => ack(tx.discard_prepared(run).await?),
-                    Message::Compact(c) => Some(tx.compact_run(run, &c, seq, ports).await?),
-                    Message::Finish { output, .. } => {
-                        ack(tx.finish_run(run, &output, ports).await?)
-                    }
-                    _ => return Err(CoreError::Invalid),
-                };
-                (request_id, reply)
-            }
-        };
-        tx.commit().await?;
-        Ok(reply.map(|message| RunCommand {
-            request_id,
-            message,
-        }))
-    }
-    async fn work(&self, run: Run, plan: StartRun) -> Result<()> {
-        let outcome = match self.run_one(&run, plan).await {
-            Ok(RunOutcome::Completed) | Err(CoreError::StaleFence) => return Ok(()),
-            // Exhausted usage registration keeps the lease and invocation
-            // in flight for the existing expiry / startup recovery path.
-            Err(CoreError::UnknownEffect) => return Err(CoreError::UnknownEffect),
-            Ok(outcome) => outcome,
-            Err(CoreError::Forbidden | CoreError::Unauthorized) => {
-                RunOutcome::Recoverable(FailureCode::PermitDenied)
-            }
-            Err(_) => RunOutcome::Recoverable(FailureCode::Internal),
-        };
-        let mut tx = self.store.write(&self.ctx, &self.fence).await?;
-        match tx.interrupt_run(&run, outcome, &*self.engine.ports).await {
-            Err(CoreError::StaleFence) => return Ok(()),
-            result => result?,
-        }
-        tx.commit().await?;
-        Ok(())
+        let mut stream = self.new_stream(Arc::new(RunMasks::new()));
+        self.process_with_state(run, event, call, media_cache, &mut stream)
+            .await
     }
 }
 
@@ -634,162 +412,6 @@ async fn send(handle: &RunHandle, request_id: Option<String>, message: Message) 
         .map_err(|_| CoreError::Internal)
 }
 
-async fn dispatch(job: jobs::Run, maintenance: bool) -> Result<Option<Instant>> {
-    let driver = Driver::new(job).await?;
-    let mut active = JoinSet::new();
-    let mut notices = driver.store.subscribe();
-    let mut failed = None;
-    loop {
-        let slots = if maintenance {
-            &driver.engine.supervisor.maintenance_slots
-        } else {
-            &driver.engine.supervisor.chat_slots
-        };
-        let free = slots.available_permits();
-        if failed.is_none() && !driver.stop.is_cancelled() {
-            for _ in 0..free {
-                let claim = async {
-                    let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-                    let claim = tx.claim_run(maintenance, &*driver.engine.ports).await?;
-                    tx.commit().await?;
-                    Ok::<_, CoreError>(claim)
-                }
-                .await;
-                match claim {
-                    Ok(Some((run, plan))) => {
-                        let lane = driver.clone();
-                        active.spawn(async move { lane.work(run, plan).await });
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if active.is_empty() {
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            return Ok(Some(
-                Instant::now() + Duration::from_secs(if maintenance { 30 } else { 2 }),
-            ));
-        }
-        tokio::select! {
-            ()=driver.stop.cancelled()=>break,
-            Some(work)=active.join_next()=>if let Err(e)=work.unwrap_or(Err(CoreError::Internal)){failed=Some(e)},
-            _=async {
-                let topic=if maintenance{MAINTAIN}else{DISPATCH};
-                while let Ok(notice)=notices.recv().await{
-                    if notice.topic==topic{break}
-                }
-            },if free>0 && failed.is_none()=>(),
-            ()=tokio::time::sleep(Duration::from_secs(2))=>()
-        }
-    }
-    while active.join_next().await.is_some() {}
-    Ok(None)
-}
-enum Preparation {
-    Ready(Option<Outbound>),
-    Settled,
-}
-
-/// Preparation happens before any I/O. A permanent input failure must
-/// finish this attempt, including its receipt, rather than expire its claim.
-async fn prepare_outbound(
-    tx: &mut core_store::postgres::PgWrite,
-    attempt: &core_store::postgres::Attempt,
-    op: &Operation,
-    ports: &Ports,
-) -> Result<Preparation> {
-    tx.begin_item().await?;
-    let prepared = ports.outbound(tx, op).await;
-    match tx.end_item(prepared).await? {
-        Ok(send) => Ok(Preparation::Ready(send)),
-        Err(CoreError::UnknownEffect) => {
-            tx.settle_tool_effect(attempt, op, Dispatch::Unknown, ports)
-                .await?;
-            Ok(Preparation::Settled)
-        }
-        Err(e)
-            if matches!(e.public().status, 400 | 401 | 403 | 404 | 409 | 413 | 422)
-                && e != CoreError::Internal =>
-        {
-            let failure = ToolResult {
-                call_id: op.call_id.clone(),
-                outcome: ToolOutcome::Failed,
-                result: json!({"error":"工具参数或授权材料无效，未执行操作","code":e.public().code}),
-                media: vec![],
-            };
-            tx.settle_tool_effect(attempt, op, Dispatch::Delivered(failure), ports)
-                .await?;
-            Ok(Preparation::Settled)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
-    let driver = Driver::new(job).await?;
-    let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-    tx.lock_workflow().await?;
-    tx.recover_effects().await?;
-    let attempts = tx.claim_due(TOOLS, 4).await?;
-    tx.commit().await?;
-    let mut work = JoinSet::new();
-    for attempt in attempts {
-        let lane = driver.clone();
-        work.spawn(async move {
-            let mut tx = lane.store.write(&lane.ctx, &lane.fence).await?;
-            let ready = tx.begin_effect(&attempt, &*lane.engine.ports).await?;
-            let Some(op) = ready else {
-                return tx.commit().await.map(|_| ());
-            };
-            let Preparation::Ready(outbound) =
-                prepare_outbound(&mut tx, &attempt, &op, &*lane.engine.ports).await?
-            else {
-                return tx.commit().await.map(|_| ());
-            };
-            tx.commit().await?;
-            let call = Call {
-                cancel: lane.stop.child_token(),
-                deadline: Instant::now() + TOOL_TIMEOUT,
-            };
-            let ports = &*lane.engine.ports;
-            let pending = match outbound {
-                Some(send) => send(call.clone()),
-                None => ports.dispatch(&op, &call),
-            };
-            let result = timeout(TOOL_TIMEOUT, pending)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(Dispatch::Unknown);
-            let receipt = ToolReceipt {
-                attempt: &attempt,
-                operation: &op,
-                result: &result,
-                mask: ports,
-            };
-            lane.store
-                .register_result(&lane.ctx, &lane.fence, &receipt)
-                .await
-        });
-    }
-    let mut failure = None;
-    while let Some(result) = work.join_next().await {
-        match result.unwrap_or(Err(CoreError::Internal)) {
-            Ok(()) | Err(CoreError::StaleFence) => (),
-            Err(e) => failure = Some(e),
-        }
-    }
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    Ok(Some(Instant::now() + Duration::from_secs(1)))
-}
 /// Full pages continue without relying on a broadcast. A budget spent
 /// waiting for locks or deferring every item must not spin on the writer.
 fn batch_delay(batches: &[BatchProgress], idle: Duration) -> Duration {
@@ -809,32 +431,45 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: DISPATCH,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[DISPATCH],
         run: |job| Box::pin(dispatch(job, false)),
     },
     jobs::Job {
         name: MAINTAIN,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[MAINTAIN],
         run: |job| Box::pin(dispatch(job, true)),
     },
     jobs::Job {
         name: TOOLS,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[TOOLS, core_store::postgres::topics::OUTBOX],
         run: |job| Box::pin(tools(job)),
+    },
+    jobs::Job {
+        name: "runtime.completion",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::LongLived(Duration::from_secs(1)),
+        stop: jobs::Stop::Cancel,
+        wake_topics: &[],
+        run: |job| Box::pin(completion::retry_dropped(job)),
     },
     jobs::Job {
         name: "runtime.stop",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["runtime.stop"],
         run: |job| {
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
+                let _permit = driver.db_permit("runtime.stop").await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 let expired = tx.reap_expired_runs(&*driver.engine.ports).await?;
                 // A backlog of blocked leases must not consume every stop tick.
@@ -852,16 +487,51 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "runtime.prune",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["runtime.prune"],
         run: |job| {
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
+                let _permit = driver.db_permit("runtime.prune").await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 let batch = tx.prune_calls(&*driver.engine.ports, now()).await?;
                 tx.commit().await?;
                 let delay = batch_delay(&[batch], Duration::from_secs(60));
                 Ok(Some(Instant::now() + delay))
+            })
+        },
+    },
+    jobs::Job {
+        name: "queue.prune",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
+        stop: jobs::Stop::Cancel,
+        wake_topics: &[],
+        run: |job| {
+            Box::pin(async move {
+                if matches!(job.phase, jobs::Phase::Recover) {
+                    return Ok(None);
+                }
+                let store = job.state.store()?;
+                let cutoff_ms = now() - core_store::postgres::DEFAULT_QUEUE_RETENTION_MS;
+                for _ in 0..8 {
+                    if job.stop.is_cancelled() {
+                        break;
+                    }
+                    let mut tx = store.write(&job.context, &job.fence).await?;
+                    let pruned = tx
+                        .prune_terminal_queue_rows(
+                            cutoff_ms,
+                            core_store::postgres::DEFAULT_QUEUE_PRUNE_BATCH,
+                        )
+                        .await?;
+                    tx.commit().await?;
+                    if !pruned.more {
+                        break;
+                    }
+                }
+                Ok(None)
             })
         },
     },

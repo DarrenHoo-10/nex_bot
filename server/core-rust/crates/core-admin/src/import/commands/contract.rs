@@ -744,6 +744,102 @@ impl Request {
         };
         Ok((req, inputs))
     }
+
+    /// Constructs a primary-only `Request` + `Inputs` pair for importing a
+    /// single workspace into a shared multi-workspace PostgreSQL database
+    /// without touching `Request::load` or `Request::for_forward_finalize`.
+    pub(super) fn for_shared_primary(spec: &super::shared::SharedCut) -> Result<(Self, Inputs)> {
+        if spec.app_wid.is_nil()
+            || spec.cut_id.is_nil()
+            || spec.cut_epoch <= 0
+            || !valid_hash(&spec.workspace_key)
+            || spec.workspace_key == "edge"
+            || !valid_hash(&spec.release)
+            || !valid_hash(&spec.snapshot)
+            || !valid_hash(&spec.primary_source_hash)
+            || spec.issuer.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        if spec
+            .shared_feishu_app_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.trim() != id || id.contains(char::is_control))
+        {
+            return Err(Error::Invalid);
+        }
+        let sentinel_edge = {
+            let candidate = Uuid::from_u128(1);
+            if candidate == spec.app_wid {
+                Uuid::from_u128(2)
+            } else {
+                candidate
+            }
+        };
+        let shared_app = std::sync::OnceLock::new();
+        let _ = shared_app.set(spec.shared_feishu_app_id.clone());
+        let mut req = Self {
+            version: 2,
+            root: spec.root.clone(),
+            cut_id: spec.cut_id,
+            cut_epoch: spec.cut_epoch,
+            wid: spec.app_wid,
+            edge: sentinel_edge,
+            release: spec.release.clone(),
+            batch_root: spec.batch_root.clone(),
+            rollback_id: None,
+            epoch: spec.cut_epoch,
+            step: Action::Primary.step().to_owned(),
+            pg_system_id: spec.pg_system_id,
+            database_oid: spec.database_oid,
+            quarantined_accounts: BTreeMap::new(),
+            primary_started: false,
+            snapshot: Some(spec.snapshot.clone()),
+            source_hash: Some(spec.primary_source_hash.clone()),
+            backup_hash: None,
+            accounts: BTreeMap::new(),
+            inputs: None,
+            shared_app,
+        };
+        let paths = req.paths(Action::Primary);
+        req.inputs = Some(paths.clone());
+        req.validate(Action::Primary)?;
+        private(&req.root, true)?;
+        private(&req.batch_root, true)?;
+
+        let vault_root = read_key(&spec.vault_root_key_path)?;
+        let derived_scope = spec.derived_key.then_some(spec.workspace_key.as_str());
+        let secrets = Secrets::from_root(&*vault_root, derived_scope)?;
+
+        let dir = req.batch_root.join(Action::Primary.scope());
+        private(&dir, true)?;
+        let journal = Journal::load(&dir)?;
+        req.verify_files(Action::Primary, &paths, journal.as_deref())?;
+
+        let mut accounts = BTreeMap::new();
+        accounts.insert(spec.app_wid, spec.workspace_key.clone());
+
+        let inputs = Inputs {
+            edge: sentinel_edge,
+            feishu_configured: true,
+            journal,
+            paths,
+            cluster: Cluster {
+                socket: spec.cluster.socket.clone(),
+                port: spec.cluster.port,
+                database: spec.cluster.database.clone(),
+                role: spec.cluster.role.clone(),
+            },
+            secrets,
+            receipt_auth: Some((
+                Action::Primary,
+                receipt_key(&vault_root, b"nex/first-cut/primary-verification/v1"),
+            )),
+            accounts,
+            issuer: spec.issuer.clone(),
+        };
+        Ok((req, inputs))
+    }
 }
 
 /// Use the immutable, pinned extraction. Do not open live legacy databases

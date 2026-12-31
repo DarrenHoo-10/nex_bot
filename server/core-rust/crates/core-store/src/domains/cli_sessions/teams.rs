@@ -236,6 +236,8 @@ impl<M> PgTx<M> {
         let row:Option<Value>=sqlx::query_scalar("SELECT jsonb_build_object('identity',d.identity_json,'done',d.done,
             'online',EXISTS(SELECT FROM app.devices x JOIN app.cli_links l ON l.wid=x.wid AND l.device_id=x.id AND l.socket=x.connection
                 WHERE x.wid=d.wid AND x.id=o.device_id AND x.status='bound'),
+            'stopReply',CASE WHEN d.operation='stop' AND o.status='succeeded' THEN
+               (SELECT r.reply FROM app.cli_op_receipts r WHERE (r.wid,r.op_id)=(o.wid,o.id)) END,
             'op',o.status,'resultKey',o.session_key,'error',o.error_code,'entry',q.status,'outboxId',q.id,'requestId',q.request_id,
             'body',q.body,'sessionKey',q.session_key,'deleted',w.deleted_at IS NOT NULL)
           FROM app.cli_team_deliveries d LEFT JOIN app.cli_agent_ops o ON o.wid=d.wid AND o.id=d.op_id
@@ -293,6 +295,15 @@ impl<M> PgTx<M> {
                 "succeeded"
             }
         } else if row["op"] == "succeeded" {
+            if op == "stop" {
+                let Some(receipt) = row["stopReply"].as_str() else {
+                    return Ok(unknown());
+                };
+                let reply: Value = c.decrypt_json(receipt)?;
+                if row["resultKey"] != v["key"] || reply["result"]["stopped"] != true {
+                    return Ok(unknown());
+                }
+            }
             if op == "start" {
                 if !row["resultKey"].is_string() {
                     return Ok(unknown());
@@ -329,6 +340,15 @@ impl<M> PgTx<M> {
         } else {
             "unknown"
         };
+        // Only a bound, definitive device refusal can authorize a fresh stop.
+        // Never infer this from an absent receipt or from a transport timeout.
+        if op == "stop"
+            && status == "failed"
+            && row["error"] == "busy"
+            && row["resultKey"] == v["key"]
+        {
+            v["code"] = json!("busy");
+        }
         v["ok"] = json!(matches!(status, "sent" | "succeeded" | "queued"));
         v["status"] = json!(status);
         if status == "unknown" {

@@ -69,7 +69,6 @@ macro_rules! case {
                 let fence=ctx.claim(&store,&call()).await?;
                 db.seed(&store,&ctx,&fence,&format!("{}{FAILED}",session_tests::SEED)).await;
                 let mut tx=store.write(&ctx,&fence).await?;
-                tx.lock_workflow().await?;
                 let $tx=&mut tx;
                 let $c=&WorkspaceCipher::from_workspace_key(&[3;32]).unwrap();
                 $body
@@ -463,3 +462,243 @@ case!(asking_marks_the_open_turn_and_cancels_its_nudge, |tx, c| {
         assert_eq!(state, json!([turn, null]));
     }
 });
+
+case!(revival_cannot_take_a_seat_already_reused, |tx, c| {
+    exec!(
+        tx,
+        r#"UPDATE app.cli_team_runs SET limits_json='{"maxWorkers":1}' WHERE id='r'"#
+    );
+    assert_eq!(send(tx, c, &facts(LEAD, "idle"), false).await?["ok"], false);
+    assert_eq!(status(tx).await?["worker"], "failed");
+});
+
+case!(late_steer_ack_never_reopens_a_finished_run, |tx, c| {
+    exec!(
+        tx,
+        "UPDATE app.cli_team_workers SET status='active' WHERE id='w'"
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_dispatches SET status='reported' WHERE id='a'"
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_tasks SET status='succeeded' WHERE id='t'"
+    );
+    let result = send(tx, c, &facts(LEAD, "idle"), true).await?;
+    assert_eq!(result["uncertain"], true, "{result}");
+    let job = tx.team_claim(c, false, false).await?.unwrap();
+    assert_eq!(job.operation["follow"], true);
+    let done = tx
+        .team_call(
+            &command(LEAD, "done", json!({"body":"done"})),
+            &facts(LEAD, "idle"),
+            c,
+        )
+        .await?;
+    assert_eq!(done["ok"], true, "{done}");
+    tx.team_settle(c, &job, &json!({"ok":true,"status":"sent"}))
+        .await?;
+    let st = status(tx).await?;
+    assert_eq!(st["task"], "succeeded");
+    assert_eq!(st["dispatch"], json!(["reported"]));
+});
+
+async fn reported(tx: &mut PgWrite) -> Result<()> {
+    exec!(
+        tx,
+        "UPDATE app.cli_team_workers SET status='active' WHERE id='w'"
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_dispatches SET status='reported' WHERE id='a'"
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_tasks SET status='succeeded' WHERE id='t'"
+    );
+    Ok(())
+}
+
+case!(
+    done_retires_only_settled_workers_and_preserves_delivery,
+    |tx, c| {
+        let live = facts(LEAD, "running");
+        let done = command(LEAD, "done", json!({"body":"delivered"}));
+        exec!(
+            tx,
+            "UPDATE app.cli_team_tasks SET status='running' WHERE id='t'"
+        );
+        assert_eq!(tx.team_call(&done, &live, c).await?["ok"], false);
+        assert!(tx.team_claim(c, false, false).await?.is_none());
+        reported(tx).await?;
+        assert!(tx.team_claim(c, false, false).await?.is_none());
+        let done = command(LEAD, "done", json!({"body":"done"}));
+        let result = tx.team_call(&done, &live, c).await?;
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(tx.team_call(&done, &live, c).await?, result);
+        let state = status(tx).await?;
+        assert_eq!(state["worker"], "stopped");
+        assert_eq!(state["task"], "succeeded");
+        assert_eq!(state["dispatch"], json!(["reported"]));
+        assert!(
+            tx.team_claim_background(c, false, false, &live)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(count(*)) FROM app.cli_team_effects WHERE operation='stop'"
+            ),
+            1
+        );
+        // Only advance the team envelope. No real sleep or direct device operation.
+        exec!(
+            tx,
+            "UPDATE app.cli_team_effects SET due_ms=0 WHERE operation='stop'"
+        );
+        let idle = facts(LEAD, "idle");
+        let job = tx
+            .team_claim_background(c, false, false, &idle)
+            .await?
+            .unwrap();
+        assert_eq!(job.operation["sessionKey"], KEY);
+        assert_eq!(job.operation["retireSession"], json!([1, "account"]));
+        assert_eq!(action::request(&job.operation)["force"], false);
+        tx.team_settle(c, &job, &json!({"ok":true,"status":"succeeded"}))
+            .await?;
+        assert!(tx.team_claim(c, false, false).await?.is_none());
+        assert_eq!(
+            one!(tx, "SELECT to_jsonb(count(*)) FROM app.cli_agent_sessions"),
+            1
+        );
+    }
+);
+
+case!(
+    offline_retirement_wakes_after_run_ends_and_duplicate_stop_is_safe,
+    |tx, c| {
+        reported(tx).await?;
+        let now = tx.team_time().await?;
+        tx.team_cancel(c, "r", now).await?;
+        let mut disconnected = facts(LEAD, "idle");
+        disconnected.devices.clear();
+        disconnected.sessions.clear();
+        assert!(
+            tx.team_claim_background(c, false, false, &disconnected)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(retry_device) FROM app.cli_team_effects WHERE operation='stop'"
+            ),
+            "dev"
+        );
+        assert!(tx.team_device_ready("dev").await?);
+        let job = tx
+            .team_claim_background(c, false, false, &facts(LEAD, "idle"))
+            .await?
+            .unwrap();
+        assert_eq!(job.operation["id"], "stop:w");
+        let w = tx.team_member("w").await?;
+        tx.team_stop_process(c, &w, now).await?;
+        tx.team_settle(c, &job, &json!({"ok":true})).await?;
+        tx.team_stop_process(c, &w, now).await?;
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(count(*)) FROM app.cli_team_effects WHERE operation='stop'"
+            ),
+            0
+        );
+        assert_eq!(status(tx).await?["task"], "succeeded");
+    }
+);
+
+case!(
+    worker_busy_receipt_retries_once_per_source_with_a_bound,
+    |tx, c| {
+        reported(tx).await?;
+        let now = tx.team_time().await?;
+        let w = tx.team_member("w").await?;
+        tx.team_retire(c, &w, now).await?;
+        let job = tx.team_claim(c, false, false).await?.unwrap();
+        // Exercise the durable session adapter, including its exact source/key.
+        let action = action::request(&job.operation);
+        exec!(tx,"INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,error_code,created_by,created_at)
+        VALUES(app.current_wid(),'busy-op','dev',$1,'stop_session','{}','failed','busy','team',1)",KEY);
+        tx.cli_bind_team_effect(&action, Some("busy-op"), None, false)
+            .await?;
+        let busy = tx.cli_team_evidence(&action, c).await?;
+        assert_eq!(busy["code"], "busy");
+        tx.team_settle(c, &job, &busy).await?;
+        tx.team_settle(c, &job, &busy).await?;
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(count(*)) FROM app.cli_team_effects WHERE operation='stop'"
+            ),
+            1
+        );
+        tx.team_retire(c, &w, now).await?;
+        // Unblock only the delayed envelope. Every retry must go through
+        // normal claim and settlement with a new, session-bound source.
+        for retry in 1..=4 {
+            exec!(
+                tx,
+                "UPDATE app.cli_team_effects SET due_ms=0 WHERE operation='stop'"
+            );
+            let next = tx
+                .team_claim_background(c, false, false, &facts(LEAD, "idle"))
+                .await?
+                .unwrap();
+            assert_eq!(next.operation["id"], format!("stop-retry:{retry}:w"));
+            assert_eq!(next.operation["sessionKey"], KEY);
+            assert_eq!(next.operation["retireAt"], now);
+            assert!(retirement::worker_stop(&next.operation));
+            let busy = json!({"ok":false,"code":"busy","status":"failed","sourceKey":next.operation["id"],"key":KEY});
+            tx.team_settle(c, &next, &busy).await?;
+        }
+        // Repeating stop cannot rearm a terminal command after the retry cap.
+        tx.team_retire(c, &w, now).await?;
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(count(*)) FROM app.cli_team_effects WHERE operation='stop'"
+            ),
+            0
+        );
+    }
+);
+
+case!(
+    uncertain_stop_is_lookup_only_even_after_duplicate_retire,
+    |tx, c| {
+        reported(tx).await?;
+        let now = tx.team_time().await?;
+        let w = tx.team_member("w").await?;
+        tx.team_retire(c, &w, now).await?;
+        let job = tx.team_claim(c, false, false).await?.unwrap();
+        tx.team_settle(c, &job, &json!({"ok":false,"uncertain":true,"code":"busy"}))
+            .await?;
+        tx.team_retire(c, &w, now).await?;
+        assert!(tx.team_claim(c, false, false).await?.is_none());
+        let lookup = tx
+            .team_claim_background(c, true, false, &facts(LEAD, "running"))
+            .await?
+            .unwrap();
+        assert!(lookup.lookup());
+        assert_eq!(lookup.operation["id"], "stop:w");
+        tx.team_settle(c,&lookup,&json!({"ok":false,"status":"failed","code":"busy","sourceKey":"stop:w","key":"dev:pi:other"})).await?;
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(count(*)) FROM app.outbox WHERE state='ready' AND kind='cli.team'"
+            ),
+            0
+        );
+    }
+);

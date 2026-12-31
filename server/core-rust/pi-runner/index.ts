@@ -38,3 +38,9 @@ pipe.onStart = (start, snapshot) => {
   });
 };
 void pipe.listen("pi").then(() => exit(0), fail);
+// Static imports (including the SDK) have completed. Keep stdout exclusively
+// runner/v1 and wait for Core's Hello before creating any per-run state.
+if (process.env.CORE_PI_PRELOAD === "1") {
+  delete process.env.CORE_PI_PRELOAD;
+  process.stderr.write("\x1ePI_LOADED\x1e");
+}

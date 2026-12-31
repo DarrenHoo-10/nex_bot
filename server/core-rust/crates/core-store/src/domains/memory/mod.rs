@@ -4,8 +4,10 @@
 pub const DOCUMENT_VISIBLE: &str = r#"
  d.wid=app.current_wid() AND d.workspace_id='personal' AND d.owner_user_id=$1
  AND d.status='active' AND (NOT $2::boolean OR d.access_level IN ('L1','L2'))
- AND NOT EXISTS(SELECT FROM app.tool_calls tc WHERE tc.wid=d.wid
-     AND tc.id=d.source_json::jsonb->>'callId' AND (
+ AND (d.source_json::jsonb->>'callId' IS NULL OR NOT EXISTS(
+     SELECT FROM (SELECT d.source_json::jsonb->>'callId' AS cid OFFSET 0) k
+     JOIN app.tool_calls tc ON tc.wid=d.wid AND tc.id=k.cid
+     WHERE (
        EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.wid=tc.wid AND p.kind='tasks' AND p.target_id=tc.task_id)
        OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=tc.wid AND f.task_id=tc.task_id
            AND (NOT f.ordinary_deletion OR NOT EXISTS(
@@ -16,7 +18,7 @@ pub const DOCUMENT_VISIBLE: &str = r#"
            CROSS JOIN LATERAL jsonb_array_elements_text(j.message_ids::jsonb) id(value)
            JOIN app.message m ON m.id=id.value AND m.wid=tc.wid
            WHERE j.wid=tc.wid AND m.task_id=tc.task_id AND NOT j.shared_only
-             AND (d.legacy_seq>j.document_cursor OR d.legacy_seq=ANY(j.deferred_documents)))))
+             AND (d.legacy_seq>j.document_cursor OR d.legacy_seq=ANY(j.deferred_documents))))))
  AND d.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='documents')
 "#;
 
@@ -139,6 +141,7 @@ mod editor;
 mod read;
 mod review;
 mod stats;
+pub use stats::RetrievalUsage;
 mod tools;
 mod topic_tool;
 mod topics;
@@ -153,7 +156,8 @@ mod work;
 mod writes;
 pub use embedding::EmbeddingResult;
 pub use privacy::{Erasers, ForgetReview, JournalResult};
-pub use work::Ports;
+pub use review::ReviewMaintenance;
+pub use work::{MemoryPlan, MemoryProgress, Ports};
 mod agent;
 mod attachments;
 mod bridge;
@@ -170,8 +174,13 @@ pub use composition::{ModelReceipt, ModelTarget, WorkspaceMemory};
 mod device;
 pub use agent::AgentScope;
 pub use cleanup::DedupeWindow;
+mod alerts;
+mod health;
 mod mirrors;
 mod project;
 pub use bridge::{
     LibraryBridge, LibraryGate, LibraryGrant, LibrarySnapshot, NoteIndexInput, PageVector,
+};
+pub use health::{
+    DEGRADED_MIN_CALLS, HEALTH_INTERVAL_MS, MemoryAlert, STEP_FAILURES, SUMMARY_MIN_CALLS,
 };

@@ -1,5 +1,6 @@
 //! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
 mod answer;
+mod auto_context;
 mod environment;
 mod review;
 pub use environment::Environment;
@@ -27,6 +28,7 @@ macro_rules! retry_busy {
 mod lifecycle;
 mod link;
 mod nex;
+mod overview;
 mod pi_time;
 mod queries;
 mod recovery;
@@ -136,6 +138,28 @@ pub trait Extensions: Send + Sync {
     /// mpsc admission. A dropped writer or a replaced socket is an error.
     fn write_result<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, ()>;
 }
+#[derive(Default)]
+struct VaultCliSync {
+    /// cli_request_id -> (session_key, vault_request_id)
+    pending: HashMap<String, (String, String)>,
+    /// Bounded recently-resolved cli_request_ids to deduplicate immediate HTTP
+    /// notifications and async `vault.cli` job wakeups.
+    resolved: std::collections::VecDeque<String>,
+}
+impl VaultCliSync {
+    fn was_resolved(&self, id: &str) -> bool {
+        self.resolved.iter().any(|existing| existing == id)
+    }
+    fn mark_resolved(&mut self, id: &str) {
+        if self.was_resolved(id) {
+            return;
+        }
+        if self.resolved.len() >= 256 {
+            self.resolved.pop_front();
+        }
+        self.resolved.push_back(id.to_owned());
+    }
+}
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
@@ -143,7 +167,15 @@ struct Inner {
     test_frames: OnceLock<mpsc::Sender<(String, Uuid, Value)>>,
     #[cfg(test)]
     lose_approval_ack: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_overview_rebuild: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_auto_context: OnceLock<auto_context::TestAutoContextFn>,
+    auto_context: Mutex<auto_context::State>,
+    overview: overview::OverviewState,
+    sync: OnceLock<Weak<crate::domains::sync_push::Sync>>,
     cards: nex::Cards,
+    vault_cli: tokio::sync::Mutex<VaultCliSync>,
     nex_scope: nex::Scope,
     boot_ms: i64,
     queue_recovered: OnceLock<()>,
@@ -174,6 +206,14 @@ pub(crate) struct LiveLink {
     pub installed: bool,
     pub cap: CliAgentsCapability,
 }
+#[derive(Clone, Default)]
+pub(super) struct DeviceMeta {
+    pub(super) name: String,
+    pub(super) platform: String,
+    pub(super) accounts: Vec<Value>,
+    pub(super) catalogs: HashMap<String, Value>,
+    pub(super) account_catalogs: HashMap<String, Value>,
+}
 #[derive(Clone)]
 struct Link {
     socket: Uuid,
@@ -181,6 +221,7 @@ struct Link {
     installed: bool,
     ready: bool,
     cap: CliAgentsCapability,
+    meta: DeviceMeta,
     tx: mpsc::Sender<Value>,
     sessions: HashMap<String, Value>,
     generations: HashMap<String, Uuid>,
@@ -233,7 +274,15 @@ impl Hub {
             test_frames: OnceLock::new(),
             #[cfg(test)]
             lose_approval_ack: Default::default(),
+            #[cfg(test)]
+            fail_overview_rebuild: Default::default(),
+            #[cfg(test)]
+            test_auto_context: OnceLock::new(),
+            auto_context: Mutex::default(),
+            overview: Default::default(),
+            sync: OnceLock::new(),
             cards: Mutex::default(),
+            vault_cli: tokio::sync::Mutex::default(),
             nex_scope: OnceLock::new(),
             boot_ms: now_ms(),
             queue_recovered: OnceLock::new(),
@@ -336,6 +385,7 @@ impl Hub {
                 installed: true,
                 ready,
                 cap,
+                meta: DeviceMeta::default(),
                 tx,
                 sessions,
                 review_generations: generations.clone(),
@@ -399,6 +449,92 @@ impl Hub {
     fn emit(&self, v: Value) {
         let _ = self.0.events.send(Arc::new(v));
     }
+    pub(crate) async fn sync_vault_cli_requests(&self) -> Result<()> {
+        self.reconcile_vault_cli(None).await
+    }
+    pub(crate) async fn notify_vault_cli_resolved(
+        &self,
+        key: &str,
+        cli_request_id: &str,
+        by: &'static str,
+    ) -> Result<()> {
+        self.reconcile_vault_cli(Some((key, cli_request_id, by)))
+            .await
+    }
+    async fn reconcile_vault_cli(
+        &self,
+        resolved_hint: Option<(&str, &str, &'static str)>,
+    ) -> Result<()> {
+        let mut state = self.0.vault_cli.lock().await;
+        let mut tx = self.0.store.read(&self.0.job).await?;
+        let current = tx.cli_vault_pending().await?;
+        let mut current_map = HashMap::with_capacity(current.len());
+        for (cli_id, key, rid) in current {
+            current_map.insert(cli_id, (key, rid));
+        }
+        let mut dirty_keys = std::collections::BTreeSet::<String>::new();
+        let mut resolved_events: Vec<(String, String, &'static str)> = Vec::new();
+        let hint_resolved = resolved_hint.and_then(|(hint_key, hint_cli_id, hint_by)| {
+            (!current_map.contains_key(hint_cli_id) && !state.was_resolved(hint_cli_id))
+                .then_some((hint_key.to_owned(), hint_cli_id.to_owned(), hint_by))
+        });
+        if let Some((key, id, by)) = hint_resolved {
+            dirty_keys.insert(key.clone());
+            resolved_events.push((key, id, by));
+        }
+        for (cli_id, (key, rid)) in &state.pending {
+            if current_map.contains_key(cli_id) {
+                continue;
+            }
+            if resolved_events.iter().any(|(_, id, _)| id == cli_id) {
+                continue;
+            }
+            let by = match tx.vault_request_status(rid).await?.as_deref() {
+                Some("provided" | "dismissed" | "revealed") => Some("nexbot"),
+                Some("expired" | "pending") => Some("timeout"),
+                Some("superseded") => None,
+                _ => Some("gone"),
+            };
+            if let Some(by) = by
+                && !state.was_resolved(cli_id)
+            {
+                resolved_events.push((key.clone(), cli_id.clone(), by));
+            }
+            dirty_keys.insert(key.clone());
+        }
+        for (cli_id, (key, _)) in &current_map {
+            if !state.pending.contains_key(cli_id) {
+                dirty_keys.insert(key.clone());
+            }
+        }
+        if dirty_keys.is_empty() && resolved_events.is_empty() {
+            let sync_overview = self.overview_vault_differs(&current_map);
+            state.pending = current_map;
+            drop(tx);
+            if sync_overview {
+                self.sync_vault_overview_on_change().await;
+            }
+            return Ok(());
+        }
+        let mut key_requests = Vec::with_capacity(dirty_keys.len());
+        for key in &dirty_keys {
+            let rows = tx.cli_requests(Some(key), &self.0.cipher).await?;
+            key_requests.push((key.clone(), rows));
+        }
+        drop(tx);
+        state.pending = current_map;
+        for (_, id, _) in &resolved_events {
+            state.mark_resolved(id);
+        }
+        for (key, id, by) in resolved_events {
+            self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":by}));
+        }
+        for (key, requests) in key_requests {
+            self.emit(json!({"type":"requests","key":key,"requests":requests}));
+        }
+        self.publish_vault_overview_summary().await;
+        Ok(())
+    }
     fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
         #[cfg(test)]
         if let Some(tx) = self.0.test_frames.get() {
@@ -427,23 +563,24 @@ impl Hub {
         let fence = ctx.claim(&self.0.store, call).await?;
         self.0.store.write(ctx, &fence).await
     }
-    // Queue, operation and workbench writers serialize before any row lock.
-    // Transcript batches pin their socket and session independently.
-    async fn write_workflow(&self, ctx: &WorkspaceContext, call: &Call) -> Result<PgWrite> {
-        let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
-        Ok(tx)
-    }
     async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
-        let mut list = self.0.store.read(ctx).await?.cli_list(key).await?;
+        let mut read = self.0.store.read(ctx).await?;
+        let mut list = match key {
+            Some(key) => read.cli_list(Some(key)).await?,
+            None => read.cli_display_sessions().await?,
+        };
+        drop(read);
         let links = self.links()?;
         for s in &mut list {
+            let unknown = s
+                .as_object_mut()
+                .and_then(|v| v.remove("permissionsUnknown"))
+                .is_some();
             let link = links.get(string(s, "deviceId")?);
             s["online"] = json!(link.is_some());
             if let Some(live) = link.and_then(|l| l.sessions.get(s["key"].as_str()?)) {
                 for k in [
                     "sendVia",
-                    "effort",
                     "context",
                     "telemetry",
                     "writerUnknown",
@@ -456,9 +593,77 @@ impl Hub {
                         s[k] = x.clone()
                     }
                 }
+                // Persisted session permissions/effort from cli_agent_ops take precedence
+                // over device-reported values; fall back to live fields when unrecorded.
+                for k in ["permissions", "effort"] {
+                    if !(unknown && k == "permissions")
+                        && s.get(k).is_none()
+                        && let Some(x) = live.get(k)
+                    {
+                        s[k] = x.clone();
+                    }
+                }
             }
         }
         Ok(list)
+    }
+    pub(super) async fn ensure_agy_desktop_takeover(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        key: &str,
+        active_account_id: Option<&str>,
+        call: &Call,
+    ) -> Result<()> {
+        let human = matches!(ctx.principal(), Principal::User(_));
+        let (device, reference) = split(key)?;
+        if !human || !reference.starts_with("agy:") {
+            return Ok(());
+        }
+        let Some(meta) = self.0.store.read(ctx).await?.cli_session_meta(key).await? else {
+            return Ok(());
+        };
+        let target = {
+            let links = self.links()?;
+            links.get(device).and_then(|l| {
+                let live = l.sessions.get(key);
+                let has_send_via =
+                    live.is_some_and(|s| s.get("sendVia").is_some_and(|v| !v.is_null()));
+                let writer_unknown = live.is_some_and(|s| s["writerUnknown"] == true);
+                launch::is_agy_desktop_takeover(human, &meta, has_send_via, writer_unknown, "send")
+                    .then(|| (l.socket, l.cap.clone()))
+            })
+        };
+        let Some((socket, cap)) = target else {
+            return Ok(());
+        };
+        let mut continue_args = json!({"ref": reference});
+        launch::inherit_settings(
+            &mut continue_args,
+            &meta,
+            &cap,
+            human,
+            launch::Inherit::DesktopTakeover,
+        )?;
+        if let Some(account) = active_account_id.filter(|s| !s.is_empty())
+            && cap.has("accounts")
+        {
+            continue_args["accountId"] = json!(account);
+        }
+        let continued = self
+            .op_pinned(
+                ctx,
+                &format!("takeover:{source}:{key}"),
+                (device, Some(socket)),
+                "continue",
+                continue_args,
+                call,
+            )
+            .await?;
+        if continued["key"].as_str() != Some(key) || !self.current(device, socket) {
+            return Err(err(CliErrorCode::Stopped));
+        }
+        Ok(())
     }
     async fn dispatch(&self, op: Dispatch, socket: Uuid) -> Result<()> {
         let frame =
@@ -474,7 +679,7 @@ impl Hub {
 
     /// The producer owns the commit-to-flush interval. Dropping the
     /// HTTP future cannot strand a committed reservation in that interval.
-    async fn commit_dispatch(
+    pub(crate) async fn commit_dispatch(
         &self,
         tx: PgWrite,
         op: Dispatch,
@@ -486,6 +691,7 @@ impl Hub {
         let call = call.clone();
         tokio::spawn(async move {
             let id = op.id.clone();
+            let op_name = op.op.clone();
             tx.commit().await?;
             let result = async {
                 call.check()?;
@@ -512,7 +718,6 @@ impl Hub {
                 let unknown = error == CoreError::UnknownEffect;
                 retry_busy!(async {
                     let mut tx = h.write(&h.0.job, &h.call()).await?;
-                    tx.lock_workflow().await?;
                     if unknown {
                         tx.cli_write_unknown(&id, socket).await?;
                     } else {
@@ -521,6 +726,10 @@ impl Hub {
                     tx.commit().await
                 })
                 .map_err(|e| if unknown { CoreError::UnknownEffect } else { e })?;
+                if !unknown && matches!(op_name.as_str(), "answer" | "send") {
+                    h.overview_mark_requests_dirty();
+                    h.sync_overview_best_effort(&h.0.job).await;
+                }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 return Err(error);
             }
@@ -581,6 +790,19 @@ impl Hub {
         args: Value,
         call: &Call,
     ) -> Result<Value> {
+        self.op_pinned_inner(ctx, source, target, op, args, call, None)
+            .await
+    }
+    pub(super) async fn op_pinned_inner(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        target: (&str, Option<Uuid>),
+        op: &str,
+        args: Value,
+        call: &Call,
+        direct_auto_context: Option<(&str, Option<&str>)>,
+    ) -> Result<Value> {
         let (device, pinned) = target;
         self.check(ctx)?;
         if source.is_empty() || !device_id(device) || !args.is_object() {
@@ -620,12 +842,27 @@ impl Hub {
         }
         let timeout = timeout_ms(op);
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         if matches!(op, "send" | "steer")
             && matches!(ctx.principal(), Principal::Job(_))
             && tx.cli_paused().await?
         {
             return Err(err(CliErrorCode::Paused));
+        }
+        let mut args = args;
+        let mut applied_prefix_len = 0usize;
+        let mut consume_after_dispatch = direct_auto_context.is_some();
+        if let Some((session_key, prefix_opt)) = direct_auto_context {
+            if tx.cli_auto_context_session(session_key).await?.disqualified {
+                self.consume_fresh_auto_context(session_key);
+                consume_after_dispatch = false;
+            } else if let Some(prefix) = prefix_opt
+                && let Some(orig) = args["text"].as_str()
+                && let Some(wrapped) =
+                    core_domain::domains::cli_sessions::auto_context::wrap_prompt(prefix, orig)
+            {
+                args["text"] = json!(wrapped);
+                applied_prefix_len = prefix.len();
+            }
         }
         let actor = ctx.session().map_or("core", |s| s.id.as_str());
         let req = Operation {
@@ -642,31 +879,67 @@ impl Hub {
             Reservation::Replay(v) => return Ok(v),
             Reservation::New(id) => id,
         };
-        let mut args = args;
+        let fresh_start_cwd = (op == "start"
+            && self.is_private_owner_ctx(ctx)
+            && core_domain::domains::cli_sessions::auto_context::is_fresh_start_args(&args))
+        .then(|| args["cwd"].as_str().unwrap_or_default().trim().to_owned());
+        let stop_key = (op == "stop_session")
+            .then(|| args["ref"].as_str().map(|r| format!("{device}:{r}")))
+            .flatten();
         if op == "start"
             && let Some(fields) = args.as_object_mut()
         {
             fields.remove("parentId");
         }
         if matches!(op, "send" | "steer") {
-            self.deliver_media(&mut tx, device, &mut args).await?
+            self.deliver_media_with_prefix(&mut tx, device, &mut args, applied_prefix_len)
+                .await?;
         }
         let notify = self.0.receipts.subscribe();
-        self.commit_dispatch(
-            tx,
-            Dispatch {
-                device: device.into(),
-                id: id.clone(),
-                op: op.into(),
-                args,
-                timeout,
-            },
-            socket,
-            call,
-        )
-        .await?;
-        self.wait_op(ctx, (device, socket), &id, timeout, call, notify)
-            .await
+        let dispatched = self
+            .commit_dispatch(
+                tx,
+                Dispatch {
+                    device: device.into(),
+                    id: id.clone(),
+                    op: op.into(),
+                    args,
+                    timeout,
+                },
+                socket,
+                call,
+            )
+            .await;
+        if matches!(&dispatched, Ok(()) | Err(CoreError::UnknownEffect))
+            && consume_after_dispatch
+            && let Some((session_key, _)) = direct_auto_context
+        {
+            self.consume_fresh_auto_context(session_key);
+        }
+        dispatched?;
+        let result = self
+            .wait_op(ctx, (device, socket), &id, timeout, call, notify)
+            .await?;
+        if let Some(fallback_cwd) = fresh_start_cwd
+            && let Some(started_key) = result["key"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| result["ref"].as_str().map(|r| format!("{device}:{r}")))
+        {
+            let resolved_cwd = result["cwd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(fallback_cwd);
+            self.mark_fresh_auto_context(started_key, device, socket, resolved_cwd, ctx);
+        }
+        if result["stopped"] == true
+            && let Some(key) = stop_key
+        {
+            self.forget_fresh_auto_context(&key);
+        }
+        Ok(result)
     }
     async fn wait_op(
         &self,
@@ -733,6 +1006,16 @@ impl Hub {
         b: &Value,
         call: &Call,
     ) -> Result<Value> {
+        self.submit_with_state(ctx, None, key, b, call).await
+    }
+    pub(super) async fn submit_with_state(
+        &self,
+        ctx: &WorkspaceContext,
+        app: Option<&crate::http::AppState>,
+        key: &str,
+        b: &Value,
+        call: &Call,
+    ) -> Result<Value> {
         let resolved = self.0.store.read(ctx).await?.cli_resolve_board(key).await?;
         let key = resolved
             .as_ref()
@@ -747,6 +1030,13 @@ impl Hub {
         let human = matches!(ctx.principal(), Principal::User(_));
         self.awake(ctx, device, string(b, "requestId")?, call)
             .await?;
+        if human && reference.starts_with("agy:") && body["regenerate"] != true {
+            let account = resolved
+                .as_ref()
+                .and_then(|board| board["active_account_id"].as_str());
+            self.ensure_agy_desktop_takeover(ctx, string(b, "requestId")?, key, account, call)
+                .await?;
+        }
         let recovery = {
             let links = self.links()?;
             if let Some(l) = links.get(device) {
@@ -786,7 +1076,8 @@ impl Hub {
             if human {
                 fields.insert("actor".into(), json!("user"));
                 fields.remove("noQueueFallback");
-            } else if !fields.contains_key("actor") {
+            } else if fields.get("actor").is_none_or(|actor| actor == "user") {
+                // A job cannot opt into owner-only recall via a supplied actor.
                 fields.insert("actor".into(), json!("core"));
             }
         }
@@ -794,7 +1085,6 @@ impl Hub {
             body["recoverTerminal"] = id
         }
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         if !human && tx.cli_paused().await? {
             return Err(err(CliErrorCode::Paused));
         }
@@ -808,6 +1098,18 @@ impl Hub {
         }
         let hooks = self.0.teams.get().filter(|_| human);
         let (v, created) = tx.cli_submit_once(key, &body, &self.0.cipher).await?;
+        if human
+            && created
+            && body["regenerate"] != true
+            && body["delivery"] != "steer"
+            && let Some(entry_id) = v["messageId"].as_str()
+            && let Some(req_id) = body["requestId"].as_str()
+            && core_domain::domains::cli_sessions::auto_context::is_plain_human_send_request_id(
+                req_id,
+            )
+        {
+            self.remember_queued_auto_context(key, entry_id, ctx);
+        }
         if created && let Some(hooks) = hooks {
             hooks.team_user_input(&mut tx, key).await?;
         }
@@ -844,7 +1146,7 @@ impl Hub {
         tx.commit().await?;
         let immediate = body["delivery"] != "queue";
         if v["status"] == "pending" {
-            let _ = self.pump(key).await;
+            let _ = self.pump_with_state(key, app, human.then_some(ctx)).await;
         }
         // Admission is durable. Never turn a failed notification into a
         // pre-dispatch error that invites the caller to send again.
@@ -940,6 +1242,8 @@ impl Hub {
                 eprintln!("CLI queue notification deferred");
                 (now + Duration::from_secs(1 << attempt), attempt)
             });
+        drop(pending);
+        self.0.store.wake_cli_queue();
     }
 
     async fn retry_queue_notices(&self, now: Instant, stop: &tokio_util::sync::CancellationToken) {
@@ -972,47 +1276,7 @@ impl Hub {
     }
 
     async fn pump(&self, key: &str) -> Result<()> {
-        let (d, _) = split(key)?;
-        let (socket, via) = {
-            let links = self.links()?;
-            let Some(l) = links.get(d).filter(|l| l.ready) else {
-                return Ok(());
-            };
-            (
-                l.socket,
-                l.sessions
-                    .get(key)
-                    .and_then(|s| s["sendVia"].as_str())
-                    .map(str::to_owned),
-            )
-        };
-        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
-        if let Some(mut op) = tx
-            .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
-            .await?
-        {
-            if matches!(op.op.as_str(), "start" | "continue") {
-                let links = self.links()?;
-                let l = links
-                    .get(d)
-                    .filter(|l| l.socket == socket && l.ready)
-                    .ok_or(err(CliErrorCode::Busy))?;
-                launch::validate(&self.0.job, &l.cap, &op.op, &op.args)?;
-            } else {
-                if !self
-                    .links()?
-                    .get(d)
-                    .is_some_and(|l| l.socket == socket && l.ready && l.sessions.contains_key(key))
-                {
-                    return Err(err(CliErrorCode::Busy));
-                }
-                self.deliver_media(&mut tx, d, &mut op.args).await?;
-            }
-            self.commit_dispatch(tx, op, socket, &self.call()).await?;
-        } else {
-            tx.commit().await?;
-        }
-        Ok(())
+        self.pump_with_state(key, None, None).await
     }
 }
 impl Sessions for Hub {
@@ -1098,41 +1362,39 @@ impl Sessions for Hub {
 }
 
 macro_rules! worker {
-    ($kind:literal,$seconds:literal) => {
+    ($kind:literal) => {
         jobs::Job {
             name: concat!("cli.", $kind),
             owner: jobs::Owner::Workspace,
-            schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
+            schedule: jobs::Schedule::LongExactDue,
             stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+            wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
-                    run.state.service::<Hub>()?.tick($kind, &run).await?;
-                    Ok(None)
+                    let h = run.state.service::<Hub>()?;
+                    h.bind_sync_from_state(&run.state);
+                    h.tick($kind, concat!("cli.", $kind), &run).await.map(Some)
                 })
             },
         }
     };
 }
-/// Attention notifications and the durable queue run without Assistance.
-pub const QUEUE_JOBS: &[jobs::Job] = JOBS.split_at(5).1;
-/// Translation reconciliation worker (only enabled when Assistance is bound).
-pub const TRANSLATION_JOBS: &[jobs::Job] = JOBS.split_at(1).1.split_at(1).0;
-/// Next-step suggestion worker (only enabled when Assistance is bound).
-pub const NEXT_STEP_JOBS: &[jobs::Job] = JOBS.split_at(2).1.split_at(1).0;
-/// Fork receipt reconciliation worker (only enabled when Assistance + D07 are bound).
-pub const FORK_JOBS: &[jobs::Job] = JOBS.split_at(4).1.split_at(1).0;
+/// Assistance workers are registered separately from the always-on queue.
+pub const TRANSLATION_JOBS: &[jobs::Job] = JOBS.split_at(1).0;
+pub const SUPERVISION_JOBS: &[jobs::Job] = JOBS.split_at(1).1.split_at(1).0;
+pub const FORK_JOBS: &[jobs::Job] = JOBS.split_at(2).1.split_at(1).0;
+pub const QUEUE_JOBS: &[jobs::Job] = JOBS.split_at(3).1;
 pub const JOBS: &[jobs::Job] = &[
-    worker!("summary", 30),
-    worker!("translation", 15),
-    worker!("next_step", 1),
-    worker!("supervision", 1),
-    worker!("fork", 15),
-    worker!("attention", 1),
+    worker!("translation"),
+    worker!("supervision"),
+    worker!("fork"),
+    worker!("attention"),
     jobs::Job {
         name: "cli.image_sweep",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 loop {
@@ -1150,48 +1412,115 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "cli.requests",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(30)),
+        schedule: jobs::Schedule::ExactDue,
         stop: jobs::Stop::Cancel,
+        wake_topics: &[
+            core_store::postgres::topics::CLI_REQUESTS,
+            core_store::postgres::topics::VAULT_CLI,
+        ],
         run: |run| {
             Box::pin(async move {
-                loop {
-                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    let h = run.state.service::<Hub>()?;
-                    tx.lock_workflow().await?;
-                    let expired = tx.cli_expire().await?;
-                    let more = expired.len() == 100;
-                    if let Some(hooks) = h.0.teams.get() {
-                        for (key, id) in expired {
-                            hooks.team_request_closed(&mut tx, &key, &id).await?;
+                let h = run.state.service::<Hub>()?;
+                h.bind_sync_from_state(&run.state);
+                let mut expired_cli = Vec::new();
+                let mut had_vault_expired = false;
+                let store = run.state.store()?;
+                let mut delay = store
+                    .read(&run.context)
+                    .await?
+                    .cli_expiry_delay(now_ms())
+                    .await?;
+                if delay.is_some_and(|ms| ms <= 0) {
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        let expired = tx.cli_expire().await?;
+                        let more = expired.len() == 100;
+                        let had_cli_expired = !expired.is_empty();
+                        if let Some(hooks) = h.0.teams.get() {
+                            for (key, id) in &expired {
+                                hooks.team_request_closed(&mut tx, key, id).await?;
+                            }
+                        }
+                        let (vault_expired, more_vault) = tx.vault_expire_cli().await?;
+                        if had_cli_expired || vault_expired > 0 {
+                            tx.commit().await?;
+                            expired_cli.extend(expired);
+                            had_vault_expired |= vault_expired > 0;
+                        } else {
+                            drop(tx);
+                        }
+                        if !more && !more_vault {
+                            break;
                         }
                     }
-                    tx.commit().await?;
-                    if !more {
-                        break;
-                    }
+                    delay = store
+                        .read(&run.context)
+                        .await?
+                        .cli_expiry_delay(now_ms())
+                        .await?;
                 }
-                Ok(None)
+                let next = Instant::now()
+                    + Duration::from_millis(delay.unwrap_or(300_000).clamp(250, 300_000) as u64);
+                if !expired_cli.is_empty() {
+                    h.overview_remove_cli_requests(&expired_cli).await;
+                }
+                if had_vault_expired {
+                    h.overview_mark_vault_dirty();
+                    h.sync_overview_best_effort(&run.context).await;
+                }
+                h.sync_vault_cli_requests().await?;
+                Ok(Some(next))
             })
         },
     },
     jobs::Job {
         name: "cli.queue",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(1)),
+        schedule: jobs::Schedule::LongExactDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[core_store::postgres::topics::CLI_QUEUE],
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;
+                h.bind_sync_from_state(&run.state);
                 let restart = matches!(run.phase, jobs::Phase::Recover);
+                let permit = run.db_permit("cli.queue").await?;
+                if !restart
+                    && !h
+                        .0
+                        .store
+                        .read(&run.context)
+                        .await?
+                        .cli_queue_active()
+                        .await?
+                {
+                    drop(permit);
+                    h.sync_overview_tick(&run.context, false).await?;
+                    h.retry_queue_notices(Instant::now(), &run.stop).await;
+                    let fallback = Instant::now()
+                        + Duration::from_secs(30)
+                        + jobs::startup_jitter(
+                            run.context.wid(),
+                            "cli.queue",
+                            Duration::from_secs(30),
+                        );
+                    let next =
+                        h.0.queue_notices
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .values()
+                            .map(|(at, _)| *at)
+                            .min()
+                            .unwrap_or(fallback);
+                    return Ok(Some(next.min(fallback)));
+                }
                 if restart {
                     let mut recovery = run.state.store()?.write(&run.context, &run.fence).await?;
-                    recovery.lock_workflow().await?;
                     recovery.cli_end_producer(None, h.0.boot_ms).await?;
                     recovery.commit().await?;
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                        tx.lock_workflow().await?;
                         let next = tx.cli_boot_page(&cursor, &h.0.cipher).await?;
                         tx.commit().await?;
                         let Some(after) = next else { break };
@@ -1200,7 +1529,6 @@ pub const JOBS: &[jobs::Job] = &[
                 }
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    tx.lock_workflow().await?;
                     let more = tx.cli_recover(restart, &h.0.cipher).await?;
                     let more = if restart {
                         tx.cli_reap_nex_cards(h.0.boot_ms).await? || more
@@ -1212,12 +1540,13 @@ pub const JOBS: &[jobs::Job] = &[
                         break;
                     }
                 }
+                drop(permit);
                 let _ = h.retry_image_revocations(None).await;
                 if restart {
+                    let _permit = run.db_permit("cli.queue").await?;
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                        tx.lock_workflow().await?;
                         let next = tx.cli_restore_launches(&cursor, &h.0.cipher).await?;
                         tx.commit().await?;
                         let Some(after) = next else { break };
@@ -1225,13 +1554,8 @@ pub const JOBS: &[jobs::Job] = &[
                     }
                 }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
-                let (devices, archived) = h.overview_devices()?;
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                let changed = tx.cli_update_overview(&devices, &archived).await?;
-                tx.commit().await?;
-                if let Some(value) = changed {
-                    h.emit(Hub::summary_frame(value));
-                }
+                h.sync_overview_tick(&run.context, restart).await?;
+                let (devices, _) = h.overview_devices()?;
                 if !devices.is_empty() {
                     h.cleanup_abandoned(&devices).await?;
                 }
@@ -1245,7 +1569,10 @@ pub const JOBS: &[jobs::Job] = &[
                     if run.stop.is_cancelled() {
                         break;
                     }
-                    if h.pump(&key).await.is_err() {
+                    if h.pump_with_state(&key, Some(&run.state), None)
+                        .await
+                        .is_err()
+                    {
                         eprintln!("CLI queue dispatch deferred")
                     }
                 }
@@ -1259,11 +1586,15 @@ pub const JOBS: &[jobs::Job] = &[
                 {
                     let _ = h.0.queue_recovered.set(());
                 }
-                Ok(None)
+                // While active, re-check timeouts and uncertain receipts at the
+                // original cadence. A single empty probe returns to idle mode.
+                Ok(Some(Instant::now() + Duration::from_secs(1)))
             })
         },
     },
 ];
+#[cfg(test)]
+mod auto_context_tests;
 #[cfg(test)]
 mod nex_tests;
 #[cfg(test)]

@@ -22,9 +22,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { CoreStore } from "./store.ts";
+import { inspectInstallProfilesForHandoff } from "./update-coordinator.ts";
 import { matchesMacHandoffProbe } from "./mac-handoff-probe.ts";
-import { DeviceGateway } from "./devices.ts";
 import {
   DaemonLockError,
   isStopDesired,
@@ -465,56 +464,133 @@ describe("Stage 2: Dual locks, IPC-offline stop & cleanup-only recovery (F01 / R
   });
 });
 
-describe("Stage 2: Cross-pair credentialId conditional revoke (F02)", () => {
-  it("rejects late self-revoke from an older pairing on the same deviceId and only revokes matching credentialId", () => {
-    const dir = makeTempDir("nex-f02-");
-    const store = new CoreStore(dir, randomBytes(32), "test-core-token");
-    cleanups.push(() => store.close());
-    const gateway = new DeviceGateway(store, () => {});
-    cleanups.push(() => gateway.close());
-
-    const machineId = "machine-unique-12345678";
-    const first = gateway.pair("My Mac", "sess-1", "macos", machineId);
-    expect(first.credentialId).toBeTruthy();
-
-    // Re-pair same machine in the same login: deviceId is reused, generation resets to 1, credentialId is NEW!
-    const second = gateway.pair("My Mac", "sess-1", "macos", machineId);
-    expect(second.deviceId).toBe(first.deviceId);
-    expect(second.credentialId).toBeTruthy();
-    expect(second.credentialId).not.toBe(first.credentialId);
-
-    // bindingStatus reports the active second credentialId.
-    expect(gateway.bindingStatus(first.deviceId)).toMatchObject({
-      deviceId: first.deviceId,
-      status: "bound",
-      credentialId: second.credentialId,
-    });
-
-    // Late self-revoke carrying OLD credentialId MUST fail with credential_mismatch and leave second bound!
-    expect(
-      gateway.revoke(first.deviceId, { selfRevoke: true, expectedCredentialId: first.credentialId }),
-    ).toEqual({ revoked: false, reason: "credential_mismatch" });
-    expect(gateway.bindingStatus(first.deviceId)?.status).toBe("bound");
-
-    // Self-revoke without proof MUST fail with proof_required (never falls back to unconditional delete).
-    expect(gateway.revoke(first.deviceId, { selfRevoke: true })).toEqual({
-      revoked: false,
-      reason: "proof_required",
-    });
-    expect(gateway.bindingStatus(first.deviceId)?.status).toBe("bound");
-
-    // Self-revoke carrying the CURRENT active credentialId succeeds.
-    expect(
-      gateway.revoke(first.deviceId, { selfRevoke: true, expectedCredentialId: second.credentialId }),
-    ).toEqual({ revoked: true });
-    expect(gateway.bindingStatus(first.deviceId)).toMatchObject({
-      status: "revoked",
-      credentialId: null,
-    });
-  });
-});
-
 describe("Stage 2: Running revocation monitor, Daemon token authority & 4-tier IPC (R05 / R06 / R11)", () => {
+  it.each(["attach", "cold", "switch", "changed-binding", "linked"] as const)(
+    "keeps Windows early revocation isolated from newer sessions: %s", async scenario => {
+      const { createHash } = await import("node:crypto");
+      const profileDir = makeTempDir("nex-win-revoke-");
+      const safeStorage = createAesKeySafeStorage(randomBytes(32));
+      const origin = "http://127.0.0.1:9999";
+      const session = { origin, sessionId: "session-A", coreId: "core", token: "A", expiresAt: Date.now() + 3600000 };
+      const workspaceCoreId = "workspace-A", deviceId = "device-A";
+      const hash = createHash("sha256").update(JSON.stringify([origin, session.coreId, "workspace", workspaceCoreId])).digest("hex");
+      const folder = path.join(profileDir, "devices", hash);
+      const nodeDir = path.join(folder, "node");
+      mkdirSync(nodeDir, { recursive: true });
+      const { scopeKey } = deriveScopeKey({ osUser: currentOsUser(), profileDir: nodeDir, origin, workspaceCoreId, deviceId }, "win32");
+      const binding = { origin, sessionId: session.sessionId, workspaceCoreId, deviceId, scopeKey, token: "local", credentialId: "old" };
+      const writeBinding = () => writeFileSync(path.join(folder, "binding.bin"), safeStorage.encryptString(JSON.stringify(binding)));
+      writeBinding();
+      const foreign = path.join(profileDir, "devices", "unrelated", "node");
+      mkdirSync(foreign, { recursive: true });
+      writeFileSync(path.join(foreign, "..", "binding.bin"), safeStorage.encryptString(JSON.stringify({
+        ...binding, sessionId: "session-B", deviceId: "device-B", scopeKey: "foreign",
+      })));
+      const marker = path.join(foreign, "cli-agents.db");
+      writeFileSync(marker, "untouched");
+      let resume!: () => void;
+      const gate = new Promise<void>(resolve => { resume = resolve; });
+      let requested = false;
+      const daemon = new NexBotDesktopDaemon({
+        profileDir, platform: "win32", safeStorage, fixtureMode: true,
+        ipcEndpoint: makeTestIpcEndpoint(profileDir, "revoke"), ipcPolicy: { platform: "win32" },
+        request: async (_origin, route, _body, token) => {
+          if (token === "B") throw new Error("offline fixture");
+          if (route === "/api/session") return { authenticated: true, ...session };
+          if (route === "/api/state") {
+            requested = true;
+            await gate;
+            return { sync: { coreId: workspaceCoreId }, devices: [{ id: deviceId, status: "bound", credential_id: "new" }] };
+          }
+          throw new Error("unexpected request");
+        },
+      });
+      // Run the actual dispatcher and lock protocol without starting a Windows pipe or a real device.
+      daemon["runtimeLock"] = await daemon.locks.acquireRuntimeLock();
+      cleanups.push(() => { resume(); return daemon.releaseAndClose(); });
+      const attach = (s: typeof session) => daemon["handleIpcRequest"]({ id: 1, tier: "gui_trusted" } as never,
+        "set_session", { session: s, interactive: true, isNewLogin: true });
+      if (scenario === "attach") {
+        const record = { ...session, loginGeneration: 1, tokenVersion: 1 };
+        Object.assign(daemon, { sessionRecord: record, sessionState: "active" });
+        await daemon.locks.submitResumeActive({ ...record, scopeKey, interactiveUserAction: true });
+      }
+      expect(await attach(session)).toMatchObject({ accepted: true });
+      await waitUntil(() => requested, 3000, "state lookup");
+      if (scenario === "attach") expect(daemon.locks.readDesiredState().scopeKey).toBe(scopeKey);
+      if (scenario === "switch") {
+        expect(await attach({ ...session, token: "B", sessionId: "session-B" })).toMatchObject({ accepted: true });
+      }
+      if (scenario === "changed-binding") {
+        binding.scopeKey = "forged";
+        writeBinding();
+      }
+      if (scenario === "linked") {
+        renameSync(folder, path.join(profileDir, "foreign"));
+        symlinkSync(path.join(profileDir, "foreign"), folder, process.platform === "win32" ? "junction" : "dir");
+      }
+      resume();
+      await daemon["connectQueue"];
+      const ledger = daemon.locks.readDesiredState();
+      if (scenario === "switch") {
+        expect(ledger).toMatchObject({ desiredState: "active", loginGeneration: 2, scopeKey: null });
+        expect(daemon["sessionRecord"]?.sessionId).toBe("session-B");
+      } else if (scenario === "linked") {
+        expect(ledger.desiredState).toBe("active");
+        expect(daemon["acceptingWork"]).toBe(false);
+        expect(daemon["deviceError"]).not.toBe("");
+      } else if (scenario === "changed-binding") {
+        expect(ledger).toMatchObject({ targetStopState: "revoked", scopeKey: null, cleanupOutcome: "partial_unknown" });
+      } else {
+        expect(ledger).toMatchObject({ desiredState: "revoked", scopeKey, cleanupOutcome: "verified" });
+        expect(ledger.stopCondition).toBeFalsy();
+      }
+      expect(readFileSync(marker, "utf8")).toBe("untouched");
+    },
+  );
+
+  it("keeps an unscoped Windows revocation blocked without independent evidence of exit", async () => {
+    const profileDir = makeTempDir("nex-win-unscoped-");
+    const devices = path.join(profileDir, "devices");
+    const safeStorage = createAesKeySafeStorage(randomBytes(32));
+    const makeDaemon = () => new NexBotDesktopDaemon({
+      profileDir, platform: "win32", safeStorage, fixtureMode: true, cleanupOnly: true,
+      ipcEndpoint: makeTestIpcEndpoint(profileDir, "cleanup"), ipcPolicy: { platform: "win32" },
+      request: async () => { throw new Error("no network permitted"); },
+    });
+    for (const name of ["first", "second"]) {
+      mkdirSync(path.join(devices, name, "node"), { recursive: true });
+      writeFileSync(path.join(devices, name, "node", "cli-agents.db"), name);
+    }
+    const daemon = makeDaemon();
+    await daemon.locks.submitStopIntent({ targetState: "revoked" });
+    expect(await daemon.start()).toMatchObject({ mode: "cleanup_only", verified: false });
+    const inspect = () => inspectInstallProfilesForHandoff({ listProfilesStrict: () => ({ ok: true, profiles: [profileDir] }) });
+    expect(await inspect()).toMatchObject({ canProceed: false, reason: "profile_scope_unverified" });
+    expect(await daemon.locks.submitResumeActive({ loginGeneration: 2, interactiveUserAction: true }))
+      .toMatchObject({ resumed: false, reason: "cleanup_pending" });
+    // Only the isolated test fixture simulates an operator archiving inactive data.
+    const archive = path.join(profileDir, "offline-backup");
+    renameSync(devices, archive);
+    // Missing files are not exit evidence. Even with no live fixture processes, normal cleanup must fail closed.
+    expect(await makeDaemon().start()).toMatchObject({ mode: "cleanup_only", verified: false });
+    expect(await inspect()).toMatchObject({ canProceed: false, reason: "profile_scope_unverified" });
+    const snapshot = daemon.locks.readDesiredState();
+    expect(snapshot).toMatchObject({ targetStopState: "revoked", pendingCleanup: [], scopeKey: null });
+    expect(snapshot.unverifiedTargets.every(item => item.reason === UNSCOPED_STOP_LEDGER_REASON)).toBe(true);
+    // Simulate the existing operator-only completion protocol after independent offline verification.
+    const lock = await daemon.locks.acquireRuntimeLock();
+    try {
+      expect(await daemon.locks.recordCleanupProgress(lock, snapshot.commandSeq - 1, { phase: "verified" }))
+        .toMatchObject({ superseded: true });
+      expect(daemon.locks.readDesiredState()).toEqual(snapshot);
+      expect(await daemon.locks.recordCleanupProgress(lock, snapshot.commandSeq, { phase: "verified", reason: "fixture_offline_exit_verified" }))
+        .toMatchObject({ superseded: false, ledger: { desiredState: "revoked" } });
+    } finally { lock.release(); }
+    expect(await inspect()).toMatchObject({ canProceed: true });
+    for (const name of ["first", "second"]) expect(readFileSync(path.join(archive, name, "node", "cli-agents.db"), "utf8")).toBe(name);
+  });
+
   it("distinguishes network_offline, device_revoked, and credential_superseded and runs unified CLI stop on revocation (S2.06 / S2.36)", async () => {
     const profileDir = makeTempDir("nex-revocation-");
     const safeStorage = createAesKeySafeStorage(randomBytes(32));
@@ -1388,29 +1464,8 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(revokedIds).toContain("cred-A");
   });
 
-  it("verifies deviceToken in bindingStatus without leaking newer credentialId and retries legacy binding after transient network failure (R2.01 / S2.15)", async () => {
-    // 1. Valid >=8-char machineId reuses the SAME deviceId with a NEW credentialId (R2.01)!
-    const coreDir = makeTempDir("nex-s215-core-");
-    const store = new CoreStore(coreDir, randomBytes(32), "test-core-token");
-    cleanups.push(() => store.close());
-    const gateway = new DeviceGateway(store, () => {});
-    cleanups.push(() => gateway.close());
-    const p1 = gateway.pair("PC", "sess-1", "windows", "machine-s215-stable");
-    const p2 = gateway.pair("PC", "sess-1", "windows", "machine-s215-stable");
-    expect(p2.deviceId).toBe(p1.deviceId);
-    expect(p2.credentialId).not.toBe(p1.credentialId);
-    expect(gateway.bindingStatus(p1.deviceId, { deviceToken: p1.token })).toMatchObject({
-      status: "bound",
-      tokenMatchesActive: false,
-      credentialId: null,
-    });
-    expect(gateway.bindingStatus(p1.deviceId, { deviceToken: p2.token })).toMatchObject({
-      status: "bound",
-      tokenMatchesActive: true,
-      credentialId: p2.credentialId,
-    });
-
-    // 2. Legacy binding without credentialId: transient network timeout MUST NOT freeze retries or re-pair (S2.15)!
+  it("retries legacy binding after transient network failure without re-pairing (S2.15)", async () => {
+    // Legacy binding without credentialId: transient network timeout MUST NOT freeze retries or re-pair (S2.15)!
     const profileDir = makeTempDir("nex-s215-net-");
     const safeStorage = createAesKeySafeStorage(randomBytes(32));
     const { createHash } = await import("node:crypto");
@@ -1899,54 +1954,70 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(existsSync(sJournalPath)).toBe(false);
   });
 
-  it("verifies quit coordinator (cancel, stop_failed, stop_all async gate, detach_only) and second-controller reconnect preserving live work (S2.18 / S2.41)", async () => {
+  it("verifies quit coordinator (cancel, immediate UI hide + async stop_all, unverified warning without blocking, detach_only) and second-controller reconnect preserving live work (S2.18 / S2.41)", async () => {
     let detached = 0;
     let quitCalls = 0;
     let stopCalls = 0;
-    let errorAlerts = 0;
+    let unverifiedNotices = 0;
+    const beginChoices: Array<"detach_only" | "stop_all"> = [];
     let nextDialogResponse = 2; // Cancel
     let nextStopVerified = false;
     let holdStopGate: Promise<void> | null = null;
     const coordinator = createWindowsQuitCoordinator({
       hasActiveSessionOrDaemon: () => true,
       showDialog: async () => ({ response: nextDialogResponse }),
+      onBeginQuit: (choice) => { beginChoices.push(choice); },
       stopAllAndVerify: async () => {
         stopCalls += 1;
         if (holdStopGate) await holdStopGate;
         return { verified: nextStopVerified, error: nextStopVerified ? undefined : "still running" };
       },
-      showError: () => { errorAlerts += 1; },
+      onStopUnverified: () => { unverifiedNotices += 1; },
       detachOnly: () => { detached += 1; },
       quitApp: () => { quitCalls += 1; },
     });
 
     // Cancel -> ZERO side effects!
     expect(await coordinator()).toEqual({ action: "cancel" });
-    expect({ detached, quitCalls, stopCalls, errorAlerts }).toEqual({ detached: 0, quitCalls: 0, stopCalls: 0, errorAlerts: 0 });
+    expect({ detached, quitCalls, stopCalls, unverifiedNotices, beginChoices }).toEqual({
+      detached: 0, quitCalls: 0, stopCalls: 0, unverifiedNotices: 0, beginChoices: [],
+    });
 
-    // stop_all failing verification -> alerts error, does NOT quit or detach!
+    // stop_all failing verification -> hides UI immediately, runs stop async, notifies warning, and still quits process cleanly without blocking modal!
     nextDialogResponse = 1;
     nextStopVerified = false;
-    expect((await coordinator()).action).toBe("stop_failed");
-    expect({ detached, quitCalls, stopCalls, errorAlerts }).toEqual({ detached: 0, quitCalls: 0, stopCalls: 1, errorAlerts: 1 });
+    const unverifiedRes = await coordinator();
+    expect(unverifiedRes.action).toBe("stop_all");
+    expect(beginChoices).toEqual(["stop_all"]);
+    await unverifiedRes.pending;
+    expect({ detached, quitCalls, stopCalls, unverifiedNotices }).toEqual({
+      detached: 0, quitCalls: 1, stopCalls: 1, unverifiedNotices: 1,
+    });
 
-    // stop_all succeeding -> MUST NOT quit before async verification completes, then quits ONCE without calling detachOnly!
+    // stop_all succeeding -> hides UI immediately and returns BEFORE stopAllAndVerify finishes, does NOT exit process until async stop completes!
     let releaseStop!: () => void;
     holdStopGate = new Promise<void>((r) => { releaseStop = r; });
     nextDialogResponse = 1;
     nextStopVerified = true;
-    const stopAllPromise = coordinator();
+    const stopAllRes = await coordinator();
+    expect(stopAllRes.action).toBe("stop_all");
+    expect(beginChoices).toEqual(["stop_all", "stop_all"]);
     await new Promise((r) => setTimeout(r, 25));
-    expect(quitCalls).toBe(0);
+    expect(quitCalls).toBe(1);
+    // Duplicate quit while background stop is in flight is ignored.
+    expect(await coordinator()).toEqual({ action: "ignored" });
     releaseStop();
     holdStopGate = null;
-    expect((await stopAllPromise).action).toBe("stop_all");
-    expect({ detached, quitCalls, stopCalls, errorAlerts }).toEqual({ detached: 0, quitCalls: 1, stopCalls: 2, errorAlerts: 1 });
+    await stopAllRes.pending;
+    expect({ detached, quitCalls, stopCalls, unverifiedNotices }).toEqual({
+      detached: 0, quitCalls: 2, stopCalls: 2, unverifiedNotices: 1,
+    });
 
-    // detach_only -> detaches ONLY and quits!
+    // detach_only -> hides UI immediately, detaches ONLY, and quits!
     nextDialogResponse = 0;
     expect(await coordinator()).toEqual({ action: "detach_only" });
-    expect({ detached, quitCalls }).toEqual({ detached: 1, quitCalls: 2 });
+    expect(beginChoices).toEqual(["stop_all", "stop_all", "detach_only"]);
+    expect({ detached, quitCalls }).toEqual({ detached: 1, quitCalls: 3 });
 
     // Live reconnect with a BRAND-NEW ClientDaemonController proves Daemon PID, commandSeq, session,
     // AND a live latch-blocked in-flight execution survive GUI disconnect with executions===1, zero abort, and single settlement (S2.41)!
@@ -8027,6 +8098,8 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
       fixtureMode: true,
       platform: "linux",
       endpoint: epRelogin1,
+      // Match the synthetic server peer just as the daemon verifies the synthetic client above.
+      inspectServerSocket: () => ({ pid: process.pid, uid: 1000 }),
     });
     cleanups.push(() => ctrl1.detach());
     await ctrl1.ensureConnected({ spawnIfNeeded: false });

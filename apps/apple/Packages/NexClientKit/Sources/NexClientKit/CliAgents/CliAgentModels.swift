@@ -492,7 +492,7 @@ public struct CliItem: Sendable, Hashable, Identifiable, Codable {
 
 // MARK: Requests
 
-public enum CliRequestKind: String, Sendable, Hashable, Decodable {
+public enum CliRequestKind: String, Sendable, Hashable, Codable {
     case permission
     case question
     case secretFill = "secret-fill"
@@ -626,7 +626,7 @@ public struct CliSnapshot: Sendable, Decodable {
 
 public enum CliWorkbenchKind: String, Sendable, Hashable, Codable { case main, fork, side, worker }
 
-public struct CliWorkbenchSession: Sendable, Hashable, Identifiable, Decodable {
+public struct CliWorkbenchSession: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var sessionKey: CliSessionKey?
     public var deviceId: String?
@@ -989,14 +989,6 @@ public struct CliSuggestion: Sendable, Equatable {
         self.id = id
         self.turnId = turnId
         self.source = source
-    }
-}
-
-public struct CliNextStepSettings: Codable, Sendable, Equatable {
-    public let enabled: Bool
-
-    public init(enabled: Bool) {
-        self.enabled = enabled
     }
 }
 

@@ -96,11 +96,11 @@ pub(super) const ENTRIES: &[Entry] = &[
     cli_local("cli.status", Task, Direct, handle_status),
     cli_remote("cli.list", Task, Direct, handle_list),
     cli_remote("cli.read", Task, Direct, read::handle),
-    cli_remote("cli.start", Task, Direct, handle_mutation),
-    cli_remote("cli.send", Task, Direct, handle_mutation),
+    cli_remote("cli.start", Task, ToolGate::Standard, handle_mutation),
+    cli_remote("cli.send", Task, ToolGate::Standard, handle_mutation),
     cli_remote("cli.review", Task, Direct, handle_mutation),
     cli_remote("cli.approve", Task, Direct, handle_mutation),
-    cli_remote("cli.interrupt", Task, Direct, handle_mutation),
+    cli_remote("cli.interrupt", Task, ToolGate::Standard, handle_mutation),
 ];
 
 fn handle_status<'a>(
@@ -180,7 +180,6 @@ async fn list_snapshot(
     let proof = finance_proof(services, op, call).await?;
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
     let info = dispatch::locked_call(services, &mut tx, op, prior, proof.as_ref()).await?;
     let scope = tx
         .team_bot_list_scope(

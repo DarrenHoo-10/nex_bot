@@ -185,7 +185,17 @@ export interface State {
 export interface LocalDeviceState { available: boolean; name?: string; status?: string; connected?: boolean; authorized?: boolean; deviceId?: string; root?: string; exec?: boolean; computer?: boolean; computerSupported?: boolean; unknownCalls?: RecordRow[];
   /** Agent sessions of this computer (desktop client only). */
   cliAgents?: { available: boolean; enabled: boolean; hc: "starting" | "ready" | "error"; engines: Array<{ engine: "claude" | "codex"; version: string | null }> } }
-export interface ClientUpdateState { status: "idle" | "checking" | "current" | "downloading" | "ready" | "error" | "unsupported"; current?: string; version?: string; progress?: number; error?: string }
+export interface ClientUpdateState {
+  status: "idle" | "checking" | "current" | "downloading" | "ready" | "installing" | "error" | "unsupported";
+  current?: string;
+  version?: string;
+  progress?: number;
+  waiting?: boolean;
+  error?: string;
+  canCancel?: boolean;
+  completedVersion?: string;
+  issue?: "scope" | "cleanup" | "profile" | "package" | "network" | "handoff";
+}
 export interface NativePhotoItem {
   id: string;
   name: string;
@@ -259,6 +269,8 @@ type Bridge = {
   updateState?(): Promise<ClientUpdateState>;
   checkUpdate?(): Promise<ClientUpdateState>;
   installUpdate?(): Promise<void>;
+  cancelUpdateWait?(): Promise<void>;
+  recheckUpdate?(): Promise<void>;
   onUpdateState?(callback: (state: ClientUpdateState) => void): (() => void) | void;
   copySensitive?(text: string): Promise<void>;
   showLinkContextMenu?(target: string): Promise<void>;

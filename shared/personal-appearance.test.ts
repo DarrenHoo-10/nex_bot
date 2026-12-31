@@ -1,5 +1,23 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { defaultAppearance, firstCreatedBotId } from "./personal-appearance";
+import { defaultAppearance, firstCreatedBotId, plushIds, storedUserAppearance } from "./personal-appearance";
+import { plushArt, plushEyes } from "./plush-art";
+import { imageDimensions } from "./provider-icon";
+
+it("adds selectable companions without remapping the original six default slots", () => {
+  const original = ["blue", "green", "apricot", "iris", "petal", "slate"];
+  expect(plushIds).toEqual([...original, "gold", "lagoon", "berry"]);
+  expect(defaultAppearance("a", "a").id).toBe("blue");
+  // UTF-16 codes 96 through 101 cover the six original slots and differ modulo nine.
+  expect(original.map((_, index) => defaultAppearance(String.fromCharCode(96 + index)).id)).toEqual(original);
+  for (const id of plushIds) {
+    const body = readFileSync(new URL(`../public/companions/plush/${id}.webp`, import.meta.url));
+    expect(imageDimensions(body, "image/webp")).toEqual({ width: 448, height: id === "green" ? 424 : 448 });
+    expect(plushEyes(id)).toBe(id === "green" ? "green-eyes" : "blue-eyes");
+    expect(plushArt[id].name).toBeTruthy();
+    if (!original.includes(id)) expect(() => storedUserAppearance({ kind: "plush", id })).toThrow();
+  }
+});
 
 describe("firstCreatedBotId", () => {
   it("picks the earliest created bot regardless of list order", () => {

@@ -130,8 +130,7 @@ struct Intake<'a> {
 }
 impl<A: Admission> Bridge<A> {
     async fn start(&self, tx: &mut PgWrite, work: Intake<'_>) -> Result<Option<(String, String)>> {
-        tx.lock_workflow().await?;
-        tx.lock_inbox(work.bot).await?;
+        tx.authorize_inbox(work.bot).await?;
         let prior:Option<(String,String,String,String)>=get!(tx,"SELECT t.conversation_id,t.id,t.bot_id,i.request_hash FROM app.conversation_inputs i
             JOIN app.tasks t ON t.id=i.task_id WHERE i.client_message_id=$1 AND i.bot_id=$2 AND ($3::text IS NULL OR i.conversation_id=$3)
             ORDER BY i.created_at LIMIT 1",work.source,work.bot,work.conversation);
@@ -196,14 +195,13 @@ impl<A: Admission> Bridge<A> {
     }
 }
 async fn cancel(tx: &mut PgWrite, hooks: &Services, task: &str, reason: &str) -> Result<()> {
-    tx.lock_workflow().await?;
     let bot: Option<(String,)> = get!(
         tx,
         "SELECT bot_id FROM app.tasks WHERE id=$1 AND ended_at IS NULL",
         task
     );
     if let Some((bot,)) = bot {
-        tx.lock_inbox(&bot).await?;
+        tx.authorize_inbox(&bot).await?;
         tx.stop_tasks(&[task.into()], reason, hooks).await?;
     }
     Ok(())
@@ -226,6 +224,7 @@ pub use messages::{FileServices, MailQueries, MailServices, TodoServices};
 mod workspace;
 pub use workspace::Workspace;
 mod execution;
+pub use execution::PromptCache;
 mod tools;
 pub(in crate::domains::runtime) use tools::client_input;
 pub use tools::{ToolBindings, ToolContext, ToolGate, ToolRule, ToolScope};

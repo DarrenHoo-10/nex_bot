@@ -8,7 +8,7 @@ use core_store::{Store, WriteTx, domains::connectors::Services as ConnectorServi
 pub(super) const ENTRIES: &[Entry] = &[
     local("connector.list", Task, Direct, list_connectors),
     local("connector.tools", Task, Direct, list_tools),
-    stateful("connector.call", Task, Direct, prepare_call),
+    stateful("connector.call", Task, ToolGate::Standard, prepare_call),
 ];
 
 fn github_monitor_capability() -> Value {
@@ -474,9 +474,6 @@ mod tests {
         fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a Record) -> Pending<'a, bool> {
             Box::pin(async { Ok(true) })
         }
-        fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-            Box::pin(tx.cli_bytes())
-        }
         fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, k: &'a str) -> Pending<'a, bool> {
             Box::pin(tx.cli_object(k))
         }
@@ -845,7 +842,10 @@ mod tests {
             });
 
             let reg = Registry::new().unwrap();
-            assert_eq!(reg.rule("connector.call").unwrap().gate, Direct);
+            assert_eq!(
+                reg.rule("connector.call").unwrap().gate,
+                ToolGate::Standard
+            );
             reg.bind_services(Services {
                 store: store.clone(),
                 shutdown: CancellationToken::new(),
@@ -1432,8 +1432,9 @@ mod tests {
                     let checked=prove("sess-fin",&budget).await.unwrap();
                     let mut writing=store.write(&job,&fence).await.unwrap();
                     if queued{
-                        let mut blocker=store.write(&job,&fence).await.unwrap();
-                        blocker.lock_workflow().await.unwrap();
+                        let mut blocker = db.admin.begin().await.unwrap();
+                        sqlx::query("SELECT 1 FROM app.tasks WHERE id='t-fin' FOR UPDATE")
+                            .fetch_one(&mut *blocker).await.unwrap();
                         let (result,())=tokio::time::timeout(std::time::Duration::from_secs(1),async {
                             tokio::join!(checked.recheck(&mut writing),async {
                                 tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -1464,10 +1465,9 @@ mod tests {
                     let intervene=async {
                         tokio::time::timeout(std::time::Duration::from_secs(3),entered.notified()).await.unwrap();
                         if cancel{c.cancel.cancel();}else{
-                            let mut tx=store.write(&job,&fence).await.unwrap();
-                            tokio::time::timeout(std::time::Duration::from_secs(1),tx.lock_workflow()).await.unwrap().unwrap();
-                            tx.commit().await.unwrap();
-                            db.seed(&store,&job,&fence,"UPDATE app.tasks SET run_generation=run_generation+1 WHERE id='t-fin'").await;
+                            tokio::time::timeout(std::time::Duration::from_secs(1),
+                                db.seed(&store,&job,&fence,"UPDATE app.tasks SET run_generation=run_generation+1 WHERE id='t-fin'")
+                            ).await.unwrap();
                         }
                         release.notify_one();
                     };
@@ -1705,7 +1705,6 @@ mod tests {
                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,effect_key,delivery_run)
                     VALUES(app.current_wid(),'{name}','t-fin','run','personal','local-owner','c1','b1','rt','entry','{name}','connector.call','1','connector','fin1','{args}','{args}',repeat('a',64),'executing',1,'{}','run')",key.as_str())).await;
                 let mut tx=store.write(&job,&fence).await.unwrap();
-                tx.lock_workflow().await.unwrap();
                 let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
                 tx.sending(&attempt).await.unwrap();
                 tx.commit().await.unwrap();

@@ -11,6 +11,7 @@ use std::{
 
 const RESULT_WINDOW: Duration = Duration::from_secs(60);
 const MASK_RETRIES: usize = 3;
+const HEARTBEAT_TRANSIENT_LIMIT: u32 = 3;
 
 #[derive(serde::Deserialize)]
 struct FrameHeader<'a> {
@@ -50,6 +51,37 @@ impl Heartbeat {
     fn begin(&self) -> Processing<'_> {
         self.processing.store(true, Ordering::Relaxed);
         Processing(self)
+    }
+}
+
+struct HeartbeatCheckBudget {
+    consecutive_transient: u32,
+    limit: u32,
+}
+
+impl HeartbeatCheckBudget {
+    fn new(limit: u32) -> Self {
+        Self {
+            consecutive_transient: 0,
+            limit,
+        }
+    }
+
+    /// Tolerate bounded transient DB/timeout errors during periodic connection
+    /// checks while failing immediately on definitive revocation, expiry, or
+    /// replacement errors (`Forbidden`, `Unauthorized`, `StaleFence`).
+    fn record(&mut self, result: Result<()>) -> Result<Option<u32>> {
+        match result {
+            Ok(()) => {
+                self.consecutive_transient = 0;
+                Ok(None)
+            }
+            Err(CoreError::Busy | CoreError::Timeout) if self.consecutive_transient < self.limit => {
+                self.consecutive_transient += 1;
+                Ok(Some(self.consecutive_transient))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -206,9 +238,7 @@ impl Socket {
         wake::changed(&self.app, self.ctx.wid())
     }
     async fn tx(&self) -> Result<PgWrite> {
-        let mut tx = self.app.store()?.write(&self.ctx, &self.fence).await?;
-        tx.lock_workflow().await?;
-        Ok(tx)
+        self.app.store()?.write(&self.ctx, &self.fence).await
     }
     async fn install(&self) -> Result<()> {
         let store = self.app.store()?;
@@ -450,19 +480,39 @@ impl Socket {
             let period = Duration::from_secs(15);
             let mut tick = tokio::time::interval_at(Instant::now() + period, period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut check_budget = HeartbeatCheckBudget::new(HEARTBEAT_TRANSIENT_LIMIT);
             loop {
                 tick.tick().await;
                 self.g.prune_injections();
                 if !liveness.tick() {
                     break;
                 }
-                self.check_phone().await?;
-                self.app
-                    .store()?
-                    .read(&self.ctx)
-                    .await?
-                    .check_device_connection(&self.c.link)
-                    .await?;
+                let check = async {
+                    self.check_phone().await?;
+                    self.app
+                        .store()?
+                        .read(&self.ctx)
+                        .await?
+                        .check_device_connection(&self.c.link)
+                        .await
+                }
+                .await;
+                match check_budget.record(check) {
+                    Ok(None) => {}
+                    Ok(Some(count)) => {
+                        eprintln!(
+                            "WARN: device heartbeat check transiently busy ({count}/{HEARTBEAT_TRANSIENT_LIMIT}), keeping connection alive"
+                        );
+                    }
+                    Err(error) => {
+                        if matches!(error, CoreError::Busy | CoreError::Timeout) {
+                            eprintln!(
+                                "WARN: device heartbeat check exhausted transient retry budget ({HEARTBEAT_TRANSIENT_LIMIT}), closing connection"
+                            );
+                        }
+                        return Err(error);
+                    }
+                }
                 self.c.ping.notify_one();
             }
             Ok(())
@@ -518,7 +568,7 @@ impl Socket {
         let calls = tx
             .device_reconcile(link, self.g.ports.runtime.as_ref())
             .await?;
-        // Publish the snapshot before releasing the workflow lock. A stop
+        // Publish the snapshot before committing the transaction. A stop
         // committed earlier is already in calls. A later stop sees this map.
         self.c
             .live
@@ -686,7 +736,7 @@ impl Socket {
                     wire_hash: &wire,
                     failed,
                 };
-                let disposition = register_device_result(
+                let disposition = match register_device_result(
                     &self.app,
                     &self.ctx,
                     &self.fence,
@@ -695,7 +745,33 @@ impl Socket {
                     self.g.ports.runtime.as_ref(),
                     call,
                 )
-                .await?;
+                .await
+                {
+                    Ok(status) => status,
+                    Err(CoreError::UnknownEffect) => {
+                        // Registration exhausted its budget. Leave the device journal
+                        // unacknowledged for replay, without interrupting other calls.
+                        let store = self.app.store()?;
+                        store.validate(&self.ctx, &self.fence).await?;
+                        store
+                            .read(&self.ctx)
+                            .await?
+                            .check_device_connection(link)
+                            .await?;
+                        let pending = self
+                            .c
+                            .live
+                            .lock()
+                            .map_err(|_| CoreError::Internal)?
+                            .pending
+                            .remove(proof.id);
+                        if let Some(p) = pending {
+                            let _ = p.send(Err(bad(UNCERTAIN)));
+                        }
+                        return self.advance(control, round, &v);
+                    }
+                    Err(error) => return Err(error),
+                };
                 control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
                 if disposition == ReceiptStatus::Duplicate {
                     return self.advance(control, round, &v);
@@ -864,9 +940,10 @@ pub(super) async fn register_device_result(
     let files = app.service::<crate::domains::attachments::Files>().ok();
     let injected = gateway.take_injection(ctx.wid(), link, proof);
     let raw = Arc::new(raw);
+    let mut previous_masks = None;
     for pass in 0..=MASK_RETRIES {
         call.check()?;
-        let (masks, read_context) = {
+        let (mut masks, read_context) = {
             let mut read = store.read(ctx).await?;
             read.check_device_connection(link).await?;
             let masks = read
@@ -883,7 +960,8 @@ pub(super) async fn register_device_result(
         call.check()?;
         let input = raw.clone();
         let files_for_prep = files.clone();
-        let (result, staged_oss_id) = tokio::task::spawn_blocking(move || {
+        let (result, staged_oss_id, retained) = tokio::task::spawn_blocking(move || {
+            masks.retain_previous(&mut previous_masks);
             let (mut prepared, masked) = masks.prepare_value(&input)?;
             let staged = match read_context {
                 DeviceReadContext::DeviceRead { publish } => {
@@ -898,7 +976,7 @@ pub(super) async fn register_device_result(
                 }
                 DeviceReadContext::NotDeviceRead => None,
             };
-            Ok::<_, CoreError>((prepared, staged))
+            Ok::<_, CoreError>((prepared, staged, previous_masks))
         })
         .await
         .map_err(|_| CoreError::Internal)??;
@@ -920,6 +998,7 @@ pub(super) async fn register_device_result(
                 })
             )
         {
+            previous_masks = retained;
             continue;
         }
         if matches!(outcome, Ok(ReceiptStatus::Settled))
@@ -1091,7 +1170,6 @@ impl Gateway {
             return Err(bad("手机未授权或登录已失效"));
         }
         let mut tx = r.write().await?;
-        tx.lock_workflow().await?;
         let prepared = g.ports.runtime.prepare(&mut tx, id).await?;
         if prepared.device != device
             || prepared.id != id
@@ -1123,7 +1201,6 @@ impl Gateway {
         tx.commit().await?;
         let started = async {
             let mut tx = r.write().await?;
-            tx.lock_workflow().await?;
             let op = g.ports.runtime.prepare(&mut tx, id).await?;
             if op.id != id
                 || op.device != device
@@ -1443,5 +1520,30 @@ mod tests {
             bootstrap_response(Ok(Value::Null))["error"],
             "not_configured"
         );
+    }
+
+    #[test]
+    fn heartbeat_check_budget_tolerates_bounded_transient_errors_only() {
+        let mut budget = HeartbeatCheckBudget::new(HEARTBEAT_TRANSIENT_LIMIT);
+        assert_eq!(budget.record(Ok(())), Ok(None));
+        assert_eq!(budget.record(Err(CoreError::Busy)), Ok(Some(1)));
+        assert_eq!(budget.record(Err(CoreError::Timeout)), Ok(Some(2)));
+        assert_eq!(budget.record(Err(CoreError::Busy)), Ok(Some(3)));
+        assert_eq!(budget.record(Err(CoreError::Busy)), Err(CoreError::Busy));
+
+        // A healthy check resets the consecutive counter.
+        assert_eq!(budget.record(Ok(())), Ok(None));
+        assert_eq!(budget.record(Err(CoreError::Timeout)), Ok(Some(1)));
+
+        // Definitive invalidation or revocation errors fail immediately.
+        for fatal in [
+            CoreError::Forbidden,
+            CoreError::Unauthorized,
+            CoreError::StaleFence,
+            CoreError::Internal,
+        ] {
+            let mut fresh = HeartbeatCheckBudget::new(HEARTBEAT_TRANSIENT_LIMIT);
+            assert_eq!(fresh.record(Err(fatal.clone())), Err(fatal));
+        }
     }
 }

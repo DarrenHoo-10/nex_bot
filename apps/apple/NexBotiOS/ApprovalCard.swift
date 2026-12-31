@@ -194,14 +194,10 @@ struct ApprovalCard: View {
 
     private func run(_ action: Action) {
         guard !busy else { return }
-        pendingAction = action
         failure = ""
-        phone?.busy(true)
         Task {
             do { try await decide(action) }
             catch { failure = (error as? CoreError)?.message ?? error.localizedDescription }
-            phone?.busy(false)
-            pendingAction = nil
         }
     }
 }

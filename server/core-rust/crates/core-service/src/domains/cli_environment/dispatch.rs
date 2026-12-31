@@ -93,34 +93,36 @@ impl Request<'_> {
             .store()?
             .write(self.ctx, self.write_fence()?)
             .await?;
-        tx.lock_workflow().await?;
         let d = op.device;
         let a = &op.args;
         tx.cli_environment_link(d, socket).await?;
         if let Some(id) = a["id"].as_str()
             && matches!(op.name, "account_upsert" | "account_remove")
-            && self.svc.sessions.referenced(&mut tx, d, id).await?
         {
-            if op.name == "account_remove" {
+            let revision = tx.cli_account_revision(d, id).await?;
+            let referenced = self.svc.sessions.referenced(&mut tx, d, id).await?;
+            if referenced && op.name == "account_remove" {
                 return Err(cli(
                     Code::Conflict,
                     "仍有会话或待交接记录绑定到该账号，请先切换或归档后再移除",
                 ));
             }
-            if a.get("configDir").is_some()
-                || a.get("mainDir").is_some()
-                || a.get("sharedHome").is_some()
-                    && tx
-                        .cli_accounts(d)
-                        .await?
-                        .iter()
-                        .any(|x| x["id"] == id && x["sharedHome"] != a["sharedHome"])
+            if referenced
+                && (a.get("configDir").is_some()
+                    || a.get("mainDir").is_some()
+                    || a.get("sharedHome").is_some()
+                        && tx
+                            .cli_accounts(d)
+                            .await?
+                            .iter()
+                            .any(|x| x["id"] == id && x["sharedHome"] != a["sharedHome"]))
             {
                 return Err(cli(
                     Code::Conflict,
                     "该账号仍有绑定会话，仅支持修改名称；如需更改目录请新建账号",
                 ));
             }
+            tx.cli_validate_account_revision(d, id, revision).await?;
         }
         if let Some(id) = a["flowId"].as_str()
             && op.name != "auth_cancel"
@@ -272,7 +274,6 @@ impl Request<'_> {
         if name == "auth_cancel" {
             let id = text(&v["flowId"], 128)?;
             let mut tx = store.write(self.ctx, self.write_fence()?).await?;
-            tx.lock_workflow().await?;
             let original = tx.cli_cancel_flow(dev, id, self.actor).await?;
             tx.commit().await?;
             let Some((old, active)) = original else {
@@ -431,7 +432,8 @@ impl Request<'_> {
                 .cli_worktrees(Some(dev), Some(&root))
                 .await?;
             data["repoRoot"] = json!(root);
-            data["namedWorktrees"] = replies::aliases(rows, &data["worktrees"])
+            data["namedWorktrees"] =
+                replies::aliases(rows, &data["worktrees"], data["worktreesTruncated"] == true)
         }
         if name == "git" {
             let mut tx = store.read(self.ctx).await?;
@@ -459,6 +461,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+    wake_topics: &["cli_environment.receipts"],
     run: |run| {
         Box::pin(async move {
             let svc = run.state.service::<Services>()?;
@@ -504,7 +507,6 @@ impl Services {
     ) -> Result<()> {
         loop {
             let mut tx = state.store()?.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
             let closed = tx.cli_disconnect_flows(device, socket).await?;
             tx.commit().await?;
             self.flows.disconnected(ctx.wid(), device, socket)?;
@@ -537,7 +539,6 @@ impl Services {
                 return Err(cli(Code::DeviceOffline, ""));
             }
             let mut tx = state.store()?.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
             let more = tx.cli_rearm(device, socket).await?;
             tx.commit().await?;
             if !more {

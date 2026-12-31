@@ -72,6 +72,18 @@ def linked_config():
     if get('NEX_CORE_PUBLIC_ORIGIN')!='https://bot.nexorai.com.cn':sys.exit('wrong origin')
     cfg['NEX_GOOGLE_REDIRECT_URI']=get('NEX_GOOGLE_REDIRECT_URI')
     if cfg['NEX_GOOGLE_REDIRECT_URI']!='https://bot.nexorai.com.cn/api/connectors/oauth/google/callback':sys.exit('wrong callback')
+    # Only the workspace receives TokenDance credentials. Unified launchers
+    # also use this function without importing the rest of the supervisor.
+    stats_base=opt('NEX_TOKENDANCE_API_BASE_URL')
+    stats_secret=opt('NEX_TOKENDANCE_INTERNAL_SECRET')
+    stats_public=opt('NEX_TOKENDANCE_PUBLIC_BASE_URL')
+    if stats_base or stats_secret or stats_public:
+        if not stats_base or not stats_secret:sys.exit('incomplete TokenDance settings')
+        for name,url in (('NEX_TOKENDANCE_API_BASE_URL',stats_base),('NEX_TOKENDANCE_PUBLIC_BASE_URL',stats_public)):
+            if url:
+                if not re.fullmatch(r'https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~/-]*)?',url):sys.exit('invalid TokenDance URL')
+                cfg[name]=url
+        cfg['NEX_TOKENDANCE_INTERNAL_SECRET']=stats_secret
     # Optional Feishu interaction model (Jev) settings stay isolated to workspace; edge never receives them.
     for name in ('TYPESAFE_API_KEY','OMB_JEV_API_KEY'):
         val=opt(name)

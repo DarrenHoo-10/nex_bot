@@ -769,14 +769,14 @@ mod tests {
                 )
                 .await;
 
-            // Standard mode must gate device.exec behind owner approval.
+            // Standard mode must gate non-ordinary device.exec behind owner approval.
             let (call_id, reply) = h
                 .propose_exec(
                     &db,
                     json!({
                         "action": "device.exec",
                         "deviceId": dev_id,
-                        "command": "echo synthetic",
+                        "command": "python run.py",
                         "secretEnv": {"MY_TOKEN": format!("{secret_id}.token")},
                     }),
                 )
@@ -796,7 +796,6 @@ mod tests {
 
             // Approve the pending card, then resume and dispatch.
             let mut tx = h.store.write(&h.ctx, &h.fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let pending = tx.pending_approvals().await.unwrap();
             assert_eq!(pending.len(), 1);
             let card = &pending[0];
@@ -821,7 +820,7 @@ mod tests {
                 let cmd = recv_json(&mut ws).await;
                 assert_eq!(cmd["type"], "call");
                 assert_eq!(cmd["callId"], call_id);
-                assert_eq!(cmd["args"]["command"], "echo synthetic");
+                assert_eq!(cmd["args"]["command"], "python run.py");
                 assert_eq!(cmd["secretMaterial"]["env"]["MY_TOKEN"], secret_plain);
                 let body = json!({
                     "exitCode": 0,
@@ -1014,7 +1013,6 @@ mod tests {
                     .unwrap();
             assert_eq!(status3, "unknown");
             let mut tx = h.store.write(&h.ctx, &h.fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.recover_effects().await.unwrap();
             assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
             tx.commit().await.unwrap();

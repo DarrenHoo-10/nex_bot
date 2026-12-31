@@ -56,6 +56,12 @@ pub struct CliServices {
 }
 
 type Local = for<'a> fn(&'a Workspace, &'a mut PgWrite, ToolContext<'a>) -> Pending<'a, Value>;
+type ChatImage = for<'a> fn(
+    &'a Workspace,
+    &'a mut PgWrite,
+    ToolContext<'a>,
+    attachment::ImageInput<'a>,
+) -> Pending<'a, Option<Value>>;
 type CliLocal = for<'a> fn(
     &'a CliServices,
     &'a Workspace,
@@ -119,8 +125,10 @@ pub struct Services {
 #[derive(Clone, Copy)]
 pub enum Handler {
     Catalog,
+    Find,
     Reflect,
     Local(Local),
+    ChatImage(ChatImage),
     CliLocal(CliLocal),
     CliRemote(CliRemote),
     Remote(Remote),
@@ -142,6 +150,14 @@ const fn local(name: &'static str, scope: ToolScope, gate: ToolGate, f: Local) -
         scope,
         gate,
         handler: Handler::Local(f),
+    }
+}
+const fn chat_image(name: &'static str, gate: ToolGate, f: ChatImage) -> Entry {
+    Entry {
+        name,
+        scope: Task,
+        gate,
+        handler: Handler::ChatImage(f),
     }
 }
 const fn stateful(name: &'static str, scope: ToolScope, gate: ToolGate, f: Stateful) -> Entry {
@@ -336,8 +352,40 @@ impl Registry {
     pub(super) fn bind_services(&self, services: Services) -> Result<()> {
         self.services.set(services).map_err(|_| CoreError::Conflict)
     }
+    #[cfg(test)]
+    pub(super) fn bind_memory(
+        &self,
+        store: PgStore,
+        config: &Arc<domains::memory::Config>,
+    ) -> Result<()> {
+        self.memory
+            .set((store, Arc::downgrade(config)))
+            .map_err(|_| CoreError::Conflict)
+    }
 }
 impl ToolBindings for Registry {
+    fn model_media<'a>(
+        &'a self,
+        run: &'a core_domain::domains::runtime::Run,
+        reference: &'a str,
+        offset: u64,
+        limit: u32,
+        call: &'a Call,
+    ) -> Pending<'a, (String, bool)> {
+        Box::pin(async move {
+            let svc = self.services.get().ok_or(CoreError::MissingService)?;
+            super::runtime::model_media(svc, run, reference, offset, limit, call).await
+        })
+    }
+
+    fn prompt_devices<'a>(&'a self, tx: &'a mut PgWrite, phone: bool) -> Pending<'a, Vec<Value>> {
+        Box::pin(async move {
+            let Some(devices) = self.devices.get() else {
+                return Ok(Vec::new());
+            };
+            super::runtime::prompt_devices(devices, tx, phone).await
+        })
+    }
     fn queue_approval<'a>(
         &'a self,
         w: &'a Workspace,
@@ -390,10 +438,12 @@ impl ToolBindings for Registry {
             remote: matches!(
                 e.handler,
                 Handler::Remote(_)
+                    | Handler::ChatImage(_)
                     | Handler::CliRemote(_)
                     | Handler::Prepared(_)
                     | Handler::Stateful(_)
                     | Handler::Device(_)
+                    | Handler::Find
                     | Handler::Reflect
             ),
             gate: e.gate,
@@ -413,6 +463,15 @@ impl ToolBindings for Registry {
                 .ok_or(CoreError::Forbidden)?;
             let result = match entry.handler {
                 Handler::Local(run) => run(w, tx, c).await?,
+                Handler::ChatImage(run) => {
+                    let input = attachment::ImageInput::Local(
+                        self.services.get().map(|s| s.files.as_ref()),
+                    );
+                    let Some(value) = run(w, tx, c, input).await? else {
+                        return Ok(None);
+                    };
+                    value
+                }
                 Handler::CliLocal(run) => run(self.cli_services()?.as_ref(), w, tx, c).await?,
                 Handler::Unavailable(owner) => return Err(missing(owner)),
                 Handler::Catalog => return Err(CoreError::Conflict),
@@ -421,6 +480,7 @@ impl ToolBindings for Registry {
                 | Handler::Prepared(_)
                 | Handler::Stateful(_)
                 | Handler::Device(_)
+                | Handler::Find
                 | Handler::Reflect => {
                     return Ok(None);
                 }
@@ -441,10 +501,21 @@ impl ToolBindings for Registry {
     ) -> Pending<'a, Option<Outbound>> {
         Box::pin(async move {
             match self.entries.get(op.action.as_str()).map(|e| e.handler) {
+                Some(Handler::Find) => {
+                    memory::find_outbound(self.memory.get(), self.services.get(), w, tx, op)
+                        .await
+                        .map(Some)
+                }
                 Some(Handler::Reflect) => memory::reflection(self.memory.get(), w, tx, op)
                     .await
                     .map(Some),
                 Some(Handler::Prepared(prepare)) => prepare(w, tx, op).await.map(Some),
+                Some(Handler::ChatImage(run)) => {
+                    let services = self.services.get().ok_or(CoreError::MissingService)?;
+                    attachment::prepare_image(services, w, tx, op, run)
+                        .await
+                        .map(Some)
+                }
                 Some(Handler::Stateful(prepare)) => {
                     let services = self.services.get().ok_or(CoreError::MissingService)?;
                     prepare(services, w, tx, op).await.map(Some)

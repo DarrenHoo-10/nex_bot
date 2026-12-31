@@ -82,6 +82,8 @@ impl Hub {
             .cli_requests(Some(key), &self.0.cipher)
             .await?;
         self.emit(json!({"type":"requests","key":key,"requests":cards}));
+        self.overview_mark_requests_dirty();
+        self.sync_overview_best_effort(&self.0.job).await;
         Ok(())
     }
     pub(crate) async fn flush_review(&self, request: &Review) -> Result<()> {
@@ -90,7 +92,7 @@ impl Hub {
         };
         let socket = card.link_generation;
         let call = self.call();
-        let mut tx = self.write_workflow(&self.0.job, &call).await?;
+        let mut tx = self.write(&self.0.job, &call).await?;
         let Some(op) = tx
             .take_review_answer(&request.id, &card.key, socket, &self.0.cipher)
             .await?

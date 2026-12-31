@@ -112,7 +112,6 @@ impl PgWrite {
         args: &Value,
         vault: &VaultKey,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let m = self
             .feishu_authorize_tool(task, false, false, None)
@@ -319,7 +318,16 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         let prior: Option<(String, Value)> = row!(
             self,
-            "SELECT digest,result FROM app.feishu_tool_results WHERE wid=$1 AND call_id=$2",
+            "SELECT r.digest,r.result FROM app.feishu_tool_results r
+             JOIN app.tool_calls c ON (c.wid,c.id)=(r.wid,r.call_id)
+             JOIN app.tasks t ON (t.wid,t.id,t.bot_id)=(c.wid,c.task_id,c.bot_id)
+             JOIN app.bots b ON (b.wid,b.id)=(c.wid,c.bot_id)
+             WHERE r.wid=$1 AND r.call_id=$2 AND c.retention_stage<2 AND b.status='active'
+               AND c.status NOT IN ('cancelled','rejected') AND t.status NOT IN ('cancelling','cancelled')
+               AND NOT (c.arguments_json='{}' AND c.canonical_envelope='{}'
+                        AND (c.result_json IS NULL OR c.result_json='null'))
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f
+                              WHERE (f.wid,f.task_id)=(c.wid,c.task_id))",
             w,
             call
         );
@@ -337,19 +345,50 @@ impl PgWrite {
         digest: &str,
         result: &Value,
     ) -> Result<()> {
+        // Passive late receipts are harmless. An exact replay is allowed,
+        // but an existing call cannot be rebound to a different request.
+        self.record_feishu_result(None, call, digest, result).await
+    }
+
+    pub(super) async fn record_feishu_result(
+        &mut self,
+        task: Option<&str>,
+        call: &str,
+        digest: &str,
+        result: &Value,
+    ) -> Result<()> {
         let w = self.context().wid();
-        exec!(
+        let inserted = exec!(
             self,
-            "INSERT INTO app.feishu_tool_results(wid,call_id,digest,result) VALUES($1,$2,$3,$4)",
+            "INSERT INTO app.feishu_tool_results(wid,call_id,digest,result)
+             SELECT $1,$2,$3,$4 WHERE $5::text IS NULL OR EXISTS(
+                 SELECT FROM app.tool_calls WHERE wid=$1 AND id=$2 AND task_id=$5 AND status='executing')
+             ON CONFLICT(wid,call_id) DO NOTHING",
             w,
             call,
             digest,
-            result
+            result,
+            task
         );
+        if inserted == 0 {
+            let prior = self.feishu_tool_result(call, digest).await?;
+            // The caller's mutation and its receipt must commit together.
+            // A lost claim must roll back even when the winner used the
+            // same arguments, e.g. a duplicate image download.
+            if task.is_some() {
+                return Err(if prior.is_some() {
+                    CoreError::Conflict
+                } else {
+                    CoreError::Forbidden
+                });
+            }
+            if prior.as_ref().is_some_and(|saved| saved != result) {
+                return Err(CoreError::InputMismatch);
+            }
+        }
         Ok(())
     }
     pub async fn feishu_manage_write(&mut self, call: &str, m: &Management<'_>) -> Result<Value> {
-        self.lock_workflow().await?;
         self.feishu_authorize_tool(m.task, true, m.other_group, None)
             .await?;
         self.feishu_group_app(m.connector).await?;
@@ -404,7 +443,8 @@ impl PgWrite {
             }
             _ => return Err(CoreError::Invalid),
         };
-        self.feishu_save_result(call, &digest, &result).await?;
+        self.record_feishu_result(Some(m.task), call, &digest, &result)
+            .await?;
         Ok(result)
     }
 }

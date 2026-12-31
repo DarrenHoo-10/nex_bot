@@ -28,7 +28,6 @@ impl PgWrite {
         bot: &str,
         joined: Option<i64>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         if joined.is_none() {
             sqlx::query("DELETE FROM app.external_bot_group_cursors WHERE wid=$1 AND group_id=$2 AND bot_id=$3")
                 .bind(self.context().wid()).bind(group).bind(bot).execute(self.connection()).await.map_err(db_error)?;

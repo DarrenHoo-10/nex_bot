@@ -342,7 +342,7 @@ impl PgWrite {
         verified: &SessionVerification,
         a: &Attempt,
     ) -> Result<Option<Task>> {
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         let row = self.work_row(a, true).await?;
         self.sending_for(a, SENDING).await?;
         let op = get(&row, "operation")?;
@@ -397,7 +397,6 @@ impl PgWrite {
         if a.kind != WORK || sha(a.key.as_str()) != a.payload_ref {
             return Err(CoreError::Forbidden);
         }
-        self.lock_workflow().await?;
         let n = sqlx::query(
             "UPDATE app.outbox SET state='ready',claim_epoch=NULL,attempt_id=NULL,
             claim_until=NULL,due_at=clock_timestamp()+interval '1 second'
@@ -449,7 +448,7 @@ impl PgWrite {
                 return Ok(());
             }
         }
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         let wid = self.context().wid();
         let r = self.work_row(a, true).await?;
         if !r["result"].is_null() {

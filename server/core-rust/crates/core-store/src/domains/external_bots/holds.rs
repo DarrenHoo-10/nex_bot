@@ -68,7 +68,7 @@ impl PgWrite {
         if !matches!(self.context().principal(),Principal::Device(d) if d==device) {
             return Err(CoreError::Forbidden);
         }
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let d = port
             .device(self, device)
             .await?
@@ -181,7 +181,7 @@ impl PgWrite {
         device: &str,
     ) -> Result<Response> {
         trusted(self.context())?;
-        self.ext_lock().await?;
+
         let sending = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM app.outbox
             WHERE wid=app.current_wid() AND effect_key=$1 AND kind='device.wake'
@@ -321,7 +321,7 @@ impl PgWrite {
             return Ok(());
         }
         trusted(self.context())?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let values=rows.iter().map(|(bot,signal,digest,at)|json!({"bot":bot,"signal":signal,"digest":digest,"at":(*at).min(now)})).collect::<Vec<_>>();
         sqlx::query("WITH seen AS (SELECT x.bot,max(x.at) AS at,max(x.at) FILTER(WHERE x.signal) AS signal_at
                 FROM jsonb_to_recordset($2::jsonb) AS x(bot text,signal boolean,digest text,at bigint)
@@ -336,7 +336,7 @@ impl PgWrite {
     }
     pub async fn renew_external(&mut self, svc: &Services<'_>) -> Result<bool> {
         trusted(self.context())?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let wid = self.context().wid();
         let expired=sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
             SELECT ctid FROM app.external_bot_pairing_codes WHERE wid=$1 AND status='pending' AND expires_at<=$2

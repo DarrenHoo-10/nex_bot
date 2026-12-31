@@ -19,24 +19,12 @@ pub fn builtins() -> Value {
 }
 pub fn content(id: &str) -> Result<&'static str> {
     match id {
-        "devices" => Ok(include_str!(
-            "../../../../../../personal-os/skills/devices/SKILL.md"
-        )),
-        "computer" => Ok(include_str!(
-            "../../../../../../personal-os/skills/computer/SKILL.md"
-        )),
-        "memory" => Ok(include_str!(
-            "../../../../../../personal-os/skills/memory/SKILL.md"
-        )),
-        "collaboration" => Ok(include_str!(
-            "../../../../../../personal-os/skills/collaboration/SKILL.md"
-        )),
-        "routines" => Ok(include_str!(
-            "../../../../../../personal-os/skills/routines/SKILL.md"
-        )),
-        "agent-reach" => Ok(include_str!(
-            "../../../../../../personal-os/skills/agent-reach/SKILL.md"
-        )),
+        "devices" => Ok(include_str!("../../../../../skills/devices/SKILL.md")),
+        "computer" => Ok(include_str!("../../../../../skills/computer/SKILL.md")),
+        "memory" => Ok(include_str!("../../../../../skills/memory/SKILL.md")),
+        "collaboration" => Ok(include_str!("../../../../../skills/collaboration/SKILL.md")),
+        "routines" => Ok(include_str!("../../../../../skills/routines/SKILL.md")),
+        "agent-reach" => Ok(include_str!("../../../../../skills/agent-reach/SKILL.md")),
         _ => Err(fail("技能不存在")),
     }
 }

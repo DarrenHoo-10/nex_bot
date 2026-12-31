@@ -1,4 +1,5 @@
 use super::*;
+use crate::postgres::capacity::{CapacityError, Observation};
 pub enum CardLookup<'a> {
     Id(&'a str),
     Message(&'a str),
@@ -26,6 +27,37 @@ impl<M: Send> PgTx<M> {
          WHERE r.wid=$1 AND r.{column}=$2 ORDER BY r.created_at DESC,r.id LIMIT 1"))
             .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)
     }
+    pub async fn vault_cli_target(&mut self, rid: &str) -> Result<Option<(String, String)>> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT requester, cli_request_id FROM app.vault_requests WHERE wid=$1 AND id=$2",
+        )
+        .bind(self.context().wid())
+        .bind(rid)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((requester, Some(cli_request_id))) = row else {
+            return Ok(None);
+        };
+        let Some(key) = requester.strip_prefix("cli:") else {
+            return Ok(None);
+        };
+        if core_domain::domains::cli_sessions::session_key(key).is_none()
+            || cli_request_id.is_empty()
+            || cli_request_id.encode_utf16().count() > 128
+        {
+            return Ok(None);
+        }
+        Ok(Some((key.to_owned(), cli_request_id)))
+    }
+    pub async fn vault_request_status(&mut self, rid: &str) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT status FROM app.vault_requests WHERE wid=$1 AND id=$2")
+            .bind(self.context().wid())
+            .bind(rid)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)
+    }
 }
 impl PgWrite {
     pub async fn vault_attach(
@@ -34,16 +66,46 @@ impl PgWrite {
         message: Option<&str>,
         cli: Option<&str>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         sqlx::query("UPDATE app.vault_requests SET message_id=coalesce($3,message_id),cli_request_id=coalesce($4,cli_request_id) WHERE wid=$1 AND id=$2")
             .bind(self.context().wid()).bind(id).bind(message).bind(cli).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     async fn expire_cards(&mut self, now: i64) -> Result<bool> {
-        let n=sqlx::query("UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
-            SELECT ctid FROM app.vault_requests WHERE wid=$1 AND status='pending' AND expires_at<=$2 ORDER BY expires_at LIMIT 128))")
-            .bind(self.context().wid()).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let cli_flags: Vec<bool> = sqlx::query_scalar(
+            "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
+                SELECT ctid FROM app.vault_requests WHERE wid=$1 AND status='pending' AND expires_at<=$2 ORDER BY expires_at LIMIT 128))
+             RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%')",
+        )
+        .bind(self.context().wid())
+        .bind(now)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let n = cli_flags.len();
+        if cli_flags.into_iter().any(|v| v) {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+        }
         Ok(n == 128)
+    }
+    pub async fn vault_expire_cli(&mut self) -> Result<(usize, bool)> {
+        let now = self.vault_now().await?;
+        let n = sqlx::query(
+            "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
+                SELECT ctid FROM app.vault_requests
+                WHERE wid=$1 AND status='pending' AND expires_at<=$2
+                  AND cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%'
+                ORDER BY expires_at LIMIT 128))",
+        )
+        .bind(self.context().wid())
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected() as usize;
+        if n > 0 {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+        }
+        Ok((n, n == 128))
     }
     /// For callers in the Bot and CLI domains. requester is obtained from their authenticated context.
     pub async fn vault_issue(
@@ -52,11 +114,29 @@ impl PgWrite {
         reveal: bool,
         input: &Value,
     ) -> Result<Value> {
+        if reveal {
+            return self
+                .vault_issue_once(requester, true, input)
+                .await
+                .map_err(CapacityError::into_core);
+        }
+        // Superseding older cards is part of the same attempt as counting them.
+        retry_capacity!(self, |tx| tx
+            .vault_issue_once(requester, false, input)
+            .await)
+        .await
+    }
+    async fn vault_issue_once(
+        &mut self,
+        requester: &str,
+        reveal: bool,
+        input: &Value,
+    ) -> CapacityResult<Value> {
         let requester = requester.trim();
         if requester.is_empty() {
-            return Err(error(400, "缺少发起方标识"));
+            return Err(error(400, "缺少发起方标识").into());
         }
-        let now = self.vault_lock().await?;
+        let now = self.vault_now().await?;
         self.expire_cards(now).await?;
         let wid = self.context().wid();
         let kind = if reveal { "reveal" } else { "fill" };
@@ -90,8 +170,8 @@ impl PgWrite {
         } else {
             None
         };
-        let request_hash = core_domain::legacy_digest::hash(&core_domain::legacy_digest::canonical(
-            &json!({
+        let request_hash =
+            core_domain::legacy_digest::hash(&core_domain::legacy_digest::canonical(&json!({
                 "kind": kind,
                 "requester": requester,
                 "conversationId": conv,
@@ -100,8 +180,7 @@ impl PgWrite {
                 "scene": req_scene,
                 "form": req_form,
                 "expectedVersion": req_expected,
-            }),
-        ));
+            })));
         if let Some(call_id) = tool_call_id
             && let Some((existing_id, existing_hash, existing_msg)) =
                 sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
@@ -118,7 +197,7 @@ impl PgWrite {
             let reusable = match existing_hash.as_deref() {
                 Some(stored) => {
                     if stored != request_hash {
-                        return Err(CoreError::InputMismatch);
+                        return Err(CoreError::InputMismatch.into());
                     }
                     true
                 }
@@ -149,7 +228,7 @@ impl PgWrite {
         let id = existing["id"].as_str();
         let expected = existing["version"].as_i64();
         if !reveal && id.is_some() && req_expected.is_some() && req_expected != expected {
-            return Err(error(409, CHANGED));
+            return Err(error(409, CHANGED).into());
         }
         let scene = if id.is_some() && (reveal || req_scene.is_none()) {
             string(&existing, "scene")?
@@ -160,6 +239,11 @@ impl PgWrite {
             existing["form"].clone()
         } else {
             req_form.ok_or_else(|| error(400, "请输入字段定义"))?
+        };
+        let fill_cards = if !reveal && (conv.is_some() || requester.starts_with("cli:")) {
+            Some(Observation::fill_cards(self, conv, requester).await?)
+        } else {
+            None
         };
         if !reveal {
             self.unique_scene(
@@ -175,10 +259,13 @@ impl PgWrite {
             sqlx::query("UPDATE app.vault_requests SET status='superseded',decided_at=$5 WHERE wid=$1 AND requester=$2 AND kind='fill'
                 AND status='pending' AND expires_at>$5 AND (lower(scene COLLATE \"C\")=lower($3 COLLATE \"C\") OR item_id=$4)")
                 .bind(wid).bind(requester).bind(scene).bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
-            if conv.is_some() || requester.starts_with("cli:") {
+            if let Some(slots) = &fill_cards {
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.vault_requests WHERE wid=$1 AND status='pending' AND kind='fill'
                     AND expires_at>$4 AND (conversation_id=$2 OR ($2 IS NULL AND requester=$3))").bind(wid).bind(conv).bind(requester).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
                 if n >= 3 {
+                    // A concurrent replacement can become visible to this count
+                    // after the supersede statement already missed the new card.
+                    slots.check_current(self).await?;
                     return Err(error(
                         429,
                         if conv.is_some() {
@@ -186,9 +273,13 @@ impl PgWrite {
                         } else {
                             "当前会话待填写的密钥卡片已达上限（3 张）"
                         },
-                    ));
+                    )
+                    .into());
                 }
             }
+        }
+        if let Some(slots) = fill_cards {
+            slots.try_reserve(self).await?;
         }
         let rid = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO app.vault_requests(wid,id,kind,item_id,scene,form_json,requester,conversation_id,cli_request_id,tool_call_id,status,created_at,expires_at,expected_version,request_hash)
@@ -196,6 +287,9 @@ impl PgWrite {
             .bind(wid).bind(&rid).bind(kind).bind(id).bind(scene).bind(form).bind(requester)
             .bind(conv).bind(cli_req).bind(tool_call_id).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected).bind(&request_hash)
             .execute(self.connection()).await.map_err(db_error)?;
+        if cli_req.is_some() && requester.starts_with("cli:") {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+        }
         let card = self
             .vault_card(CardLookup::Id(&rid))
             .await?
@@ -211,15 +305,40 @@ impl PgWrite {
         session: &str,
         device: Option<&str>,
     ) -> Result<Value> {
-        let now = self.vault_lock().await?;
-        let wid = self.context().wid();
         if matches!(op, Decision::Reveal) {
+            return retry_capacity!(self, |tx| {
+                tx.vault_decide_once(key, rid, Decision::Reveal, input, session, device)
+                    .await
+            })
+            .await;
+        }
+        // Submit retries only the nested create. Never repeat wakeups or edits.
+        self.vault_decide_once(key, rid, op, input, session, device)
+            .await
+            .map_err(CapacityError::into_core)
+    }
+    async fn vault_decide_once(
+        &mut self,
+        key: &VaultKey,
+        rid: &str,
+        op: Decision,
+        input: &Value,
+        session: &str,
+        device: Option<&str>,
+    ) -> CapacityResult<Value> {
+        let now = self.vault_now().await?;
+        let wid = self.context().wid();
+        let reveal_quota = if matches!(op, Decision::Reveal) {
+            let quota = Budget::VaultReveals.observe(self).await?;
             let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.vault_events WHERE wid=$1 AND action='reveal' AND created_at>$2")
                 .bind(wid).bind(now-3600000).fetch_one(self.connection()).await.map_err(db_error)?;
             if n >= 20 {
-                return Err(error(429, "查看次数已达每小时上限，请稍后再试"));
+                return Err(error(429, "查看次数已达每小时上限，请稍后再试").into());
             }
-        }
+            Some(quota)
+        } else {
+            None
+        };
         let (kind, missing, expired, used, status) = match op {
             Decision::Submit => (
                 Some("fill"),
@@ -243,18 +362,18 @@ impl PgWrite {
                 "revealed",
             ),
         };
-        let r:Value=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.vault_requests r WHERE wid=$1 AND id=$2 AND ($3::text IS NULL OR kind=$3) FOR UPDATE")
+        let r:Value=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.vault_requests r WHERE wid=$1 AND id=$2 AND ($3::text IS NULL OR kind=$3)")
             .bind(wid).bind(rid).bind(kind).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,missing))?;
         if r["status"] != "pending" {
             if matches!(op, Decision::Reveal)
                 && let Some(name) = r["decided_device"].as_str().filter(|s| !s.is_empty())
             {
-                return Err(error(409, format!("已在 {name} 查看")));
+                return Err(error(409, format!("已在 {name} 查看")).into());
             }
-            return Err(error(409, used));
+            return Err(error(409, used).into());
         }
         if r["expires_at"].as_i64().is_none_or(|t| t <= now) {
-            return Err(error(409, expired));
+            return Err(error(409, expired).into());
         }
         let actor = format!("user:{session}");
         let a = Audit::app(&actor, r["tool_call_id"].as_str());
@@ -264,7 +383,7 @@ impl PgWrite {
                 let body = json!({"expectedVersion":r["expected_version"],"scene":r["scene"],"form":r["form_json"],"values":input["values"]});
                 let item = if let Some(id) = r["item_id"].as_str() {
                     if r["expected_version"].is_null() {
-                        return Err(error(409, "密钥版本已变化，请重新发起填写"));
+                        return Err(error(409, "密钥版本已变化，请重新发起填写").into());
                     }
                     self.vault_edit(key, id, Edit::Fill, &body, &a).await?
                 } else {
@@ -277,10 +396,9 @@ impl PgWrite {
                 let id = string(&r, "item_id")?;
                 let item = self.vault_item(id, true).await?;
                 if !r["expected_version"].is_null() && r["expected_version"] != item["version"] {
-                    return Err(error(409, used));
+                    return Err(error(409, used).into());
                 }
                 let values = self.vault_open(key, id).await?;
-                self.audit_vault(id, "reveal", &a, now).await?;
                 json!({"itemId":id,"scene":item["scene"],"form":item["form"],"values":values.reveal(),"revealedAt":now,"ttlMs":30000})
             }
         };
@@ -289,70 +407,90 @@ impl PgWrite {
             .bind(wid).bind(rid).bind(status).bind(result["itemId"].as_str()).bind(session).bind(device).bind(now)
             .execute(self.connection()).await.map_err(db_error)?;
         if updated.rows_affected() != 1 {
-            return Err(error(409, used));
+            return Err(error(409, used).into());
+        }
+        if let Some(quota) = reveal_quota {
+            quota.try_reserve(self).await?;
+            self.audit_vault(string(&r, "item_id")?, "reveal", &a, now)
+                .await?;
         }
         if r["kind"] == "fill" {
             self.queue_vault_wakeup(&r, &result, session, now).await?
+        }
+        if requester.starts_with("cli:")
+            && r["cli_request_id"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
         }
         Ok(result)
     }
 
     pub async fn vault_purge(&mut self) -> Result<bool> {
-        let now = self.vault_lock().await?;
+        let now = self.vault_now().await?;
         let wid = self.context().wid();
         let expired = self.expire_cards(now).await?;
         let removed=sqlx::query("DELETE FROM app.vault_wakeups WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT ctid FROM app.vault_wakeups WHERE wid=$1 AND status IN ('delivered','dead') AND coalesce(delivered_at,created_at)<=$2 ORDER BY coalesce(delivered_at,created_at) LIMIT 256))")
             .bind(wid).bind(now-604800000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        let ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM app.vault_items WHERE wid=$1 AND deleted_at<=$2 ORDER BY deleted_at,id LIMIT 32")
-                .bind(wid)
-                .bind(now - 2592000000)
-                .fetch_all(self.connection())
-                .await
-                .map_err(db_error)?;
+        let cutoff = now - 2_592_000_000;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.vault_items WHERE wid=$1 AND deleted_at<=$2
+             ORDER BY deleted_at,id LIMIT 32",
+        )
+        .bind(wid)
+        .bind(cutoff)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let more = expired || removed == 256 || ids.len() == 32;
+        if ids.is_empty() {
+            return Ok(more);
+        }
         // A single long-lived item may own many historical cards. Bound
         // that work as well, leaving the parent until its final page.
         let cards: i64 = sqlx::query_scalar(
             "WITH cards AS (
                 DELETE FROM app.vault_requests WHERE wid=$1 AND ctid=ANY(ARRAY(
-                    SELECT ctid FROM app.vault_requests WHERE wid=$1 AND item_id=ANY($2) LIMIT 128))
+                    SELECT r.ctid FROM app.vault_requests r
+                    JOIN app.vault_items v ON v.wid=r.wid AND v.id=r.item_id
+                    WHERE r.wid=$1 AND r.item_id=ANY($2) AND v.deleted_at<=$3 LIMIT 128))
                 RETURNING id), wakes AS (
                 DELETE FROM app.vault_wakeups WHERE wid=$1 AND request_id IN (SELECT id FROM cards))
                 SELECT count(*) FROM cards",
         )
         .bind(wid)
         .bind(&ids)
+        .bind(cutoff)
         .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
-        let more = expired || removed == 256 || ids.len() == 32 || cards == 128;
-        let pending: Vec<String> = sqlx::query_scalar(
-            "SELECT item FROM unnest($2::text[]) item WHERE EXISTS(
-            SELECT FROM app.vault_requests WHERE wid=$1 AND item_id=item)",
+        // A restore may have won since candidate selection. Only purge the
+        // ciphertext and audit items actually deleted by this transaction.
+        let purged: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM app.vault_items v WHERE v.wid=$1 AND v.id=ANY($2) AND v.deleted_at<=$3
+             AND NOT EXISTS (SELECT FROM app.vault_requests r WHERE r.wid=v.wid AND r.item_id=v.id)
+             RETURNING v.id",
         )
         .bind(wid)
         .bind(&ids)
+        .bind(cutoff)
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        for id in ids {
-            if pending.contains(&id) {
-                continue;
-            }
-            for query in [
-                "DELETE FROM app.vault_items WHERE wid=$1 AND id=$2",
-                "DELETE FROM app.secrets WHERE wid=$1 AND id='vault:'||$2",
-            ] {
-                sqlx::query(query)
-                    .bind(wid)
-                    .bind(&id)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-            }
-            self.audit_vault(&id, "purge", &Audit::app("system", None), now)
-                .await?;
+        if !purged.is_empty() {
+            self.vault_masks_changed();
+            sqlx::query(
+                "WITH items AS (SELECT unnest($2::text[]) AS id), removed AS (
+                    DELETE FROM app.secrets WHERE wid=$1 AND id IN (SELECT 'vault:'||id FROM items))
+                 INSERT INTO app.vault_events(wid,id,item_id,actor,action,channel,created_at)
+                 SELECT $1,gen_random_uuid()::text,id,'system','purge','app',$3 FROM items",
+            )
+            .bind(wid)
+            .bind(&purged)
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         }
-        Ok(more)
+        Ok(more || cards == 128)
     }
 }

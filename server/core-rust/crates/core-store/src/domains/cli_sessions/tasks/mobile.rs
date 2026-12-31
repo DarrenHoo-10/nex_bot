@@ -8,6 +8,15 @@ fn safe_preview(text: &str) -> bool {
 }
 
 impl<M> PgTx<M> {
+    pub async fn cli_mobile_deadline(&mut self) -> Result<Option<i64>> {
+        sqlx::query_scalar(
+            "SELECT min(due_at) FROM app.cli_mobile_pending WHERE wid=app.current_wid()",
+        )
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn cli_mobile_due(&mut self, at: i64) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_mobile_pending p WHERE p.wid=app.current_wid() AND p.due_at<=$1 AND (p.due_at<$2 OR NOT EXISTS(
         SELECT FROM app.cli_agent_supervision_actions a WHERE a.wid=p.wid AND a.session_key=p.session_key AND a.status='pending')))")

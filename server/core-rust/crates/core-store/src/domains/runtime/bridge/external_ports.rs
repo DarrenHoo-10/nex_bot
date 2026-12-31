@@ -1,4 +1,10 @@
-use super::{workspace::dependency, *};
+use super::*;
+mod cli;
+mod knowledge;
+mod lifecycle;
+mod resources;
+
+use crate::domains::identity::protection::ProtectionLog;
 use core_domain::domains::{
     attachments,
     external_bots::{self as ext, Op, Response},
@@ -7,6 +13,8 @@ use core_domain::domains::{
 use std::time::SystemTime;
 
 pub trait LiveDevices: Send + Sync {
+    fn protection(&self) -> &ProtectionLog;
+    fn object_key(&self, id: &str) -> Result<Option<String>>;
     fn status(&self, id: &str, socket: Uuid) -> Result<(bool, Value)>;
 }
 
@@ -92,7 +100,7 @@ impl Workspace {
               AND owner_user_id='local-owner' AND ($1::text IS NULL OR d.id=$1) ORDER BY created_at,id",filter);
         rows.into_iter().map(|(id,name,platform,socket,wakeable)|{
             let (online,engines)=match socket{Some(s)=>live.status(&id,s)?,None=>(false,json!([]))};
-            Ok(json!({"id":id,"name":name,"platform":platform,"online":online,"wakeable":wakeable,"engines":engines}))
+            Ok(json!({"id":id,"name":name,"platform":platform,"online":online,"status":if online {"online"} else if wakeable {"sleeping"} else {"offline"},"wakeable":wakeable,"engines":engines}))
         }).collect()
     }
 }
@@ -213,52 +221,22 @@ impl Workspace {
                 json!({"sessions":entries.into_iter().map(|(v,_)|v).collect::<Vec<_>>(),"total":total,"devices":devices})
             }
             Op::Download | Op::ReadFile => {
-                let bot = r.actor.id.as_str();
-                let row = tx.external_attachment_record(bot, r.object).await?;
-                let crate::domains::attachments::Blob::Local(parts) =
-                    tx.attachment_blob(&row.file.id).await?
-                else {
-                    return Err(dependency("D14 external object"));
-                };
-                let mut data = String::new();
-                for part in parts {
-                    data.push_str(&self.cipher.decrypt(&part)?)
-                }
-                let file = ext::file_from_group(
-                    &json!({"name":row.file.name,"mime":row.file.mime,"data":data}),
-                )?;
-                if file.bytes.len() as i64 != row.file.size {
-                    return Err(CoreError::Invalid);
-                }
-                if r.operation == Op::Download {
-                    return Ok(Response::File(file));
-                }
-                if let Some(image) = ext::file_read(&row.file.id, &file) {
-                    image
-                } else {
-                    json!({"name":file.name,"text":ext::material(&file.name,std::str::from_utf8(&file.bytes).map_err(|_|CoreError::Invalid)?)})
-                }
+                // D14 reads both Local and Remote outside SQL. The completion
+                // path resolves the descriptor and rechecks the live grant.
+                let row = tx.external_attachment_record(&r.actor.id, r.object).await?;
+                return Ok(Response::Pending(row.file.id));
             }
-            Op::Books
-            | Op::Page
-            | Op::Toc
-            | Op::EditPage
-            | Op::NewPage
-            | Op::Search
-            | Op::NewBook => return Err(dependency("D26 library / D27 memory")),
-            Op::Memory
-            | Op::EditMemory
-            | Op::NewMemory
-            | Op::Memories
-            | Op::Recall
-            | Op::SaveMemory
-            | Op::Find => return Err(dependency("D27 memory")),
-            Op::Start | Op::SendCli | Op::Interrupt => {
-                return Err(dependency("D25 confirmed delivery"));
+            Op::Find if v["open"].as_str().is_some_and(|s| !s.trim().is_empty()) => {
+                self.memory_read(tx, &r).await?
             }
-            _ => return Err(dependency("D22 external resource operation")),
+            Op::Recall | Op::Search | Op::Find => return self.search_request(tx, &r).await,
+            Op::Memory | Op::Memories => self.memory_read(tx, &r).await?,
+            Op::Books | Op::Toc | Op::Page => self.library_read(tx, &r).await?,
+            _ => return Err(CoreError::Forbidden),
         };
-        Ok(Response::Json(result))
+        Ok(Response::Json(
+            tx.vault_masks(&self.vault).await?.mask_deep(&result).0,
+        ))
     }
 }
 
@@ -271,11 +249,11 @@ impl MailQueries<PgRead> for Workspace {
     }
     fn result<'a>(
         &'a self,
-        _: &'a mut PgRead,
-        _: &'a ext::Bot,
-        _: &'a str,
+        tx: &'a mut PgRead,
+        bot: &'a ext::Bot,
+        ticket: &'a str,
     ) -> Pending<'a, Response> {
-        Box::pin(async { Err(dependency("D25 confirmed delivery receipt")) })
+        Box::pin(self.cli_result(tx, bot, ticket))
     }
 }
 
@@ -292,8 +270,29 @@ impl MailQueries<PgWrite> for Workspace {
             let actor = format!("bot:{bot}");
             let v = r.input;
             match r.operation {
+                Op::Upload => self.upload(tx, &r).await.map(Response::Json),
+                Op::Start | Op::SendCli | Op::Interrupt => self.reserve_cli(tx, &r).await,
+                Op::NewTodo
+                | Op::EditTodo
+                | Op::NewBook
+                | Op::NewPage
+                | Op::EditPage
+                | Op::NewMemory
+                | Op::EditMemory
+                | Op::SaveMemory => {
+                    let masks = tx.vault_masks(&self.vault).await?;
+                    let data = masks.mask_deep(v).0;
+                    let scoped = ext::Resource { input: &data, ..r };
+                    let value = match scoped.operation {
+                        Op::NewTodo | Op::EditTodo => self.todo_write(tx, &scoped).await?,
+                        Op::NewBook | Op::NewPage | Op::EditPage => {
+                            self.library_write(tx, &scoped).await?
+                        }
+                        _ => self.memory_write(tx, &scoped).await?,
+                    };
+                    Ok(Response::Json(masks.mask_deep(&value).0))
+                }
                 Op::RequestSecret => {
-                    tx.lock_workflow().await?;
                     let lock = tx.lock_for_delivery(bot, true).await?;
                     let conv = tx.main_locked(&lock).await?;
                     let mut payload = json!({"conversationId": conv});
@@ -351,7 +350,6 @@ impl MailQueries<PgWrite> for Workspace {
                     })))
                 }
                 Op::Reveal => {
-                    tx.lock_workflow().await?;
                     let lock = tx.lock_for_delivery(bot, true).await?;
                     let conv = tx.main_locked(&lock).await?;
                     let created = tx
@@ -431,11 +429,11 @@ impl MailQueries<PgWrite> for Workspace {
     }
     fn result<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a ext::Bot,
-        _: &'a str,
+        tx: &'a mut PgWrite,
+        bot: &'a ext::Bot,
+        ticket: &'a str,
     ) -> Pending<'a, Response> {
-        Box::pin(async { Err(dependency("D25 confirmed delivery receipt")) })
+        Box::pin(self.cli_result(tx, bot, ticket))
     }
 }
 
@@ -472,7 +470,9 @@ impl ExternalWake for Workspace {
                     if core_domain::domains::cli_environment::parse_key(target).is_err() {
                         return Ok(Delivery::Dead);
                     }
+                    let rid = row["request_id"].as_str().unwrap_or("");
                     let body = json!({
+                        "actor": format!("secret:{rid}"),
                         "text": content,
                         "delivery": "queue",
                         "clientMessageId": source,
@@ -491,15 +491,15 @@ impl ExternalWake for Workspace {
     }
 }
 impl MailServices for Workspace {
-    fn directory<'a>(&'a self, _: &'a mut PgWrite, _: ext::Directory<'a>) -> Pending<'a, ()> {
-        Box::pin(async { Err(dependency("D02 external directory publication")) })
+    fn directory<'a>(&'a self, tx: &'a mut PgWrite, change: ext::Directory<'a>) -> Pending<'a, ()> {
+        Box::pin(lifecycle::directory(tx, change))
     }
     fn lifecycle<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: ext::Lifecycle<'a>,
+        tx: &'a mut PgWrite,
+        change: ext::Lifecycle<'a>,
     ) -> Pending<'a, Option<ext::Created>> {
-        Box::pin(async { Err(dependency("D06 external lifecycle")) })
+        Box::pin(self.lifecycle_change(tx, change))
     }
     fn machine<'a>(
         &'a self,

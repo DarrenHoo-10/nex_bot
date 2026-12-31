@@ -474,7 +474,7 @@ async fn mirror_cleanup_and_stale_embedding() {
 }
 
 #[tokio::test]
-async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row() {
+async fn bot_scope_guards_inserts_and_updates_without_counting_history() {
     isolated(|db| async move {
         for table in ["memory_documents", "assistant_memories", "assistant_topics"] {
             // pg_trigger.tgtype is a bit mask: AFTER STATEMENT INSERT=4,
@@ -493,16 +493,15 @@ async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row()
                     WHERE tgrelid=to_regclass('app.'||$1::text) AND NOT tgisinternal
                       AND (tgfoid='app.bump_bot_scope()'::regprocedure OR starts_with(tgname::text,'bot_scope_'))) hooks"
             ).bind(table).fetch_one(&db.admin).await.unwrap();
-            assert_eq!(shape,(3,1,1,1),"{table}");
+            assert_eq!(shape,(2,1,0,1),"{table}");
         }
         let store = db.store().await;
         let ctx = workspace(db.wid, 1).0;
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         let mut tx = store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
-        let revision = "SELECT revision FROM app.bot_lifecycle_revisions WHERE bot_id='a'";
-        let mut expected: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
+        let revision = "SELECT coalesce(max(revision),0) FROM app.bot_lifecycle_revisions WHERE bot_id='a'";
+        let expected: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
         tx.commit().await.unwrap();
         for statement in [
             "INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,storage_key,content_hash,source_json,status,created_at,updated_at)
@@ -515,14 +514,11 @@ async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row()
             "DELETE FROM app.assistant_memories WHERE id IN ('scope1','scope2')",
             "DELETE FROM app.memory_documents WHERE id IN ('scope1','scope2')",
         ] {
-            // D06 applies the aggregated delta through a deferred trigger.
             // Check every individual statement across its commit boundary.
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let result=sqlx::query(statement).execute(tx.connection()).await.unwrap();
             assert_eq!(result.rows_affected(),2);
             tx.commit().await.unwrap();
-            expected+=2;
             let mut read=store.read(&ctx).await.unwrap();
             let current:i64=sqlx::query_scalar(revision).fetch_one(read.connection()).await.unwrap();
             assert_eq!(current,expected,"{statement}");
@@ -531,7 +527,7 @@ async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row()
 }
 
 #[tokio::test]
-async fn bot_preview_revision_tracks_memory_writes_once_per_bot() {
+async fn memory_edits_and_transfers_leave_preview_counters_untouched() {
     isolated(|db| async move{
         let store=db.store().await;
         let ctx=workspace(db.wid,1).0;
@@ -541,16 +537,15 @@ async fn bot_preview_revision_tracks_memory_writes_once_per_bot() {
             let mut tx=store.read(&ctx).await.unwrap();
             sqlx::query_as::<_,(i64,i64)>("SELECT coalesce(max(revision) FILTER(WHERE bot_id='a'),0),coalesce(max(revision) FILTER(WHERE bot_id='b'),0) FROM app.bot_lifecycle_revisions").fetch_one(tx.connection()).await.unwrap()
         };
-        // D26 may perform a second, real write to invalidate the generated
-        // summary. Isolate the scope change whose revision we are measuring.
+        // Include both content edits and reassignment between two owners of a document.
         db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET summary='' WHERE id='doc'").await;
         let (a,b)=revisions().await;
         db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET scope='bot',bot_id='a' WHERE id='doc'").await;
-        assert_eq!(revisions().await,(a+1,b));
+        assert_eq!(revisions().await,(a,b));
         db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET bot_id='b' WHERE id='doc'").await;
-        assert_eq!(revisions().await,(a+2,b+1));
+        assert_eq!(revisions().await,(a,b));
         db.seed(&store,&ctx,&fence,"UPDATE app.assistant_topics SET summary='new' WHERE topic_id='t'; UPDATE app.assistant_memories SET title='new' WHERE id='f'").await;
-        assert_eq!(revisions().await,(a+4,b+1));
+        assert_eq!(revisions().await,(a,b));
     }).await;
 }
 
@@ -844,7 +839,6 @@ async fn library_note_headers_and_single_input_recheck_current_access() {
         }
         drop(read);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(bridge.note_index_input(&mut tx,"sourced").await.unwrap().is_some());
         sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE id='doc'").execute(tx.connection()).await.unwrap();
         tx.queue_forget(&JournalEntry{id:"note".into(),plan:ForgetPlan{workspace_memories:vec!["plain".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
@@ -945,7 +939,6 @@ async fn deletion_review_never_replays_deleted_sources() {
          UPDATE app.assistant_memories SET refs_json=(refs_json::jsonb||jsonb_build_array(jsonb_build_object('id','live','hash',encode(sha256(convert_to('仍在','UTF8')),'hex'))))::text WHERE id='f';
          UPDATE app.message SET deleted_ms=3,content='[已遗忘]' WHERE id='msg'").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at) VALUES(app.current_wid(),'removal','a',$1,1)").bind(json!(["msg"]).to_string()).execute(tx.connection()).await.unwrap();
         tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
         sqlx::query("UPDATE app.message_deletion_jobs SET cursor=999,completed_at=4 WHERE id='removal'").execute(tx.connection()).await.unwrap();
@@ -1104,7 +1097,7 @@ async fn legacy_cleanup_classifies_then_folds_only_equal_permissions() {
         }
         tx.commit().await.unwrap();
         let pair=store.read(&ctx).await.unwrap().dedupe_window("fixture","a").await.unwrap();
-        let mut tx=store.write(&ctx,&fence).await.unwrap();tx.lock_workflow().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert!(tx.cleanup_next("fixture","a",pair.as_ref()).await.unwrap().is_none());
         let row:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.topic_pairs_judged WHERE verdict='same'),(SELECT count(*) FROM app.assistant_memories WHERE id='f' AND asserted_by='user' AND sensitivity='restricted'),(SELECT count(*) FROM app.assistant_memory_migrations WHERE state='done')").fetch_one(tx.connection()).await.unwrap();
         assert_eq!(row,(1,1,3));
@@ -1285,7 +1278,6 @@ async fn fallback_failure_settles_original_and_owner_can_close_accepted() {
          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
         for action in ["failed","close","correction"]{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             sqlx::query("UPDATE app.assistant_memory_settings SET next_attempt=0 WHERE bot_id='a'").execute(tx.connection()).await.unwrap();
             if action=="correction"{
                 sqlx::query("UPDATE app.assistant_memory_settings SET cursor_seq=1 WHERE bot_id='a'").execute(tx.connection()).await.unwrap();
@@ -1401,7 +1393,6 @@ async fn keep_removes_only_dead_evidence_and_hidden_index_does_not_stall() {
          SELECT wid,k,'a','fact',k,'旧结论',(CASE WHEN k='mixed' THEN refs_json::jsonb ELSE '[]'::jsonb END||'[{"id":"gone","hash":"x"}]'::jsonb)::text,1,1
          FROM app.assistant_memories CROSS JOIN unnest(ARRAY['mixed','orphan']) k WHERE id='f'"#).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at) VALUES(app.current_wid(),'removal','a',$1,1)").bind(json!(["gone"]).to_string()).execute(tx.connection()).await.unwrap();
         tx.memory_revoke_messages("a",&["gone".into()]).await.unwrap();
         for _ in 0..2{
@@ -1693,7 +1684,6 @@ async fn library_whole_book_excludes_concurrent_members_and_stale_deletes() {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert_eq!(bridge.lock_delete_target(&mut tx,"book",true).await.unwrap(),[("doc".to_owned(),2)]);
         // Exercise SQL-level protection even for a writer outside the bridge.
-        // Normal D26 and D27 mutations also take the workflow lock first.
         for sql in ["UPDATE app.memory_documents SET book_id='other' WHERE id='doc'",
                     "UPDATE app.memory_documents SET status='deleted' WHERE id='doc'",
                     "INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,book_id)
@@ -1838,7 +1828,6 @@ async fn direct_page_move_never_waits_back_on_a_locked_book() {
         // Reproduce the inversion: one writer owns a book and is about to
         // lock its pages, a direct SQL client already owns the child row.
         let mut deleting = store.write(&ctx, &fence).await.unwrap();
-        deleting.lock_workflow().await.unwrap();
         sqlx::query("SELECT id FROM app.kb_books WHERE id='book' FOR UPDATE")
             .execute(deleting.connection())
             .await
@@ -1905,7 +1894,6 @@ async fn batch_title_index_is_bounded_without_analyze() {
               SELECT app.current_wid(),i::text,'personal','fixture','workspace','',i::text,repeat('a',64),'{{}}','active',1,1 FROM generate_series({lo},{}) i",lo+49)).await;
         }
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         for (i,title) in ["导入标题甲","替换标题乙"].iter().enumerate(){
             let sql="EXPLAIN (ANALYZE,FORMAT JSON) UPDATE app.memory_documents SET title=$1||id WHERE wid=app.current_wid()";
             let explain:Value=sqlx::query_scalar(sql).bind(title).fetch_one(tx.connection()).await.unwrap();
@@ -1921,10 +1909,162 @@ async fn batch_title_index_is_bounded_without_analyze() {
             assert!(scans>0,"no memory_ref probe");
             tx.commit().await.unwrap();
             tx=store.write(&ctx,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
         }
         sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE id='1'").execute(tx.connection()).await.unwrap();
         let empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.memory_posting WHERE kind='document' AND ref='1')").fetch_one(tx.connection()).await.unwrap();
         assert!(empty);
     }).await;
+}
+
+#[tokio::test]
+async fn memory_attachment_ownership_fast_paths_and_scoped_verification() {
+    use core_domain::{
+        access::{Grant, GrantVerifier, SignedEnvelope, Verification},
+        domains::attachments::Record,
+        ports::{Authorize, Call},
+    };
+    use core_wire::{
+        domains::attachments::File,
+        internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+        public::RouteId,
+    };
+    struct JobAuth(Uuid);
+    impl GrantVerifier for JobAuth {
+        async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+            Ok(req.grant(
+                RouteTarget {
+                    wid: self.0,
+                    target: Target::Workspace,
+                },
+                Principal::Job("attachments.archive".into()),
+                Default::default(),
+                1,
+                None,
+            ))
+        }
+    }
+    isolated(|db| async move {
+        let store = db.store().await;
+        let raw = serde_json::to_vec(&RouteEnvelope {
+            version: ROUTE_VERSION,
+            wid: db.wid,
+            target: Target::Workspace,
+            route: "POST /fixture".into(),
+            session_id: None,
+            session_version: None,
+            cut_epoch: 1,
+            request_id: Uuid::new_v4(),
+            deadline: i64::MAX,
+            nonce: "test".into(),
+        })
+        .unwrap();
+        let ctx = JobAuth(db.wid)
+            .check(
+                SignedEnvelope {
+                    raw: &raw,
+                    signature: b"fixture",
+                },
+                "POST",
+                RouteId("/fixture"),
+                &call(),
+            )
+            .await
+            .unwrap();
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let seed_sql = r#"
+          INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+          INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','local-owner','active');
+          INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+          INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'a','local-owner');
+          INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','a','local-owner','open');
+          INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
+            VALUES(app.current_wid(),'m1','a','local-owner',1,'chat','user','message','s1','src1',10);
+          INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+            VALUES
+              (app.current_wid(),'f-ok','a','fact','ok','fact body',
+               jsonb_build_array(jsonb_build_object('id','m1','hash',encode(sha256(convert_to('src1','UTF8')),'hex')))::text,1,1),
+              (app.current_wid(),'f-bad','a','fact','bad','bad body',
+               jsonb_build_array(jsonb_build_object('id','m1','hash','deadbeef'))::text,1,1),
+              (app.current_wid(),'t-ok','a','topic','ok','see /api/attachments/aa11 here',
+               jsonb_build_array(jsonb_build_object('id','m1','hash',encode(sha256(convert_to('src1','UTF8')),'hex')))::text,1,1),
+              (app.current_wid(),'t-incomplete','a','topic','inc','see /api/attachments/aa11 here',
+               jsonb_build_array(jsonb_build_object('id','m1','hash',encode(sha256(convert_to('src1','UTF8')),'hex')))::text,1,1);
+          INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner,sensitivity,parent_id)
+            VALUES
+              (app.current_wid(),'t-ok','a','s','user','normal',NULL),
+              (app.current_wid(),'t-incomplete','a','s','user','normal',NULL);
+          INSERT INTO app.assistant_topic_evidence
+            VALUES
+              (app.current_wid(),'t-ok','f-ok',0),
+              (app.current_wid(),'t-incomplete','f-bad',0);
+          INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,access_level,version,summary)
+            VALUES(app.current_wid(),'doc1','personal','local-owner','workspace','d','doc1',repeat('a',64),'{}','active',1,1,'L2',1,'');
+          INSERT INTO app.memory_content VALUES(app.current_wid(),'doc1','doc /api/attachments/aa22');
+          INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,bot_id,kind,title,content,tags_json,source_kind,source_ref,sensitivity,status,content_hash,created_at,updated_at)
+            VALUES(app.current_wid(),'note1','personal','local-owner','workspace',NULL,'note','n','note /api/attachments/aa33','[]','user','manual','normal','active',repeat('c',64),1,1);
+          INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
+            VALUES(app.current_wid(),'ep1','a','chat','e1','e2',5,15,'ep','see /api/attachments/aa44','','[]',10,20,'','{}');
+        "#;
+        db.seed(&store, &ctx, &fence, seed_sql).await;
+
+        let make = |id: &str| Record {
+            file: File {
+                id: id.into(),
+                bot_id: "a".into(),
+                name: "x.png".into(),
+                mime: "image/png".into(),
+                size: 1,
+            },
+            session: "chat".into(),
+            message: None,
+        };
+
+        let mut tx = store.read(&ctx).await.unwrap();
+        // Verify jit=off is configured on scoped transactions.
+        let jit: String = sqlx::query_scalar("SHOW jit")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(jit, "off");
+
+        // Unreferenced attachment hits all fast-path short-circuits cleanly.
+        assert!(!tx.memory_attachment_retained(&make("aa99")).await.unwrap());
+
+        // Verified user topic with valid evidence retains aa11; incomplete topic is excluded.
+        let own1 = tx
+            .memory_attachment_ownership(&make("aa11"), None)
+            .await
+            .unwrap();
+        assert_eq!(own1.user_topics, vec!["t-ok".to_owned()]);
+        assert!(tx.memory_attachment_retained(&make("aa11")).await.unwrap());
+
+        // Document, workspace note, and episode retention still match cleanly.
+        let own2 = tx
+            .memory_attachment_ownership(&make("aa22"), None)
+            .await
+            .unwrap();
+        assert_eq!(own2.workspace_documents, vec!["doc1".to_owned()]);
+        let own3 = tx
+            .memory_attachment_ownership(&make("aa33"), None)
+            .await
+            .unwrap();
+        assert_eq!(own3.shared_notes, vec!["note1".to_owned()]);
+        let own4 = tx
+            .memory_attachment_ownership(&make("aa44"), None)
+            .await
+            .unwrap();
+        assert_eq!(own4.bot_episodes, vec![("ep1".to_owned(), "a".to_owned())]);
+
+        // Migration 1009 index exists on app.message.
+        let has_idx: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname='app' AND tablename='message' AND indexname='memory_episode_messages')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(has_idx);
+    })
+    .await;
 }

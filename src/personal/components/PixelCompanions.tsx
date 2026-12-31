@@ -4,7 +4,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { EyeOff, SlidersHorizontal } from "lucide-react";
-import type { PlushId } from "../../../shared/personal-appearance";
 import { plushArt, plushEyes } from "../../../shared/plush-art";
 
 export const COMPANIONS_PREF_KEY = "nexbot.companions";
@@ -61,12 +60,14 @@ export interface PixelCompanionsProps {
   active?: boolean;
 }
 
-const PLUSH_ROSTER: readonly { id: PlushId; slot: 1 | 2 | 3 | 4 }[] = [
+// The four composer pets are independent of the selectable assistant catalog.
+const PLUSH_ROSTER = [
   { id: "apricot", slot: 1 },
   { id: "iris", slot: 2 },
   { id: "petal", slot: 3 },
   { id: "slate", slot: 4 },
-];
+] as const;
+type PetId = typeof PLUSH_ROSTER[number]["id"];
 
 const PET_SIZE = 30;
 const JUMP_DURATION_MS = 1120;
@@ -80,12 +81,10 @@ interface PetBurst {
   delayMs: number;
 }
 
-type BurstMap = Record<PlushId, PetBurst>;
+type BurstMap = Record<PetId, PetBurst>;
 
 function initialBursts(): BurstMap {
   return {
-    blue: { nonce: 0, active: false, delayMs: 0 },
-    green: { nonce: 0, active: false, delayMs: 0 },
     apricot: { nonce: 0, active: false, delayMs: 0 },
     iris: { nonce: 0, active: false, delayMs: 0 },
     petal: { nonce: 0, active: false, delayMs: 0 },
@@ -123,7 +122,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuOpener = useRef<HTMLElement | null>(null);
-  const timersRef = useRef<Partial<Record<PlushId, ReturnType<typeof setTimeout>>>>({});
+  const timersRef = useRef<Partial<Record<PetId, ReturnType<typeof setTimeout>>>>({});
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [bursts, setBursts] = useState<BurstMap>(initialBursts);
   const [visible, setVisible] = useState(() => (typeof document === "undefined" ? true : !document.hidden));
@@ -268,7 +267,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
 
   const clearTimers = useCallback(() => {
     const timers = timersRef.current;
-    for (const key of Object.keys(timers) as PlushId[]) {
+    for (const key of Object.keys(timers) as PetId[]) {
       const timer = timers[key];
       if (timer !== undefined) {
         clearTimeout(timer);
@@ -299,7 +298,7 @@ export function PixelCompanions({ running = false, celebrateNonce = 0, active = 
     });
   }, [canAnimate, clearTimers]);
 
-  const triggerPet = useCallback((id: PlushId, delayMs = 0) => {
+  const triggerPet = useCallback((id: PetId, delayMs = 0) => {
     if (!canAnimateRef.current) return;
     const existing = timersRef.current[id];
     if (existing !== undefined) clearTimeout(existing);

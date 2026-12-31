@@ -23,6 +23,7 @@ pub(super) fn read_only(op: &str, args: &Value) -> bool {
             // D24 account_probe projects a snapshot. Its receipt must survive
             // the socket so recovery can look it up by the original source.
             | "account_shell_scan"
+            | "account_pool_scan"
             | "harness_status"
     ) || op == "git" && args["action"] == "info"
 }
@@ -73,6 +74,12 @@ impl Hub {
         }
         let _guard = Guard(self, socket, id.clone());
         let pi = pi_time::is_pi(&args["ref"]);
+        let model_key = (op == "models").then(|| {
+            (
+                args["engine"].as_str().map(str::to_owned),
+                args["accountId"].as_str().map(str::to_owned),
+            )
+        });
         let timeout = timeout_ms(op);
         call.check()?;
         self.dispatch(
@@ -113,6 +120,9 @@ impl Hub {
         }
         if let Some(v) = result.get("capability") {
             result["capability"] = json!(CliAgentsCapability::parse(v).ok_or(CoreError::Invalid)?)
+        }
+        if let Some((Some(engine), account_id)) = model_key {
+            self.cache_model_catalog(device, socket, &engine, account_id.as_deref(), &result);
         }
         Ok(result)
     }

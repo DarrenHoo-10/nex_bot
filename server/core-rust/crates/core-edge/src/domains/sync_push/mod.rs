@@ -45,7 +45,9 @@ fn authorize(ctx: &WorkspaceContext, input: &LegacyJson<Binding>) -> Result<(), 
     super::identity::check_service_body(ctx, &input.raw)?;
     let b = &input.value;
     // D02 derives this capability from the signed sending workspace, never the body.
-    if !ctx.capabilities().contains(&format!("push:{}", b.target)) {
+    if super::identity::service_target(ctx, "push")? != b.target
+        || !ctx.capabilities().contains(&format!("push:{}", b.target))
+    {
         return Err(CoreError::Forbidden.into());
     }
     Ok(())

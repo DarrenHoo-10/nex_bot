@@ -82,7 +82,10 @@ commands! {
         List=>"list", Show=>"show", Request=>"request", Ack=>"ack",
         Reveal=>"reveal", Material=>"material", Put=>"put", Rename=>"rename", Delete=>"delete"
     },
-    Todo { List=>"list", Show=>"show", LinuxCommand=>"linux.command" },
+    Todo {
+        List=>"list", Show=>"show", Create=>"create", Update=>"update",
+        Done=>"done", Delete=>"delete", LinuxCommand=>"linux.command"
+    },
     Memory {
         Recall=>"recall", List=>"list", Show=>"show", Create=>"create", Update=>"update",
         Delete=>"delete", Forget=>"forget", Embed=>"embed", Status=>"status"
@@ -120,6 +123,7 @@ impl Command {
         matches!(
             self,
             Self::Secret(Secret::Delete)
+                | Self::Todo(Todo::Delete)
                 | Self::Memory(Memory::Delete | Memory::Forget)
                 | Self::Kb(Kb::Delete)
         )
@@ -331,6 +335,7 @@ impl<'a> Request<'a> {
                 None
             }
             Command::Secret(Secret::Put | Secret::Delete) => Some("nexbot:secret:confirm"),
+            Command::Todo(Todo::Delete) => Some("nexbot:todo:confirm"),
             Command::Memory(Memory::Delete | Memory::Forget) => Some("nexbot:memory:confirm"),
             Command::Kb(Kb::Delete) => Some("nexbot:kb:confirm"),
             _ => None,
@@ -546,7 +551,7 @@ pub struct Confirmation<'a> {
 /// Resolve group via D13's durable session binding and active external members,
 /// project via device-specific cwd/repo_root. Re-read on every lookup.
 pub trait LiveSessions: Send + Sync {
-    /// Local liveness only. This runs while holding the workflow lock and
+    /// Local liveness only. This runs inside the write transaction and
     /// immediately before commit. Never wait on I/O. Fail closed if unavailable.
     fn is_current(&self, _key: &str, _socket: Uuid, _generation: Uuid) -> bool {
         false
@@ -591,8 +596,8 @@ pub trait Commands: Send + Sync {
         req: &'a Request<'_>,
         call: &'a Call,
     ) -> Pending<'a, Preview>;
-    /// For writes call tx.cli_accept_command(req, receipt) immediately after
-    /// lock_workflow(), before business writes. It installs the final session
+    /// For writes call tx.cli_accept_command(req, receipt)
+    /// before business writes. It installs the final session
     /// check on the same transaction. On Some(id), do not
     /// mutate again. Compare approved() and approved_snapshot() to the
     /// locked target. Pure reads never claim a write fence or a receipt.

@@ -10,15 +10,18 @@ import { device, session } from "./fixtures";
 import { groupSessions } from "./session-model";
 import {
   DEFAULT_TEAM_SETTINGS,
+  createTeamDispatchCursor,
   indexTeams,
   parseTeamCard,
   parseTeamRun,
   remoteWorkerDeviceLabel,
   resolveWorkerRetryOptions,
   resolveWorkerRetryTarget,
+  teamDispatchCutoffForBlock,
   workerDeviceId,
   type CliTeamRunView,
   type CliTeamSettings,
+  type CliTeamWorkerView,
 } from "./team";
 import type { CliAttentionView } from "./attention";
 
@@ -1081,5 +1084,173 @@ describe("cross-device team panel display and retry target", () => {
 
     const histItem = container.querySelector(".na-team-history-run .na-team-worker-item")!;
     expect(histItem.querySelector(".na-team-worker-device")?.textContent).toBe("Mac Air");
+  });
+});
+
+describe("inline team dispatch transcript ordering", () => {
+  const makeWorker = (id: string, name: string, createdAt: number, status: CliTeamWorkerView["status"] = "reported"): CliTeamWorkerView => ({
+    id,
+    runId: "run_1",
+    name,
+    engine: "agy",
+    sessionKey: `d1:agy:${id}`,
+    cwd: "/repo",
+    role: "实现",
+    title: `任务 ${name}`,
+    permissions: "full",
+    status,
+    createdAt,
+    updatedAt: createdAt + 100,
+  });
+
+  const orderRows = (
+    turns: readonly {
+      id: string;
+      state: string;
+      startedAt: number;
+      endedAt?: number;
+      conclusion?: string;
+      blocks: readonly { id: string; kind: "user" | "assistant"; ts: number }[];
+    }[],
+    workers: readonly CliTeamWorkerView[],
+    more = false,
+  ) => {
+    const firstBlockTs = turns.flatMap((t) => t.blocks).find((b) => b.ts > 0)?.ts ?? 0;
+    const cursor = createTeamDispatchCursor(workers, firstBlockTs, more);
+    const rows: string[] = [];
+    for (const turn of turns) {
+      const startTs = turn.blocks.find((b) => b.ts > 0)?.ts ?? turn.startedAt;
+      if (startTs > 0) rows.push(...cursor.take(startTs, false).map((w) => `dispatch:${w.name}`));
+      for (const block of turn.blocks) {
+        const cutoff = teamDispatchCutoffForBlock(block, turn);
+        if (cutoff) rows.push(...cursor.take(cutoff.ts, cutoff.inclusive).map((w) => `dispatch:${w.name}`));
+        rows.push(`${block.kind}:${block.id}`);
+      }
+      if (!turn.conclusion && turn.endedAt) {
+        rows.push(...cursor.take(turn.endedAt, true).map((w) => `dispatch:${w.name}`));
+        rows.push(`delivery:${turn.id}`);
+      }
+    }
+    rows.push(...cursor.take(undefined, true).map((w) => `dispatch:${w.name}`));
+    return rows;
+  };
+
+  it("places workers dispatched during a single turn above the lead's final conclusion", () => {
+    const rows = orderRows(
+      [
+        {
+          id: "t1",
+          state: "ended",
+          startedAt: 1000,
+          endedAt: 5050,
+          conclusion: "a1",
+          blocks: [
+            { id: "u1", kind: "user", ts: 1000 },
+            { id: "a1", kind: "assistant", ts: 5000 },
+          ],
+        },
+        {
+          id: "t2",
+          state: "running",
+          startedAt: 6000,
+          blocks: [{ id: "u2", kind: "user", ts: 6000 }],
+        },
+      ],
+      [
+        makeWorker("w1", "agy-2", 2000),
+        makeWorker("w2", "agy-3", 2500),
+        makeWorker("w3", "codex-5", 3500),
+        makeWorker("w4", "codex-6", 5020),
+      ],
+    );
+    expect(rows).toEqual([
+      "user:u1",
+      "dispatch:agy-2",
+      "dispatch:agy-3",
+      "dispatch:codex-5",
+      "dispatch:codex-6",
+      "assistant:a1",
+      "user:u2",
+    ]);
+  });
+
+  it("keeps idle-time auto-review workers below the earlier turn's conclusion and above the next turn", () => {
+    const rows = orderRows(
+      [
+        {
+          id: "t1",
+          state: "ended",
+          startedAt: 1000,
+          endedAt: 1500,
+          conclusion: "a1",
+          blocks: [
+            { id: "u1", kind: "user", ts: 1000 },
+            { id: "a1", kind: "assistant", ts: 1450 },
+          ],
+        },
+        {
+          id: "t2",
+          state: "ended",
+          startedAt: 4500,
+          endedAt: 5000,
+          conclusion: "a2",
+          blocks: [
+            { id: "u2", kind: "user", ts: 4500 },
+            { id: "a2", kind: "assistant", ts: 4950 },
+          ],
+        },
+      ],
+      [
+        makeWorker("w1", "agy-1", 1200),
+        makeWorker("w2", "codex-1", 3000),
+      ],
+    );
+    expect(rows).toEqual([
+      "user:u1",
+      "dispatch:agy-1",
+      "assistant:a1",
+      "dispatch:codex-1",
+      "user:u2",
+      "assistant:a2",
+    ]);
+  });
+
+  it("keeps active workers visible at the tail of an in-progress turn without a conclusion", () => {
+    const rows = orderRows(
+      [
+        {
+          id: "t1",
+          state: "running",
+          startedAt: 1000,
+          blocks: [{ id: "u1", kind: "user", ts: 1000 }],
+        },
+      ],
+      [makeWorker("w1", "agy-1", 1000, "running")],
+    );
+    expect(rows).toEqual(["user:u1", "dispatch:agy-1"]);
+  });
+
+  it("filters out dispatches older than the loaded window when older pages exist", () => {
+    const rows = orderRows(
+      [
+        {
+          id: "t2",
+          state: "ended",
+          startedAt: 4000,
+          endedAt: 5000,
+          conclusion: "a2",
+          blocks: [
+            { id: "u2", kind: "user", ts: 4000 },
+            { id: "a2", kind: "assistant", ts: 4900 },
+          ],
+        },
+      ],
+      [
+        makeWorker("w-old", "agy-old", 2000),
+        makeWorker("w-cur", "agy-cur", 4500),
+      ],
+      true,
+    );
+    expect(rows).toEqual(["user:u2", "dispatch:agy-cur", "assistant:a2"]);
   });
 });

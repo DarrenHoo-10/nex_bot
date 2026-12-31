@@ -120,7 +120,6 @@ async fn waiters(db: Database) {
             VALUES(app.current_wid(),'pending','content','text/plain',4,'other','s',1);
         INSERT INTO app.pending_attachment_uploads VALUES(app.current_wid(),'pending','upload-key',1);").await;
     let mut tx = store.write(&ctx, &f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     assert!(adapter.reserve_object(&mut tx, "key", "bad").await.is_err());
     assert!(
         adapter
@@ -214,7 +213,6 @@ async fn waiters(db: Database) {
     }
     drop(read);
     let mut tx = store.write(&ctx, &f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     tx.queue_deletions(now_ms()).await.unwrap();
     let a = tx.claim_due(DELETE, 1).await.unwrap().pop().unwrap();
     tx.sending(&a).await.unwrap();
@@ -347,7 +345,6 @@ async fn race(db: Database, reference_first: bool) {
         // No database transaction is held during the actual loopback DELETE.
         assert_eq!(oss.delete(&key).await.unwrap(), 204);
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.release_attachment_delete(&a).await.unwrap();
         tx.deleted_object(&key).await.unwrap();
         tx.finish(&a, Outcome::Sent("deleted")).await.unwrap();
@@ -465,7 +462,6 @@ async fn imported_references_can_be_withdrawn_during_or_after_a_delete() {
             INSERT INTO app.bot_object_reservations VALUES(app.current_wid(),'lost','d14:previous');").await;
         db.seed(&store, &ctx, &f, RETIRE).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.queue_deletions(now_ms()).await.unwrap();
         let attempts = tx.claim_due(DELETE, 2).await.unwrap();
         assert_eq!(attempts.len(), 2);
@@ -601,7 +597,6 @@ async fn bot_worker_hands_off_attachment_and_keeps_owner_closed_keys_retired() {
         tx.close_bot_object(claim.attempt.attempt_id).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         // The active reservation is gone, but the D06 owner closure is permanent.
         assert_eq!(
             tx.stage_object("new", "avatar", now_ms()).await,

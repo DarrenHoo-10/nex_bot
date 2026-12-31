@@ -1,6 +1,6 @@
 use crate::http::{AppState, jobs};
 use core_domain::{
-    Result,
+    CoreError, Result,
     access::{WorkspaceContext, WriteFence},
     domains::teams::{Sessions, Snapshot, TOPIC},
     legacy_crypto::WorkspaceCipher,
@@ -34,7 +34,7 @@ pub async fn team_frame(
  Err(_)=>call.reply(&json!({"ok":false,"status":"unknown","uncertain":true,"error":format!("持久幂等收据不可用（requestId: {}），已拒绝执行写入；请稍后运行 `nex status` 核对。",call.request().unwrap_or_default())}))
  }
 }
-// A caller can wait on the workflow lock while its device is replaced.
+// A caller can wait for a row lock while its device is replaced.
 // Re-read the synchronous D25 view after acquisition without doing device IO.
 fn current_directory(
     state: &AppState,
@@ -89,7 +89,6 @@ async fn handle(
         let facts = if read.team_revival_needed(call, facts).await? {
             drop(read);
             let mut tx = store.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
             current = current_directory(state, ctx, facts)?;
             tx.team_revive_self(call, &current).await?;
             tx.commit().await?;
@@ -128,7 +127,6 @@ async fn handle(
         facts
     };
     let mut tx = state.store()?.write(ctx, fence).await?;
-    tx.lock_workflow().await?;
     let current;
     let facts = if matches!(call.command.as_str(), "send" | "reply")
         || tx.team_revival_needed(call, facts).await?
@@ -138,8 +136,25 @@ async fn handle(
     } else {
         facts
     };
+    // The store retries only rolled-back attempts. If the commit reply
+    // was lost, consult the durable receipt once without claiming work.
     let mut result = tx.team_call(call, facts, &cipher).await?;
-    tx.commit().await?;
+    if let Err(error) = tx.commit().await {
+        if matches!(
+            error,
+            CoreError::Internal | CoreError::Busy | CoreError::Timeout | CoreError::Conflict
+        ) && core_domain::domains::teams::mutating(&call.command)
+            && let Some(saved) = state
+                .store()?
+                .read(ctx)
+                .await?
+                .team_result(call, facts)
+                .await?
+        {
+            return Ok(saved);
+        }
+        return Err(error);
+    }
     if result["uncertain"] == true
         && matches!(call.command.as_str(), "start" | "wake" | "approve" | "send")
     {
@@ -174,7 +189,10 @@ async fn drain(
     let paused = facts.automation_paused || !facts.synced;
     let next = match inline {
         Some((call, _)) => tx.team_claim_call(&cipher, call, paused).await?,
-        None => tx.team_claim(&cipher, lookup, paused).await?,
+        None => {
+            tx.team_claim_background(&cipher, lookup, paused, &facts)
+                .await?
+        }
     };
     if state.shutdown.is_cancelled() {
         // Drop the uncommitted claim before any device operation can start.
@@ -202,6 +220,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+    wake_topics: &[TOPIC, core_store::postgres::topics::OUTBOX],
     run: |run| {
         Box::pin(async move {
             let sessions = run.state.service::<Teams>()?;
@@ -209,7 +228,6 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             git::refresh(&run.state, &run.context, &mut facts, None).await?;
             let cipher = run.state.service::<WorkspaceCipher>()?;
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.recover_effects().await?;
             let current = sessions.0.snapshot(&run.context)?;
             if current.generation != facts.generation || current.sessions != facts.sessions {
@@ -277,7 +295,7 @@ mod revival_tests {
     use uuid::Uuid;
 
     #[test]
-    fn recheck_caller_after_workflow_wait_rejects_replacement_and_account_change() {
+    fn recheck_caller_after_write_wait_rejects_replacement_and_account_change() {
         let socket = Uuid::new_v4();
         let key = "dev:pi:worker";
         let session = json!({"generation":socket,"sessionGeneration":Uuid::new_v4(),

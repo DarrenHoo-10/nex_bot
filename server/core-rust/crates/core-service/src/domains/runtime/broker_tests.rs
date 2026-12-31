@@ -27,7 +27,7 @@ async fn fixture(db: &Database) -> (Driver, Workspace) {
     (d, ports)
 }
 
-async fn approve(d: &Driver, ports: &Workspace, args: Value) {
+async fn approve(d: &Driver, ports: &Workspace, args: Value) -> Run {
     let (run, intent) = proposal_args(d, args).await;
     let mut tx = d.tx().await;
     assert!(matches!(
@@ -36,7 +36,6 @@ async fn approve(d: &Driver, ports: &Workspace, args: Value) {
     ));
     tx.commit().await.unwrap();
     let mut tx = d.tx().await;
-    tx.lock_workflow().await.unwrap();
     let pending = tx.pending_approvals().await.unwrap();
     assert_eq!(pending.len(), 1);
     let approval = &pending[0];
@@ -53,11 +52,11 @@ async fn approve(d: &Driver, ports: &Workspace, args: Value) {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    run
 }
 
 async fn claim(d: &Driver) -> (PgWrite, Attempt) {
     let mut tx = d.tx().await;
-    tx.lock_workflow().await.unwrap();
     let a = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
     tx.commit().await.unwrap();
     (d.tx().await, a)
@@ -135,12 +134,23 @@ async fn interrupted_device_has_the_consumed_effect_and_is_never_retried() {
         let op = tx.begin_effect(&attempt, &ports).await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx = d.tx().await;
+        assert!(matches!(
+            tx.begin_effect(&attempt, &ports).await,
+            Err(CoreError::StaleFence)
+        ));
+        drop(tx);
+        let mut tx = d.tx().await;
         tx.settle_tool_effect(&attempt, &op, Dispatch::Unknown, &ports)
             .await
             .unwrap();
         tx.commit().await.unwrap();
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
+        assert!(matches!(
+            tx.begin_effect(&attempt, &ports).await,
+            Err(CoreError::StaleFence)
+        ));
+        drop(tx);
+        let mut tx = d.tx().await;
         let interrupted = tx.interrupted_device("call", &attempt.key).await.unwrap();
         assert_eq!(interrupted["outcome"], "interrupted");
         tx.recover_effects().await.unwrap();
@@ -315,7 +325,6 @@ async fn invalid_prepared_material_fails_once_before_network_io() {
             ).fetch_one(&db.admin).await.unwrap();
             assert!(terminal);
             let mut tx = d.tx().await;
-            tx.lock_workflow().await.unwrap();
             tx.recover_effects().await.unwrap();
             assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
         }).await;
@@ -343,7 +352,27 @@ async fn private_group_send_preserves_history_job_scope_and_live_deltas() {
         tx.commit().await.unwrap();
         let (mut tx, attempt) = claim(&d).await;
         assert!(tx.begin_effect(&attempt, &ports).await.unwrap().is_none());
+        // Lose the transaction after the local mutation and receipt.
+        // The same unexpired claim can still commit exactly one of each.
+        drop(tx);
+        let rolled_back: bool = sqlx::query_scalar(
+            "SELECT o.state='claimed' AND o.attempts=0 AND c.status='ready'
+               AND NOT EXISTS(SELECT FROM app.group_messages WHERE group_id='g')
+               AND NOT EXISTS(SELECT FROM app.runtime_receipt WHERE kind='tool')
+             FROM app.outbox o JOIN app.tool_calls c USING(wid,effect_key) WHERE c.id='call'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(rolled_back);
+        let mut tx = d.tx().await;
+        assert!(tx.begin_effect(&attempt, &ports).await.unwrap().is_none());
         tx.commit().await.unwrap();
+        let committed: bool = sqlx::query_scalar(
+            "SELECT state='sent' AND attempts=1
+               AND (SELECT count(*) FROM app.group_messages WHERE group_id='g')=1
+               AND EXISTS(SELECT FROM app.runtime_receipt WHERE kind='tool' AND request_id=$1)
+             FROM app.outbox WHERE attempt_id=$2")
+            .bind(attempt.attempt_id.to_string()).bind(attempt.attempt_id)
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(committed);
 
         let owner = core_store::domains::finance::fixture::context(db.wid).await;
         let mut read = d.store.read(&owner).await.unwrap();
@@ -418,3 +447,113 @@ async fn queued_feishu_group_survives_deep_jobs_but_not_broken_lineage() {
 
 #[path = "tests/source_matrix.rs"]
 mod source_matrix;
+
+#[path = "tests/tool_claims.rs"]
+mod tool_claims;
+
+#[tokio::test]
+async fn busy_prompt_reader_falls_back_to_a_fenced_permit_once() {
+    use core_store::domains::runtime::bridge::PromptCache;
+
+    isolated(|db| async move {
+        let (mut d, ports) = fixture(&db).await;
+        d.vault = Some(ports.vault.clone());
+        let (run, _) = d.claim(false).await;
+        let permit = |key: &str| {
+            RunEvent::Message(Frame {
+                v: VERSION,
+                run: run.id.clone(),
+                generation: run.generation as u64,
+                seq: 1,
+                request_id: Some(key.into()),
+                message: Message::ModelPermitRequest {
+                    model: "mock".into(),
+                    purpose: Purpose::Answer,
+                    max_tokens: 128,
+                },
+            })
+        };
+        // Fail only the isolated reader's setup. The normal writer still
+        // executes bind_writer and all lease, generation and grant checks.
+        sqlx::raw_sql(
+            "CREATE OR REPLACE FUNCTION control.check_read(c uuid,n bigint,b uuid) RETURNS void
+             LANGUAGE plpgsql AS $$ BEGIN RAISE SQLSTATE '55P03'; END $$",
+        )
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        PromptCache::scope(async {
+            assert!(PromptCache::needs_refresh());
+            let reply = d
+                .process(&run, permit("live"), &call())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(reply.message, Message::ModelPermit { .. }));
+            assert!(!PromptCache::needs_refresh());
+        })
+        .await;
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.tasks SET run_generation=run_generation+1 WHERE id='t'",
+        )
+        .await;
+        PromptCache::scope(async {
+            assert!(matches!(
+                d.process(&run, permit("stale"), &call()).await,
+                Err(CoreError::StaleFence)
+            ));
+        })
+        .await;
+        let once: bool = sqlx::query_scalar(
+            "SELECT count(*)=1 AND min(request_key)='live' FROM app.model_invocations",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(once);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn checkpoint_shutdown_during_registration_is_not_database_contention() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, start) = d.claim(false).await;
+        let snapshot = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .load_run(&run, start)
+            .await
+            .unwrap()
+            .history;
+        let event = RunEvent::Checkpoint {
+            seq: 1,
+            request_id: "stop".into(),
+            id: "stop".into(),
+            snapshot: Box::new(snapshot),
+        };
+        let mut request = call();
+        request.cancel = d.stop.child_token();
+        // Poll the write first and stop at its first database wait.
+        let (result, ()) = tokio::join!(
+            biased;
+            d.process(&run, event, &request),
+            async { d.stop.cancel() }
+        );
+        assert!(matches!(result, Err(CoreError::ServiceStopping)));
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM app.runtime_receipt WHERE request_id='stop')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(empty);
+    })
+    .await;
+}

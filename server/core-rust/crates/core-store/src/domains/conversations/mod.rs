@@ -1,6 +1,5 @@
-//! D07. Task transitions take the workspace workflow lock first, then
-//! inboxes in bot-id order, conversation, task and inputs. Callers composing
-//! multiple operations must take lock_workflow before locking any app row.
+//! D07. Order admissions on the conversation and allocate the shared bot
+//! sequence only when publishing. A sequence must never outlive its transaction.
 //! Reads use PgRead's repeatable snapshot, including the sync cursor.
 use crate::{
     ReadTx, WriteTx,
@@ -42,6 +41,8 @@ mod actions;
 mod evidence;
 mod fork;
 mod forward;
+pub(crate) use forward::ForwardFiles;
+pub use forward::ForwardSnapshot;
 mod history;
 mod input;
 mod privacy;
@@ -53,29 +54,38 @@ mod tests;
 
 // Kept private to the store. D22 may deliver into a peer's inbox
 // without receiving any of the owner's read or control permissions.
-pub(super) struct LockedInbox {
+pub(super) struct AuthorizedInbox {
     bot: String,
     owner: String,
+    exists: bool,
 }
 
+// Existing cross-domain callers that still require exclusive delivery.
+pub(super) type LockedInbox = AuthorizedInbox;
+
 impl PgWrite {
+    /// Authorize and lazily initialize an inbox without reserving any sequence.
+    pub async fn authorize_inbox(&mut self, bot: &str) -> Result<String> {
+        let inbox = self.authorize_delivery(bot, false).await?;
+        self.ensure_inbox(&inbox).await?;
+        Ok(inbox.owner)
+    }
+
     pub async fn lock_inbox(&mut self, bot: &str) -> Result<String> {
         self.lock_for_delivery(bot, false)
             .await
             .map(|locked| locked.owner)
     }
-    pub(super) async fn lock_for_delivery(
-        &mut self,
-        bot: &str,
-        external: bool,
-    ) -> Result<LockedInbox> {
-        self.lock_workflow().await?;
-        let found: Option<(String,)> = get!(
+
+    async fn authorize_delivery(&mut self, bot: &str, external: bool) -> Result<AuthorizedInbox> {
+        let found: Option<(String, Option<String>)> = get!(
             self,
-            "SELECT owner_user_id FROM app.bots WHERE id=$1 AND status<>'deleted' FOR SHARE",
+            "SELECT b.owner_user_id,i.owner_id FROM app.bots b
+             LEFT JOIN app.inbox i ON (i.wid,i.bot_id)=(b.wid,b.id)
+             WHERE b.id=$1 AND b.status<>'deleted'",
             bot
         );
-        let (owner,) = found.ok_or_else(|| error(404, "助手不存在"))?;
+        let (owner, existing) = found.ok_or_else(|| error(404, "助手不存在"))?;
         match self.context().principal().clone() {
             Principal::Job(_) => (),
             Principal::Callback(name) if name.starts_with("github.hook:") => {
@@ -104,29 +114,68 @@ impl PgWrite {
             _ if user(self.context())? == owner => (),
             _ => return Err(CoreError::Forbidden),
         }
-        exec!(
-            self,
-            "INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id)
-           VALUES(app.current_wid(),$1,$2,'personal') ON CONFLICT DO NOTHING",
-            bot,
-            &owner
-        );
+        if existing.as_ref().is_some_and(|id| id != &owner) {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(AuthorizedInbox {
+            owner,
+            bot: bot.to_owned(),
+            exists: existing.is_some(),
+        })
+    }
+
+    async fn ensure_inbox(&mut self, inbox: &AuthorizedInbox) -> Result<()> {
+        if !inbox.exists {
+            let bot = &inbox.bot;
+            let owner = &inbox.owner;
+            // Both the bot and inbox FKs include the immutable owner.
+            let inserted = exec!(
+                self,
+                "INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id)
+                 SELECT wid,id,owner_user_id,'personal' FROM app.bots
+                 WHERE id=$1 AND owner_user_id=$2 AND status='active'
+                 ON CONFLICT (wid,bot_id) DO NOTHING",
+                bot,
+                owner
+            );
+            if inserted == 0 {
+                let matching: bool = val!(
+                    self,
+                    "SELECT EXISTS(SELECT FROM app.inbox WHERE bot_id=$1 AND owner_id=$2)",
+                    bot,
+                    owner
+                );
+                if !matching {
+                    return Err(error(404, "助手不存在"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Preserve the existing exclusive helper for legacy delivery users.
+    // Conversation admission and publication use authorize_delivery directly.
+    pub(super) async fn lock_for_delivery(
+        &mut self,
+        bot: &str,
+        external: bool,
+    ) -> Result<LockedInbox> {
+        let inbox = self.authorize_delivery(bot, external).await?;
+        self.ensure_inbox(&inbox).await?;
         let locked: String = val!(
             self,
             "SELECT owner_id FROM app.inbox WHERE bot_id=$1 FOR UPDATE",
             bot
         );
-        if locked != owner {
+        if locked != inbox.owner {
             return Err(CoreError::Forbidden);
         }
-        Ok(LockedInbox {
-            owner,
-            bot: bot.to_owned(),
-        })
+        Ok(inbox)
     }
 
     pub async fn open_conversation(&mut self, bot: &str, title: &str) -> Result<String> {
-        let lock = self.lock_for_delivery(bot, false).await?;
+        let lock = self.authorize_delivery(bot, false).await?;
+        self.ensure_inbox(&lock).await?;
         self.open_locked(&lock, title).await
     }
     pub(super) async fn open_locked(&mut self, lock: &LockedInbox, title: &str) -> Result<String> {
@@ -143,7 +192,7 @@ impl PgWrite {
         let bot = &lock.bot;
         let owner = &lock.owner;
         if exec!(self,"INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
-         SELECT wid,$1,'personal',$2,id,$3,'open',$4 FROM app.bots WHERE id=$5 AND status='active'",
+         SELECT wid,$1,'personal',$2,id,$3,'open',$4 FROM app.bots WHERE id=$5 AND owner_user_id=$2 AND status='active'",
             conversation,owner,text(title,160)?,now(),bot)!=1{return Err(invalid("助手不存在"))}
         let runtime = id();
         exec!(self,"INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
@@ -163,7 +212,8 @@ impl PgWrite {
     }
 
     pub async fn main_conversation(&mut self, bot: &str) -> Result<String> {
-        let lock = self.lock_for_delivery(bot, false).await?;
+        let lock = self.authorize_delivery(bot, false).await?;
+        self.ensure_inbox(&lock).await?;
         self.main_locked(&lock).await
     }
     pub(super) async fn main_locked(&mut self, lock: &LockedInbox) -> Result<String> {
@@ -174,24 +224,46 @@ impl PgWrite {
         if let Some((conv,)) = current {
             return Ok(conv);
         }
-        let bound:Option<(String,)>=get!(self,"SELECT a.conversation_id FROM app.assistant_conversations a JOIN app.conversations c ON c.id=a.conversation_id
-         WHERE a.bot_id=$1 AND c.status='open'",bot);
-        if let Some((conv,)) = bound {
-            return Ok(conv);
+        let bound:Option<(String,bool)>=get!(self,"SELECT a.conversation_id,c.status='open' FROM app.assistant_conversations a JOIN app.conversations c ON c.id=a.conversation_id
+         WHERE a.bot_id=$1",bot);
+        if let Some((conv, true)) = &bound {
+            return Ok(conv.clone());
         }
-        let conv = self.open_locked(lock, "连续对话").await?;
-        exec!(self,"INSERT INTO app.assistant_conversations(wid,bot_id,conversation_id) VALUES(app.current_wid(),$1,$2)
-           ON CONFLICT(wid,bot_id) DO UPDATE SET conversation_id=EXCLUDED.conversation_id",bot,&conv);
-        Ok(conv)
+        // Concurrent first turns must converge on one binding. Roll back the
+        // losing candidate and all its session rows before reading the winner.
+        self.begin_item().await?;
+        let candidate = async {
+            let conv = self.open_locked(lock, "连续对话").await?;
+            let changed = exec!(self,"INSERT INTO app.assistant_conversations AS a(wid,bot_id,conversation_id) VALUES(app.current_wid(),$1,$2)
+                ON CONFLICT(wid,bot_id) DO UPDATE SET conversation_id=EXCLUDED.conversation_id
+                WHERE a.conversation_id=$3",bot,&conv,bound.map(|v|v.0));
+            (changed == 1).then_some(conv).ok_or(CoreError::Conflict)
+        }.await;
+        match self.end_item(candidate).await? {
+            Err(CoreError::Conflict) => {
+                let winner: Option<(String,)> = get!(self,"SELECT a.conversation_id FROM app.assistant_conversations a
+                   JOIN app.conversations c ON c.id=a.conversation_id WHERE a.bot_id=$1 AND c.status='open'",bot);
+                winner.map(|v| v.0).ok_or(CoreError::Conflict)
+            }
+            result => result,
+        }
     }
 
     pub async fn topic_scope(&mut self, bot: &str, conv: &str) -> Result<(String, String, String)> {
-        self.lock_inbox(bot).await?;
+        self.authorize_inbox(bot).await?;
+        self.advance_topic(bot, conv).await
+    }
+
+    // A queue transition changes the conversation even before it produces
+    // an accepted input. Read the queue in a fresh statement *after* this
+    // conditional write so a just-committed stop or admission is visible.
+    async fn advance_topic(&mut self, bot: &str, conv: &str) -> Result<(String, String, String)> {
         let topic: Option<(String, String, String)> = get!(
             self,
-            "SELECT p.audience,p.source_context,c.status FROM app.agent_topics p
-           JOIN app.conversations c ON c.id=p.conversation_id AND c.bot_id=p.bot_id
-           WHERE p.bot_id=$1 AND p.conversation_id=$2 AND c.status<>'deleted' FOR UPDATE",
+            "UPDATE app.conversations c SET version=c.version+1 FROM app.agent_topics p
+             WHERE (p.wid,p.conversation_id,p.bot_id)=(c.wid,c.id,c.bot_id)
+               AND c.bot_id=$1 AND c.id=$2 AND c.status<>'deleted'
+             RETURNING p.audience,p.source_context,c.status",
             bot,
             conv
         );

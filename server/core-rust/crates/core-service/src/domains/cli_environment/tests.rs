@@ -449,7 +449,6 @@ impl Commands for Fake {
             }
             let fence = ctx.claim(&self.store, call).await?;
             let mut tx = self.store.write(ctx, &fence).await?;
-            tx.lock_workflow().await?;
             if let Some(old) = tx.cli_accept_command(req, id).await? {
                 return Ok(response(&old));
             }
@@ -582,7 +581,7 @@ async fn workspace_routes_and_nex_receipts() {
         )
         .with_service(services)
         .with_service(dcp::Router::new(fake.clone(), providers));
-        assert_eq!(ROUTES.len(), 31);
+        assert_eq!(ROUTES.len(), 32);
         let app = http::router(&[ROUTES], state.clone());
         let input = |device| dcp::Incoming {
             state: &state,

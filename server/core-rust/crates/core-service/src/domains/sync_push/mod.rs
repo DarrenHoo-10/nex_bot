@@ -1,5 +1,6 @@
 pub mod apns;
 mod events;
+mod publisher;
 mod push;
 use crate::http::{self, ApiError, AppState, LegacyQuery, Required, Route, Timeout, jobs, legacy};
 use axum::{
@@ -48,10 +49,10 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["sync.prune"],
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.lock_workflow().await?;
                 let more = tx.prune_sync().await?;
                 tx.commit().await?;
                 Ok(Some(
@@ -65,11 +66,17 @@ pub const JOBS: &[jobs::Job] = &[
             })
         },
     },
+    publisher::JOB,
     jobs::Job {
         name: "push.send",
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[
+            "push.send",
+            core_store::postgres::topics::PUSH,
+            core_store::postgres::topics::OUTBOX,
+        ],
         run: |run| Box::pin(push::dispatch(run)),
     },
 ];

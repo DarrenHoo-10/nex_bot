@@ -43,6 +43,17 @@ pub struct Flow<'a> {
     pub id: &'a str,
 }
 impl<M: Send> PgTx<M> {
+    pub async fn cli_check_account_available(&mut self, dev: &str, id: &str) -> Result<()> {
+        let busy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_environment_ops
+            WHERE wid=$1 AND device_id=$2 AND account_id=$3 AND op IN ('account_remove','account_upsert')
+              AND state IN ('sending','unknown'))")
+            .bind(self.context().wid()).bind(dev).bind(id)
+            .fetch_one(self.connection()).await.map_err(db_error)?;
+        if busy {
+            return Err(cli(Code::Busy, ""));
+        }
+        Ok(())
+    }
     pub async fn cli_visible_flow(&mut self, f: &Flow<'_>) -> Result<bool> {
         let w = self.context().wid();
         sqlx::query_scalar(FLOW_VISIBLE)
@@ -79,17 +90,70 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
+    /// Observe before reading references. This revision lives independently
+    /// of the replaceable device cache, including across an empty snapshot.
+    pub async fn cli_account_revision(&mut self, dev: &str, id: &str) -> Result<i64> {
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM app.capacity_revisions
+            WHERE wid=app.current_wid() AND budget=$1",
+        )
+        .bind(format!("cli-account:{dev}:{id}"))
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(revision.unwrap_or(0))
+    }
+
+    pub async fn cli_validate_account_revision(
+        &mut self,
+        dev: &str,
+        id: &str,
+        observed: i64,
+    ) -> Result<()> {
+        let n = sqlx::query(
+            "INSERT INTO app.capacity_revisions AS r(wid,budget,revision)
+            VALUES(app.current_wid(),$1,1) ON CONFLICT(wid,budget) DO UPDATE
+            SET revision=r.revision+1 WHERE r.revision=$2",
+        )
+        .bind(format!("cli-account:{dev}:{id}"))
+        .bind(observed)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+        if n != 1 {
+            return Err(cli(Code::Conflict, "账号绑定已变化，请刷新后重试"));
+        }
+        Ok(())
+    }
+
     pub async fn cli_reserve_flow(&mut self, f: &Flow<'_>, op: &str, args: &Value) -> Result<()> {
         let w = self.context().wid();
         let now = now_ms();
         let q = match op {
-            "auth_start" => sqlx::query(
-                "INSERT INTO app.cli_environment_flows
-                 (wid,device_id,flow_id,actor,socket,expires_at,account_id,method,engine)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,(SELECT engine FROM app.cli_agent_accounts WHERE wid=$1 AND device_id=$2 AND account_id=$7)) ON CONFLICT DO NOTHING"
-            )
-            .bind(w).bind(f.device).bind(f.id).bind(f.actor).bind(f.socket)
-            .bind(now+300_000).bind(args["accountId"].as_str()).bind(args["method"].as_str()),
+            "auth_start" => {
+                let account = args["accountId"].as_str().ok_or(CoreError::Invalid)?;
+                self.cli_check_account_available(f.device, account).await?;
+                // Restore the old challenge even if the caller catches a
+                // reused id or a concurrent winner and commits other work.
+                self.begin_item().await?;
+                let result = async {
+                    sqlx::query(SUPERSEDE).bind(w).bind(f.device).bind(account).bind(f.id)
+                        .execute(self.connection()).await.map_err(db_error)?;
+                    let n = sqlx::query("INSERT INTO app.cli_environment_flows
+                        (wid,device_id,flow_id,actor,socket,expires_at,account_id,method,engine)
+                        VALUES($1,$2,$3,$4,$5,$6,$7,$8,(SELECT engine FROM app.cli_agent_accounts
+                            WHERE wid=$1 AND device_id=$2 AND account_id=$7)) ON CONFLICT DO NOTHING")
+                        .bind(w).bind(f.device).bind(f.id).bind(f.actor).bind(f.socket)
+                        .bind(now+300_000).bind(account).bind(args["method"].as_str())
+                        .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+                    if n != 1 {
+                        return Err(cli(Code::Conflict, "登录流程已失效"));
+                    }
+                    Ok(())
+                }.await;
+                return self.end_item(result).await?;
+            }
             "auth_submit" => sqlx::query(
                 "UPDATE app.cli_environment_flows SET submitted=true
                  WHERE wid=$1 AND device_id=$2 AND flow_id=$3 AND actor=$4 AND socket=$5
@@ -106,18 +170,6 @@ impl PgWrite {
             != 1
         {
             return Err(cli(Code::Conflict, "登录流程已失效"));
-        }
-        if op == "auth_start" {
-            // The caller holds the workflow lock. Supersede the previous
-            // challenge only after the replacement ID was reserved.
-            sqlx::query(SUPERSEDE)
-                .bind(w)
-                .bind(f.device)
-                .bind(args["accountId"].as_str())
-                .bind(f.id)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
         }
         Ok(())
     }
@@ -183,10 +235,15 @@ impl PgWrite {
     ) -> Result<Attempt> {
         let w = self.context().wid();
         let at = now_ms();
-        let n=sqlx::query("INSERT INTO app.cli_environment_ops(wid,op_id,device_id,socket,actor,op,engine,flow_id,state,created_at,due_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,'sending',$9,$10) ON CONFLICT DO NOTHING")
+        let account = match op.name {
+            "account_upsert" | "account_remove" => op.args["id"].as_str(),
+            "auth_start" => op.args["accountId"].as_str(),
+            _ => None,
+        };
+        let n=sqlx::query("INSERT INTO app.cli_environment_ops(wid,op_id,device_id,socket,actor,op,engine,flow_id,state,created_at,due_at,account_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,'sending',$9,$10,$11) ON CONFLICT DO NOTHING")
  .bind(w).bind(source).bind(op.device).bind(socket).bind(actor).bind(op.name).bind(op.args["engine"].as_str()).bind(op.args["flowId"].as_str())
- .bind(at).bind(at+op.deadline_ms+5000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+ .bind(at).bind(at+op.deadline_ms+5000).bind(account).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n != 1 {
             return Err(cli(Code::Busy, ""));
         }

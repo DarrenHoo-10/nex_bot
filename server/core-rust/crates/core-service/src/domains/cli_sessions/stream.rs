@@ -124,6 +124,68 @@ fn partition(mut v: Value) -> Result<Vec<Message>> {
     Ok(result)
 }
 
+// Match shared/cli-agents.ts sessionTelemetry. A malformed optional sample
+// is discarded without rejecting the rest of the device directory.
+pub(super) fn telemetry(input: &Value) -> Option<Value> {
+    let mut sample = json!({});
+    for (name, value) in input.as_object()? {
+        let valid = match name.as_str() {
+            "liveTps" | "medianTps" | "meanTps" | "p99Tps" => {
+                (0.0..=1000.0).contains(&value.as_f64()?)
+            }
+            "ttftMs" => (0.0..=300_000.0).contains(&value.as_f64()?),
+            "streaming" => value.is_boolean(),
+            "sampleCount" => {
+                let n = value.as_f64()?;
+                n.fract() == 0.0 && (0.0..=1_000_000.0).contains(&n)
+            }
+            _ => continue,
+        };
+        if !valid {
+            return None;
+        }
+        sample[name] = value.clone();
+    }
+    Some(sample)
+}
+
+fn telemetry_frame(key: &str, sample: Option<&Value>) -> Value {
+    let mut frame = json!({"type":"telemetry","key":key});
+    if let Some(sample) = sample {
+        frame["telemetry"] = sample.clone();
+    }
+    frame
+}
+
+// Throughput changes several times per second. Only structural changes
+// belong on the workspace-wide list stream.
+pub(super) fn directory_update(
+    key: &str,
+    previous: Option<Value>,
+    next: Value,
+    upserts: &mut Vec<Value>,
+    samples: &mut Vec<Value>,
+) {
+    if let Some(mut old) = previous {
+        let sample = next.get("telemetry");
+        let changed = old.get("telemetry") != sample;
+        if changed {
+            if let Some(sample) = sample {
+                old["telemetry"] = sample.clone();
+            } else if let Some(fields) = old.as_object_mut() {
+                fields.remove("telemetry");
+            }
+        }
+        if old == next {
+            if changed {
+                samples.push(telemetry_frame(key, sample));
+            }
+            return;
+        }
+    }
+    upserts.push(next);
+}
+
 pub(super) async fn connect(
     State(app): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
@@ -131,6 +193,7 @@ pub(super) async fn connect(
     upgrade: WebSocketUpgrade,
 ) -> http::Reply {
     let hub = app.service::<Hub>()?.as_ref().clone();
+    hub.bind_sync_from_state(&app);
     hub.owner(&ctx, &stream.operation()).await?;
     let session = &ctx.session().ok_or(CoreError::Forbidden)?.id;
     let permit = {
@@ -244,6 +307,20 @@ fn error_code(e: CoreError) -> CliErrorCode {
 }
 
 impl Viewer {
+    fn cached_telemetry(&self, key: &str, reset: bool) -> Result<Vec<Message>> {
+        let (device, _) = split(key)?;
+        let links = self.hub.links()?;
+        let sample = links
+            .get(device)
+            .and_then(|l| l.sessions.get(key))
+            .and_then(|s| s.get("telemetry"));
+        if sample.is_some() || reset {
+            partition(telemetry_frame(key, sample))
+        } else {
+            Ok(vec![])
+        }
+    }
+
     async fn cached_reset(
         &self,
         ctx: &WorkspaceContext,
@@ -260,6 +337,7 @@ impl Viewer {
         if let Ok(q) = tx.cli_queue(key, c).await {
             frames.extend(partition(json!({"type":"queue","queue":q}))?);
         }
+        frames.extend(self.cached_telemetry(key, true)?);
         Ok(frames)
     }
     async fn run(
@@ -305,7 +383,7 @@ impl Viewer {
             } else {
             match v["type"].as_str(){
             Some("list.delta"|"requests"|"request.resolved"|"workbench"|"attention"|"summary"|"cli.team"|"cli.accounts"|"cli.auth") if listing=>{},
-            Some("items"|"suggestion"|"requests"|"request.resolved") if v["key"].as_str().is_some_and(|k|self.sub.get(k).is_some_and(|compact|v["type"]!="items"||*compact==(v["view"]=="conversation")))=>{},
+            Some("items"|"telemetry"|"requests"|"request.resolved") if v["key"].as_str().is_some_and(|k|self.sub.get(k).is_some_and(|compact|v["type"]!="items"||*compact==(v["view"]=="conversation")))=>{},
             Some("queue") if v["queue"]["sessionKey"].as_str().is_some_and(|k|self.sub.contains_key(k))=>{},
             _=>continue
             }
@@ -372,9 +450,20 @@ impl Viewer {
                 *listing = true;
                 let sessions = h.sessions(ctx, None).await?;
                 let devices = h.devices(ctx).await?;
-                let mut frames =
-                    partition(json!({"type":"list","sessions":sessions,"devices":devices}))?;
                 let mut tx = h.0.store.read(ctx).await?;
+                let wb = tx.cli_board().await?;
+                let teams = if let Some(hooks) = h.0.teams.get() {
+                    hooks.team_runs_snapshot(&mut tx).await?
+                } else {
+                    None
+                };
+                let mut frames = partition(json!({"type":"workbench","sessions":wb}))?;
+                if let Some(runs) = teams {
+                    frames.extend(partition(json!({"type":"cli.team","runs":runs}))?);
+                }
+                frames.extend(partition(
+                    json!({"type":"list","sessions":sessions,"devices":devices}),
+                )?);
                 frames.extend(partition(tx.cli_attention().await?)?);
                 let mut groups = std::collections::BTreeMap::<String, Vec<Value>>::new();
                 for card in tx.cli_requests(None, &h.0.cipher).await? {
@@ -388,11 +477,8 @@ impl Viewer {
                         json!({"type":"requests","key":key,"requests":requests}),
                     )?);
                 }
-                let wb = tx.cli_board().await?;
-                frames.extend(partition(json!({"type":"workbench","sessions":wb}))?);
-                let (online, archived) = h.overview_devices()?;
                 frames.extend(partition(Hub::summary_frame(
-                    tx.cli_overview(&online, &archived).await?,
+                    h.overview_for_state(&mut tx).await?,
                 ))?);
                 Ok(frames)
             }
@@ -439,6 +525,7 @@ impl Viewer {
                 if let Ok(q) = tx.cli_queue(key, &h.0.cipher).await {
                     frames.extend(partition(json!({"type":"queue","queue":q}))?)
                 }
+                frames.extend(self.cached_telemetry(key, false)?);
                 Ok(frames)
             }
             _ => Err(CoreError::Invalid),
@@ -465,8 +552,75 @@ pub(super) async fn subscribe_once(hub: &Hub, key: &str, compact: bool) -> Resul
 }
 
 #[cfg(test)]
+pub(super) async fn stream_input(
+    hub: &Hub,
+    ctx: &WorkspaceContext,
+    frame: Value,
+) -> Result<Vec<Value>> {
+    let mut viewer = Viewer {
+        id: Uuid::new_v4(),
+        hub: hub.clone(),
+        _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        sub: Default::default(),
+        sync_v2: Default::default(),
+    };
+    let mut listing = false;
+    let messages = viewer
+        .input(ctx, &mpsc::channel(1).0, &mut listing, frame)
+        .await?;
+    let mut out = Vec::new();
+    for msg in messages {
+        if let Message::Text(text) = msg {
+            out.push(serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn telemetry_is_scoped_to_samples_and_clears_without_null() {
+        let key = "d:pi:a";
+        let mut list = vec![];
+        let mut samples = vec![];
+        let initial = json!({"key":key,"state":"running"});
+        let sample =
+            telemetry(&json!({"liveTps":23.5,"streaming":true,"extra":"discard"})).unwrap();
+        let active = json!({"key":key,"state":"running","telemetry":sample});
+        directory_update(
+            key,
+            Some(initial.clone()),
+            active.clone(),
+            &mut list,
+            &mut samples,
+        );
+        directory_update(
+            key,
+            Some(active.clone()),
+            active.clone(),
+            &mut list,
+            &mut samples,
+        );
+        directory_update(key, Some(active), initial.clone(), &mut list, &mut samples);
+        assert!(list.is_empty());
+        assert_eq!(
+            samples,
+            vec![
+                json!({"type":"telemetry","key":key,"telemetry":{"liveTps":23.5,"streaming":true}}),
+                json!({"type":"telemetry","key":key}),
+            ]
+        );
+        let stopped = json!({"key":key,"state":"stopped","telemetry":{"streaming":false}});
+        directory_update(key, Some(initial), stopped.clone(), &mut list, &mut samples);
+        assert_eq!(list, vec![stopped]);
+        assert_eq!(samples.len(), 2);
+        assert!(telemetry(&json!({"ttftMs":300001})).is_none());
+        assert!(telemetry(&json!({"sampleCount":1.5})).is_none());
+        assert!(telemetry(&json!({"streaming":"true"})).is_none());
+    }
+
     #[test]
     fn known_items_send_only_delta() {
         let one = json!({"id":"a","text":"hi"});

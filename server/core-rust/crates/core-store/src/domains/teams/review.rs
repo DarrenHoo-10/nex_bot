@@ -115,7 +115,6 @@ impl PgWrite {
     }
     /// Called by D25 in its transaction before accepting a human message.
     pub async fn team_user_input(&mut self, session: &str) -> Result<()> {
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let member = one!(
             self,
@@ -251,6 +250,7 @@ impl PgWrite {
         if replacement.is_some() && choice != "extend" {
             return Ok(fail("仅 extend 可更换审查者"));
         }
+        self.team_apply_run(&c.run, c.now, false).await?;
         match choice {
             "extend" => {
                 let (phase, action, step) = next(&gate, replacement.is_some());
@@ -276,15 +276,22 @@ impl PgWrite {
                 } else if matches!(s(&old, "status"), "failed" | "stopped") {
                     self.team_replace(c.cipher, &gate, &w, old, c.now).await?
                 }
-                exec!(
+                if exec!(
                     self,
-                    "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,extensions=extensions+1,max_rounds=max_rounds+1,pending_phase=NULL,decision_id=NULL,decision_kind=NULL,decision_reason=NULL,decision_version_json=NULL,stalled_at=NULL,updated_at=$5 WHERE wid=app.current_wid() AND implementer=$1",
+                    "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,extensions=extensions+1,max_rounds=max_rounds+1,pending_phase=NULL,decision_id=NULL,decision_kind=NULL,decision_reason=NULL,decision_version_json=NULL,stalled_at=NULL,updated_at=$5
+                     WHERE wid=app.current_wid() AND implementer=$1 AND phase='needs_decision'
+                       AND decision_id=$6 AND implementer_inputs=$7 AND round=$8",
                     worker,
                     phase,
                     action,
                     step,
-                    c.now
-                );
+                    c.now,
+                    s(&gate, "decision_id"),
+                    gate["implementer_inputs"].as_i64(),
+                    gate["round"].as_i64()
+                ) != 1 {
+                    return Err(CoreError::Conflict);
+                }
             }
             "accept" => {
                 if !gate["pending_phase"].is_null() {
@@ -315,20 +322,28 @@ impl PgWrite {
                         .or(gate["version_json"].as_str())
                         .is_some_and(|v| same_version(v, version))
                 {
-                    exec!(
+                    if exec!(
                         self,
-                        "UPDATE app.cli_team_reviews SET decision_version_json=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                        "UPDATE app.cli_team_reviews g SET decision_version_json=$2 WHERE wid=app.current_wid() AND implementer=$1 AND to_jsonb(g)=$3",
                         worker,
-                        version.to_string()
-                    );
+                        version.to_string(),
+                        &gate
+                    ) != 1
+                    {
+                        return Err(CoreError::Conflict);
+                    }
                     return Ok(fail("目录版本已变化，请重新核对后再裁决。"));
                 }
-                exec!(
+                if exec!(
                     self,
-                    "UPDATE app.cli_team_reviews SET phase='accepted',action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    "UPDATE app.cli_team_reviews g SET phase='accepted',action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1 AND to_jsonb(g)=$3",
                     worker,
-                    c.now
-                );
+                    c.now,
+                    &gate
+                ) != 1
+                {
+                    return Err(CoreError::Conflict);
+                }
             }
             _ => self.team_end_review(c.cipher, &gate, false, c.now).await?,
         }
@@ -481,12 +496,16 @@ impl PgWrite {
             && same_version(s(g, "version_json"), version)
             && facts.probes.get(owner).is_some_and(|v| v["strong"] == true)
         {
-            exec!(
+            if exec!(
                 self,
-                "UPDATE app.cli_team_reviews SET phase='accepted',action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                "UPDATE app.cli_team_reviews current_gate SET phase='accepted',action=NULL,stalled_at=NULL,updated_at=$2
+                 WHERE wid=app.current_wid() AND implementer=$1 AND (to_jsonb(current_gate)-'stalled_at')=($3::jsonb-'stalled_at')",
                 owner,
-                now
-            );
+                now,
+                g
+            ) == 0 {
+                return Ok(());
+            }
             self.team_notice(cipher, run, "审查通过。", now).await?;
             return Ok(());
         }
@@ -528,13 +547,17 @@ impl PgWrite {
             s(&author, "cwd"),
             original.as_str()
         );
-        exec!(
+        if exec!(
             self,
-            "UPDATE app.cli_team_reviews SET action=NULL,stalled_at=NULL,version_json=coalesce($2,version_json),implementer_inputs=0,updated_at=$3 WHERE wid=app.current_wid() AND implementer=$1",
+            "UPDATE app.cli_team_reviews current_gate SET action=NULL,stalled_at=NULL,version_json=coalesce($2,version_json),implementer_inputs=0,updated_at=$3
+             WHERE wid=app.current_wid() AND implementer=$1 AND (to_jsonb(current_gate)-'stalled_at')=($4::jsonb-'stalled_at')",
             owner,
             reviewing.then(|| version.to_string()),
-            now
-        );
+            now,
+            g
+        ) == 0 {
+            return Ok(());
+        }
         if reviewing && critic["session_key"].is_null() {
             let task = id();
             let spec = compact(

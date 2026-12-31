@@ -217,7 +217,6 @@ async fn click_race_revocation_expiry_and_interrupted_device() {
         let fresh = db.fresh_store().await;
         let f = ctx.claim(&fresh, &call()).await.expect("takeover");
         let mut tx = fresh.write(&ctx, &f).await.expect("write");
-        tx.lock_workflow().await.expect("recover and expire");
         assert_eq!(
             tx.interrupted_device("call", &a.key)
                 .await
@@ -505,7 +504,7 @@ async fn sparse_approval_history_retains_the_last_hundred_requests() {
 }
 
 #[tokio::test]
-async fn cancellation_and_approval_decision_share_one_workflow_lock() {
+async fn cancellation_wins_against_a_stale_approval_decision() {
     async fn scenario(db: crate::postgres::fixture::Database) {
         let ctx = workspace(db.wid, 1).0;
         let store = db.store().await;
@@ -520,7 +519,6 @@ async fn cancellation_and_approval_decision_share_one_workflow_lock() {
             .expect("propose");
         tx.commit().await.expect("proposed");
         let mut cancel = store.write(&ctx, &f).await.expect("cancel");
-        cancel.lock_workflow().await.expect("lock");
         let mut click = store.write(&ctx, &f).await.expect("owner");
         let d = Decision {
             id: &id,
@@ -531,13 +529,13 @@ async fn cancellation_and_approval_decision_share_one_workflow_lock() {
             remember: false,
             via: Via::Owner,
         };
+        assert!(cancel.cancel_approval("race").await.expect("cancelled"));
         let mut waiting = std::pin::pin!(click.decide_approval(&port, &d));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(60), &mut waiting)
                 .await
                 .is_err()
         );
-        assert!(cancel.cancel_approval("race").await.expect("cancelled"));
         cancel.commit().await.expect("commit");
         assert!(waiting.await.is_err());
     }
@@ -678,4 +676,64 @@ async fn failed_preparation_releases_only_its_claim_and_a_new_secret_invalidates
         tx.commit().await.expect("commit");
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn concurrent_reviews_recount_the_last_automatic_slot() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let key = VaultKey::from_root(&[42; 32], None).unwrap();
+        let p = Fixture(AtomicI64::new(0));
+        let auto = Auto {
+            key: &key,
+            runtime: &p,
+            reviewer: &p,
+        };
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.save_approval_config(
+            &auto,
+            &json!({"enabled":true,"script":"","selection":null,"version":0}),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.approval_reviews
+             SELECT $1,n::text,'NexBot',n::text,'x'::bytea,1,1,9007199254740991
+             FROM generate_series(1,11) AS existing(n)",
+        )
+        .bind(db.wid)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let queue = async |id: &str| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let r = p.current(&mut tx, "NexBot", id).await.unwrap().unwrap();
+            let gate = tx.queue_review(&auto, &r).await.unwrap();
+            tx.commit().await.unwrap();
+            gate
+        };
+        let pair = tokio::join!(queue("one"), queue("two"));
+        assert!(matches!(
+            pair,
+            (Gate::Review, Gate::Ask(_)) | (Gate::Ask(_), Gate::Review)
+        ));
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.approval_reviews")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(count, 12);
+        let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM app.outbox WHERE kind=$1")
+            .bind(REVIEW)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(queued, 1);
+    })
+    .await;
 }

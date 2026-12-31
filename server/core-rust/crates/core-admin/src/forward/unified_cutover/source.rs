@@ -1,8 +1,9 @@
 use super::super::finalize::{MaterializedEvidence, SourceScope};
 use super::*;
 use crate::{
-    import::{Error as ImportError, Result as ImportResult},
+    import::{Error as ImportError, Result as ImportResult, commands::forward::SealedScopeProof},
     mapping::identity::directory,
+    shared_import::{SHARED_WORKSPACE_PROOF_KIND, SealedSharedWorkspaceProof},
 };
 use core_domain::{
     domains::identity::{hash, now},
@@ -44,49 +45,137 @@ pub(super) fn root(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(key)
 }
 
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct NamedDedicatedProof(#[serde(deserialize_with = "files::named")] MaterializedEvidence);
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct NamedSharedProof(#[serde(deserialize_with = "files::named")] SealedSharedWorkspaceProof);
+
+enum LoadedSealedProof {
+    Dedicated(Box<MaterializedEvidence>),
+    Shared(Box<SealedSharedWorkspaceProof>),
+}
+
+fn load_sealed_proof(path: &Path) -> Result<LoadedSealedProof> {
+    files::private(path, false).map_err(|_| Error::Evidence)?;
+    let f = File::open(path).map_err(|_| Error::Evidence)?;
+    if f.metadata().map_err(|_| Error::Evidence)?.len() > 16 * 1024 * 1024 {
+        return Err(Error::Evidence);
+    }
+    let mut raw = Vec::new();
+    f.take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| Error::Evidence)?;
+    if raw.len() > 16 * 1024 * 1024 {
+        return Err(Error::Evidence);
+    }
+    let probe: Value = serde_json::from_slice(&raw).map_err(|_| Error::Evidence)?;
+    if probe.get("kind").is_some() {
+        let NamedSharedProof(proof) = serde_json::from_slice(&raw).map_err(|_| Error::Evidence)?;
+        Ok(LoadedSealedProof::Shared(Box::new(proof)))
+    } else {
+        let NamedDedicatedProof(proof) =
+            serde_json::from_slice(&raw).map_err(|_| Error::Evidence)?;
+        Ok(LoadedSealedProof::Dedicated(Box::new(proof)))
+    }
+}
+
+fn verify_scope_proof(
+    scope: &SealedScopeProof,
+    expected_wid: Uuid,
+    expected_cut_id: Uuid,
+    expected_cut_epoch: i64,
+    require_prepared_hash: bool,
+) -> Result<()> {
+    if scope.wid != expected_wid
+        || scope.cut_epoch != expected_cut_epoch
+        || scope.cut_id != expected_cut_id
+        || scope.batch.is_nil()
+        || !scope.sealed
+        || scope.tables == 0
+        || scope.verified_tables != scope.tables
+        || scope.mismatches != 0
+        || !scope.ciphertext
+        || !scope.objects
+        || !scope.projections
+        || !scope.chains
+        || (require_prepared_hash && scope.prepared_hash.is_none())
+    {
+        return Err(Error::Evidence);
+    }
+    Ok(())
+}
+
 impl Config {
-    // verify-import writes this private receipt only after both scopes are
-    // sealed. Bind the actual SQLite bytes through its pinned manifest.
+    // verify-import / shared-import writes this private receipt only after
+    // sealing. Bind the actual SQLite bytes through its pinned manifest.
     pub(super) fn verified(&self) -> Result<&Snapshot> {
         let s = self.frozen.as_ref().ok_or(Error::Evidence)?;
-        let proof: MaterializedEvidence =
-            files::json(self.sealed.as_deref().ok_or(Error::Evidence)?)
-                .map_err(|_| Error::Evidence)?;
+        let expected_epoch = i64::try_from(self.workspace_epoch)
+            .ok()
+            .filter(|&e| e > 0)
+            .ok_or(Error::Evidence)?;
+        let loaded = load_sealed_proof(self.sealed.as_deref().ok_or(Error::Evidence)?)?;
         let manifest = s.path.with_file_name("manifest.json");
         let m: Value = files::json(&manifest).map_err(|_| Error::Evidence)?;
-        if proof.activated
-            || proof.app_wid != self.account_wid
-            || proof.cut_id.is_nil()
-            || proof.cut_epoch != self.workspace_epoch as i64
-            || !proof.checkpoint.valid()
-            || proof.checkpoint.core.workspace_key != self.account_sha256
-            || (proof.source_scope == SourceScope::Root) != self.primary
-            || m["cut"] != proof.cut_id.to_string()
-            || m["epoch"] != proof.cut_epoch
-            || m["kind"] != "primary"
-            || m["entries"]["core.db"] != s.sha256
-            || files::hash(&manifest).map_err(|_| Error::Evidence)? != proof.primary_proof.snapshot
-        {
-            return Err(Error::Evidence);
-        }
-        for (scope, wid) in [
-            (&proof.public_proof, proof.edge_wid),
-            (&proof.primary_proof, proof.app_wid),
-        ] {
-            if scope.wid != wid
-                || scope.cut_epoch != proof.cut_epoch
-                || scope.cut_id != proof.cut_id
-                || scope.batch.is_nil()
-                || !scope.sealed
-                || scope.tables == 0
-                || scope.verified_tables != scope.tables
-                || scope.mismatches != 0
-                || !scope.ciphertext
-                || !scope.objects
-                || !scope.projections
-                || !scope.chains
-            {
-                return Err(Error::Evidence);
+        let manifest_hash = files::hash(&manifest).map_err(|_| Error::Evidence)?;
+        match loaded {
+            LoadedSealedProof::Dedicated(proof) => {
+                if proof.activated
+                    || proof.app_wid != self.account_wid
+                    || proof.cut_id.is_nil()
+                    || proof.cut_epoch != expected_epoch
+                    || !proof.checkpoint.valid()
+                    || proof.checkpoint.core.workspace_key != self.account_sha256
+                    || (proof.source_scope == SourceScope::Root) != self.primary
+                    || m["cut"] != proof.cut_id.to_string()
+                    || m["epoch"] != proof.cut_epoch
+                    || m["kind"] != "primary"
+                    || m["entries"]["core.db"] != s.sha256
+                    || manifest_hash != proof.primary_proof.snapshot
+                {
+                    return Err(Error::Evidence);
+                }
+                verify_scope_proof(
+                    &proof.public_proof,
+                    proof.edge_wid,
+                    proof.cut_id,
+                    proof.cut_epoch,
+                    false,
+                )?;
+                verify_scope_proof(
+                    &proof.primary_proof,
+                    proof.app_wid,
+                    proof.cut_id,
+                    proof.cut_epoch,
+                    true,
+                )?;
+            }
+            LoadedSealedProof::Shared(proof) => {
+                if proof.kind != SHARED_WORKSPACE_PROOF_KIND
+                    || proof.activated
+                    || proof.app_wid != self.account_wid
+                    || proof.cut_id.is_nil()
+                    || proof.cut_epoch != expected_epoch
+                    || proof.workspace_key != self.account_sha256
+                    || (proof.source_scope == SourceScope::Root) != self.primary
+                    || m["cut"] != proof.cut_id.to_string()
+                    || m["epoch"] != proof.cut_epoch
+                    || m["kind"] != "primary"
+                    || m["entries"]["core.db"] != s.sha256
+                    || manifest_hash != proof.primary_proof.snapshot
+                {
+                    return Err(Error::Evidence);
+                }
+                verify_scope_proof(
+                    &proof.primary_proof,
+                    proof.app_wid,
+                    proof.cut_id,
+                    proof.cut_epoch,
+                    true,
+                )?;
             }
         }
         Ok(s)

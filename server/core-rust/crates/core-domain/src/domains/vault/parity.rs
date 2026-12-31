@@ -226,3 +226,55 @@ fn literals_hide_short_and_overlapping_values_across_chunks() {
     }
     assert!(masks.contains("xax") && !masks.contains("文b"));
 }
+
+#[test]
+fn masks_merge_is_monotonic_and_owned_stream_masker_handles_utf8_and_rotation() {
+    use std::sync::Arc;
+
+    let mut initial = Masks::default();
+    assert!(initial.is_empty());
+    initial.include(&Values(
+        [
+            ("k1".into(), "sk-old-secret-1234".into()),
+            ("zh".into(), "秘密口令甲乙".into()),
+        ]
+        .into(),
+    ));
+    assert!(!initial.is_empty());
+    // Merging an identical set is a no-op and keeps cached automatons.
+    let same = initial.clone();
+    assert!(!initial.merge(&same));
+
+    // Split ASCII & Chinese secrets across chunk boundaries, plus normal trailing text
+    // whose suffix matches a secret prefix.
+    let mut stream = Arc::new(initial.clone()).into_stream();
+    assert_eq!(stream.push("前缀 sk-old-"), "前缀 ");
+    assert!(stream.has_pending());
+    assert_eq!(stream.push("secret-1234 与 秘密"), "[已隐藏] 与 ");
+    assert_eq!(stream.push("口令甲乙，结尾是秘密"), "[已隐藏]，结尾是");
+    // Normal Chinese suffix matching prefix of "秘密口令甲乙" must be preserved on flush.
+    assert_eq!(stream.flush(), "秘密");
+    assert!(!stream.has_pending());
+
+    // Mid-stream rotation: old secret removed from fresh vault, new secret added.
+    // Monotonic merge keeps both old and new secrets protected and re-checks the held tail.
+    let mut stream = Arc::new(initial.clone()).into_stream();
+    assert_eq!(stream.push("hello sk-"), "hello ");
+    let mut rotated_fresh = Masks::default();
+    rotated_fresh.include(&Values([("k2".into(), "sk-new-secret-5678".into())].into()));
+    let mut union = initial.clone();
+    assert!(union.merge(&rotated_fresh));
+    let union = Arc::new(union);
+    assert_eq!(stream.update_masks(union.clone()), "");
+    assert_eq!(stream.push("new-secret-5678 and sk-old-"), "[已隐藏] and ");
+    assert_eq!(stream.push("secret-1234"), "[已隐藏]");
+    assert_eq!(stream.flush_with(union), "");
+
+    // Fail-closed discard clears buffered tail without emitting plaintext.
+    let mut stream = Arc::new(initial).into_stream();
+    assert_eq!(stream.push("leak sk-old"), "leak ");
+    assert!(stream.has_pending());
+    stream.discard();
+    assert!(!stream.has_pending());
+    assert_eq!(stream.flush(), "");
+}

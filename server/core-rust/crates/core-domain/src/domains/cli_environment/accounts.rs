@@ -46,6 +46,53 @@ fn api(v: &Value, input: bool) -> Result<Value> {
     }
     Ok(result)
 }
+fn agy_pool(v: &Value, input: bool) -> Result<Value> {
+    let gateway = text(&v["gatewayUrl"], 16384)?.trim();
+    let forbidden = |s: &str| {
+        s.chars()
+            .any(|c| c.is_whitespace() || "&|<>^%!\"".contains(c))
+    };
+    let u = Url::parse(gateway).map_err(|_| invalid())?;
+    let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    check(
+        !forbidden(gateway)
+            && !forbidden(u.as_str())
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+            && (u.scheme() == "https" || u.scheme() == "http" && loopback),
+    )?;
+    let mut out = json!({"gatewayUrl":u.as_str().trim_end_matches('/')});
+    if input {
+        if let Some(code) = v.get("accessCode") {
+            let code = text(code, 4096)?.trim();
+            check(!code.is_empty() && code.bytes().all(|b| b.is_ascii_graphic()))?;
+            out["accessCode"] = json!(code)
+        }
+        if let Some(imp) = v.get("importLocal") {
+            check(imp.is_boolean())?;
+            if imp == true {
+                out["importLocal"] = json!(true)
+            }
+        }
+    }
+    Ok(out)
+}
+pub fn pool_import(v: &Value) -> Result<Value> {
+    let available = v["available"].as_bool().ok_or_else(invalid)?;
+    if !available {
+        return Ok(json!({"available":false}));
+    }
+    let mut out = agy_pool(v, false)?;
+    out["available"] = json!(true);
+    if let Some(added) = v.get("added") {
+        check(added.is_boolean())?;
+        out["added"] = added.clone()
+    }
+    Ok(out)
+}
 pub fn upsert(v: &Value) -> Result<Value> {
     let e = account_engine(&v["engine"])?;
     let name = text(&v["name"], 80)?.trim();
@@ -68,6 +115,10 @@ pub fn upsert(v: &Value) -> Result<Value> {
     if let Some(x) = v.get("api") {
         check(matches!(e, "codex" | "claude"))?;
         a["api"] = api(x, true)?
+    }
+    if let Some(x) = v.get("agyPool") {
+        check(e == "agy" && v.get("api").is_none())?;
+        a["agyPool"] = agy_pool(x, true)?
     }
     Ok(a)
 }
@@ -167,6 +218,10 @@ pub fn account(dev: &str, v: &Value) -> Result<Value> {
     if let Some(x) = v.get("api") {
         a["api"] = api(x, false)?
     }
+    if let Some(x) = v.get("agyPool") {
+        check(a["engine"] == "agy" && a.get("api").is_none())?;
+        a["agyPool"] = agy_pool(x, false)?
+    }
     Ok(a)
 }
 pub fn cached(dev: &str, mut row: Value) -> Result<Value> {
@@ -174,6 +229,11 @@ pub fn cached(dev: &str, mut row: Value) -> Result<Value> {
         && api(v, false).is_err()
     {
         row.as_object_mut().ok_or_else(invalid)?.remove("api");
+    }
+    if let Some(v) = row.get("agyPool")
+        && agy_pool(v, false).is_err()
+    {
+        row.as_object_mut().ok_or_else(invalid)?.remove("agyPool");
     }
     if let Some(v) = row.get_mut("weekly")
         && let Some(a) = v.as_array_mut()

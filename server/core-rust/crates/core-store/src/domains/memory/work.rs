@@ -1,20 +1,12 @@
 use super::*;
+mod pages;
+mod plan;
+mod selection;
+use pages::*;
+pub use plan::{MemoryPlan, MemoryProgress};
+use selection::Selection;
 pub type Ports = dyn MemoryPorts<PgRead, PgWrite>;
 
-struct EpisodePage {
-    conversation: String,
-    request: String,
-    scanned: i64,
-    rows: Vec<Value>,
-}
-
-impl EpisodePage {
-    // Neither the internal request id nor the cursor of rejected messages
-    // belongs in the model's input.
-    fn digest(&self) -> String {
-        hash(&canonical(&json!([self.request, self.scanned, self.rows])))
-    }
-}
 fn episode_fields(output: &Value) -> Result<(String, String)> {
     fn checked(v: &Value) -> Result<String> {
         let encoded = v.to_string();
@@ -57,34 +49,28 @@ fn episode_fields(output: &Value) -> Result<(String, String)> {
     Ok((items, detail))
 }
 
-enum Scheduled {
-    Done(bool),
-    Dispatch(Box<Work>),
-}
-
-impl PgWrite {
-    pub async fn memory_due(&mut self, owner: &str) -> Result<Vec<String>> {
-        self.lock_workflow().await?;
-        self.check_manager(owner)?;
-        // Maintenance only inspects identifiers. It must run even when
-        // settings or model consent leave the dispatch list empty.
-        self.route_reviews(owner, None).await?;
-        if !self.batch_full() {
-            self.sweep_reviews(owner, None).await?;
-        }
-        Ok(vals!(
-            self,
-            "SELECT s.bot_id FROM app.assistant_memory_settings s JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
+const DUE_BOTS: &str = "SELECT s.bot_id FROM app.assistant_memory_settings s JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
     LEFT JOIN app.memory_schedule_cursor c ON c.wid=s.wid
-    WHERE b.owner_user_id=$1 AND b.status='active' AND s.enabled=1 AND s.next_attempt<=$2
+    WHERE s.wid=app.current_wid() AND b.owner_user_id=$1 AND b.status='active' AND s.enabled=1 AND s.next_attempt<=$2
     AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE enabled=1)
     AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.wid=s.wid AND w.bot_id=s.bot_id AND w.organizer IS NULL)
     AND s.bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
     ORDER BY (s.bot_id COLLATE \"C\" <= coalesce(c.after_bot,'')),s.bot_id COLLATE \"C\"
-    LIMIT 16 FOR UPDATE OF s SKIP LOCKED",
-            owner,
-            now()
-        ))
+    LIMIT 16";
+impl<M: Send> PgTx<M> {
+    pub async fn memory_candidates(&mut self, owner: &str) -> Result<Vec<String>> {
+        self.check_manager(owner)?;
+        Ok(vals!(self, DUE_BOTS, owner, now()))
+    }
+}
+
+impl PgWrite {
+    #[cfg(test)]
+    pub async fn memory_due(&mut self, owner: &str) -> Result<Vec<String>> {
+        self.check_manager(owner)?;
+        self.route_reviews(owner, None).await?;
+        self.sweep_reviews(owner, None).await?;
+        self.memory_candidates(owner).await
     }
     #[cfg(test)]
     pub async fn memory_schedule(&mut self, owner: &str, bot: &str, ports: &Ports) -> Result<bool> {
@@ -98,150 +84,8 @@ impl PgWrite {
         ports: &Ports,
         proposal: Option<&DedupeWindow>,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         self.schedule_item(owner, bot, ports, proposal).await?
-    }
-
-    async fn schedule_item(
-        &mut self,
-        owner: &str,
-        bot: &str,
-        ports: &Ports,
-        proposal: Option<&DedupeWindow>,
-    ) -> Result<Result<bool>> {
-        self.begin_item().await?;
-        if let Some(queue) = ports.organizer() {
-            match self.check_organizer(owner, bot, queue).await {
-                Ok(organizer::Progress::Waiting) => return self.end_item(Ok(false)).await,
-                Ok(organizer::Progress::Model(job)) => {
-                    return self.finish_dispatch(ports, *job).await;
-                }
-                Ok(organizer::Progress::Vacant) => {}
-                Err(error) => return self.end_item(Err(error)).await,
-            }
-        }
-        match self.prepare_window(owner, bot, proposal).await {
-            Ok(Scheduled::Done(moved)) => self.end_item(Ok(moved)).await,
-            Ok(Scheduled::Dispatch(job)) => self.finish_dispatch(ports, *job).await,
-            Err(e) => self.end_item(Err(e)).await,
-        }
-    }
-    async fn prepare_window(
-        &mut self,
-        owner: &str,
-        bot: &str,
-        proposal: Option<&DedupeWindow>,
-    ) -> Result<Scheduled> {
-        let settings = self.memory_settings(owner).await?;
-        if settings["enabled"] != 1 {
-            return Ok(Scheduled::Done(false));
-        }
-        let state:Option<(i64,i64)>=sqlx::query_as("SELECT cursor_seq,cursor_offset FROM app.assistant_memory_settings s WHERE bot_id=$1 AND bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots') AND enabled=1 AND next_attempt<=$2
-          AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=$1) FOR UPDATE SKIP LOCKED").bind(bot).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let Some((cursor, cursor_offset)) = state else {
-            return Ok(Scheduled::Done(false));
-        };
-        let import:Option<(String,i64,i64,i64)>=sqlx::query_as(r#"SELECT id,from_seq,to_seq,"offset" FROM app.assistant_memory_imports WHERE bot_id=$1 ORDER BY legacy_seq LIMIT 1 FOR UPDATE"#)
-            .bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let (start, end, offset) = import
-            .as_ref()
-            .map_or((cursor, i64::MAX, cursor_offset), |(_, from, to, pos)| {
-                (from.saturating_sub(1), *to, *pos)
-            });
-        self.migration_start(bot).await?;
-        let mut kind = "message-deletion";
-        let mut episode = None;
-        let mut rows = self.review_batch(owner, bot).await?;
-        if rows.is_empty() {
-            kind = "retain";
-            let (input, skipped) = self
-                .retain_sources(bot, start, end, offset, import.is_some(), &[])
-                .await?;
-            if let Some(seq) = skipped {
-                self.advance_retention(bot, import.as_ref().map(|i| i.0.as_str()), seq, 0)
-                    .await?;
-                return Ok(Scheduled::Done(true));
-            }
-            rows = input;
-        }
-        if rows.is_empty() {
-            if let Some((key, _, _, _)) = import.as_ref() {
-                exec!(
-                    self,
-                    "DELETE FROM app.assistant_memory_imports WHERE id=$1",
-                    key
-                );
-                return Ok(Scheduled::Done(true));
-            }
-            if let Some(batch) = self.cleanup_next(owner, bot, proposal).await? {
-                (kind, rows) = batch;
-            } else if proposal.is_some_and(DedupeWindow::advanced) {
-                return Ok(Scheduled::Done(true));
-            } else {
-                (kind, rows) = self.next_topics(owner, bot).await?;
-            }
-            if rows.is_empty() {
-                kind = "episode";
-                if let Some(page) = self.episode_page(owner, bot).await? {
-                    if page.rows.is_empty() {
-                        self.advance_episode(&page.conversation, page.scanned)
-                            .await?;
-                        return Ok(Scheduled::Done(true));
-                    }
-                    episode = Some((page.scanned, page.digest()));
-                    rows = page.rows;
-                }
-            }
-        }
-        if rows.is_empty() {
-            exec!(
-                self,
-                "UPDATE app.assistant_memory_settings SET next_attempt=$2 WHERE bot_id=$1",
-                bot,
-                now() + 5000
-            );
-            return Ok(Scheduled::Done(false));
-        }
-        let ids: Vec<_> = rows.iter().map(|v| string(v, "id").to_owned()).collect();
-        let last = rows
-            .last()
-            .and_then(|v| v["seq"].as_i64())
-            .unwrap_or(cursor);
-        let input = json!(rows);
-        let (last, digest) = episode.unwrap_or_else(|| (last, hash(&canonical(&input))));
-        let organizer = match settings["organizerBotId"].as_str() {
-            Some(target)
-                if organizer::external_kind(kind)
-                    && self.memory_organizer_available(owner, target).await? =>
-            {
-                Some(target.to_owned())
-            }
-            _ => None,
-        };
-        let job = Work {
-            id: id(),
-            bot: bot.into(),
-            kind: kind.into(),
-            organizer,
-            settings,
-            input,
-        };
-        exec!(
-            self,
-            "INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer)
-             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-            &job.id,
-            bot,
-            kind,
-            &ids,
-            digest,
-            job.settings["version"].as_i64().unwrap_or_default(),
-            import.as_ref().map(|v| &v.0),
-            last,
-            now(),job.organizer.as_deref()
-        );
-        Ok(Scheduled::Dispatch(Box::new(job)))
     }
 
     // The outer item owns the work row. Each submission has its own item
@@ -313,6 +157,7 @@ impl PgWrite {
     }
     /// Advance only through the candidates actually visited. A denied,
     /// unavailable or locked candidate remains eligible on the next lap.
+    #[cfg(test)]
     pub async fn memory_batch(
         &mut self,
         owner: &str,
@@ -321,8 +166,10 @@ impl PgWrite {
         allowed: &[String],
         windows: &std::collections::HashMap<String, DedupeWindow>,
     ) -> Result<usize> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
+        if candidates.is_empty() {
+            return Ok(0);
+        }
         let mut total = 0;
         let mut last = None;
         for bot in candidates {
@@ -349,13 +196,7 @@ impl PgWrite {
             last = Some(bot);
         }
         if let Some(bot) = last {
-            exec!(
-                self,
-                "INSERT INTO app.memory_schedule_cursor(wid,after_bot) VALUES(app.current_wid(),$1)
-                ON CONFLICT(wid) DO UPDATE SET after_bot=excluded.after_bot
-                WHERE memory_schedule_cursor.after_bot<>excluded.after_bot",
-                bot
-            );
+            self.memory_visited(owner, bot).await?;
         }
         Ok(total)
     }
@@ -368,7 +209,6 @@ impl PgWrite {
         output: &Value,
         ports: &Ports,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         if exec!(
             self,
@@ -486,12 +326,20 @@ impl PgWrite {
             serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
         let kind = string(w, "kind");
         let mut episode_digest = None;
-        let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
-            self.topic_batch(owner, bot, kind).await?
-        } else if matches!(kind, "classes-v1" | "dedupe-v1") {
+        // Rebuild the submitted slice, not a new selection from the start
+        // of the migration. The exact order and input digest are checked below.
+        let stage = match kind {
+            "topic" | "topic-correction" => Some(Selection::Topics),
+            "migrate" => Some(Selection::Migrate),
+            "classes-v1" => Some(Selection::Classes),
+            _ => None,
+        };
+        let sources: Vec<Value> = if let Some(stage) = stage {
+            self.selection(owner, bot, stage, &ids).await?
+        } else if kind == "dedupe-v1" {
             self.cleanup_batch(owner, bot, kind, &ids).await?
         } else if kind == "message-deletion" {
-            self.review_sources(owner, bot, false).await?
+            self.review_sources(owner, bot, None).await?.0
         } else if kind == "retain" {
             let state: Option<(i64, i64, i64)> = if let Some(key) = w["import_id"].as_str() {
                 sqlx::query_as(r#"SELECT from_seq-1,to_seq,"offset" FROM app.assistant_memory_imports WHERE id=$1 AND bot_id=$2"#).bind(key).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
@@ -687,7 +535,6 @@ impl PgWrite {
         bot: &str,
         conversation: &str,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         if !self.memory_enabled(owner, bot).await? {
             return Ok(false);
@@ -703,39 +550,6 @@ impl PgWrite {
             self.notify_on_commit("memory.due");
         }
         Ok(inserted)
-    }
-
-    // Rebuild the same authorized page at completion. The digest includes
-    // the request identity, so a replacement with identical text is distinct.
-    async fn episode_page(&mut self, owner: &str, bot: &str) -> Result<Option<EpisodePage>> {
-        let Some((conv,after,through,request)):Option<(String,i64,i64,String)>=sqlx::query_as(
-            "SELECT a.conversation_id,a.scan_seq,a.through_seq,a.request_id::text
-             FROM app.memory_episode_requests a JOIN app.conversations c ON c.wid=a.wid AND c.id=a.conversation_id
-             WHERE a.wid=app.current_wid() AND c.owner_user_id=$1 AND c.bot_id=$2 AND c.status='open'
-               AND NOT app.chat_group_execution(c.id)
-             ORDER BY a.created_at,a.conversation_id LIMIT 1").bind(owner).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)? else {return Ok(None)};
-        let mut rows:Vec<Value>=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,
-              'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-            FROM app.chat_visible m WHERE m.owner_user_id=$1 AND m.bot_id=$2 AND m.conversation_id=$3
-              AND m.seq>$4 AND m.seq<=$5 AND m.content NOT IN ('[已遗忘]','[已替换]')
-              AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id)
-              AND NOT EXISTS(SELECT FROM app.topic_delegations d WHERE d.wid=app.current_wid() AND d.task_id=m.task_id
-                AND (m.role='peer' OR (m.role='assistant' AND m.created_at>=d.created_at)))
-              AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='messages' AND h.id=m.id)
-              AND NOT EXISTS(SELECT FROM app.memory_pending_reviews j WHERE j.message_ids::jsonb ? m.id)
-            ORDER BY m.seq LIMIT 128",owner,bot,&conv,after,through);
-        let scanned = if rows.len() == 128 {
-            rows[127]["seq"].as_i64().ok_or(CoreError::Internal)?
-        } else {
-            through
-        };
-        rows.retain(|v| validate_outbound(v).is_ok());
-        Ok(Some(EpisodePage {
-            conversation: conv,
-            request,
-            scanned,
-            rows,
-        }))
     }
 
     async fn advance_episode(&mut self, conversation: &str, seq: i64) -> Result<()> {
@@ -787,69 +601,5 @@ impl PgWrite {
             );
         }
         Ok(())
-    }
-
-    /// Legacy offsets count UTF-16 code units. Always hash the complete
-    /// source and reconstruct the same fragment when a receipt arrives.
-    pub(super) async fn retain_sources(
-        &mut self,
-        bot: &str,
-        cursor: i64,
-        end: i64,
-        offset: i64,
-        import: bool,
-        ids: &[String],
-    ) -> Result<(Vec<Value>, Option<i64>)> {
-        let first = if offset > 0 {
-            cursor
-        } else {
-            cursor.saturating_add(1)
-        };
-        let mut rows:Vec<Value>=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-            FROM app.chat_visible m WHERE m.bot_id=$1 AND m.seq>=$2 AND m.seq<=$3 AND m.role IN ('user','assistant','peer')
-             AND (cardinality($5::text[])=0 OR m.id=ANY($5))
-             AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND ($4 OR m.source_key NOT LIKE 'stock-history:%')
-             AND NOT EXISTS(SELECT FROM app.memory_pending_reviews WHERE message_ids::jsonb ? m.id)
-             AND NOT EXISTS(SELECT FROM app.topic_delegations d WHERE d.task_id=m.task_id AND (m.role='peer' OR (m.role='assistant' AND m.created_at>=d.created_at)))
-             ORDER BY m.seq LIMIT 20",bot,first,end,import,ids);
-        let mut remaining = 12_000usize;
-        let mut batch = Vec::new();
-        let mut skipped = None;
-        for mut src in rows.drain(..) {
-            let start = if src["seq"] == cursor {
-                offset.max(0) as usize
-            } else {
-                0
-            };
-            let text = string(&src, "content");
-            if validate_outbound(&src).is_err() {
-                skipped = src["seq"].as_i64();
-                continue;
-            }
-            let units = text.encode_utf16().collect::<Vec<_>>();
-            if start > units.len() {
-                return Err(error("记忆分片位置已失效"));
-            }
-            let mut until = units.len().min(start + (remaining * 2 / 3).max(1));
-            if until < units.len() && (0xdc00..=0xdfff).contains(&units[until]) {
-                until -= 1;
-            }
-            let fragment = String::from_utf16_lossy(&units[start..until]);
-            let next = if until < units.len() { until } else { 0 };
-            remaining = remaining.saturating_sub(tokens(&fragment));
-            src["sourceHash"] = json!(hash(text));
-            src["nextOffset"] = json!(next);
-            src["content"] = json!(fragment);
-            batch.push(src);
-            if next > 0 || remaining < 256 {
-                break;
-            }
-        }
-        // Only an entirely rejected page may advance without an external
-        // receipt. Mixed pages advance through the last acknowledged source.
-        if !batch.is_empty() || !ids.is_empty() {
-            skipped = None;
-        }
-        Ok((batch, skipped))
     }
 }

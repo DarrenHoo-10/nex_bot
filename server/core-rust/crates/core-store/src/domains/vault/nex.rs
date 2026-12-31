@@ -60,12 +60,11 @@ impl PgWrite {
         if req.write_check().is_none() {
             return Err(SESSION_ENDED);
         }
-        self.lock_workflow().await?;
         if let Some(previous) = self.cli_accept_command(req, receipt).await? {
             return Ok(Outcome::Replay(previous));
         }
         let started = tokio::time::Instant::now();
-        let now = self.vault_lock().await?;
+        let now = self.vault_now().await?;
         let actor = req.actor();
         let audit = Audit::app(&actor, None);
         let requester = format!("cli:{}", req.key);
@@ -82,7 +81,7 @@ impl PgWrite {
                     .await?;
                 let request = string(&out, "requestId")?.to_owned();
                 target_id = Some(request.clone());
-                self.notify_on_commit("vault.cli");
+                self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
                 if op == Secret::Request && req.args["wait"] == true {
                     let delay = req.args["timeoutMs"]
                         .as_f64()
@@ -186,7 +185,7 @@ impl PgWrite {
         Ok(result)
     }
     pub async fn release_cli_wait(&mut self, session: &str, id: &str) -> Result<()> {
-        let now = self.vault_lock().await?;
+        let now = self.vault_now().await?;
         sqlx::query("UPDATE app.vault_wakeups SET next_at=$4 WHERE wid=$1 AND request_id=$2 AND target_id=$3 AND target_kind='cli' AND status='pending'")
             .bind(self.context().wid()).bind(id).bind(session).bind(now).execute(self.connection()).await.map_err(db_error)?;
         self.notify_on_commit("vault.wake");

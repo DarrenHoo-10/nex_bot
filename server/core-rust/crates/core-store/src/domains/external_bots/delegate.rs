@@ -40,7 +40,6 @@ impl PgWrite {
         content: &str,
         source: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         trusted(self.context())?;
         if !(source.starts_with("secret-submit:") || source.starts_with("secret-dismiss:")) {
             return Err(CoreError::Forbidden);
@@ -54,7 +53,6 @@ impl PgWrite {
         content: &str,
         client: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         owner(self, "无权发送消息")?;
         let source = format!("agent-input:{bot}:{client}");
         let msg = self
@@ -161,7 +159,7 @@ impl PgWrite {
         message: &str,
     ) -> Result<Value> {
         trusted(self.context())?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let wid = self.context().wid();
         let (name,conversation,session):(String,String,String)=sqlx::query_as("SELECT to_jsonb(b)->>'name',t.conversation_id,to_jsonb(t)->>'authorized_session_id'
  FROM app.tasks t JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
@@ -207,7 +205,6 @@ impl PgWrite {
         call: &str,
         target: &str,
     ) -> Result<Option<Value>> {
-        self.lock_workflow().await?;
         trusted(self.context())?;
         let wid = self.context().wid();
         let reply:Option<String>=sqlx::query_scalar("SELECT reply_id FROM app.external_bot_delegations WHERE wid=$1 AND call_id=$2 AND bot_id=$3 AND closed_at IS NULL AND reply_id IS NOT NULL FOR UPDATE")
@@ -232,7 +229,7 @@ impl PgWrite {
     }
     pub async fn sweep_delegations(&mut self, port: &Port, restart: bool) -> Result<()> {
         trusted(self.context())?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let wid = self.context().wid();
         let due:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(d)||jsonb_build_object('name',coalesce(nullif(to_jsonb(b)->>'name',''),'外部助手')) FROM app.external_bot_delegations d LEFT JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id)
  WHERE d.wid=$1 AND closed_at IS NULL AND ((reply_id IS NOT NULL AND ($3 OR coalesce(wait_until,0)<=$2)) OR d.created_at<=$2::bigint-86400000) ORDER BY d.created_at,d.message_seq LIMIT 50 FOR UPDATE OF d SKIP LOCKED")

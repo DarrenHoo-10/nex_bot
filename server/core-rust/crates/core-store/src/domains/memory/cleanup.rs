@@ -1,5 +1,4 @@
 use super::*;
-use read::permitted_memories;
 pub(super) fn classify(
     answer: &Value,
     legacy: &str,
@@ -29,6 +28,22 @@ pub(super) fn classify(
     )
 }
 impl PgWrite {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) async fn legacy_classes(&mut self, owner: &str, bot: &str) -> Result<Vec<Value>> {
+        let visible = read::permitted_memories();
+        let sql=format!("WITH visible AS ({visible})
+                SELECT jsonb_build_object('id',m.id,'seq',m.legacy_seq,'version',m.version,'title',m.title,'content',left(m.content,600),'kind',m.kind,
+                 'roles',coalesce((SELECT jsonb_agg(coalesce(s.role,'episode') ORDER BY r.ord)
+                 FROM app.assistant_memory_refs r
+                 LEFT JOIN app.message s ON s.wid=r.wid AND s.id=r.ref_id
+                 WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL),'[]'))
+                FROM app.assistant_memories m JOIN visible v ON v.wid=m.wid AND v.id=m.id
+                JOIN app.assistant_memory_migrations q ON q.bot_id=m.bot_id AND q.name='classes-v1'
+                WHERE m.bot_id=$3 AND m.asserted_by IS NULL AND m.kind IN ('fact','experience') AND q.state='running'
+                  AND m.legacy_seq>q.triaged_rowid AND m.legacy_seq<=q.snapshot_rowid ORDER BY m.legacy_seq LIMIT 40");
+        Ok(vals!(self, &sql, owner, false, bot))
+    }
+
     pub(super) async fn cleanup_batch(
         &mut self,
         owner: &str,
@@ -36,18 +51,10 @@ impl PgWrite {
         kind: &str,
         ids: &[String],
     ) -> Result<Vec<Value>> {
-        let visible = permitted_memories();
-        if kind == "classes-v1" {
-            let sql=format!("WITH visible AS ({visible})
-                SELECT jsonb_build_object('id',m.id,'seq',m.legacy_seq,'version',m.version,'title',m.title,'content',left(m.content,600),'kind',m.kind,
-                 'roles',coalesce((SELECT jsonb_agg(coalesce(s.role,'episode') ORDER BY r.ord)
-                 FROM jsonb_array_elements(m.refs_json::jsonb) WITH ORDINALITY r(ref,ord)
-                 LEFT JOIN app.message s ON s.id=r.ref->>'id'),'[]'))
-                FROM app.assistant_memories m JOIN visible v ON v.wid=m.wid AND v.id=m.id
-                JOIN app.assistant_memory_migrations q ON q.bot_id=m.bot_id AND q.name='classes-v1'
-                WHERE m.bot_id=$3 AND m.asserted_by IS NULL AND m.kind IN ('fact','experience') AND q.state='running'
-                  AND m.legacy_seq>q.triaged_rowid AND m.legacy_seq<=q.snapshot_rowid ORDER BY m.legacy_seq LIMIT 40");
-            return Ok(vals!(self, &sql, owner, false, bot));
+        // A concurrent classes migration needs its own bounded read plan.
+        // Never fall back to discovering the batch in a writer.
+        if kind != "dedupe-v1" {
+            return Err(CoreError::Conflict);
         }
         if ids.len() != 2 {
             return Ok(vec![]);
@@ -235,7 +242,13 @@ impl PgWrite {
             || a["sensitivity"] == "restricted";
         let refs: Value = val!(
             self,
-            "SELECT coalesce(jsonb_agg(DISTINCT r),'[]') FROM app.assistant_memories m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) r WHERE m.id IN ($1,$2)",
+            "WITH pair AS MATERIALIZED (
+                 SELECT wid,id,refs_json::jsonb AS refs FROM app.assistant_memories
+                 WHERE wid=app.current_wid() AND id IN ($1,$2)
+             )
+             SELECT coalesce(jsonb_agg(DISTINCT (m.refs -> ((r.ord-1)::int))),'[]')
+             FROM pair m JOIN app.assistant_memory_refs r ON (r.wid,r.memory_id)=(m.wid,m.id)
+             WHERE r.history_version IS NULL",
             keep,
             drop
         );

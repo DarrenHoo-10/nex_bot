@@ -88,6 +88,19 @@ impl ToolGate {
     }
 }
 pub trait ToolBindings: Send + Sync {
+    fn model_media<'a>(
+        &'a self,
+        _run: &'a Run,
+        _reference: &'a str,
+        _offset: u64,
+        _limit: u32,
+        _call: &'a Call,
+    ) -> Pending<'a, (String, bool)> {
+        Box::pin(async { Err(CoreError::NotFound) })
+    }
+    fn prompt_devices<'a>(&'a self, _tx: &'a mut PgWrite, _phone: bool) -> Pending<'a, Vec<Value>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     /// Normalize the selector only. D27 resolves its type and current state.
     fn memory_target(&self, _action: &str, _args: &Value) -> Result<Value> {
         Err(CoreError::Forbidden)
@@ -147,9 +160,15 @@ impl Subject {
 }
 // Both proposal and revalidation derive the gate from the very row
 // captured in the review. No second query can race the reviewed level.
-fn effective_gate(action: &str, args: &Value, review: &Value, baseline: ToolGate) -> ToolGate {
+fn effective_gate(
+    action: &str,
+    args: &Value,
+    review: &Value,
+    connector_tool: Option<&Value>,
+    baseline: ToolGate,
+) -> ToolGate {
+    use core_domain::domains::runtime::risk;
     match action {
-        "memory.delete" if args["purge"] == true => ToolGate::Standard,
         "memory.access" if review["after"].as_str() < review["before"].as_str() => ToolGate::Always,
         "device.computer" if args["risk"] == "dangerous" => ToolGate::Always,
         "device.computer"
@@ -157,7 +176,71 @@ fn effective_gate(action: &str, args: &Value, review: &Value, baseline: ToolGate
         {
             ToolGate::Direct
         }
+        "device.exec" => {
+            if args["risk"] == "dangerous"
+                || risk::command_needs_approval(
+                    args["command"].as_str().unwrap_or_default(),
+                    args["risk"] == "standard",
+                )
+            {
+                ToolGate::Standard
+            } else {
+                ToolGate::Direct
+            }
+        }
+        "connector.call" => {
+            if args["risk"] == "dangerous" || risk::connector_needs_approval(args, connector_tool) {
+                ToolGate::Standard
+            } else {
+                ToolGate::Direct
+            }
+        }
+        "cli.start" | "cli.send" | "cli.interrupt" | "agent.create" | "agent.update"
+        | "memory.delete" | "memory.forget" | "skill.delete" | "secret.delete" => {
+            ToolGate::Standard
+        }
         _ => baseline,
+    }
+}
+
+async fn connector_info<M: Send>(
+    tx: &mut PgTx<M>,
+    action: &str,
+    args: &Value,
+) -> Result<(Option<i64>, Option<Value>)> {
+    if action != "connector.call" {
+        return Ok((None, None));
+    }
+    let Some(connector_id) = args["connectorId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok((None, None));
+    };
+    let tool_name = args["tool"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match tx.assistant_connector(connector_id).await {
+        Ok(connector) => {
+            let version = connector["version"].as_i64();
+            let tool = tool_name.and_then(|name| {
+                connector["tools"]
+                    .as_array()
+                    .and_then(|list| list.iter().find(|item| item["name"] == name))
+                    .cloned()
+            });
+            Ok((version, tool))
+        }
+        Err(
+            CoreError::Invalid
+            | CoreError::Forbidden
+            | CoreError::Unauthorized
+            | CoreError::NotFound
+            | CoreError::Legacy { .. },
+        ) => Ok((None, None)),
+        Err(e) => Err(e),
     }
 }
 fn target(action: &str, args: &Value, bot: &str) -> (&'static str, String) {
@@ -243,12 +326,17 @@ impl Workspace {
                 (phone, avatar) = client_input(tx, task).await?;
             }
         }
+        let standard = tx
+            .approval_mode(bot)
+            .await?
+            .is_some_and(|(mode, _)| mode == "standard");
         Ok(Grants {
             source,
             allowed,
             origin,
             phone,
             avatar,
+            standard,
         })
     }
     async fn subject<M: Send>(&self, tx: &mut PgTx<M>, task: &str) -> Result<Subject> {
@@ -344,8 +432,7 @@ impl Workspace {
         run: &Run,
         intent: &Intent,
     ) -> Result<Authorization> {
-        tx.lock_workflow().await?;
-        tx.assert_run(run).await?;
+        // propose() validates the requesting generation before policy lookup.
         let task = run.task.as_deref().ok_or(CoreError::Forbidden)?;
         let s = self.subject(tx, task).await?;
         if s.bot != run.bot || s.conversation != run.conversation {
@@ -357,6 +444,7 @@ impl Workspace {
         let rule = self.tools.rule(action);
         let mut gate = Gate::Reject;
         let mut local_version = None;
+        let mut connector_version = None;
         let mut pins = json!({});
         let mut mismatch = false;
         let mut approval = false;
@@ -399,6 +487,8 @@ impl Workspace {
                 if device {
                     local_version = local_grant(tx, &id).await?;
                 }
+                let (conn_version, conn_tool) = connector_info(tx, action, &args).await?;
+                connector_version = conn_version;
                 let group = tx
                     .check_group_tool(&self.bridge(), task, action, &args)
                     .await;
@@ -438,7 +528,8 @@ impl Workspace {
                     && (!has_refs || s.secret_channel().is_some())
                     && (!device || local_version.is_some())
                 {
-                    let required = effective_gate(action, &args, &review, rule.gate);
+                    let required =
+                        effective_gate(action, &args, &review, conn_tool.as_ref(), rule.gate);
                     requested = Some(required.label());
                     approval = mismatch
                         || required == ToolGate::Always
@@ -452,7 +543,9 @@ impl Workspace {
                         && required == ToolGate::Standard
                         && catalog::missing(action, &intent.arguments)?.is_none()
                     {
-                        let facts = approval_facts(&s, action, &args, "", local_version);
+                        let resource_version = local_version.or(connector_version).unwrap_or(0);
+                        let facts =
+                            approval_facts(&s, action, &args, "", local_version, resource_version);
                         remembered = tx.approval_rule(&facts).await?;
                     }
                     gate = if approval && remembered.is_none() {
@@ -468,7 +561,8 @@ impl Workspace {
         } else {
             None
         };
-        let mut facts = json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":local_version.unwrap_or(0),"localVersion":local_version,"requireApproval":approval,
+        let resource_version = local_version.or(connector_version).unwrap_or(0);
+        let mut facts = json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":resource_version,"localVersion":local_version,"requireApproval":approval,
               "coveredByPlan":plan,"vaultVersions":pins,"secretOriginMismatch":mismatch,
               "rule":remembered,"private":s.private,"channel":s.channel,"public":s.public,"rememberDisabled":mismatch || matches!(action,"plan.propose"|"user.avatar"|"memory.access") || (action == "device.computer" && args["risk"] == "dangerous")});
         if action.starts_with("memory.") {
@@ -542,7 +636,8 @@ impl Workspace {
                 | CoreError::TooLarge => CoreError::Forbidden,
                 other => other,
             })?;
-        let required = effective_gate(&op.action, &args, &review, rule.gate);
+        let (connector_version, conn_tool) = connector_info(tx, &op.action, &args).await?;
+        let required = effective_gate(&op.action, &args, &review, conn_tool.as_ref(), rule.gate);
         if (op.action.starts_with("memory.")
             && (snapshot["memoryReview"] != review
                 || snapshot["requestedGate"] != required.label()
@@ -588,7 +683,7 @@ impl Workspace {
         } else {
             None
         };
-        let resource_version = local_active.unwrap_or(0);
+        let resource_version = local_active.or(connector_version).unwrap_or(0);
         if local_snapshot != local_active || snapshot["resourceVersion"] != resource_version {
             return Err(CoreError::Forbidden);
         }
@@ -627,6 +722,7 @@ impl Workspace {
                             &json!(op.args),
                             &op.hash,
                             policy.local_active,
+                            policy.resource_version,
                         ))
                         .await?
                         .as_deref()
@@ -666,7 +762,7 @@ impl Workspace {
             return Ok(());
         }
         let rule = self.tools.rule(&op.action).ok_or(CoreError::Forbidden)?;
-        // The same transaction already verified the approval under lock_workflow.
+        // The same transaction already verified the approval.
         // Only a proven read retry may arrive here after the first sending attempt.
         let (device, retry): (bool, bool) = get!(
             tx,
@@ -691,6 +787,7 @@ impl Workspace {
             &json!(op.args),
             &op.hash,
             policy.local_active,
+            policy.resource_version,
         );
         facts.device = device;
         let effect = (rule.remote || device).then(|| Effect {
@@ -743,6 +840,7 @@ fn approval_facts(
     args: &Value,
     hash: &str,
     local: Option<i64>,
+    resource: i64,
 ) -> approvals::Call {
     approvals::Call {
         bot: s.bot.clone(),
@@ -750,7 +848,7 @@ fn approval_facts(
         args: args.clone(),
         argument_hash: hash.into(),
         policy: s.version,
-        resource: local.unwrap_or(0),
+        resource,
         live: true,
         device: local.is_some(),
         local_snapshot: local,
@@ -1013,5 +1111,150 @@ mod tests {
             &json!({"risk":"dangerous","riskReason":"required"}),
             false
         ));
+    }
+
+    #[test]
+    fn effective_gate_aligns_with_risk_classifier_and_preserves_computer_guardrail() {
+        let empty = Value::Null;
+        // device.exec: ordinary read-only commands pass directly; risky commands require Standard.
+        assert_eq!(
+            effective_gate(
+                "device.exec",
+                &json!({"action":"device.exec","command":"ls -la"}),
+                &empty,
+                None,
+                ToolGate::Standard,
+            ),
+            ToolGate::Direct
+        );
+        assert_eq!(
+            effective_gate(
+                "device.exec",
+                &json!({"action":"device.exec","command":"rm -rf tmp","risk":"standard"}),
+                &empty,
+                None,
+                ToolGate::Standard,
+            ),
+            ToolGate::Standard
+        );
+        assert_eq!(
+            effective_gate(
+                "device.exec",
+                &json!({"action":"device.exec","command":"ls -la","risk":"dangerous"}),
+                &empty,
+                None,
+                ToolGate::Standard,
+            ),
+            ToolGate::Standard
+        );
+
+        // device.computer: dangerous stays Always; read-only stays Direct; mutations stay Standard.
+        assert_eq!(
+            effective_gate(
+                "device.computer",
+                &json!({"action":"device.computer","operation":"click","risk":"dangerous"}),
+                &empty,
+                None,
+                ToolGate::Standard,
+            ),
+            ToolGate::Always
+        );
+        assert_eq!(
+            effective_gate(
+                "device.computer",
+                &json!({"action":"device.computer","operation":"get_window_state"}),
+                &empty,
+                None,
+                ToolGate::Standard,
+            ),
+            ToolGate::Direct
+        );
+        assert_eq!(
+            effective_gate(
+                "device.computer",
+                &json!({"action":"device.computer","operation":"click"}),
+                &empty,
+                None,
+                ToolGate::Standard,
+            ),
+            ToolGate::Standard
+        );
+
+        // connector.call: readOnlyHint allows safe queries, while destructiveHint / verbs / SQL / dangerous gate.
+        let read_tool = json!({"name":"search","annotations":{"readOnlyHint":true}});
+        let destructive_tool =
+            json!({"name":"search","annotations":{"readOnlyHint":true,"destructiveHint":true}});
+        assert_eq!(
+            effective_gate(
+                "connector.call",
+                &json!({"action":"connector.call","tool":"search"}),
+                &empty,
+                Some(&read_tool),
+                ToolGate::Standard,
+            ),
+            ToolGate::Direct
+        );
+        assert_eq!(
+            effective_gate(
+                "connector.call",
+                &json!({"action":"connector.call","tool":"search"}),
+                &empty,
+                Some(&destructive_tool),
+                ToolGate::Standard,
+            ),
+            ToolGate::Standard
+        );
+        assert_eq!(
+            effective_gate(
+                "connector.call",
+                &json!({"action":"connector.call","tool":"execute_query","parameters":{"sql":"DELETE FROM notes"},"risk":"standard"}),
+                &empty,
+                Some(&read_tool),
+                ToolGate::Standard,
+            ),
+            ToolGate::Standard
+        );
+        assert_eq!(
+            effective_gate(
+                "connector.call",
+                &json!({"action":"connector.call","tool":"sendEmail","risk":"standard"}),
+                &empty,
+                Some(&read_tool),
+                ToolGate::Standard,
+            ),
+            ToolGate::Standard
+        );
+
+        // cli mutations, agent mutations, and both ordinary + purge memory.delete require Standard.
+        for action in [
+            "cli.start",
+            "cli.send",
+            "cli.interrupt",
+            "agent.create",
+            "agent.update",
+            "memory.delete",
+        ] {
+            assert_eq!(
+                effective_gate(
+                    action,
+                    &json!({"action": action}),
+                    &empty,
+                    None,
+                    ToolGate::Direct,
+                ),
+                ToolGate::Standard,
+                "{action}"
+            );
+        }
+        assert_eq!(
+            effective_gate(
+                "memory.delete",
+                &json!({"action":"memory.delete","purge":true}),
+                &empty,
+                None,
+                ToolGate::Standard,
+            ),
+            ToolGate::Standard
+        );
     }
 }

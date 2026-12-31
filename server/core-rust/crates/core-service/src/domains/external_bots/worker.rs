@@ -7,6 +7,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &[SWEEP],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<External>()?;
@@ -30,11 +31,11 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["groups.external", core_store::postgres::topics::OUTBOX],
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 // relay_group_wake enters D13 after claiming outbox rows.
-                tx.lock_workflow().await?;
                 if run.stop.is_cancelled() {
                     return Ok(None);
                 }
@@ -63,25 +64,34 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: WAKE,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[WAKE, core_store::postgres::topics::OUTBOX],
         run: |run| {
             Box::pin(async move {
                 if run.stop.is_cancelled() {
                     return Ok(None);
                 }
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.lock_workflow().await?;
-                tx.recover_effects().await?;
-                if run.stop.is_cancelled() {
-                    return Ok(None);
-                }
-                let due = tx.claim_due(WAKE, 4).await?;
-                if run.stop.is_cancelled() {
-                    return Ok(None);
-                }
-                let full = due.len() == 4;
-                tx.commit().await?;
+                let store = run.state.store()?;
+                let (due, full) = {
+                    let _permit =
+                        jobs::acquire_db_permit(&run.state, WAKE, &store.revoked()).await?;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let mut tx = store.write(&run.context, &run.fence).await?;
+                    tx.recover_effects().await?;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let due = tx.claim_due(WAKE, 4).await?;
+                    if run.stop.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let full = due.len() == 4;
+                    tx.commit().await?;
+                    (due, full)
+                };
                 let results = stream::iter(due)
                     .map(|a| send(&run, a))
                     .buffer_unordered(4)
@@ -104,6 +114,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[organizer::JOB],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<External>()?;
@@ -139,7 +150,6 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     let key = run.state.service::<VaultKey>()?;
     let svc = port.services(&key);
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
     if run.stop.is_cancelled() {
         tx.release_unsent_external(&a, false).await?;
         tx.commit().await?;
@@ -173,7 +183,6 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     }
     .await;
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
     if run.stop.is_cancelled() {
         tx.release_unsent_external(&a, false).await?;
         return tx.commit().await.map(|_| ());
@@ -254,7 +263,6 @@ async fn fetch(
     let mut opened = false;
     let result: Result<Option<Value>> = async {
         let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.lock_workflow().await?;
         if run.stop.is_cancelled() {
             tx.release_unsent_external(a, false).await?;
             return tx.commit().await.map(|_| None);
@@ -278,7 +286,6 @@ async fn fetch(
         };
         let mut addresses = first.map_err(|_| error(400, "域名解析超时"))??;
         let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.lock_workflow().await?;
         if !tx.external_fetch_live(job).await? {
             return Err(CoreError::Forbidden);
         }

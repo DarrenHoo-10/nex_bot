@@ -191,7 +191,7 @@ describe("joining the daemon", () => {
     expect([...(daemons.threads(HOME) ?? [])]).toEqual([THREAD]);
   });
 
-  it("forwards native thread/prediction/updated completed payloads and ignores failed ones", async () => {
+  it("ignores retired thread/prediction/updated events", async () => {
     const { server, daemons, emitted } = track(setup());
     await daemons.refresh(HOME);
     server.push({
@@ -206,10 +206,7 @@ describe("joining the daemon", () => {
       method: "thread/prediction/updated",
       params: { threadId: THREAD, sourceTurnId: "turn-3", result: { type: "failed" } },
     });
-    expect(emitted).toEqual([
-      { type: "cli.suggestion", ref: `codex:${THREAD}`, text: "运行测试 验证修复", turnId: "turn-1" },
-      { type: "cli.suggestion", ref: `codex:${THREAD}`, text: "", turnId: "turn-2" },
-    ]);
+    expect(emitted).toEqual([]);
   });
 
   it("follows the pages of the thread list and ignores malformed ids", async () => {

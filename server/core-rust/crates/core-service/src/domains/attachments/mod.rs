@@ -1,4 +1,6 @@
 mod media;
+#[cfg(feature = "site")]
+pub(crate) use media::compact;
 mod objects;
 pub mod oss;
 mod preview;
@@ -72,6 +74,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["attachments.archive"],
         run: |run| Box::pin(objects::sweep(run)),
     },
     jobs::Job {
@@ -79,6 +82,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["attachments.objects", core_store::postgres::topics::OUTBOX],
         run: |run| Box::pin(objects::drain(run)),
     },
 ];
@@ -110,7 +114,6 @@ async fn save(
     .map_err(|_| CoreError::Internal)??;
     files.auth.recheck(&ctx, &call).await?;
     let mut tx = app.store()?.write(&ctx, &fence).await?;
-    tx.lock_workflow().await?;
     let bot = match &input {
         Archive::Cancel(_, bot) => bot,
         Archive::Part(data) => &data.file.bot_id,
@@ -128,13 +131,7 @@ async fn save(
                 .map(|o| o.key(&data.file.id))
                 .transpose()?;
 
-            if data.part.as_ref().is_none_or(|p| p.index == 0)
-                && objects::sweep_page(&mut tx, &files, now_ms(), None).await?
-            {
-                tx.notify_on_commit("attachments.archive");
-            }
-            let cli = files.references.cli_bytes(&mut tx).await?;
-            tx.save_attachment(data, id, cli, key.as_deref()).await?
+            tx.save_attachment(data, id, key.as_deref()).await?
         }
     };
     tx.commit().await?;
@@ -158,7 +155,7 @@ fn denied() -> CoreError {
 /// Exact upper bound on the outer base64 ciphertext length produced by
 /// `WorkspaceCipher::encrypt(STANDARD.encode(raw))` for `raw.len() <= max_bytes`,
 /// clamped to `MAX_OBJECT`.
-fn ciphertext_bound(max_bytes: usize) -> usize {
+pub(crate) fn ciphertext_bound(max_bytes: usize) -> usize {
     let inner_b64 = (max_bytes as u128).div_ceil(3).saturating_mul(4);
     let frame = inner_b64.saturating_add(28);
     let outer_b64 = frame.div_ceil(3).saturating_mul(4);
@@ -294,7 +291,7 @@ impl Files {
 
 /// Best-effort background persistence for a staged attachment whose encrypted
 /// local bytes were already committed in Postgres. Always runs outside any DB
-/// transaction or workflow lock; failures leave the D14 `attachment.put` outbox
+/// transaction. Background failures leave the D14 `attachment.put` outbox
 /// intact for retry while the local encrypted copy remains readable.
 pub(crate) async fn persist_staged(
     app: AppState,

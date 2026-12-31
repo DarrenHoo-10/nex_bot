@@ -11,7 +11,6 @@ impl Workspace {
         creator: &str,
         data: &Value,
     ) -> Result<String> {
-        tx.lock_workflow().await?;
         let (_, _, external) = self.profile_row(tx, creator).await?;
         if external {
             return Err(CoreError::Forbidden);
@@ -142,9 +141,6 @@ impl Workspace {
         args: &Value,
     ) -> Result<Value> {
         let op = c.operation;
-        if args.get("topic").is_some() {
-            return Err(workspace::dependency("D27 topic delegation"));
-        }
         let target = bots::text(&args["botId"], 100)?;
         let message = bots::text(&args["message"], 16000)?;
         let message = tx.vault_redact(&self.vault, message).await?;
@@ -158,6 +154,9 @@ impl Workspace {
             return Err(invalid("委派深度超限或形成循环"));
         }
         if external {
+            if args.get("topic").is_some() {
+                return Err(invalid("外部助手不能接收私有主题委派"));
+            }
             return tx
                 .delegate_external(
                     &crate::domains::external_bots::Services {
@@ -203,6 +202,13 @@ impl Workspace {
         ) {
             return Err(CoreError::Forbidden);
         }
+        if let Some(topic) = args.get("topic") {
+            if c.public || !tx.memory_local_request(&op.task).await? {
+                return Err(CoreError::Forbidden);
+            }
+            tx.note_topic_delegation(&op.task, &op.call_id, target, bots::text(topic, 200)?)
+                .await?;
+        }
         let (creator, _, _) = self.profile_row(tx, &c.bot).await?;
         let (conv, child) = bridge
             .start(
@@ -233,7 +239,6 @@ impl PgWrite {
         c: &ToolContext<'_>,
         file: Option<&str>,
     ) -> Result<(String, i64)> {
-        self.lock_workflow().await?;
         let (content,version):(String,i64)=get!(self,"SELECT m.content,(a.authorization_snapshot_json::jsonb->>'avatarVersion')::bigint
             FROM app.chat_visible m JOIN app.tool_calls a ON (a.task_id,a.bot_id,a.conversation_id)=(m.task_id,m.bot_id,m.conversation_id)
             WHERE a.wid=app.current_wid() AND a.id=$1 AND a.status='executing' AND a.tool_name='user.avatar' AND m.task_id=$2
@@ -248,7 +253,6 @@ impl PgWrite {
 
 impl Workspace {
     pub async fn archive_peer(&self, tx: &mut PgWrite, bot: &str) -> Result<()> {
-        tx.lock_workflow().await?;
         tx.retire_group_lead(&self.bridge(), bot).await?;
         tx.archive_team_bot(&self.cipher, bot).await?;
         let time = now();

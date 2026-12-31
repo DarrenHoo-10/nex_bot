@@ -400,6 +400,7 @@ const esbuildCommon = {
 await Promise.all([
   build({ ...esbuildCommon, entryPoints: [path.join(root, "server/personal-os/client-node.ts")], outfile: path.join(output, "client-node/client-node.js") }),
   build({ ...esbuildCommon, entryPoints: [path.join(root, "server/personal-os/desktop-daemon.ts")], outfile: path.join(output, "client-node/desktop-daemon.js") }),
+  build({ ...esbuildCommon, entryPoints: [path.join(root, "server/personal-os/cli-agents-node/stdio-proxy-host.ts")], outfile: path.join(output, "client-node/stdio-proxy-host.js") }),
 ]);
 
 // Bundle-anchored integrity manifest shipped inside the signed main install (`$INSTDIR/resources/client-executor/runtime-manifest.json`, R11 / S2.25 / S2.26).

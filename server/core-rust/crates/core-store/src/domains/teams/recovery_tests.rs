@@ -29,7 +29,6 @@ const HEAD: &str =
     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());";
 
 async fn seed_sweep(tx: &mut PgWrite, runs: i32) {
-    tx.lock_workflow().await.unwrap();
     let now = tx.team_time().await.unwrap();
     sqlx::query(
         "INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at,next_check)
@@ -578,7 +577,6 @@ async fn repeated_confirmation_is_idempotent_and_sweep_keeps_live_work_and_unkno
             Err(CoreError::Conflict)
         );
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.cursor().await.unwrap(), cursor);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
@@ -1164,4 +1162,69 @@ async fn inline_reply_cannot_claim_another_request() {
         tx.commit().await.unwrap();
     }
     isolated(scenario).await
+}
+
+#[path = "concurrency_tests.rs"]
+mod concurrency_tests;
+
+#[tokio::test]
+async fn terminal_lead_has_one_outstanding_pointer_per_unread_batch() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, session_tests::SEED).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut live = facts();
+        live.sessions.insert(
+            live.key.clone(),
+            json!({"sendVia":"terminal","online":true,"engine":"pi"}),
+        );
+        let report = |body: &str| json!({"sender":"worker:w","recipient":"lead","type":"report","subject":"task","body":body});
+        let sent = json!({"ok":true,"status":"sent"});
+        let first = tx
+            .team_mail(&cipher, "r", report("first"), 1)
+            .await
+            .unwrap();
+        let job = tx
+            .team_claim_background(&cipher, false, false, &live)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.operation["mailId"], first);
+        tx.team_settle(&cipher, &job, &sent).await.unwrap();
+        let second = tx
+            .team_mail(&cipher, "r", report("second"), 2)
+            .await
+            .unwrap();
+        assert!(
+            tx.team_claim_background(&cipher, false, false, &live)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut inbox = start("read-all");
+        inbox.command = "inbox".into();
+        inbox.args = json!({});
+        let read = tx.team_call(&inbox, &live, &cipher).await.unwrap();
+        assert_eq!(read["data"]["messages"][0]["id"], first);
+        assert_eq!(read["data"]["messages"][1]["id"], second);
+
+        // A still-unread direct card must not suppress a terminal wakeup,
+        // and a wakeup must not suppress a later direct card.
+        for (seq, via) in [(3, "rpc"), (4, "terminal"), (5, "rpc")] {
+            live.sessions.get_mut(&live.key).unwrap()["sendVia"] = via.into();
+            let id = tx.team_mail(&cipher, "r", report(via), seq).await.unwrap();
+            let next = tx
+                .team_claim_background(&cipher, false, false, &live)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.operation["mailId"], id);
+            tx.team_settle(&cipher, &next, &sent).await.unwrap();
+        }
+    }
+    isolated(scenario).await;
 }

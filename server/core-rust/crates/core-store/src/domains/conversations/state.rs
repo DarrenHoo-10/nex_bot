@@ -39,21 +39,90 @@ impl PgRead {
             .bind(owner).fetch_all(self.connection()).await.map_err(db_error)
     }
 
+    async fn inbox_index(
+        &mut self,
+        owner: &str,
+        view: Option<&crate::postgres::views::Fill<crate::postgres::views::Inbox>>,
+    ) -> Result<std::sync::Arc<crate::postgres::views::Inbox>> {
+        use crate::postgres::views::Inbox;
+        let mut entries = std::collections::HashMap::new();
+        let mut changed = None;
+        if let Some(view) = view
+            && let Some(old) = &view.previous
+            && old.owner == owner
+        {
+            entries.clone_from(&old.entries);
+            for key in &view.dirty {
+                entries.remove(key);
+            }
+            changed = Some(view.dirty.iter().cloned().collect::<Vec<_>>());
+        }
+        let rows = sqlx::query_as::<_, (String, Value, Option<String>, Option<String>)>(
+            include_str!("state_inbox.sql"),
+        )
+        .bind(owner)
+        .bind(changed)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for (id, fields, last, alert) in rows {
+            entries.insert(id, (fields, last, alert));
+        }
+        Ok(std::sync::Arc::new(Inbox {
+            owner: owner.to_owned(),
+            entries,
+        }))
+    }
+
     pub async fn state_inboxes(
         &mut self,
         compact: bool,
     ) -> Result<std::collections::HashMap<String, (Value, Option<Value>)>> {
         let owner = user(self.context())?.to_owned();
-        let rows =
-            sqlx::query_as::<_, (String, Value, Option<Value>)>(include_str!("state_inbox.sql"))
-                .bind(owner)
-                .bind(compact)
-                .fetch_all(self.connection())
-                .await
-                .map_err(db_error)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, fields, alert)| (id, (fields, alert)))
-            .collect())
+        let index = match self.inbox_cache_generation() {
+            Some(view) => {
+                let loaded = view
+                    .data
+                    .get_or_try_init(|| self.inbox_index(&owner, Some(&view)))
+                    .await?;
+                if loaded.owner == owner {
+                    loaded.clone()
+                } else {
+                    self.inbox_index(&owner, None).await?
+                }
+            }
+            None => self.inbox_index(&owner, None).await?,
+        };
+        let mut out = std::collections::HashMap::with_capacity(index.entries.len());
+        if index.entries.is_empty() {
+            return Ok(out);
+        }
+        let mut bots = Vec::new();
+        let mut latest = Vec::new();
+        let mut alerts = Vec::new();
+        for (bot, (_, last, alert)) in &index.entries {
+            bots.push(bot.as_str());
+            latest.push(last.as_deref());
+            alerts.push(alert.as_deref());
+        }
+        let rows = sqlx::query_as::<_, (String, Value, Option<Value>)>(include_str!(
+            "state_inbox_details.sql"
+        ))
+        .bind(bots)
+        .bind(latest)
+        .bind(alerts)
+        .bind(compact)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for (bot, mut detail, alert) in rows {
+            let (fields, _, _) = index.entries.get(&bot).ok_or(CoreError::Internal)?;
+            detail
+                .as_object_mut()
+                .ok_or(CoreError::Internal)?
+                .extend(fields.as_object().ok_or(CoreError::Internal)?.clone());
+            out.insert(bot, (detail, alert));
+        }
+        Ok(out)
     }
 }

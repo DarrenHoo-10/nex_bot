@@ -77,6 +77,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(30)),
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
         run: |r| Box::pin(sync::reports(r)),
     },
     jobs::Job {
@@ -84,6 +85,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
         run: |r| Box::pin(sync::history(r)),
     },
 ];
@@ -596,7 +598,6 @@ async fn change(
         return Ok(reply(200, w.compact(&h, &row, session, legacy).await?));
     }
     let mut tx = w.write().await?;
-    tx.lock_workflow().await?;
     tx.finance_current(&row).await?;
     let (status, body) = if uri.path().ends_with("/delete") {
         tx.finance_delete_alias(&h, legacy).await?;

@@ -1,21 +1,23 @@
 use super::*;
 use read::SOURCES;
+mod sources;
+pub(super) use sources::private_grant;
 
 // The same authorization and hash check is used for the model excerpts
 // and for the full set retained by a keep decision. Never fall back from
 // an episode identifier to a message with the same textual identifier.
 const LIVE_REFS: &str = r#"
- FROM jsonb_array_elements(m.refs_json::jsonb) WITH ORDINALITY r(ref,ord)
+ FROM app.assistant_memory_refs r
  CROSS JOIN LATERAL (
    SELECT x.id,x.bot_id,x.content FROM originals x
-     WHERE NOT starts_with(r.ref->>'id','episode:') AND x.id=r.ref->>'id'
+     WHERE NOT starts_with(r.ref_id,'episode:') AND x.id=r.ref_id AND x.content_hash=r.ref_hash
    UNION ALL SELECT 'episode:'||e.id,e.bot_id,e.body FROM episodes e
-     WHERE starts_with(r.ref->>'id','episode:') AND e.id=substr(r.ref->>'id',9)
+     WHERE starts_with(r.ref_id,'episode:') AND e.id=substr(r.ref_id,9) AND e.content_hash=r.ref_hash
  ) o
- WHERE (o.bot_id=m.bot_id OR t.owner='user')
+ WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL
+   AND (o.bot_id=m.bot_id OR t.owner='user')
    AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='bots' AND h.ids ? o.bot_id)
-   AND (r.ref->>'botId' IS NULL OR r.ref->>'botId'=o.bot_id)
-   AND encode(sha256(convert_to(o.content,'UTF8')),'hex')=r.ref->>'hash'
+   AND (r.ref_bot_id IS NULL OR r.ref_bot_id=o.bot_id)
 "#;
 
 // Keep the raw existence test separate from authorization. Missing consent,
@@ -26,11 +28,13 @@ const UNSETTLED: &str = r#"EXISTS(
     EXISTS(SELECT FROM app.tasks k WHERE k.wid=x.wid AND k.id=x.task_id AND k.ended_at IS NULL)
     OR EXISTS(SELECT FROM app.agent_topic_inputs i WHERE i.wid=x.wid AND i.message_id=x.id AND i.status='pending'))"#;
 const MEMORIES: &str = r#"
-  FROM app.assistant_memories m
+  FROM (
+    SELECT DISTINCT x.memory_id FROM jsonb_array_elements_text(r.message_ids) a(id)
+    JOIN app.assistant_memory_refs x ON x.wid=r.wid AND x.history_version IS NULL AND x.ref_id=a.id AND r.message_ids ? x.ref_id
+  ) hits JOIN app.assistant_memories m ON m.wid=r.wid AND m.id=hits.memory_id
   LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id AND t.bot_id=m.bot_id
   WHERE m.wid=r.wid AND m.bot_id=r.bot_id AND m.status='active' AND m.legacy_seq>r.cursor
-    AND (NOT r.shared_only OR (m.kind='topic' AND t.owner='user'))
-    AND EXISTS(SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref WHERE r.message_ids ? (ref->>'id'))"#;
+    AND (NOT r.shared_only OR (m.kind='topic' AND t.owner='user'))"#;
 const DOCUMENTS: &str = r#"
   FROM app.memory_documents d
   JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
@@ -40,7 +44,8 @@ const DOCUMENTS: &str = r#"
     AND (d.legacy_seq>r.document_cursor OR d.legacy_seq=ANY(r.deferred_documents))
     AND NOT r.shared_only AND d.owner_user_id=$1 AND t.owner_user_id=$1 AND t.bot_id=r.bot_id
     AND d.workspace_id='personal' AND t.workspace_id=d.workspace_id AND (d.scope='workspace' OR d.bot_id=r.bot_id)
-    AND EXISTS(SELECT FROM app.message m WHERE m.wid=t.wid AND m.bot_id=r.bot_id AND m.task_id=t.task_id AND r.message_ids ? m.id)
+    AND EXISTS(SELECT FROM jsonb_array_elements_text(r.message_ids) a(id)
+      JOIN app.message m ON m.wid=r.wid AND m.id=a.id WHERE m.bot_id=r.bot_id AND m.task_id=t.task_id AND r.message_ids ? m.id)
     AND (f.task_id IS NULL OR (f.ordinary_deletion AND EXISTS(
       SELECT FROM app.memory_document_reviews a WHERE a.wid=d.wid AND a.document_id=d.id
       AND a.task_id=t.task_id AND a.call_id=t.id AND NOT a.kept AND a.version=d.version AND a.content_hash=d.content_hash)))"#;
@@ -51,7 +56,6 @@ impl PgWrite {
         if ids.is_empty() {
             return Ok(());
         }
-        self.lock_workflow().await?;
         self.check_internal()?;
         // D07 has expanded the task, topic and copies before this callback.
         // Persist exactly this bot's page, independently of the physical job
@@ -75,7 +79,7 @@ impl PgWrite {
         self.notify_on_commit("memory.due");
         Ok(())
     }
-    // Distribute at most eight source pages while the workflow lock is held.
+    // Distribute at most eight source pages per transaction.
     // A deleted source can no longer be updated. Deliver its shared work and
     // remove its original page in the same transaction.
     pub(super) async fn route_reviews(
@@ -83,38 +87,35 @@ impl PgWrite {
         owner: &str,
         bots: Option<&[String]>,
     ) -> Result<i64> {
-        // An archived source can still own a local candidate. D06 rejects
-        // UPDATEs of that bot, so record only the handoff until reactivation.
-        const READY: &str = "FROM app.memory_deletion_reviews r
-             JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
-             LEFT JOIN app.memory_archived_routes a ON a.wid=r.wid AND a.review_id=r.id
-             WHERE r.wid=app.current_wid() AND NOT r.routed AND b.owner_user_id=$1
-               AND ($2::text[] IS NULL OR r.bot_id=ANY($2))
-               AND (b.status<>'archived' OR a.review_id IS NULL)";
-        if !val!(
-            self,
-            &format!("SELECT EXISTS(SELECT 1 {READY})"),
-            owner,
-            bots
-        ) {
+        let ids = self.route_candidates(owner, bots).await?;
+        self.route_selected(owner, &ids).await
+    }
+
+    async fn route_selected(&mut self, owner: &str, ids: &[String]) -> Result<i64> {
+        if ids.is_empty() {
             return Ok(0);
         }
+        // An archived source can still own a local candidate. D06 rejects
+        // UPDATEs of that bot, so record only the handoff until reactivation.
         let sql = format!(
             r#"WITH picked AS MATERIALIZED (
              SELECT r.id,b.status='archived' AS archived,a.review_id IS NOT NULL AS sent,
                b.status='deleted' OR (b.status='archived' AND NOT
                  ({UNSETTLED} OR EXISTS(SELECT 1 {MEMORIES}) OR EXISTS(SELECT 1 {DOCUMENTS}))) AS retired
-             {READY}
-             ORDER BY r.created_at,r.id LIMIT 8 FOR UPDATE OF r
+             FROM app.memory_deletion_reviews r
+             JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
+             LEFT JOIN app.memory_archived_routes a ON a.wid=r.wid AND a.review_id=r.id
+             WHERE r.wid=app.current_wid() AND r.id=ANY($2) AND NOT r.routed AND b.owner_user_id=$1
+               AND (b.status<>'archived' OR a.review_id IS NULL)
            ), opened AS (
              UPDATE app.memory_deletion_reviews r SET routed=true
-             FROM picked p WHERE r.wid=app.current_wid() AND r.id=p.id AND NOT p.retired AND NOT p.archived RETURNING r.*
+             FROM picked p WHERE r.wid=app.current_wid() AND r.id=p.id AND NOT r.routed AND NOT p.retired AND NOT p.archived RETURNING r.*
            ), archived AS (
              INSERT INTO app.memory_archived_routes(wid,review_id)
-             SELECT app.current_wid(),id FROM picked WHERE archived AND NOT retired RETURNING wid,review_id
+             SELECT app.current_wid(),id FROM picked WHERE archived AND NOT retired ON CONFLICT DO NOTHING RETURNING wid,review_id
            ), closed AS (
              DELETE FROM app.memory_deletion_reviews r USING picked p
-             WHERE r.wid=app.current_wid() AND r.id=p.id AND p.retired RETURNING r.*
+             WHERE r.wid=app.current_wid() AND r.id=p.id AND NOT r.routed AND p.retired RETURNING r.*
            ), pages AS (
              SELECT * FROM opened UNION ALL SELECT * FROM closed
              UNION ALL SELECT r.* FROM archived a JOIN app.memory_deletion_reviews r ON r.wid=a.wid AND r.id=a.review_id
@@ -124,25 +125,24 @@ impl PgWrite {
              CROSS JOIN LATERAL jsonb_array_elements_text(p.message_ids) ref(id)
            ), recipients AS (
              SELECT DISTINCT r.id,m.bot_id
-             FROM refs r JOIN app.assistant_topics t ON t.wid=r.wid AND t.owner='user'
+             FROM refs r JOIN app.assistant_memory_refs x
+               ON x.wid=r.wid AND x.ref_id=r.message_id AND x.history_version IS NULL
+             JOIN app.assistant_topics t ON t.wid=x.wid AND t.topic_id=x.memory_id AND t.owner='user'
              JOIN app.assistant_memories m ON m.wid=t.wid AND m.id=t.topic_id AND m.bot_id=t.bot_id
              JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id AND b.owner_user_id=$1 AND b.status='active'
-             CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) x
              WHERE m.wid=app.current_wid() AND m.bot_id<>r.bot_id AND m.kind='topic' AND m.status='active'
-               AND x->>'id'=r.message_id
            ), distributed AS (
              INSERT INTO app.memory_deletion_reviews(wid,id,bot_id,message_ids,created_at,cursor,routed,shared_only)
              SELECT p.wid,jsonb_build_array(p.id,d.bot_id)::text,d.bot_id,p.message_ids,p.created_at,p.cursor,true,true
              FROM pages p JOIN recipients d ON d.id=p.id ON CONFLICT (wid,id) DO NOTHING
            ) SELECT count(*) FROM picked"#
         );
-        Ok(val!(self, &sql, owner, bots))
+        Ok(val!(self, &sql, owner, ids))
     }
 
     /// D06 calls before removing a deleted bot's review rows. False means
     /// another page is required. Never delete other owners' derived rows.
     pub async fn memory_route_bot_reviews(&mut self, owner: &str, bot: &str) -> Result<bool> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         if !val!(
             self,
@@ -162,107 +162,67 @@ impl PgWrite {
         ))
     }
 
-    // No model, credentials or body payloads are needed for this bounded
-    // maintenance pass. Scheduling a real decision still requires consent.
-    pub(super) async fn sweep_reviews(&mut self, owner: &str, one: Option<&str>) -> Result<()> {
-        if one.is_none()
-            && !val!(
-                self,
-                "SELECT EXISTS(SELECT FROM app.memory_deletion_reviews
-             WHERE wid=app.current_wid() AND routed AND check_at<=$1)",
-                now()
-            )
-        {
-            return Ok(());
+    pub async fn maintain_reviews(&mut self, owner: &str, plan: &ReviewMaintenance) -> Result<()> {
+        self.check_manager(owner)?;
+        if plan.wid != self.context().wid() {
+            return Err(CoreError::Forbidden);
         }
-        let sql = format!(
-            r#"WITH picked AS MATERIALIZED (
-             SELECT r.*,b.status='deleted' AS retired FROM app.memory_deletion_reviews r
-             JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id AND b.owner_user_id=$1
-             WHERE r.wid=app.current_wid() AND r.routed
-               AND (b.status<>'archived' OR NOT ({UNSETTLED} OR EXISTS(SELECT 1 {MEMORIES}) OR EXISTS(SELECT 1 {DOCUMENTS})))
-               AND (CASE WHEN $3::text IS NULL THEN r.check_at<=$2 ELSE r.id=$3 END)
-             ORDER BY r.check_at,r.created_at,r.id LIMIT 8 FOR UPDATE OF r SKIP LOCKED
-           ), inspected AS MATERIALIZED (
-             SELECT r.id, r.retired OR NOT ({UNSETTLED} OR EXISTS(SELECT 1 {MEMORIES})
-                    OR EXISTS(SELECT 1 {DOCUMENTS})) AS finished FROM picked r
-           ), cleared AS (
-             DELETE FROM app.memory_deletion_reviews r USING inspected i
-             WHERE r.wid=app.current_wid() AND r.id=i.id AND i.finished
-           )
-           UPDATE app.memory_deletion_reviews r SET check_at=$2+30000,
-              next_attempt=CASE WHEN $3 IS NULL THEN r.next_attempt ELSE $2+30000 END
-           FROM inspected i WHERE r.wid=app.current_wid() AND r.id=i.id AND NOT i.finished"#
-        );
-        exec!(self, &sql, owner, now(), one);
+        self.route_selected(owner, &plan.routes).await?;
+        if !self.batch_full() && !plan.sweeps.is_empty() {
+            self.sweep_selected(owner, &plan.sweeps, false).await?;
+        }
         Ok(())
     }
+
+    pub(super) async fn sweep_reviews(&mut self, owner: &str, one: Option<&str>) -> Result<()> {
+        if let Some(id) = one {
+            self.sweep_selected(owner, &[id.to_owned()], true).await
+        } else {
+            let ids = self.sweep_candidates(owner).await?;
+            if !ids.is_empty() {
+                self.sweep_selected(owner, &ids, false).await?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn sweep_selected(&mut self, owner: &str, ids: &[String], defer: bool) -> Result<()> {
+        // A receipt can advance either cursor while maintenance is waiting.
+        // Compare the actual row, including deferred documents, on both paths.
+        let sql = format!(
+            r#"WITH inspected AS MATERIALIZED (
+             SELECT r.*, b.status='archived' AS archived,b.status='deleted' OR NOT (
+               {UNSETTLED} OR EXISTS(SELECT 1 {MEMORIES}) OR EXISTS(SELECT 1 {DOCUMENTS})) AS finished
+             FROM app.memory_deletion_reviews r
+             JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id AND b.owner_user_id=$1
+             WHERE r.wid=app.current_wid() AND r.routed AND r.id=ANY($3) AND CASE WHEN $4 THEN r.next_attempt<=$2 ELSE r.check_at<=$2 END
+           ), cleared AS (
+             DELETE FROM app.memory_deletion_reviews r USING inspected i
+             WHERE r.wid=i.wid AND r.id=i.id AND r.routed AND i.finished
+               AND r.cursor=i.cursor AND r.document_cursor=i.document_cursor
+               AND r.deferred_documents=i.deferred_documents AND r.message_ids=i.message_ids
+               AND r.next_attempt=i.next_attempt AND r.check_at=i.check_at
+           )
+           UPDATE app.memory_deletion_reviews r SET check_at=$2+30000,
+              next_attempt=CASE WHEN $4 THEN $2+30000 ELSE r.next_attempt END
+           FROM inspected i WHERE r.wid=i.wid AND r.id=i.id AND r.routed AND NOT i.finished AND NOT i.archived
+               AND r.cursor=i.cursor AND r.document_cursor=i.document_cursor
+               AND r.deferred_documents=i.deferred_documents AND r.message_ids=i.message_ids
+               AND r.next_attempt=i.next_attempt AND r.check_at=i.check_at"#
+        );
+        exec!(self, &sql, owner, now(), ids, defer);
+        Ok(())
+    }
+    #[cfg(test)]
     pub(super) async fn review_batch(&mut self, owner: &str, bot: &str) -> Result<Vec<Value>> {
         self.route_reviews(owner, None).await?;
-        self.review_sources(owner, bot, true).await
+        let (items, empty) = self.review_sources(owner, bot, None).await?;
+        if let Some(job) = empty {
+            self.sweep_reviews(owner, Some(&job)).await?;
+        }
+        Ok(items)
     }
-    // Revalidation must not finish an unrelated deletion job while the
-    // organizer is merely reading (or resubmitting) a previous assignment.
-    pub(super) async fn review_sources(
-        &mut self,
-        owner: &str,
-        bot: &str,
-        advance: bool,
-    ) -> Result<Vec<Value>> {
-        let sql = format!(
-            r#"WITH RECURSIVE {TOPIC_CTES},{SOURCES}, job AS (
-           SELECT r.* FROM app.memory_deletion_reviews r
-           JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id AND b.owner_user_id=$1 AND b.status='active'
-           WHERE r.wid=app.current_wid() AND r.bot_id=$3 AND r.routed AND r.next_attempt<=$4
-             AND NOT {UNSETTLED}
-           ORDER BY r.next_attempt,r.created_at,r.id LIMIT 1 FOR UPDATE OF r
-        ), pending AS (
-           SELECT r.id AS job,r.cursor,p.* FROM job r CROSS JOIN LATERAL (
-             SELECT m.id,m.version,m.legacy_seq AS seq,m.title,m.content
-             {MEMORIES} AND ({TOPIC_VISIBLE}) ORDER BY m.legacy_seq LIMIT 1
-           ) p
-        ), document AS (
-           SELECT r.id AS job,r.document_cursor AS cursor,p.* FROM job r CROSS JOIN LATERAL (
-             SELECT d.id,d.version,d.legacy_seq AS seq,d.title,c.content,
-               t.id AS call,t.task_id AS task,d.content_hash AS digest,f.ordinary_deletion AS ordinary
-             {DOCUMENTS}
-               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE (h.kind='documents' AND h.id=d.id)
-                 OR (h.kind='tasks' AND h.id=t.task_id) OR (h.kind='bots' AND h.id=t.bot_id)
-                 OR (h.kind IN ('kbBooks','matchedKbBooks') AND h.id=d.book_id))
-             ORDER BY d.legacy_seq LIMIT 1
-           ) p
-        ) SELECT coalesce(
-         (SELECT to_jsonb(p)||jsonb_build_object('type','memory','evidence',coalesce((
-           SELECT jsonb_agg(jsonb_build_object('id',o.id,'botId',o.bot_id,'hash',r.ref->>'hash','content',left(o.content,1000)) ORDER BY r.ord)
-           {LIVE_REFS}),'[]')) FROM pending p
-           JOIN app.assistant_memories m ON m.wid=app.current_wid() AND m.id=p.id
-           LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id AND t.bot_id=m.bot_id),
-         (SELECT to_jsonb(d)||jsonb_build_object('type','document') FROM document d),
-         (SELECT jsonb_build_object('job',id,'type','done') FROM job))"#
-        );
-        let data: Option<Value> = val!(self, &sql, owner, false, bot, now());
-        let Some(mut v) = data else { return Ok(vec![]) };
-        if v["type"] == "done" {
-            if !advance {
-                return Ok(vec![]);
-            }
-            self.sweep_reviews(owner, Some(string(&v, "job"))).await?;
-            return Ok(vec![]);
-        }
-        for key in ["title", "content"] {
-            let s = string(&v, key);
-            v[key] = if validate_content("", s).is_ok() {
-                json!(clip(s, 1500))
-            } else {
-                json!("[敏感信息]")
-            };
-        }
-        if let Some(refs) = v["evidence"].as_array_mut() {
-            refs.retain(|r| validate_content("", string(r, "content")).is_ok());
-            refs.truncate(24);
-        }
-        Ok(vec![v])
-    }
+
     pub(super) async fn review_result(
         &mut self,
         owner: &str,
@@ -297,7 +257,7 @@ impl PgWrite {
                     page_order=0,access_level='L3',storage_key='',source_json='{}',content_hash=encode(sha256(''::bytea),'hex')
                     WHERE wid=app.current_wid() AND id=$1 AND status='deleted'",key);
             }
-            "retire" => self.retire_memories(&[key.to_owned()]).await?,
+            "retire" => self.retire_reviewed_memory(key, version).await?,
             "keep" if doc => {
                 // Imported legacy jobs have no D07 task fence to override.
                 // A normal receipt can confirm just the original document.
@@ -316,14 +276,15 @@ impl PgWrite {
                 // Keep the entire text, but never its deleted citations.
                 // Re-evaluate all references here, not just the 24 excerpts
                 // sent for review. Episode hashes use the archived body.
-                let query=format!("WITH {SOURCES}
-                 SELECT coalesce((SELECT jsonb_agg(r.ref ORDER BY r.ord) {LIVE_REFS}),'[]')
-                 FROM app.assistant_memories m
-                 LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id AND t.bot_id=m.bot_id
-                 WHERE m.wid=app.current_wid() AND m.id=$3 AND m.status='active' AND m.version=$4");
+                let query=format!("WITH {SOURCES}, chosen AS MATERIALIZED (
+                    SELECT wid,id,bot_id,refs_json::jsonb AS refs FROM app.assistant_memories
+                    WHERE wid=app.current_wid() AND id=$3 AND status='active' AND version=$4)
+                 SELECT coalesce((SELECT jsonb_agg(m.refs->((r.ord-1)::int) ORDER BY r.ord) {LIVE_REFS}),'[]')
+                 FROM chosen m
+                 LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id AND t.bot_id=m.bot_id");
                 let refs: Value = val!(self, &query, owner, false, key, version);
                 if refs.as_array().is_none_or(Vec::is_empty) {
-                    self.retire_memories(&[key.to_owned()]).await?;
+                    self.retire_reviewed_memory(key, version).await?;
                 } else {
                     if exec!(
                         self,
@@ -410,5 +371,62 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         Ok(())
+    }
+}
+
+pub struct ReviewMaintenance {
+    wid: Uuid,
+    routes: Vec<String>,
+    sweeps: Vec<String>,
+}
+impl<M: Send> PgTx<M> {
+    async fn route_candidates(
+        &mut self,
+        owner: &str,
+        bots: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        const READY: &str = "FROM app.memory_deletion_reviews r
+             JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id
+             LEFT JOIN app.memory_archived_routes a ON a.wid=r.wid AND a.review_id=r.id
+             WHERE r.wid=app.current_wid() AND NOT r.routed AND b.owner_user_id=$1
+               AND ($2::text[] IS NULL OR r.bot_id=ANY($2))
+               AND (b.status<>'archived' OR a.review_id IS NULL)";
+        Ok(vals!(
+            self,
+            &format!("SELECT r.id {READY} ORDER BY r.created_at,r.id LIMIT 8"),
+            owner,
+            bots
+        ))
+    }
+
+    async fn sweep_candidates(&mut self, owner: &str) -> Result<Vec<String>> {
+        let sql=format!("SELECT r.id FROM app.memory_deletion_reviews r
+             JOIN app.bots b ON b.wid=r.wid AND b.id=r.bot_id AND b.owner_user_id=$1
+             WHERE r.wid=app.current_wid() AND r.routed AND r.check_at<=$2
+               AND (b.status<>'archived' OR NOT ({UNSETTLED} OR EXISTS(SELECT 1 {MEMORIES}) OR EXISTS(SELECT 1 {DOCUMENTS})))
+             ORDER BY r.check_at,r.created_at,r.id LIMIT 8");
+        Ok(vals!(self, &sql, owner, now()))
+    }
+}
+impl PgRead {
+    pub async fn review_maintenance(&mut self, owner: &str) -> Result<Option<ReviewMaintenance>> {
+        self.check_manager(owner)?;
+        if !val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.memory_deletion_reviews
+            WHERE wid=app.current_wid() AND (NOT routed OR check_at<=$1))",
+            now()
+        ) {
+            return Ok(None);
+        }
+        let routes = self.route_candidates(owner, None).await?;
+        let sweeps = self.sweep_candidates(owner).await?;
+        Ok(
+            (!routes.is_empty() || !sweeps.is_empty()).then_some(ReviewMaintenance {
+                wid: self.context().wid(),
+                routes,
+                sweeps,
+            }),
+        )
     }
 }

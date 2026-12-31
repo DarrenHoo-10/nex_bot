@@ -24,6 +24,7 @@ use tokio::time::{Instant, sleep_until};
 pub struct NexSecrets {
     pub store: PgStore,
     pub key: Arc<VaultKey>,
+    pub hub: Option<crate::domains::cli_sessions::Hub>,
 }
 
 fn iso(time: &Value) -> Result<String> {
@@ -270,6 +271,11 @@ impl Commands for NexSecrets {
             }
             call.check()?;
             tx.commit().await?;
+            if matches!(op, Secret::Request | Secret::Reveal)
+                && let Some(hub) = &self.hub
+            {
+                let _ = hub.sync_vault_cli_requests().await;
+            }
             self.finish(ctx, req, op, outcome, call).await
         })
     }
@@ -371,7 +377,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vault_write_waiting_for_workflow_rejects_a_rotated_session_without_a_receipt() {
+    async fn vault_write_waiting_for_receipt_rejects_a_rotated_session_without_a_receipt() {
         use core_store::domains::cli_environment::CommandReceipt;
         async fn scenario(db: Database) {
             let ctx = job_context(db.wid).await;
@@ -381,6 +387,7 @@ mod tests {
             let cli = NexSecrets {
                 store,
                 key: Arc::new(VaultKey::from_root(&[5; 32], None).expect("key")),
+                hub: None,
             };
             let socket = Uuid::new_v4();
             let generation = Uuid::new_v4();
@@ -396,12 +403,15 @@ mod tests {
                 Some(SESSION_ENDED)
             );
             current.bind(&mut req, &live);
-            let mut hold = cli.store.write(&ctx, &f).await.expect("blocker");
-            hold.lock_workflow().await.expect("workflow");
+            let mut hold = db.admin.begin().await.unwrap();
+            sqlx::query("LOCK TABLE app.inbound_receipt IN SHARE MODE")
+                .execute(&mut *hold)
+                .await
+                .unwrap();
             let rotate = async {
                 tokio::time::timeout(Duration::from_secs(1), async {
                     while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks
-                        WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
+                        WHERE locktype='relation' AND relation='app.inbound_receipt'::regclass AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
                         .fetch_one(&db.admin).await.expect("waiters") {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -450,6 +460,7 @@ mod tests {
             let cli = NexSecrets {
                 store,
                 key: Arc::new(VaultKey::from_root(&[5; 32], None).expect("key")),
+                hub: None,
             };
             let confirm = Confirm::current(&live);
             let frame = |op: &str, r: &str, args: Value| json!({"type":"cli.secret.call","ref":"pi:s","command":op,"callId":r,"args":args});

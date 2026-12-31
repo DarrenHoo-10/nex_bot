@@ -32,23 +32,95 @@ impl<M: Send> PgTx<M> {
            AND (p.policy_json::jsonb->'inheritDefaults'='true'::jsonb OR (p.policy_json::jsonb->'tools') ?| ARRAY['memory.search','memory.find']))",bot))
     }
 
+    pub async fn memory_tool_find_actor(
+        &mut self,
+        task: &str,
+    ) -> Result<(
+        String,
+        core_domain::domains::runtime::source::Source,
+        bool,
+        bool,
+        bool,
+    )> {
+        use core_domain::domains::runtime::source::Source;
+        let actor = self.tool_caller(task).await?;
+        if actor.external
+            || !actor.permits("memory.find")
+            || matches!(
+                actor.source,
+                Source::Group | Source::Unknown | Source::Finance | Source::ExternalBot
+            )
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let bot: String = opt!(
+            self,
+            "SELECT t.bot_id FROM app.tasks t
+             JOIN app.bots b ON (b.wid,b.id,b.workspace_id,b.owner_user_id)=(t.wid,t.bot_id,t.workspace_id,t.owner_user_id)
+             JOIN app.conversations c ON (c.wid,c.id,c.bot_id)=(t.wid,t.conversation_id,t.bot_id)
+             JOIN app.bot_policies p ON (p.wid,p.bot_id)=(t.wid,t.bot_id)
+             WHERE t.wid=app.current_wid() AND t.id=$1
+               AND t.workspace_id='personal' AND t.owner_user_id='local-owner'
+               AND t.status='running' AND t.ended_at IS NULL
+               AND b.status='active' AND c.status='open'
+               AND NOT EXISTS(SELECT FROM app.external_bots x WHERE x.wid=t.wid AND x.bot_id=t.bot_id)
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)
+               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE (h.kind='tasks' AND h.id=t.id) OR (h.kind='bots' AND h.id=t.bot_id))",
+            task
+        )
+        .ok_or(CoreError::Forbidden)?;
+        let search = self.memory_tool_search_allowed(&bot).await?;
+        let reader = self
+            .task_memory_reader("local-owner", &bot, task, search)
+            .await?;
+        let public = reader.public
+            || actor.public
+            || actor.channel.is_some()
+            || matches!(actor.source, Source::PublicTopic | Source::ChannelOther);
+        let local_notes = !public
+            && search
+            && matches!(
+                actor.source,
+                Source::OwnerChat | Source::PrivateTopic | Source::Delegated | Source::Job
+            )
+            && self.memory_local_request(task).await?;
+        Ok((bot, actor.source, public, search, local_notes))
+    }
+
+    pub async fn memory_project_page_ids(
+        &mut self,
+        reader: &Reader<'_>,
+        project: &str,
+    ) -> Result<Vec<String>> {
+        self.check_owner(reader.owner)?;
+        if !reader.bot.is_empty() {
+            self.memory_bot(reader.owner, reader.bot).await?;
+        }
+        if reader.public || !reader.search_allowed {
+            return Err(CoreError::Forbidden);
+        }
+        let has_books: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
+        if !has_books {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT d.id FROM app.memory_documents d JOIN app.kb_books b ON (b.wid,b.id)=(d.wid,d.book_id)
+            LEFT JOIN app.matter_pages p ON (p.wid,p.document_id)=(d.wid,d.id) WHERE {DOCUMENT_VISIBLE}
+            AND d.scope='workspace' AND b.scope='workspace' AND b.owner_user_id=$1 AND b.status='active' AND b.workspace_id='personal'
+            AND coalesce(p.project_key,b.project_key)=$3 AND d.page_slug<>'index'
+            AND (p.project_key IS NULL OR b.project_key IS NULL OR p.project_key=b.project_key)
+            AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id=d.book_id)"
+        );
+        Ok(vals!(self, &sql, reader.owner, false, project))
+    }
+
     pub async fn memory_project_pages(
         &mut self,
         reader: &Reader<'_>,
         project: &str,
         query: &str,
     ) -> Result<Vec<Row>> {
-        self.check_owner(reader.owner)?;
-        if reader.public || !reader.search_allowed {
-            return Err(CoreError::Forbidden);
-        }
-        let sql=format!("SELECT d.id FROM app.memory_documents d JOIN app.kb_books b ON b.id=d.book_id
-            LEFT JOIN app.matter_pages p ON p.document_id=d.id WHERE {DOCUMENT_VISIBLE}
-            AND d.scope='workspace' AND b.scope='workspace' AND b.owner_user_id=$1 AND b.status='active' AND b.workspace_id='personal'
-            AND coalesce(p.project_key,b.project_key)=$3 AND d.page_slug<>'index'
-            AND (p.project_key IS NULL OR b.project_key IS NULL OR p.project_key=b.project_key)
-            AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id=d.book_id)");
-        let ids: Vec<String> = vals!(self, &sql, reader.owner, false, project);
+        let ids = self.memory_project_page_ids(reader, project).await?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -64,6 +136,51 @@ impl<M: Send> PgTx<M> {
             64,
         )
         .await
+    }
+
+    pub async fn memory_tool_scoped_document_ids(
+        &mut self,
+        reader: &Reader<'_>,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        self.check_owner(reader.owner)?;
+        if !reader.bot.is_empty() {
+            self.memory_bot(reader.owner, reader.bot).await?;
+        }
+        let has_books: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
+        let books = if has_books {
+            "AND (d.book_id IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.status='active' AND k.owner_user_id=d.owner_user_id))"
+        } else {
+            "AND d.book_id IS NULL"
+        };
+        let grams = read::posting_keys(Some(query));
+        let posting = if grams.is_empty() {
+            ""
+        } else {
+            "AND d.id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind IN ('document','body') AND gram=ANY($4))"
+        };
+        let sql = format!(
+            "WITH params AS (SELECT $1::text,$2::boolean,$3::text,$4::text[],$5::bigint)
+             SELECT d.id FROM app.memory_documents d
+             JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+             WHERE {DOCUMENT_VISIBLE}
+               AND (d.scope='workspace' OR (d.scope='bot' AND d.bot_id=$3
+                    AND EXISTS(SELECT FROM app.bots b WHERE b.wid=d.wid AND b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted')))
+               {books}
+               {posting}
+             ORDER BY d.updated_at DESC,d.id LIMIT $5"
+        );
+        let ids: Vec<String> = sqlx::query_scalar(&sql)
+            .bind(reader.owner)
+            .bind(reader.public)
+            .bind(reader.bot)
+            .bind(&grams)
+            .bind(limit.clamp(0, 512))
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(ids)
     }
 
     pub async fn memory_public_writer(&mut self, id: &str) -> Result<bool> {
@@ -86,7 +203,6 @@ impl PgWrite {
         if refs.is_empty() {
             return Ok(());
         }
-        self.lock_workflow().await?;
         // An episode can be consumed by another assistant after archiving.
         // Keep both its stable ID and the original message edges, including
         // taskless originals. No message content is copied to the ledger.
@@ -109,7 +225,6 @@ impl PgWrite {
         id: &str,
         call: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let selector = json!({"botId":reader.bot,"documentId":id});
         let plan = self.memory_preview(reader.owner, &selector).await?;
         self.commit_tool_purge(call, plan).await
@@ -120,7 +235,6 @@ impl PgWrite {
         id: &str,
         call: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(reader.owner)?;
         if reader.public {
             return Err(CoreError::Forbidden);
@@ -177,7 +291,6 @@ impl PgWrite {
         &mut self,
         op: &core_domain::domains::runtime::Operation,
     ) -> Result<(String, Uuid)> {
-        self.lock_workflow().await?;
         let attempt=sqlx::query_as("SELECT r.id,o.attempt_id FROM app.tool_calls c
           JOIN app.tasks t ON (t.wid,t.id,t.workspace_id,t.owner_user_id,t.bot_id,t.conversation_id)
             =(c.wid,c.task_id,c.workspace_id,c.owner_user_id,c.bot_id,c.conversation_id)
@@ -208,7 +321,6 @@ impl PgWrite {
         row: &Row,
         level: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(reader.owner)?;
         if reader.public || row.pool != Pool::Document || op.action != "memory.access" {
             return Err(CoreError::Forbidden);
@@ -268,5 +380,100 @@ impl PgWrite {
         Ok(
             json!({"documentId":row.id,"title":row.title,"accessLevel":level,"sensitiveWords":words}),
         )
+    }
+}
+
+impl PgRead {
+    /// Bounded dense scan for broker `memory.find` documents. Restricts the
+    /// candidate set to the acting assistant's scope (or the exact project's
+    /// active workspace pages) inside SQL so out-of-scope documents can never
+    /// crowd out or enter the ranking candidates.
+    pub async fn memory_tool_document_vector_ids(
+        &mut self,
+        reader: &Reader<'_>,
+        query: &Vector,
+        project: Option<&str>,
+    ) -> Result<Vec<String>> {
+        self.check_owner(reader.owner)?;
+        if !reader.bot.is_empty() {
+            self.memory_bot(reader.owner, reader.bot).await?;
+        }
+        if project.is_some() && (reader.public || !reader.search_allowed) {
+            return Err(CoreError::Forbidden);
+        }
+        let has_books: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
+        if project.is_some() && !has_books {
+            return Ok(Vec::new());
+        }
+        let live = if project.is_some() {
+            format!(
+                "SELECT d.id FROM app.memory_documents d
+                 JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+                 JOIN app.kb_books b ON (b.wid,b.id)=(d.wid,d.book_id)
+                 LEFT JOIN app.matter_pages p ON (p.wid,p.document_id)=(d.wid,d.id)
+                 WHERE {DOCUMENT_VISIBLE}
+                   AND d.scope='workspace'
+                   AND d.id NOT LIKE 'nexagent-%'
+                   AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions'
+                   AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'
+                   AND b.scope='workspace' AND b.owner_user_id=$1 AND b.status='active' AND b.workspace_id='personal'
+                   AND coalesce(p.project_key,b.project_key)=$4 AND d.page_slug<>'index'
+                   AND (p.project_key IS NULL OR b.project_key IS NULL OR p.project_key=b.project_key)
+                   AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id=d.book_id)"
+            )
+        } else {
+            let books = if has_books {
+                "AND (d.book_id IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.status='active' AND k.owner_user_id=d.owner_user_id))"
+            } else {
+                "AND d.book_id IS NULL"
+            };
+            format!(
+                "SELECT d.id FROM app.memory_documents d
+                 JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+                 WHERE {DOCUMENT_VISIBLE}
+                   AND (d.scope='workspace' OR (d.scope='bot' AND d.bot_id=$3
+                        AND EXISTS(SELECT FROM app.bots b WHERE b.wid=d.wid AND b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted')))
+                   {books}"
+            )
+        };
+        let sql = format!(
+            "WITH params AS (SELECT $1::text,$2::boolean,$3::text,$4::text,$5::text,$6::bigint,$7::text,$8::bigint),
+             live AS ({live})
+             SELECT v.ref_id,v.vector FROM app.memory_vectors v
+             WHERE v.wid=app.current_wid() AND v.kind='document' AND v.model=$5 AND v.dims=$6 AND v.ref_id>$7
+               AND (SELECT 1 FROM live l WHERE l.id=v.ref_id LIMIT 1) IS NOT NULL
+             ORDER BY v.ref_id LIMIT $8"
+        );
+        let scorer = CosineQuery::new(&query.values);
+        let mut after = String::new();
+        let mut top = Vec::new();
+        let page = (524288 / query.values.len().max(1)).clamp(1, 256);
+        loop {
+            let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(&sql)
+                .bind(reader.owner)
+                .bind(reader.public)
+                .bind(reader.bot)
+                .bind(project)
+                .bind(&query.model)
+                .bind(query.values.len() as i64)
+                .bind(&after)
+                .bind(page as i64)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+            let done = rows.len() < page;
+            for (key, bytes) in rows {
+                after.clone_from(&key);
+                if let Some(score) = scorer.score(&bytes) {
+                    top.push((score, key));
+                }
+            }
+            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            top.truncate(50);
+            if done {
+                break;
+            }
+        }
+        Ok(top.into_iter().map(|(_, id)| id).collect())
     }
 }

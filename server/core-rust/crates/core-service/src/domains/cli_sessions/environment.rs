@@ -78,6 +78,11 @@ impl contract::Executor for Hub {
     }
     fn publish(&self, wid: Uuid, device: &str, event: Value) {
         if wid == self.0.job.wid() && event["deviceId"].as_str().is_none_or(|d| d == device) {
+            if event["type"] == "cli.accounts"
+                && let Some(rows) = event["accounts"].as_array()
+            {
+                self.update_link_accounts(device, rows);
+            }
             self.emit(event);
         }
     }
@@ -149,7 +154,6 @@ impl Environment {
         let h = &self.hub;
         let (device, _) = split(request.key)?;
         let mut tx = h.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         tx.cli_connected(device, request.socket).await?;
         let (board, mut snapshot) = tx
             .cli_switch_snapshot(request.key, &h.0.cipher, false)
@@ -228,7 +232,6 @@ impl Environment {
                 return Err(e);
             }
             tx = h.write(&h.0.job, &h.call()).await?;
-            tx.lock_workflow().await?;
             tx.cli_release_boards(&change).await?;
             input["stoppedKey"] = json!(key);
             tx.cli_connected(device, plan.socket).await?;
@@ -247,6 +250,10 @@ impl Environment {
             )
             .await?;
         tx.commit().await?;
+        h.forget_fresh_auto_context(request.key);
+        h.forget_fresh_auto_context(&plan.current);
+        h.overview_mark_workbench_dirty();
+        h.sync_overview_best_effort(ctx).await;
         h.publish_board().await?;
         Ok(contract::Switched {
             change: plan.change,
@@ -262,8 +269,14 @@ impl Environment {
     ) -> Result<Value> {
         let h = &self.hub;
         let (d, _) = split(request.key)?;
-        let mut tx = h.write_workflow(ctx, call).await?;
-        let view = tx.cli_terminal_view(request.key, &h.0.cipher).await?;
+        let mut tx = h.write(ctx, call).await?;
+        let view = tx
+            .cli_terminal_view_for_launch(
+                request.key,
+                &h.0.cipher,
+                request.options["permissions"].as_str(),
+            )
+            .await?;
         let current = contract::Executor::link(h, ctx.wid(), d);
         let (id, terminal) = view.unzip();
         let permissions = terminal.as_ref().and_then(|v| v.permissions.clone());
@@ -327,7 +340,7 @@ impl Environment {
                     });
                 }
             }
-            tx = h.write_workflow(&h.0.job, &h.call()).await?;
+            tx = h.write(&h.0.job, &h.call()).await?;
             tx.cli_release_boards(&source).await?;
             tx.cli_connected(d, plan.socket).await?;
         }
@@ -352,6 +365,8 @@ impl Environment {
             .await?;
         let mut out = http::select(&reply, &["key", "permissions"]);
         out["applied"] = json!(plan.edited);
+        h.overview_mark_workbench_dirty();
+        h.sync_overview_best_effort(ctx).await;
         h.publish_board().await?;
         Ok(out)
     }

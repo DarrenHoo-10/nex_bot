@@ -70,6 +70,7 @@ impl PgWrite {
                 .bind(effect).bind(attempt).bind(until).bind(now+3_900_000)
                 .execute(self.connection()).await.map_err(db_error)?;
         }
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         Ok(())
     }
 
@@ -102,7 +103,6 @@ impl PgWrite {
     }
 
     pub async fn cli_admit_bridge(&mut self, op: &str, socket: Uuid) -> Result<()> {
-        self.lock_workflow().await?;
         sqlx::query("WITH used AS (DELETE FROM app.cli_bridge_images
             WHERE wid=app.current_wid() AND op_id=$1 AND socket=$2 AND phase='armed' RETURNING wid,id)
             UPDATE app.cli_agent_images i SET published=1 FROM used
@@ -112,6 +112,7 @@ impl PgWrite {
     }
 
     pub(crate) async fn cli_discard_bridge(&mut self, op: &str, socket: Uuid) -> Result<()> {
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         // Called only after the matching producer and both receipts have
         // established non-delivery. The G debt is atomic with W denial.
         sqlx::query("WITH rejected AS (UPDATE app.cli_bridge_images SET phase='revoke',next_check=0
@@ -125,7 +126,6 @@ impl PgWrite {
     }
 
     pub async fn cli_bridge_revocations(&mut self, op: Option<&str>) -> Result<Vec<String>> {
-        self.lock_workflow().await?;
         let now = now_ms();
         // Keep retrying until G confirms a terminal revocation, or until
         // registration can no longer produce a usable ticket.
@@ -155,7 +155,6 @@ impl PgWrite {
         ids: &[String],
         failed: &[String],
     ) -> Result<()> {
-        self.lock_workflow().await?;
         // Selection alone is not an attempt. Advance only actual failed RPCs.
         sqlx::query(
             "UPDATE app.cli_bridge_images SET next_check=$2 WHERE wid=app.current_wid()
@@ -178,7 +177,6 @@ impl PgWrite {
     }
 
     pub(crate) async fn cli_recover_bridge(&mut self, c: &WorkspaceCipher) -> Result<bool> {
-        self.lock_workflow().await?;
         let boot = self.fence().owner_boot();
         let now = now_ms();
         let due: Vec<(String, Uuid, String, Uuid, String)> = sqlx::query_as(

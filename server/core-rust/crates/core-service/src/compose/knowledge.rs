@@ -33,8 +33,9 @@ const OWNER: &str = "local-owner";
 pub(super) const JOBS: &[Job] = &[Job {
     name: "knowledge.model",
     owner: Owner::Workspace,
-    schedule: Schedule::Due,
+    schedule: Schedule::LongDue,
     stop: Stop::Drain(http::DRAIN_TIMEOUT),
+    wake_topics: &[],
     run: |r| Box::pin(dispatch::pump(r)),
 }];
 
@@ -48,7 +49,7 @@ impl LibraryGate for Gate {
         match ctx.principal() {
             Principal::User(id) if id == OWNER && ctx.session().is_some() => {}
             Principal::Job(name) if name == "workspace" => {}
-            Principal::Device(id) if !id.is_empty() => {}
+            Principal::Device(id) | Principal::ExternalBot(id) if !id.is_empty() => {}
             _ => return Err(CoreError::Forbidden),
         }
         Ok(LibraryGrant {
@@ -64,11 +65,15 @@ struct Retrieval {
     store: PgStore,
     job: WorkspaceContext,
     cipher: Arc<WorkspaceCipher>,
+    allow_local: bool,
 }
 impl Retrieval {
-    async fn load(&self) -> Result<memory::Providers> {
+    async fn load(&self, source: &'static str) -> Result<memory::Providers> {
         let mut tx = self.store.read(&self.job).await?;
-        memory::Providers::configured(&mut tx, OWNER, &self.cipher, false).await
+        let providers =
+            memory::Providers::configured(&mut tx, OWNER, &self.cipher, self.allow_local).await?;
+        drop(tx);
+        Ok(providers.measured(&self.store, &self.job, "", source))
     }
 }
 impl lib::Retrieval for Retrieval {
@@ -83,10 +88,17 @@ impl lib::Retrieval for Retrieval {
         mem::similarity(&q.values, bytes)
     }
     fn embed<'a>(&'a self, texts: &'a [String]) -> lib::Reply<'a, Option<Vec<lib::Vector>>> {
-        Box::pin(async move { lib::Retrieval::embed(&self.load().await?, texts).await })
+        Box::pin(async move { lib::Retrieval::embed(&self.load("library").await?, texts).await })
+    }
+    fn embed_index<'a>(&'a self, texts: &'a [String]) -> lib::Reply<'a, Option<Vec<lib::Vector>>> {
+        Box::pin(
+            async move { lib::Retrieval::embed(&self.load("library_index").await?, texts).await },
+        )
     }
     fn rerank<'a>(&'a self, q: &'a str, texts: &'a [String]) -> lib::Reply<'a, Option<Vec<f64>>> {
-        Box::pin(async move { lib::Retrieval::rerank(&self.load().await?, q, texts).await })
+        Box::pin(async move {
+            lib::Retrieval::rerank(&self.load("library_search").await?, q, texts).await
+        })
     }
 }
 struct Local {
@@ -182,6 +194,7 @@ pub(super) async fn install(
         store: store.clone(),
         job: job.clone(),
         cipher: cipher.clone(),
+        allow_local: false,
     };
     let bridge = LibraryBridge {
         wid: auth.wid,
@@ -325,4 +338,229 @@ pub(super) async fn recover(state: &http::AppState) -> Result<()> {
     memory::recover(store, ctx, &fence, &cfg).await?;
     store.renew_current().await?;
     state.service::<Dispatch>()?.refresh(store, ctx).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use core_domain::access::SignedEnvelope;
+    use core_store::postgres::fixture::{call, isolated};
+    use core_wire::internal::{ROUTE_VERSION, RouteEnvelope};
+    use std::sync::atomic::AtomicBool;
+
+    struct JobAuth(Uuid);
+    impl GrantVerifier for JobAuth {
+        async fn verify(&self, request: Verification<'_>, _: &Call) -> Result<Grant> {
+            if request.signed.signature != b"fixture" {
+                return Err(CoreError::Unauthorized);
+            }
+            Ok(request.grant(
+                RouteTarget {
+                    wid: self.0,
+                    target: Target::Workspace,
+                },
+                Principal::Job("workspace".into()),
+                Default::default(),
+                1,
+                None,
+            ))
+        }
+    }
+
+    async fn job_ctx(wid: Uuid) -> WorkspaceContext {
+        let raw = serde_json::to_vec(&RouteEnvelope {
+            version: ROUTE_VERSION,
+            wid,
+            target: Target::Workspace,
+            route: "JOB /library".into(),
+            session_id: None,
+            session_version: None,
+            cut_epoch: 1,
+            request_id: Uuid::new_v4(),
+            deadline: i64::MAX,
+            nonce: "fixture".into(),
+        })
+        .unwrap();
+        JobAuth(wid)
+            .check(
+                SignedEnvelope {
+                    raw: &raw,
+                    signature: b"fixture",
+                },
+                "JOB",
+                RouteId("/library"),
+                &call(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn knowledge_retrieval_measures_library_search_and_index_calls() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let fail_rerank = Arc::new(AtomicBool::new(false));
+            let fail_flag = fail_rerank.clone();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new()
+                .route(
+                    "/embeddings",
+                    post(|Json(v): Json<Value>| async move {
+                        let n = v["input"].as_array().map_or(0, Vec::len);
+                        let data: Vec<Value> = (0..n)
+                            .map(|i| json!({"index": i, "embedding": [1.0, 0.0]}))
+                            .collect();
+                        Json(json!({"data": data, "usage": {"prompt_tokens": (n as i64) * 5}}))
+                    }),
+                )
+                .route(
+                    "/rerank",
+                    post(move |Json(v): Json<Value>| {
+                        let fail_flag = fail_flag.clone();
+                        async move {
+                            if fail_flag.load(Ordering::Acquire) {
+                                return (StatusCode::BAD_GATEWAY, Json(json!({"error": "down"})));
+                            }
+                            let n = v["documents"].as_array().map_or(0, Vec::len);
+                            let results: Vec<Value> = (0..n)
+                                .map(|i| json!({"index": i, "relevance_score": 0.8}))
+                                .collect();
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "results": results,
+                                    "usage": {"total_tokens": 23}
+                                })),
+                            )
+                        }
+                    }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memory_retrieval_settings
+                       (wid, kind, enabled, format, base_url, model, dimensions, version, updated_at)
+                     VALUES
+                       (app.current_wid(), 'embedding', 1, NULL, '{url}', 'lib-embed', 2, 1, 1),
+                       (app.current_wid(), 'rerank', 1, 'cohere', '{url}', 'lib-rerank', NULL, 1, 1)"
+                ),
+            )
+            .await;
+
+            let cipher = Arc::new(WorkspaceCipher::from_workspace_key(&[11; 32]).unwrap());
+            let shared = Retrieval {
+                store: store.clone(),
+                job: job.clone(),
+                cipher: cipher.clone(),
+                allow_local: true,
+            };
+
+            // 1. Library search embed (1 text) + rerank success + rerank failure.
+            let vecs = lib::Retrieval::embed(&shared, &["检索关键词".into()])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(vecs.len(), 1);
+            let scores = lib::Retrieval::rerank(&shared, "检索关键词", &["文档一".into()])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(scores.len(), 1);
+            fail_rerank.store(true, Ordering::Release);
+            assert!(
+                lib::Retrieval::rerank(&shared, "检索关键词", &["文档一".into()])
+                    .await
+                    .is_err()
+            );
+
+            // 2. Background indexing embed (10 lines -> 2 chunks of 8 + 2).
+            let lines: Vec<String> = (0..10).map(|i| format!("知识库段落 {i}")).collect();
+            let indexed = lib::Retrieval::embed_index(&shared, &lines)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(indexed.len(), 10);
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT count(*)::bigint FROM app.assistant_usage WHERE wid = $1",
+                )
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+                if count >= 5 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "expected 5 rows, saw {count}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let rows: Vec<(
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                i64,
+                bool,
+                Option<i64>,
+            )> = sqlx::query_as(
+                "SELECT bot_id, purpose, provider_source, call_source, task_id, input_tokens, degraded, duration_ms
+                 FROM app.assistant_usage
+                 WHERE wid = $1
+                 ORDER BY purpose, call_source, input_tokens DESC",
+            )
+            .bind(db.wid)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 5);
+            // embed / library (1 text = 5 tokens, recall -> task_id IS NOT NULL)
+            assert_eq!(rows[0].0, "workspace");
+            assert_eq!(rows[0].1, "embed");
+            assert_eq!(rows[0].2, "custom");
+            assert_eq!(rows[0].3, "library");
+            assert!(rows[0].4.as_deref().is_some_and(|t| t.starts_with("library:")));
+            assert_eq!(rows[0].5, 5);
+            assert!(!rows[0].6);
+            assert!(rows[0].7.is_some_and(|d| d >= 0));
+            // embed / library_index (2 batches: 8*5=40 and 2*5=10, background -> task_id IS NULL)
+            assert_eq!((rows[1].3.as_str(), rows[1].4.as_deref(), rows[1].5, rows[1].6), ("library_index", None, 40, false));
+            assert_eq!((rows[2].3.as_str(), rows[2].4.as_deref(), rows[2].5, rows[2].6), ("library_index", None, 10, false));
+            // rerank / library_search (1 succeeded 23 tokens + 1 failed 0 tokens degraded=true)
+            assert_eq!((rows[3].3.as_str(), rows[3].5, rows[3].6), ("library_search", 23, false));
+            assert!(rows[3].4.as_deref().is_some_and(|t| t.starts_with("library_search:")));
+            assert_eq!((rows[4].3.as_str(), rows[4].5, rows[4].6), ("library_search", 0, true));
+            assert!(rows[4].4.as_deref().is_some_and(|t| t.starts_with("library_search:")));
+
+            // Never persist raw query or page text.
+            let leaked: i64 = sqlx::query_scalar(
+                "SELECT count(*)::bigint FROM app.assistant_usage u
+                 WHERE u.wid = $1
+                   AND (to_jsonb(u)::text LIKE '%检索关键词%' OR to_jsonb(u)::text LIKE '%知识库段落%')",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(leaked, 0);
+
+            server.abort();
+        })
+        .await;
+    }
 }

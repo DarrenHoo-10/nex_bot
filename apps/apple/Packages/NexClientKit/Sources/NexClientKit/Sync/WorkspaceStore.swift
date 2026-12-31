@@ -83,10 +83,6 @@ public final class WorkspaceStore {
     /// Changing a model can leave translation enabled while invalidating its result text.
     public internal(set) var cliTranslationState: CliTranslationSettings?
     public var cliTranslationEnabled: Bool? { cliTranslationState.map { $0.version > 0 && $0.available } }
-    public internal(set) var cliNextStepState: CliNextStepSettings?
-    @ObservationIgnored internal var cliNextStepReadGeneration = 0
-    @ObservationIgnored internal var cliNextStepWriteGeneration = 0
-    @ObservationIgnored internal var cliNextStepInFlightSaves = 0
     var pendingAgentModels: [String: AgentModelChoice] = [:]
     var savedAgentModels: [String: AgentModelReceipt] = [:]
     /// Called once when the session ends (expired, revoked, identity unavailable).
@@ -189,7 +185,7 @@ public final class WorkspaceStore {
         guard connection == .connected, let expectedSync = sync else { return }
         guard let fetched = try? await client.financeTopics(botID: botID) else { return }
         guard sync?.sameGeneration(as: expectedSync) == true else { return }
-        conversation(for: botID).setTopics(fetched)
+        conversation(for: botID).setTopics(reconcileOptimisticTopics(fetched, botID: botID))
     }
 
     private func discardTopicDrafts(for botID: String) {
@@ -408,7 +404,20 @@ public final class WorkspaceStore {
     public func feishuReceiverID(selection: String) -> String {
         bots.contains(where: { $0.id == selection }) ? selection : ""
     }
-    public var approvals: [Approval] { state?.approvals ?? [] }
+    public private(set) var optimisticallyHiddenApprovalIDs: Set<String> = []
+    public private(set) var approvalErrors: [String: String] = [:]
+
+    public func approvalError(for botID: String) -> String? {
+        approvalErrors[botID]
+    }
+
+    public func clearApprovalError(for botID: String) {
+        approvalErrors.removeValue(forKey: botID)
+    }
+
+    public var approvals: [Approval] {
+        (state?.approvals ?? []).filter { !optimisticallyHiddenApprovalIDs.contains($0.id) }
+    }
     public func approvalRules(botID: String) -> [ApprovalRule] { state?.approvalRules.filter { $0.botID == botID } ?? [] }
     public var pendingApprovalCount: Int { approvals.count }
     public func bot(_ id: String) -> Bot? { bots.first { $0.id == id } }
@@ -441,6 +450,32 @@ public final class WorkspaceStore {
     @ObservationIgnored private var latestEntryBotID: String?
     @ObservationIgnored private var needsLiveCatchUp = true
     @ObservationIgnored private var refreshQueued = false
+    @ObservationIgnored private var refreshRunning = false
+    @ObservationIgnored private var lastRefreshStartedAt: Date = .distantPast
+    private struct OptimisticMainRead {
+        let through: Int
+        let clearedMainUnread: Int
+        let recordedAt: Date
+    }
+    private struct OptimisticTopicRead {
+        let botID: String
+        let topicID: String
+        let through: Int
+        let clearedUnread: Int
+        let isExternalGroup: Bool
+        let baselineCursor: Int?
+        let expectedBotTopicUnread: Int
+        let recordedAt: Date
+    }
+    struct BotPreviewSnapshot {
+        let lastMessage: JSONValue?
+        let lastMessageKind: JSONValue?
+        let lastMessageAt: JSONValue?
+        let lastMessageIsKnowledgeReminder: JSONValue?
+    }
+    @ObservationIgnored private var optimisticMainReads: [String: OptimisticMainRead] = [:]
+    @ObservationIgnored private var optimisticTopicReads: [String: OptimisticTopicRead] = [:]
+    private static let optimisticReadTTL: TimeInterval = 15
     public private(set) var topicLiveReplies: [StreamingText] = []
     public private(set) var topicRecovery = 0
     @ObservationIgnored var topicCatchUpRequired = true
@@ -567,7 +602,13 @@ public final class WorkspaceStore {
             armConversationEntry(botID)
         }
         selectedBotID = botID
-        if let botID { hydrateCachedHistory(for: botID) }
+        if let botID {
+            hydrateCachedHistory(for: botID)
+            if let conv = conversations[botID], conv.isActive, !conv.messages.isEmpty,
+               conv.pendingUnreadReadSeq == nil, conv.pendingUnreadTopicCount == 0 {
+                conv.triggerMarkReadIfNeeded()
+            }
+        }
         // Behind another page neither the stream nor the snapshot depends on the selection; ``setChatVisible(_:)`` loads it.
         if started, chatVisible { openStream(); scheduleRefresh(after: 0) }
     }
@@ -640,8 +681,8 @@ public final class WorkspaceStore {
     func leaveHistory(_ botID: String, reload: Bool = true) -> Bool {
         guard let conv = conversations[botID], conv.focusedMessageID != nil else { return false }
         serial += 1
-        conv.focusedMessageID = nil
         conv.reset()
+        conv.focusedMessageID = nil
         if reload, started, selectedBotID == botID { scheduleRefresh(after: 0) }
         return true
     }
@@ -708,6 +749,295 @@ public final class WorkspaceStore {
         openStream()
         if !accountStatusResolved && !accountStatusUnavailable { Task { await loadAccount() } }
         Task { await refreshSessionIfNeeded() }
+    }
+
+    /// Re-checks active read receipts and triggers an immediate catch-up sync when returning to the foreground.
+    public func handleForegroundResume(fromBackground: Bool = false) {
+        guard started, !ended else { return }
+        if let botID = selectedBotID, let conv = conversations[botID], conv.isActive {
+            conv.triggerMarkReadIfNeeded()
+        }
+        let staleSeconds = lastFrame.map { now().timeIntervalSince($0) }
+            ?? streamOpenedAt.map { now().timeIntervalSince($0) } ?? 0
+        if fromBackground {
+            if staleSeconds >= 20 || connection != .connected { openStream() }
+            scheduleRefresh(after: 0)
+        } else if connection != .connected || refreshQueued || staleSeconds >= 20 {
+            if staleSeconds >= 45 { openStream() }
+            scheduleRefresh(after: 0)
+        }
+    }
+
+    // MARK: Optimistic unread & sidebar preview sync
+
+    private static func countUnreadMessages(_ messages: [AgentMessage], after readSeq: Int, through: Int) -> Int {
+        messages.reduce(into: 0) { count, msg in
+            guard msg.seq > readSeq, msg.seq <= through, msg.role != "user",
+                  !(msg.row.string("source_key")?.hasPrefix("stock-history:") ?? false) else { return }
+            count += 1
+        }
+    }
+
+    func recordOptimisticMainRead(botID: String, through: Int, historySeq: Int?, messages: [AgentMessage], applyToState: Bool) {
+        let currentBot = bot(botID)
+        let prevReadSeq = max(0, currentBot?.readSeq ?? 0)
+        let prevTotal = max(0, currentBot?.unreadCount ?? 0)
+        let prevTopicUnread = max(0, currentBot?.topicUnreadCount ?? 0)
+        let prevMainUnread = max(0, prevTotal - prevTopicUnread)
+        let clearedMain: Int
+        if let historySeq, historySeq > through {
+            clearedMain = min(prevMainUnread, Self.countUnreadMessages(messages, after: prevReadSeq, through: through))
+        } else {
+            clearedMain = prevMainUnread
+        }
+        let entry = OptimisticMainRead(through: through, clearedMainUnread: clearedMain, recordedAt: now())
+        optimisticMainReads[botID] = entry
+        guard applyToState else { return }
+        applyOptimisticMainReadToCurrentBots(botID: botID, entry: entry, historySeq: historySeq, messages: messages)
+    }
+
+    func clearOptimisticMainRead(botID: String, through: Int) {
+        if optimisticMainReads[botID]?.through == through {
+            optimisticMainReads.removeValue(forKey: botID)
+        }
+    }
+
+    public func recordOptimisticTopicRead(botID: String, conversationID: String, through: Int, topic: FinanceTopic?) {
+        let key = botID + ":" + conversationID
+        let external = topic?.isExternalGroup ?? false
+        let cleared = external ? 0 : max(0, topic?.unread ?? 0)
+        let prevBotTopicUnread = max(0, bot(botID)?.topicUnreadCount ?? 0)
+        let expectedBotTopicUnread = max(0, prevBotTopicUnread - cleared)
+        let entry = OptimisticTopicRead(
+            botID: botID,
+            topicID: conversationID,
+            through: through,
+            clearedUnread: cleared,
+            isExternalGroup: external,
+            baselineCursor: sync?.cursor,
+            expectedBotTopicUnread: expectedBotTopicUnread,
+            recordedAt: now()
+        )
+        optimisticTopicReads[key] = entry
+        if !external, cleared > 0 {
+            applyOptimisticTopicReadToCurrentBots(botID: botID, cleared: cleared)
+        }
+        let conv = conversation(for: botID)
+        if !conv.topics.isEmpty {
+            let updated = Self.applyOptimisticRead(toTopics: conv.topics, topicID: conversationID, through: through)
+            if updated != conv.topics { conv.setTopics(updated) }
+        }
+    }
+
+    public func clearOptimisticTopicRead(botID: String, conversationID: String, through: Int) {
+        let key = botID + ":" + conversationID
+        if optimisticTopicReads[key]?.through == through {
+            optimisticTopicReads.removeValue(forKey: key)
+        }
+    }
+
+    private static func applyOptimisticRead(toTopics topics: [FinanceTopic], topicID: String, through: Int) -> [FinanceTopic] {
+        guard let index = topics.firstIndex(where: { $0.id == topicID }) else { return topics }
+        let target = topics[index]
+        guard target.readSeq < through else { return topics }
+        var row = target.row
+        row["read_seq"] = .number(Double(through))
+        row["unread_count"] = .number(0)
+        var next = topics
+        next[index] = FinanceTopic(row: row)
+        return next
+    }
+
+    private func reconcileOptimisticTopics(_ topics: [FinanceTopic], botID: String) -> [FinanceTopic] {
+        guard !optimisticTopicReads.isEmpty else { return topics }
+        let currentNow = now()
+        var next = topics
+        for (key, entry) in Array(optimisticTopicReads) {
+            if currentNow.timeIntervalSince(entry.recordedAt) > Self.optimisticReadTTL {
+                optimisticTopicReads.removeValue(forKey: key)
+                continue
+            }
+            guard entry.botID == botID, let index = next.firstIndex(where: { $0.id == entry.topicID }) else { continue }
+            if next[index].readSeq >= entry.through {
+                optimisticTopicReads.removeValue(forKey: key)
+            } else {
+                next = Self.applyOptimisticRead(toTopics: next, topicID: entry.topicID, through: entry.through)
+            }
+        }
+        return next
+    }
+
+    private static func applyMainRead(to bot: Bot, entry: OptimisticMainRead, historySeq: Int?, messages: [AgentMessage]?) -> (bot: Bot, satisfied: Bool) {
+        let prevReadSeq = max(0, bot.readSeq)
+        if prevReadSeq >= entry.through { return (bot, true) }
+        let prevTotal = max(0, bot.unreadCount)
+        let prevTopicUnread = max(0, bot.topicUnreadCount)
+        let prevMainUnread = max(0, prevTotal - prevTopicUnread)
+        let clearedMain: Int
+        if let historySeq, historySeq > entry.through {
+            let inWindow = messages.map { Self.countUnreadMessages($0, after: prevReadSeq, through: entry.through) } ?? entry.clearedMainUnread
+            clearedMain = min(prevMainUnread, inWindow)
+        } else {
+            clearedMain = prevMainUnread
+        }
+        let nextTotal = max(prevTopicUnread, prevTotal - clearedMain)
+        var row = bot.row
+        row["read_seq"] = .number(Double(max(prevReadSeq, entry.through)))
+        row["unread_count"] = .number(Double(nextTotal))
+        return (Bot(row: row), false)
+    }
+
+    private func applyOptimisticMainReadToCurrentBots(botID: String, entry: OptimisticMainRead, historySeq: Int?, messages: [AgentMessage]?) {
+        if var s = state, let index = s.bots.firstIndex(where: { $0.id == botID }) {
+            let result = Self.applyMainRead(to: s.bots[index], entry: entry, historySeq: historySeq, messages: messages)
+            if !result.satisfied, result.bot != s.bots[index] {
+                s.bots[index] = result.bot
+                state = s
+            }
+        } else if let index = cachedBots.firstIndex(where: { $0.id == botID }) {
+            let result = Self.applyMainRead(to: cachedBots[index], entry: entry, historySeq: historySeq, messages: messages)
+            if !result.satisfied, result.bot != cachedBots[index] {
+                cachedBots[index] = result.bot
+            }
+        }
+    }
+
+    private func applyOptimisticTopicReadToCurrentBots(botID: String, cleared: Int) {
+        guard cleared > 0 else { return }
+        if var s = state, let index = s.bots.firstIndex(where: { $0.id == botID }) {
+            let updated = Self.deductTopicUnread(from: s.bots[index], cleared: cleared)
+            if updated != s.bots[index] {
+                s.bots[index] = updated
+                state = s
+            }
+        } else if let index = cachedBots.firstIndex(where: { $0.id == botID }) {
+            let updated = Self.deductTopicUnread(from: cachedBots[index], cleared: cleared)
+            if updated != cachedBots[index] {
+                cachedBots[index] = updated
+            }
+        }
+    }
+
+    private static func deductTopicUnread(from bot: Bot, cleared: Int) -> Bot {
+        let prevTopic = max(0, bot.topicUnreadCount)
+        let prevTotal = max(0, bot.unreadCount)
+        let nextTopic = max(0, prevTopic - cleared)
+        let actual = prevTopic - nextTopic
+        let nextTotal = max(nextTopic, prevTotal - actual)
+        guard nextTopic != prevTopic || nextTotal != prevTotal else { return bot }
+        var row = bot.row
+        row["topic_unread_count"] = .number(Double(nextTopic))
+        row["unread_count"] = .number(Double(nextTotal))
+        return Bot(row: row)
+    }
+
+    private func reconcileOptimisticReads(into snapshot: inout WorkspaceState, activeBotID: String?, activeHistory: [AgentMessage]?) {
+        let currentNow = now()
+        for (botID, entry) in Array(optimisticMainReads) {
+            if currentNow.timeIntervalSince(entry.recordedAt) > Self.optimisticReadTTL {
+                optimisticMainReads.removeValue(forKey: botID)
+                continue
+            }
+            guard let index = snapshot.bots.firstIndex(where: { $0.id == botID }) else {
+                optimisticMainReads.removeValue(forKey: botID)
+                continue
+            }
+            let isActiveMain = activeBotID == botID && activeTopic == nil
+            let result = Self.applyMainRead(
+                to: snapshot.bots[index],
+                entry: entry,
+                historySeq: isActiveMain ? snapshot.historySeq : nil,
+                messages: isActiveMain ? activeHistory : nil
+            )
+            if result.satisfied {
+                optimisticMainReads.removeValue(forKey: botID)
+            } else {
+                snapshot.bots[index] = result.bot
+            }
+        }
+        for (key, entry) in Array(optimisticTopicReads) {
+            if currentNow.timeIntervalSince(entry.recordedAt) > Self.optimisticReadTTL {
+                optimisticTopicReads.removeValue(forKey: key)
+                continue
+            }
+            guard let index = snapshot.bots.firstIndex(where: { $0.id == entry.botID }) else {
+                optimisticTopicReads.removeValue(forKey: key)
+                continue
+            }
+            let cursorAdvanced = entry.baselineCursor.map { snapshot.sync.cursor > $0 } ?? false
+            if cursorAdvanced, snapshot.bots[index].topicUnreadCount <= entry.expectedBotTopicUnread {
+                optimisticTopicReads.removeValue(forKey: key)
+                continue
+            }
+            if !entry.isExternalGroup, entry.clearedUnread > 0 {
+                snapshot.bots[index] = Self.deductTopicUnread(from: snapshot.bots[index], cleared: entry.clearedUnread)
+            }
+        }
+    }
+
+    @discardableResult
+    func applyOptimisticLastMessage(botID: String, content: String, createdAtMs: Int, kind: String = "message") -> BotPreviewSnapshot? {
+        guard !content.isEmpty, var s = state, let index = s.bots.firstIndex(where: { $0.id == botID }) else { return nil }
+        let current = s.bots[index]
+        let previous = BotPreviewSnapshot(
+            lastMessage: current.row["last_message"],
+            lastMessageKind: current.row["last_message_kind"],
+            lastMessageAt: current.row["last_message_at"],
+            lastMessageIsKnowledgeReminder: current.row["last_message_is_knowledge_reminder"]
+        )
+        var row = current.row
+        row["last_message"] = .string(content)
+        row["last_message_kind"] = .string(kind)
+        row["last_message_at"] = .number(Double(createdAtMs))
+        row["last_message_is_knowledge_reminder"] = .number(0)
+        s.bots[index] = Bot(row: row)
+        state = s
+        return previous
+    }
+
+    func revertOptimisticLastMessage(botID: String, expectedContent: String, expectedCreatedAtMs: Int, previous: BotPreviewSnapshot) {
+        guard var s = state, let index = s.bots.firstIndex(where: { $0.id == botID }) else { return }
+        let current = s.bots[index]
+        guard current.row.string("last_message") == expectedContent,
+              current.row.int("last_message_at") == expectedCreatedAtMs else { return }
+        var row = current.row
+        row["last_message"] = previous.lastMessage
+        row["last_message_kind"] = previous.lastMessageKind
+        row["last_message_at"] = previous.lastMessageAt
+        row["last_message_is_knowledge_reminder"] = previous.lastMessageIsKnowledgeReminder
+        s.bots[index] = Bot(row: row)
+        state = s
+    }
+
+    private func syncLatestHistoryPreview(into snapshot: inout WorkspaceState, botID: String, messages: [AgentMessage]) {
+        guard let index = snapshot.bots.firstIndex(where: { $0.id == botID }) else { return }
+        guard let latest = messages.reversed().first(where: { msg in
+            let sourceKey = msg.row.string("source_key") ?? ""
+            if sourceKey.hasPrefix("secret-submit:") || sourceKey.hasPrefix("secret-dismiss:")
+                || sourceKey.hasPrefix("job-start:") || sourceKey.hasPrefix("cli-dispatch") {
+                return false
+            }
+            let dir = msg.row.string("a2a_direction") ?? ""
+            if dir == "sent" || dir == "returned" || dir == "received" || (dir == "replied" && msg.role == "assistant") {
+                return false
+            }
+            return !(msg.row.string("content")?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }) else { return }
+        guard let createdAtMs = latest.row.double("created_at"), createdAtMs > 0 else { return }
+        let currentBot = snapshot.bots[index]
+        let existingAt = currentBot.row.double("last_message_at") ?? 0
+        let hasExisting = !(currentBot.row.string("last_message")?.isEmpty ?? true) || existingAt > 0
+        guard !hasExisting || createdAtMs > existingAt else { return }
+        let rawContent = latest.row.string("content") ?? ""
+        var row = currentBot.row
+        row["last_message"] = .string(String(rawContent.prefix(180)))
+        row["last_message_kind"] = .string(latest.kind.isEmpty ? "message" : latest.kind)
+        row["last_message_at"] = .number(createdAtMs)
+        let sourceKey = latest.row.string("source_key") ?? ""
+        let isReminder = latest.role == "system" && sourceKey.hasPrefix("knowledge-reminder:")
+            && latest.row.string("task_id") == nil && latest.conversationID == nil
+        row["last_message_is_knowledge_reminder"] = .number(isReminder ? 1 : 0)
+        snapshot.bots[index] = Bot(row: row)
     }
 
     private func openStream() {
@@ -999,17 +1329,37 @@ public final class WorkspaceStore {
     public func refresh() async -> Bool {
         debounceTask?.cancel(); debounceTask = nil
         refreshQueued = false
+        refreshRunning = true
+        lastRefreshStartedAt = now()
+        defer { refreshRunning = false }
         return await reload()
     }
 
     func scheduleRefresh(after delay: Double? = nil) {
         guard started, !ended else { return }
-        if debounceTask != nil { refreshQueued = true; return }
-        let wait = delay ?? timing.debounce
+        let wait: Double
+        if let delay {
+            wait = max(0, delay)
+        } else {
+            let elapsed = now().timeIntervalSince(lastRefreshStartedAt)
+            wait = elapsed >= timing.debounce ? 0 : max(0, timing.debounce - elapsed)
+        }
+        if debounceTask != nil {
+            if wait == 0 && !refreshRunning {
+                debounceTask?.cancel()
+                debounceTask = nil
+            } else {
+                refreshQueued = true
+                return
+            }
+        }
         debounceTask = Task { [weak self] in
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
             guard !Task.isCancelled, let self else { return }
+            self.refreshRunning = true
+            self.lastRefreshStartedAt = self.now()
             await self.reload()
+            self.refreshRunning = false
             guard !Task.isCancelled else { return }
             self.debounceTask = nil
             if self.refreshQueued {
@@ -1186,12 +1536,9 @@ public final class WorkspaceStore {
         }
         workspaceGeneration &+= 1
         state = nil; sync = nil; pendingGeneration = nil; sessions = []; managedDevices = []
+        optimisticMainReads.removeAll(); optimisticTopicReads.removeAll()
         notifiedApprovalIDs.removeAll(); notifiedApprovalOrder.removeAll(); notifiedBotSeqs.removeAll()
         cliTranslationState = nil
-        cliNextStepState = nil
-        cliNextStepReadGeneration &+= 1
-        cliNextStepWriteGeneration &+= 1
-        cliNextStepInFlightSaves = 0
         clearLocalAssets()
         privacyDeadline?.cancel(); privacyDeadline = nil; staleTopicKeys.removeAll()
         topicWindows.removeAll(); recentTopicKeys.removeAll(); topicLiveReplies = []
@@ -1311,6 +1658,7 @@ public final class WorkspaceStore {
             discardTopicDrafts(for: id)
         }
         memoryEpochs = nextEpochs
+        var pendingRead: (conversation: ConversationStore, read: ConversationStore.PendingMarkRead)?
         if let current, let conv {
             if nextBot == nil {
                 var published = next
@@ -1435,13 +1783,16 @@ public final class WorkspaceStore {
                 && history.isEmpty
                 && !conv.messages.isEmpty
                 && (serverExpectsHistory || conv.hasAcceptedOptimisticMessages)
-            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: target == nil ? nextTopics : nil, preserveExistingIfEmpty: unexpectedEmptySnapshot)
+            let reconciledTopics = target == nil ? reconcileOptimisticTopics(nextTopics, botID: current) : nil
+            conv.commit(history, sync: feedSync, streaming: streaming, hasOlder: older, topics: reconciledTopics, preserveExistingIfEmpty: unexpectedEmptySnapshot)
             if latestEntry { latestEntryBotID = nil }
             if target == nil, feed != nil, !unexpectedEmptySnapshot, let scope = diskCacheScope {
                 let page = Feed(messages: Array(history.suffix(200)), sync: feedSync, hasOlder: history.count > 200 || (older ?? false))
                 Task { await LocalContentCache.shared.enqueue(page, scope: scope, key: "history:" + current) }
             }
-            if conv.focusedMessageID == nil { Task { await conv.markReadIfNeeded() } }
+            if conv.focusedMessageID == nil, let pending = conv.beginMarkReadIfNeeded(applyToState: false) {
+                pendingRead = (conv, pending)
+            }
         }
         // Keep the full compact topic/group directory fresh even for Finance Assistant (`startsNewTopic`),
         // open topics (`activeTopic != nil`), search focus, or when the work panel is visible.
@@ -1453,7 +1804,7 @@ public final class WorkspaceStore {
                 if dirHasTopics {
                     if let fetched = try? await client.financeTopics(botID: dirBotID) {
                         guard request == serial else { return }
-                        conversation(for: dirBotID).setTopics(fetched)
+                        conversation(for: dirBotID).setTopics(reconcileOptimisticTopics(fetched, botID: dirBotID))
                     }
                 } else {
                     conversation(for: dirBotID).setTopics([])
@@ -1469,7 +1820,14 @@ public final class WorkspaceStore {
             if let resolvedProfile = reconcileUserProfile(published.userProfile, startedNicknameSerial: startedNicknameSerial) {
                 published.userProfile = resolvedProfile
             }
+            reconcileOptimisticReads(into: &published, activeBotID: current, activeHistory: conv?.messages)
+            if showingChat, target == nil, let current, let conv {
+                syncLatestHistoryPreview(into: &published, botID: current, messages: conv.messages)
+            }
             state = published; cachedBots = []; sync = published.sync; pendingGeneration = nil; connection = .connected; notice = nil
+            if let pendingRead {
+                Task { await pendingRead.conversation.finishMarkRead(pendingRead.read) }
+            }
             if let profile = published.userProfile { applyUserProfile(profile) }
             if !accountStatusResolved && !accountStatusUnavailable { Task { await loadAccount() } }
             releaseAcceptedSends(request)
@@ -1667,21 +2025,86 @@ public final class WorkspaceStore {
 
     // MARK: Actions
 
-    /// Approve or deny. Only the first decision wins; later ones throw Core's error text.
+    private nonisolated static func isApprovalGoneError(_ error: CoreError) -> Bool {
+        if error.code == "not_found" || error.status == 404 { return true }
+        return error.message == "审批已失效"
+            || error.message == "任务、权限或审批已变化"
+            || error.message == "设备授权已变化，请发送新的要求重新审批"
+    }
+
+    private nonisolated static func isTransientApprovalError(_ error: CoreError) -> Bool {
+        if Self.isApprovalGoneError(error) || error.code == "unknown" { return false }
+        if error.kind == .network || error.code == "timeout" { return true }
+        guard let status = error.status else { return true }
+        if (400..<500).contains(status) && status != 408 && status != 429 { return false }
+        return status == 0 || status == 408 || status == 429 || status >= 500
+    }
+
+    private func runApprovalDecisionInBackground(
+        id: String,
+        botID: String?,
+        operation: @escaping @Sendable () async throws -> Void
+    ) async {
+        if let botID { approvalErrors.removeValue(forKey: botID) }
+        optimisticallyHiddenApprovalIDs.insert(id)
+        let background = Task { @MainActor in
+            let retryDelaysMs: [UInt64] = [600, 1500]
+            var lastError: Error?
+            for attempt in 0...retryDelaysMs.count {
+                do {
+                    try await operation()
+                    await self.refresh()
+                    self.optimisticallyHiddenApprovalIDs.remove(id)
+                    return
+                } catch {
+                    lastError = error
+                    let wrapped = CoreError.wrap(error)
+                    if Self.isApprovalGoneError(wrapped) {
+                        await self.refresh()
+                        self.optimisticallyHiddenApprovalIDs.remove(id)
+                        return
+                    }
+                    if !Self.isTransientApprovalError(wrapped) {
+                        break
+                    }
+                    if attempt < retryDelaysMs.count {
+                        try? await Task.sleep(for: .milliseconds(retryDelaysMs[attempt]))
+                    }
+                }
+            }
+            let wrapped = lastError.map { self.report($0) }
+            self.optimisticallyHiddenApprovalIDs.remove(id)
+            let resolvedBotID = botID ?? self.state?.approvals.first(where: { $0.id == id })?.botID ?? self.selectedBotID
+            if let resolvedBotID {
+                let detail = wrapped?.message ?? "请重试"
+                self.approvalErrors[resolvedBotID] = detail.hasPrefix("审批") ? detail : "审批失败：\(detail)"
+            }
+            await self.refresh()
+        }
+        await background.value
+    }
+
+    /// Approve or deny. Dismisses immediately (before the first suspension point) and runs asynchronously with bounded retry.
     public func decide(_ approval: Approval, allow: Bool, remember: Bool = false) async throws {
-        try await decideApproval(id: approval.id, hash: approval.argumentHash, allow: allow, remember: remember)
+        try await decideApproval(id: approval.id, hash: approval.argumentHash, allow: allow, remember: remember, botID: approval.botID)
     }
 
     public func decide(_ approval: Approval, decision: ToolApprovalDecision) async throws {
-        do { try await client.decide(approval: approval.id, hash: approval.argumentHash, decision: decision) }
-        catch { throw report(error) }
-        await refresh()
+        let client = self.client
+        let id = approval.id
+        let hash = approval.argumentHash
+        await runApprovalDecisionInBackground(id: id, botID: approval.botID) {
+            try await client.decide(approval: id, hash: hash, decision: decision)
+        }
     }
 
     /// Approve or deny by explicit approval id and committed argument hash (e.g. a waiting `NexBotPlan`).
-    public func decideApproval(id: String, hash: String, allow: Bool, remember: Bool = false) async throws {
-        do { try await client.decide(approval: id, hash: hash, allow: allow, remember: remember) } catch { throw report(error) }
-        await refresh()
+    public func decideApproval(id: String, hash: String, allow: Bool, remember: Bool = false, botID: String? = nil) async throws {
+        let client = self.client
+        let resolvedBotID = botID ?? state?.approvals.first(where: { $0.id == id })?.botID
+        await runApprovalDecisionInBackground(id: id, botID: resolvedBotID) {
+            try await client.decide(approval: id, hash: hash, allow: allow, remember: remember)
+        }
     }
 
     public func revokeApprovalRule(_ rule: ApprovalRule) async throws {
