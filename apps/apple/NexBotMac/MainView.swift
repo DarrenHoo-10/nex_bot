@@ -612,6 +612,9 @@ struct MainView: View {
             if old != new { ui.openTopics.removeAll() }
             if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
+        .onChange(of: workspace.managedDevices, initial: true) { _, next in
+            agents.syncManagedDevices(next)
+        }
         .task(id: workspace.connection) { if workspace.connection == .connected, workspace.agentWorkspaceScope != nil { agents.start() } }
         .task(id: workspace.connection) {
             if workspace.connection == .connected, workspace.selectedBotID == nil {

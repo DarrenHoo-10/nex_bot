@@ -789,8 +789,9 @@ public struct CliTeamRunView: Sendable, Hashable, Identifiable, Codable {
         guard let workerDev = worker.resolvedDeviceId,
               let leadDev = leadDeviceId,
               workerDev != leadDev else { return nil }
-        let resolved = deviceName(workerDev)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return resolved?.isEmpty == false ? resolved : workerDev
+        let resolved = deviceName(workerDev)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !resolved.isEmpty && resolved != workerDev { return resolved }
+        return UUID(uuidString: workerDev) != nil ? CliDeviceCatalog.unknownDeviceName : workerDev
     }
 
     /// Copy with volatile live worker stats and `updatedAt` stripped while preserving run header status, alerts (`limitHit`/`heldCount`), empty-worker runs, and worker permissions/dispatch fields.
