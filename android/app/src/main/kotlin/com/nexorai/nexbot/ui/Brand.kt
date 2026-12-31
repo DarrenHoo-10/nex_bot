@@ -1,11 +1,6 @@
 package com.nexorai.nexbot.ui
 
 import android.graphics.BitmapFactory
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.remember
@@ -21,8 +16,6 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nexorai.nexbot.core.BotRow
@@ -48,16 +41,21 @@ enum class CompanionLook(
     Iris("iris", .46f, .56f, .41f, 4.9f),
     Petal("petal", .52f, .62f, .38f, 6.6f),
     Slate("slate", .54f, .56f, .41f, -2f),
+    Gold("gold", .524f, .509f, .394f, -6.5f),
+    Lagoon("lagoon", .377f, .584f, .385f, 5f),
+    Berry("berry", .521f, .458f, .41f, -4.1f),
     Grok("grok", externalAsset = "grok-bot.png"),
     Muse("muse", externalAsset = "muse-jolly.png"),
     Dot("dot", externalAsset = "openai-dot.png");
 
     companion object {
         private val plush = entries.filter { it.externalAsset == null }
+        // Unselected bots keep their original hash slots as the catalog grows.
+        private val defaults = listOf(Blue, Green, Apricot, Iris, Petal, Slate)
 
         fun appearanceOf(bot: BotRow?, firstId: String?): CompanionLook {
             if (bot == null || bot.id.isEmpty() || bot.id == firstId) return Blue
-            return plush[(bot.id.hashCode().toUInt() % plush.size.toUInt()).toInt()]
+            return defaults[(bot.id.hashCode().toUInt() % defaults.size.toUInt()).toInt()]
         }
 
         /** Match the workspace avatar. Uploaded and unknown external images have no bundled artwork. */
@@ -125,7 +123,7 @@ fun NexMark(size: Dp, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun companionLayers(appearance: CompanionLook): List<androidx.compose.ui.graphics.ImageBitmap> {
+internal fun companionLayers(appearance: CompanionLook): List<androidx.compose.ui.graphics.ImageBitmap> {
     val assets = LocalContext.current.assets
     return remember(appearance, assets) {
         val eyes = if (appearance == CompanionLook.Green) "green-eyes" else "blue-eyes"
@@ -138,40 +136,6 @@ private fun companionLayers(appearance: CompanionLook): List<androidx.compose.ui
 }
 
 @Composable
-fun LaunchMascot() {
-    val look = CompanionLook.Blue
-    val layers = companionLayers(look)
-    val phase = rememberInfiniteTransition(label = "launch").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing)),
-        label = "glance",
-    )
-    fun ease(start: Float, end: Float): Float {
-        val t = ((phase.value - start) / (end - start)).coerceIn(0f, 1f)
-        return t * t * (3f - 2f * t)
-    }
-    Box(Modifier.size(64.dp).semantics { contentDescription = "NexBot 正在启动" }.graphicsLayer {
-        val tilt = ease(0f, .21f) - ease(.27f, .53f)
-        val turn = ease(.31f, .54f) - ease(.59f, .84f)
-        rotationZ = 10f * tilt - 8f * turn
-        translationY = -size.height * (.035f * tilt + .015f * turn)
-    }) {
-        Image(layers[0], null, Modifier.fillMaxSize())
-        Image(layers[1], null, Modifier.fillMaxSize().graphicsLayer {
-            val right = ease(0f, .13f) - ease(.26f, .42f)
-            val left = ease(.31f, .45f) - ease(.58f, .74f)
-            val blink = ease(.29f, .32f) - ease(.32f, .36f)
-            translationX = size.width * (look.x - .5f + look.width * (.24f * right - .13f * left))
-            translationY = size.height * (look.y - .5f - look.width * .61f * (.24f * right + .05f * left))
-            rotationZ = look.tilt
-            scaleX = look.width
-            scaleY = look.width * (1f - .9f * blink)
-        })
-    }
-}
-
-@Composable
 fun CompanionAvatar(
     bot: BotRow?,
     allBots: List<BotRow>,
@@ -179,7 +143,9 @@ fun CompanionAvatar(
     state: CompanionState = CompanionState.Idle,
     modifier: Modifier = Modifier,
 ) {
-    val appearance = CompanionLook.appearanceOf(bot, allBots.firstOrNull()?.id)
+    // This reference view can draw only bundled body and eye layers.
+    val appearance = bot?.appearanceJson?.let { CompanionLook.chosen(bot, allBots) }
+        ?.takeIf { it.externalAsset == null } ?: CompanionLook.appearanceOf(bot, allBots.firstOrNull()?.id)
     val extra = LocalNexExtra.current
     val badgePx = with(androidx.compose.ui.platform.LocalDensity.current) { size.toPx() }
     Box(

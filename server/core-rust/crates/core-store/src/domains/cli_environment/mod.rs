@@ -38,7 +38,7 @@ const ALIASES_REPO: &str = alias_listing!("AND device_id=$2 AND repo_root_key=$3
 const ALIAS_PATH: &str =
     "SELECT * FROM app.cli_worktree_aliases WHERE wid=$1 AND device_id=$2 AND path_key=$3";
 const ACCOUNTS:&str="SELECT jsonb_strip_nulls(jsonb_build_object('id',account_id,'name',name,'engine',engine,'builtIn',built_in,'isDefault',is_default,'sharedHome',shared_home,
- 'continuationKey',continuation_key,'dirLabel',dir_label,'status',status,'statusDetail',status_detail,'team',team)) AS account,quota_json,api_json
+ 'continuationKey',continuation_key,'dirLabel',dir_label,'status',status,'statusDetail',status_detail,'team',team)) AS account,quota_json,api_json,pool_json
  FROM app.cli_agent_accounts WHERE wid=$1 AND device_id=$2 ORDER BY engine,is_default DESC,built_in DESC,lower(name),account_id LIMIT 128";
 
 fn alias(r: PgRow) -> Result<Value> {
@@ -102,12 +102,12 @@ impl<M: Send> PgTx<M> {
         rows.into_iter()
             .map(|row| {
                 let mut a: Value = row.try_get("account").map_err(db_error)?;
-                for (col, key) in [("api_json", "api"), ("quota_json", "weekly")] {
+                for (col, key) in [("api_json", "api"), ("quota_json", "weekly"), ("pool_json", "agyPool")] {
                     if let Some(value) = row
                         .try_get::<Option<String>, _>(col)
                         .map_err(db_error)?
                         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                        && (key == "api" || value.as_array().is_some_and(|a| !a.is_empty()))
+                        && (key == "api" || key == "agyPool" || value.as_array().is_some_and(|a| !a.is_empty()))
                     {
                         a[key] = value
                     }
@@ -207,31 +207,31 @@ impl PgWrite {
             SELECT id,engine,name,"builtIn" AS built_in,"isDefault" AS is_default,
                    "sharedHome" AS shared_home,"continuationKey" AS continuation_key,
                    "dirLabel" AS dir_label,status,"statusDetail" AS status_detail,
-                   nullif(weekly::text,'[]') AS quota_json,api::text AS api_json,coalesce(team,false) AS team
+                   nullif(weekly::text,'[]') AS quota_json,api::text AS api_json,"agyPool"::text AS pool_json,coalesce(team,false) AS team
             FROM jsonb_to_recordset($3::text::jsonb) AS a(id text,engine text,name text,
                 "builtIn" boolean,"isDefault" boolean,"sharedHome" boolean,"continuationKey" text,
-                "dirLabel" text,status text,"statusDetail" text,weekly jsonb,api jsonb,team boolean)
+                "dirLabel" text,status text,"statusDetail" text,weekly jsonb,api jsonb,"agyPool" jsonb,team boolean)
         ), removed AS (
             DELETE FROM app.cli_agent_accounts old WHERE old.wid=$1 AND old.device_id=$2
               AND NOT EXISTS (SELECT FROM incoming i WHERE i.id=old.account_id)
         )
         INSERT INTO app.cli_agent_accounts(wid,device_id,account_id,engine,name,built_in,is_default,
-            shared_home,continuation_key,dir_label,status,status_detail,quota_json,api_json,team,updated_at)
+            shared_home,continuation_key,dir_label,status,status_detail,quota_json,api_json,pool_json,team,updated_at)
         SELECT $1,$2,i.id,i.engine,i.name,i.built_in,i.is_default,i.shared_home,i.continuation_key,
-               i.dir_label,i.status,i.status_detail,i.quota_json,i.api_json,i.team,$4
+               i.dir_label,i.status,i.status_detail,i.quota_json,i.api_json,i.pool_json,i.team,$4
         FROM incoming i
         LEFT JOIN app.cli_agent_accounts a ON a.wid=$1 AND a.device_id=$2 AND a.account_id=i.id
         WHERE a.account_id IS NULL OR
           (a.engine,a.name,a.built_in,a.is_default,a.shared_home,a.continuation_key,a.dir_label,
-           a.status,a.status_detail,a.quota_json,a.api_json,a.team) IS DISTINCT FROM
+           a.status,a.status_detail,a.quota_json,a.api_json,a.pool_json,a.team) IS DISTINCT FROM
           (i.engine,i.name,i.built_in,i.is_default,i.shared_home,i.continuation_key,i.dir_label,
-           i.status,i.status_detail,i.quota_json,i.api_json,i.team)
+           i.status,i.status_detail,i.quota_json,i.api_json,i.pool_json,i.team)
         ON CONFLICT (wid,device_id,account_id) DO UPDATE SET
           (engine,name,built_in,is_default,shared_home,continuation_key,dir_label,
-           status,status_detail,quota_json,api_json,team,updated_at) =
+           status,status_detail,quota_json,api_json,pool_json,team,updated_at) =
           (excluded.engine,excluded.name,excluded.built_in,excluded.is_default,excluded.shared_home,
            excluded.continuation_key,excluded.dir_label,excluded.status,excluded.status_detail,
-           excluded.quota_json,excluded.api_json,excluded.team,excluded.updated_at)"#)
+           excluded.quota_json,excluded.api_json,excluded.pool_json,excluded.team,excluded.updated_at)"#)
             .bind(w).bind(&snapshot.device).bind(&snapshot.encoded).bind(now_ms())
             .execute(self.connection()).await.map_err(db_error)?;
         Ok(snapshot.rows)

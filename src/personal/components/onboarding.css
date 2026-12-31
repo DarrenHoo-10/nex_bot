@@ -71,3 +71,66 @@
   .onboarding { margin-top: 18px; }
   .onboarding li { padding-right: 12px; column-gap: 10px; }
 }
+
+/* The phone welcome already has a real avatar and assistant name in its header. */
+.rk-workspace .welcome.ds-welcome:has(.onboarding[data-duo]) {
+  padding: 16px 0;
+  justify-content: flex-start;
+}
+.welcome:has(.onboarding[data-duo]) > :is(.welcome-stage, h1) { display: none; }
+.onboarding[data-duo] {
+  border: 0;
+  border-radius: 20px;
+  background: #f5f7fb;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+:root[data-dark="1"] .onboarding[data-duo] { background: #1d1e23; }
+.onboarding[data-duo] header { padding: 0 4px 6px; flex-wrap: wrap; }
+.onboarding[data-duo] h2 { font-size: 14.5px; }
+.onboarding[data-duo] header small {
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--brand-ink);
+  background: var(--brand-soft);
+  font-weight: 600;
+}
+.onboarding[data-duo] .onboarding-dismiss { height: auto; min-height: 44px; }
+.onboarding-progress { height: 3px; margin: 0 4px 10px; border-radius: 999px; background: var(--border); }
+.onboarding-progress span { display: block; height: 100%; border-radius: inherit; background: var(--brand); transform-origin: left; }
+.onboarding[data-duo] li {
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  gap: 10px;
+  border: 0;
+  padding: 6px;
+}
+.onboarding[data-duo] .onboarding-copy strong { flex-wrap: wrap; }
+.onboarding[data-duo] .onboarding-action {
+  min-width: 44px;
+  height: auto;
+  min-height: 44px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--card);
+}
+.onboarding[data-duo] .onboarding-mark { width: 22px; height: 22px; background: var(--card); }
+.onboarding[data-duo] [data-done] .onboarding-mark {
+  color: white;
+  background: var(--brand);
+  box-shadow: none;
+  transform: scale(1.04);
+}
+.onboarding[data-duo] [data-done] strong { text-decoration: line-through; }
+@media (prefers-reduced-motion: no-preference) {
+  .onboarding[data-duo] { animation: checklist-in .28s ease-out both; }
+  .onboarding-progress span, .onboarding[data-duo] .onboarding-mark {
+    transition: transform .36s cubic-bezier(.22,1.08,.36,1), background-color .22s;
+  }
+  .onboarding[data-duo] [data-done] path {
+    stroke-dasharray: 24;
+    animation: checklist-draw .28s ease-out both;
+  }
+  .onboarding[data-duo] [data-done] { animation: checklist-in .14s ease-in .28s reverse both; }
+}
+@keyframes checklist-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes checklist-draw { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }

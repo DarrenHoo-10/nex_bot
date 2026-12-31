@@ -99,6 +99,7 @@ struct PhoneListSwitch: View {
         return Button { select(isAgent) } label: {
             HStack(spacing: 8) {
                 PlushTabIcon(agent: isAgent, size: 29)
+                    .authTarget(isAgent && !agent ? .agent : nil)
                 Text(isAgent ? "Agent" : "Bot")
                     .font(Theme.font(14 * min(scale, 1.3), weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Theme.ink : Theme.muted)

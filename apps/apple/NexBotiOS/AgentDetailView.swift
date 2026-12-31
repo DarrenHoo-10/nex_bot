@@ -111,6 +111,7 @@ struct AgentDetailView: View {
                 } else {
                     Button { sheet = .avatar } label: {
                         workspace.avatar(of: bot, size: 96, animated: true)
+                            .contentShape(Circle())
                     }
                     .iosTonePress(.button)
                     .accessibilityLabel("更换 \(bot.name) 的头像")
