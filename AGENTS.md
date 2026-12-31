@@ -28,6 +28,55 @@ must **never** be committed to the repository:
 忽略，严禁提交到仓库，也不要再往 `docs/design/`、`docs/plans/` 或仓库根目录新增
 过程文档。只有发版验收记录（`docs/verification/`）等需长期留存的正式文档才入库。
 
+## Production architecture
+
+- **Standalone Rust Core + PostgreSQL 17 (since 2026-12-31).** Production Core
+  runs **`server/core-rust/`** (`core-edge` + `core-service`, plus `core-admin`
+  for migrations/ops and Node.js 24 `pi-runner/index.ts` for agent model turns)
+  backed by **PostgreSQL 17** (`nexbot_6e89ba2f571b4470a18563ba770a515a` for
+  edge + shared multi-tenant workspaces;
+  `nexbot_72e29a06e5614934bf880568f8fc67f0` for dedicated workspace). All
+  production accounts run 100% standalone on Rust Core (`edge-unified.json` has
+  no `passthrough_node`).
+- **Retired Core hosts.** Both **Tokyo Core** and **Mac Air Node Core**
+  (`cn.nexorai.nexbot-core` / `28799` passthrough) are retired for production
+  traffic — never deploy production Core to Tokyo or Mac Air. `mac-air` is now
+  used only as the Apple build host for macOS/iOS packaging.
+- **Public ingress topology.** `bot.nexorai.com.cn` resolves DNS-only (no
+  Cloudflare proxy) directly to the **Seoul relay Nginx** (`seoul`,
+  `/etc/nginx/conf.d/nexbot-relay.conf`), which forwards over **TLS 1.3 mTLS**
+  (`SNI gcp-tw.nexbot.internal`) to the active GCP Taiwan origin's
+  `nexbot-mtls-ingress.service` (`:26443`) → loopback `core-edge`
+  (`127.0.0.1:26101`) → `core-service` (`127.0.0.1:26103`).
+- **GCP Taiwan origin hosts & migration status.**
+  - Active origin (since 2026-12-31 cutover): **`tw-n2d-01`** (`asia-east1-b`,
+    4 vCPU AMD EPYC / 16 GiB Debian 13, root `/srv/nexbot-rust`). Reached
+    directly from Seoul over public **TLS 1.3 mTLS** (`:26443`, GCP firewall
+    restricted to Seoul IP only — **no ZeroTier**), with systemd cgroup v2
+    isolation (`postgresql@17-main`: `CPUWeight=200`, `IOWeight=200`,
+    `OOMScoreAdjust=-500`; `nexbot-rust-unified`: `CPUQuota=300%`;
+    `nexbot-mtls-ingress`: `CPUWeight=150`).
+  - Retired NexBot origin (cold archive only): **`gcp-tw`** (`asia-east1-c`,
+    2 vCPU / 8 GiB Ubuntu 24.04; `nexbot-rust-unified`, `nexbot-mtls-ingress`,
+    and `nexbot-pg-backup.timer` disabled after cutover). Note: `gcp-tw` still
+    hosts unrelated services (`nex-stock.service`, `xray.service`) — never stop
+    or delete them.
+  - Always verify which host `upstream nexbot_unified` on `seoul` points to
+    before deploying. Obtain SSH connection info via `manage-vps`
+    (`vps_list`/`vps_get` and local `~/.config/nex_cli/private/manage-vps.md`);
+    never commit host keys or secrets.
+- **Server code boundaries.** `server/core-rust/` is the production cloud Core
+  (Rust + PG17 migrations under `server/core-rust/migrations/` + `pi-runner/` +
+  built-in `skills/`). `server/personal-os/` has been stripped of the retired
+  Node Core server and now holds only the desktop/Linux **client daemon
+  runtime** (`cli-agents-node/`, `desktop-daemon.ts`, `client-node.ts`,
+  `node.ts`, `linux-node.ts`, `computer*.ts`, etc.) bundled into
+  Windows/Mac/Linux clients. Local web development (`pnpm dev` / `pnpm dev:ui`)
+  and packaged Electron shell smoke checks (`scripts/smoke-shell-login.mjs`)
+  use the lightweight `scripts/mock-core.mjs`.
+
+线上架构说明（2026-12-31 起）：生产 Core 已全量切换为 **`server/core-rust/` + PostgreSQL 17** 独立运行（`core-edge` + `core-service` + Node 24 `pi-runner`）；**Tokyo、Mac Air Node Core 与旧 `gcp-tw` NexBot 实例均已退役**，严禁再向这些旧节点部署线上 Core（Mac Air 仅作为 macOS/iOS 打包机；`gcp-tw` 仅保留冷备与无关服务 `nex-stock`/`xray`）。公网 `bot.nexorai.com.cn` 直连首尔中转 Nginx（无 CF 代理），再经公网白名单 TLS 1.3 mTLS（无 ZeroTier）回源至 GCP 台湾 4c16g 源站 `tw-n2d-01` 的 `/srv/nexbot-rust`（部署前仍以首尔 `nexbot-relay.conf` 的 `upstream nexbot_unified` 为准）。
+
 ## Production deploys and releases
 
 Branching model: **`dev` → `release/*` → `main`**.
@@ -82,30 +131,72 @@ limits.
    (`git -c http.proxy=…`, `HTTPS_PROXY=… gh`). Never change global config.
    Use the static-only pre-push hook (lint, typecheck, locale catalogs). Perform
    artifact checks during release preparation as described below.
-2. **Core and web UI → Mac Air** (`ssh mac-air`; root `~/nexbot`). Since
-   2026-11-14 production Core runs there; Tokyo's Core is retired, so never
-   deploy to it. The launchd job `gui/<uid>/cn.nexorai.nexbot-core` runs
-   `~/nexbot/run-core.py`, which names the active release. Core listens only on
-   `127.0.0.1:8799`, and public traffic reaches it through Cloudflare and the
-   Seoul relay. Build with `node scripts/build-personal.mjs --core`, package
-   `core`, `ui`, `package.json` and `SOURCE_COMMIT` as an overlay, and stage a new
-   `~/nexbot/releases/release-<name>-<sha8>-<date>` copied from the current release. Before
-   deploying, rehearse any new migrations on SQLite `.backup` copies of every
-   workspace database (`data/core.db` and `data/account-workspaces/*`), then
-   verify the candidate in a throwaway Core. Deploy only with no active tasks,
-   from a detached (`nohup`) process on the Mac so a dropped SSH session cannot
-   interrupt it: back up data and config to `~/nexbot/backups/<release>-pre`,
-   switch by pointing `run-core.py` at the new release and restarting the launchd
-   job, roll back automatically on any failed check, and confirm data hashes are
-   unchanged. After a verified deploy, prune old artifacts on the Mac: remove
-   `~/nexbot/staging`, `staging-*`, `mirror-*`, and `prepare-*`, keep only the
-   active release plus the 5 newest entries in `~/nexbot/releases`, and keep
-   only the 5 newest `release-*-pre` / `main-*-pre` backups in `~/nexbot/backups` (retaining
-   `manifest*` rollback snapshots and any special manual backups). Reuse the
-   newest `release/deployment-mac-air-*/` scripts in the main checkout as the
-   template. Verify over the public URL: the HTML and every referenced asset
-   match the local build byte for byte, `/health` is 200 and unauthenticated
-   API calls are 401.
+2. **Core and web UI → GCP Taiwan Rust Core** (active host from `seoul`
+   `upstream nexbot_unified`: **`tw-n2d-01`**, root `/srv/nexbot-rust`). Managed by systemd
+   **`nexbot-rust-unified.service`** (runs
+   `/usr/bin/python3 -I /srv/nexbot-rust/bin/unified-run.py`, pointing at
+   `/srv/nexbot-rust/current`) and **`nexbot-mtls-ingress.service`** (Nginx
+   mTLS `:26443 → 127.0.0.1:26101`). Internal loopback ports: `26101`
+   (`core-edge` public), `26102` (`core-edge` internal), `26103` (`core-service`
+   internal), `26104`/`26105` (admin). Daily PG17 backups run via
+   `nexbot-pg-backup.timer` (`/srv/nexbot-rust/bin/backup-pg.sh`).
+   - **Build from the pushed `release/*` commit:**
+     - Rust binaries (when `server/core-rust/` Rust code changed): cross-compile
+       from Mac in `server/core-rust/` with
+       `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.35 -p core-service -p core-edge --features local-compose`
+       and `... -p core-admin`. Upload via pure binary tar stream (never mix
+       binary stdin with `bash -s <<'EOF'`) to
+       `/srv/nexbot-rust/release-<sha8>/bin/` (`chmod 700`) and verify SHA-256
+       byte-for-byte. Sync `server/core-rust/pi-runner/` (into
+       `release-<sha8>/src/server/core-rust/pi-runner/`), link
+       `release-<sha8>/src/node_modules -> /srv/nexbot-rust/runtime-deps/node_modules`
+       and copy `/srv/nexbot-rust/runtime-deps/package.json` into
+       `release-<sha8>/src/package.json` (required by Node ESM resolution for
+       `pi-runner`, enforced by `unified-run.py --preflight`), sync
+       `server/core-rust/migrations/` (into `release-<sha8>/migrations/`), and
+       write `SOURCE_COMMIT`.
+     - Web UI (only when `src/personal/` or `shared/` changed): build with
+       `node scripts/build-personal.mjs --core` (or `pnpm build:core`), upload
+       `dist-personal/server/ui/` to `/srv/nexbot-rust/ui-<sha8>`, and swap
+       `/srv/nexbot-rust/ui` atomically inside the switch script.
+   - **Migrations:** before deploying any new file in
+     `server/core-rust/migrations/`, rehearse it on an isolated/backup copy.
+     Apply inside the switch script with
+     `psql -v ON_ERROR_STOP=1 --single-transaction` on every active PG17
+     database (`nexbot_6e89ba2f571b4470a18563ba770a515a` and
+     `nexbot_72e29a06e5614934bf880568f8fc67f0`), insert into
+     `public._sqlx_migrations` where that table exists, run
+     `SELECT control.attach_bot_scope();` when schema/grants change, and run
+     `ANALYZE`.
+   - **Detached switchover & rollback:** reuse the newest
+     `/srv/nexbot-rust/bin/switch-*.sh` as template and run it detached
+     (`nohup ... >/dev/null 2>&1 </dev/null &`) so a dropped SSH session cannot
+     interrupt it:
+     1. Back up `/srv/nexbot-rust/cfg` to `/srv/nexbot-rust/backups/cfg-pre-<sha8>`
+        (plus run `backup-pg.sh` before schema migrations) and record pre-switch
+        row counts (`app.devices`, `app.cli_agent_sessions`, `app.message`).
+     2. Deploy only with 0 active tasks (`pgrep -f pi-runner/index.ts`, 0
+        `in_flight` rows in `app.model_invocations`, 0 `sent` rows in
+        `app.cli_agent_ops`).
+     3. Stop `nexbot-rust-unified.service`, wait for ports `26101..26105` to
+        close and all active `control.lease` rows in both DBs to clear.
+     4. Rotate `service.log`/`edge.log` to `.pre-<sha8>`, apply any migrations,
+        switch `/srv/nexbot-rust/current -> /srv/nexbot-rust/release-<sha8>`
+        (and `/srv/nexbot-rust/ui` if UI changed), run
+        `/usr/bin/python3 -I /srv/nexbot-rust/bin/unified-run.py --preflight`,
+        and start `nexbot-rust-unified.service`.
+     5. Wait for all 5 ports, `/health == 200`, unauthenticated
+        `/api/state == 401`, and **all 16/16 leases** (`15` shared + `1`
+        dedicated); confirm post-switch DB row counts match and roll back
+        automatically (`trap rollback ERR`) on any failure.
+   - **Pruning:** after a verified deploy, keep only the active release plus the
+     5 newest `/srv/nexbot-rust/release-*` directories (6 total), remove
+     temporary staging dirs, and keep PG backups (`backup-pg.sh` retains 7) plus
+     special cutover snapshots.
+   - **Public verification:** verify over `https://bot.nexorai.com.cn`: if UI
+     changed, HTML and every referenced asset match the local build byte for
+     byte; `/health` is 200, `/` and `/api/client/downloads` are 200, and
+     unauthenticated `/api/state` is 401.
    - **Mandatory post-deploy live observability gate (发布后线上核心指标观测，硬门禁).**
      `/health = 200` and `/api/state = 401` are only the minimum liveness floor
      and **never** prove a healthy release. After every Core, gateway, Nginx, or
@@ -175,12 +266,13 @@ limits.
 4. **Packages.** Ship only the platforms affected by the changes since the last
    release, unless the user explicitly asks for all four client platforms or a
    specific subset:
-   - `server/` only (excluding `cli-agents-node/`): deploy Core alone.
-   - `server/personal-os/cli-agents-node/` or desktop runtime: deploy Core and
-     rebuild Windows and Mac.
-   - `src/personal/` or `shared/`: deploy Core and rebuild **Windows and Android**
-     (both serve bundled Web UI assets rather than loading live from Core; only
-     plain browser Web updates from Core alone).
+   - `server/core-rust/` only: deploy Rust Core alone (no client rebuilds).
+   - `server/personal-os/cli-agents-node/` or desktop runtime: rebuild Windows
+     and Mac (deploy Rust Core only if `server/core-rust/` also changed).
+   - `src/personal/` or `shared/`: deploy Web UI to Rust Core
+     (`/srv/nexbot-rust/ui`) and rebuild **Windows and Android** (both serve
+     bundled Web UI assets rather than loading live from Core; only plain
+     browser Web updates from Core alone).
    - `apps/apple/` or `apps/mac-computer/`: rebuild Mac and iOS.
    - `electron/` or `apps/windows-computer-preview/`: rebuild Windows; `android/`
      (Kotlin/resources/manifest): rebuild Android.
@@ -210,7 +302,7 @@ limits.
    `apksigner` (same certificate as the published build), Mac/iOS version, signature
    and bundle contents.
 
-   默认按变更范围按需打包与发布（注意：只有纯浏览器 Web 会在线加载 Core 的 UI，Windows 与 Android 均默认读取安装包内内置的 UI 副本；因此只要改动 `src/personal/` 或 `shared/`，必须同步重打 Windows 与 Android；仅改纯后端 `server/` 且不涉及 `cli-agents-node/` 时才可只部署 Core）。如用户明确指定全量四端或特定平台，则按用户要求执行。未重发的平台保留其最新已验证版本。
+   默认按变更范围按需打包与发布（注意：只有纯浏览器 Web 会在线加载 Core 的 UI，Windows 与 Android 均默认读取安装包内内置的 UI 副本；因此只要改动 `src/personal/` 或 `shared/`，必须同步更新 Rust Core 的 `/srv/nexbot-rust/ui` 并重打 Windows 与 Android；仅改 `server/core-rust/` 时只部署 Rust Core 即可，仅改 `cli-agents-node/` 时重打 Windows/Mac 客户端）。如用户明确指定全量四端或特定平台，则按用户要求执行。未重发的平台保留其最新已验证版本。
 5. **Publish.** Create a GitHub pre-release tagged `nexbot-v<windows>-preview.N`
    (or `nexbot-apple-v<version>-preview.N` only when the user explicitly requests
    an Apple-only release) at the build commit, with a
@@ -218,11 +310,13 @@ limits.
    was not verified), the installers, `SHA256SUMS.txt` and `SOURCE_COMMIT.txt`.
    Check uploaded sizes and digests against the local files. Then mirror to OSS
    and update the in-app update manifest with `scripts/publish-client-update.mjs`
-   on the Core host (`--dry-run` first; see
+   using the `OSS_*` credentials (e.g. sourced from `/srv/nexbot-rust/cfg/edge-secrets.json`
+   on the Rust Core host, `--dry-run` first; see
    [`docs/verification/client-updates.md`](docs/verification/client-updates.md)).
    Keep the previous manifest privately for rollback. Then verify the result: GitHub
    asset digests match the local files; `/api/client/update?platform=<p>&version=<old>`
-   offers the new version (Core re-reads the manifest every five minutes) while the
+   offers the new version (`core-edge` re-reads `nexbot/releases/manifest.json`
+   from OSS every five minutes) while the
    current version gets none; downloading each offered installer matches the
    manifest size and SHA-256. A finished background command is not success: read
    its result before moving on.

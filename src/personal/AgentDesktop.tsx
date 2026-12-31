@@ -1,3 +1,4 @@
+import { UpdateBanner } from "./UpdateBanner";
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
 import { useEventCallback } from "./use-event-callback";
 import { canAppendHistory, expireCallDetails, isCallRetention, isExplicitRewindEvent, isOlderSync, isPrivacyUpdate, mergeHistoryMessages, PRIVACY_CHANGE, refreshHistory, reuseWorkspaceRows, sameDurableHistory, sameHistory, syncWorkspaceId, type HistoryWindow } from "./workspace-sync";
@@ -2972,7 +2973,9 @@ export function AgentDesktop() {
     const timer = window.setTimeout(() => setExternalWaitNow(Date.now()), externalWaitRemaining + 50);
     return () => window.clearTimeout(timer);
   }, [externalWaitUntil, externalWaitRemaining]);
-  const avatarState = !connected ? "offline" : tasks.length ? companionState(tasks[0], hasScopedApproval, connected) : sendingBotId === botId || externalPending ? "thinking" : externalWakeFailed ? "failed" : settledState;
+  // A dropped link keeps the session mounted, but its avatars must stop moving.
+  const online = connected && !linkDown;
+  const avatarState = !online ? "offline" : tasks.length ? companionState(tasks[0], hasScopedApproval) : sendingBotId === botId || externalPending ? "thinking" : externalWakeFailed ? "failed" : settledState;
   const processing = connected && !liveStreaming.length && (sendingBotId === botId || externalPending || tasks.some((task) => ["queued", "running", "cancelling"].includes(str(task.status))));
   const syncScrollPill = useCallback((followingOverride?: boolean) => {
     const el = scroll.current;
@@ -3728,7 +3731,6 @@ export function AgentDesktop() {
   const modeSwitch = useMemo(() => wide && agentSection
     ? (compact: boolean) => <ModeSwitch active={activeTab === "agent" ? "agent" : "bot"} botUnread={botUnread} agentWaiting={agentWaiting} compact={compact} onSelect={selectTab}/>
     : undefined, [wide, activeTab, botUnread, agentWaiting, selectTab]);
-  const online = connected && !linkDown;
   const accountBar = useMemo(() => wide
     ? (compact: boolean) => <WorkspaceAccount userName={userDisplayName} nicknameQuota={userNicknameQuota} onUpdateNickname={handleUpdateNickname} connected={online} theme={themePreference} compact={compact} settingsSelected={page === "settings"}
         onSettings={() => openSettings()} onTheme={chooseTheme} onLogout={signOut}/>
@@ -3814,7 +3816,7 @@ export function AgentDesktop() {
 
   const railBadge = botUnread > 0 || agentWaiting > 0;
   const railBadgeTone: "bot" | "agent" = agentWaiting > 0 ? "agent" : "bot";
-  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar work={contactWork} jobsByOwner={contactJobsMap} onOpenCollaboration={openContactCollaboration} visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={connected} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
+  const renderSidebar = (agent?: AgentSidebarSlot) => <ContactSidebar work={contactWork} jobsByOwner={contactJobsMap} onOpenCollaboration={openContactCollaboration} visible={wide || sidebarOpen} userName={userDisplayName} groupId={groupSelection.id} onGroup={openGroup} onCreateMenu={createMenu} agent={agent} onAction={assistantAction} state={sidebarState} selectedId={botId} page={page} search={search} pinned={pinned} connected={online} bottomBar={null} modeSwitch={modeSwitch} accountBar={accountBar} railBadge={railBadge} railBadgeTone={railBadgeTone} open={sidebarOpen} collapsed={railClosed} onToggle={toggleRail} onSearch={setSearch} onSearchResult={openSearchResult} onSelect={select} onExternalDevice={openExternalDeviceMenu} onPage={navigate} onCreate={createBot} onClose={closeSidebar}/>;
   const sidebarNode = renderSidebar();
   const createHubMode: CreateHubMode | null = dialog === "create-menu" ? "menu" : dialog === "create-bot" ? "bot" : dialog === "create-group" ? "group" : null;
   const dialogOverlay = <>{dailyOpen && summary && <DailyTodoPanel key={dailyKey} revision={todoRevision} summary={summary} bots={state.bots} cache={todoCache} openTodo={openTodo} refresh={reload} close={() => setDaily({ key: dailyKey, open: false })}/>}
@@ -3837,6 +3839,8 @@ export function AgentDesktop() {
 
   const settingsBackLabel = { agent: "返回", cli: "返回 NexAgent", groups: "返回", todo: "返回待办", library: "返回知识库", me: "返回" }[settingsReturnPage];
   const hideSidebar = page === "library" || page === "me" || (page === "settings" && settingsReturnPage === "me");
+  const updateBanner = <UpdateBanner state={update} installing={installingUpdate} watching={watchingUpdateDownload}
+    install={updater.installUpdate ? triggerBannerInstall : undefined}/>;
   const settingsMain = page === "settings" ? <>
     <header>
       <div className="header-side">{!wide && settingsDetailOpen && !settingsDirectOpen
@@ -3845,15 +3849,7 @@ export function AgentDesktop() {
       <div className="contact-heading who"><strong>{!wide && settingsDetailOpen ? SETTINGS_CATEGORY_LABELS[settingsCategory] : "设置"}</strong></div>
       <div className="header-actions"/>
     </header>
-    {!(settingsCategory === "about" && (wide || settingsDetailOpen)) && (
-      update?.status === "installing" && desktop
-        ? <div role="status" className="update-banner">{update.waiting ? "正在等待后台任务完成后自动更新…" : update.version ? `正在准备更新至 ${update.version}…` : "正在准备更新…"}</div>
-        : update?.status === "ready" && updater.installUpdate
-        ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" disabled={installingUpdate} onClick={triggerBannerInstall}>{installingUpdate ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button></div>
-        : watchingUpdateDownload && update?.status === "downloading" && desktop
-          ? <div role="status" className="update-banner">{`发现更新版本 ${update.version ?? ""}，正在下载${typeof update.progress === "number" ? ` ${Math.round(update.progress * 100)}%` : "…"}`}</div>
-          : null
-    )}
+    {!(settingsCategory === "about" && (wide || settingsDetailOpen)) && updateBanner}
     {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
     <Suspense fallback={null}><SettingsPage key={workspaceScope} openMemories={openMemories} state={state} run={run} category={settingsCategory} onCategory={selectSettingsCategory} mobileDetail={wide || settingsDetailOpen} hideStatsNav={!wide} statsFocusDate={statsDateTarget.date} statsFocusNonce={statsDateTarget.nonce} secretFocusItemId={secretFocusTarget.itemId} secretFocusNonce={secretFocusTarget.nonce} theme={themePreference} onTheme={chooseTheme} refresh={reload} setDialog={setDialog} closeDialog={closeDialog}/></Suspense>
   </> : undefined;
@@ -3921,13 +3917,7 @@ export function AgentDesktop() {
         </div>
       </header>
 
-      {update?.status === "installing" && desktop
-        ? <div role="status" className="update-banner">{update.waiting ? "正在等待后台任务完成后自动更新…" : update.version ? `正在准备更新至 ${update.version}…` : "正在准备更新…"}</div>
-        : update?.status === "ready" && updater.installUpdate
-        ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" disabled={installingUpdate} onClick={triggerBannerInstall}>{installingUpdate ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button></div>
-        : watchingUpdateDownload && update?.status === "downloading" && desktop
-          ? <div role="status" className="update-banner">{`发现更新版本 ${update.version ?? ""}，正在下载${typeof update.progress === "number" ? ` ${Math.round(update.progress * 100)}%` : "…"}`}</div>
-          : null}
+      {updateBanner}
       {error ? <div role="alert" className="error-banner">{error}<button onClick={() => setError("")} aria-label="关闭错误"><X size={16}/></button></div> : null}
       {page === "agent" && modelSelection.error ? <div role="alert" className="error-banner">{modelSelection.error}<button onClick={modelSelection.dismissError} aria-label="关闭模型错误"><X size={16}/></button></div> : null}
       {modelBanner ? <div className="notice model-chooser-notice"><div>{modelBanner.message}<button type="button" aria-expanded={modelChooserOpen} onClick={() => setModelChooserOpen((open) => !open)}>{modelBanner.actionLabel}</button></div>{modelChooserOpen && <Suspense fallback={null}><ProviderSettings state={state} refresh={reload} active={modelChooserOpen}/></Suspense>}</div> : null}

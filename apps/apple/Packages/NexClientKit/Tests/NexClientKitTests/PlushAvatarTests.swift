@@ -17,8 +17,8 @@ final class PlushAvatarTests: XCTestCase {
     }
 
     func testPlushAndCustomWireFormat() throws {
-        XCTAssertEqual(PlushAvatar.allCases.map(\.rawValue), ["blue", "green", "apricot", "iris", "petal", "slate"])
-        XCTAssertEqual(PlushAvatar.allCases.map(\.name), ["NexBot", "NexAgent", "杏糖", "紫苏", "桃桃", "墨团"])
+        XCTAssertEqual(PlushAvatar.allCases.map(\.rawValue), ["blue", "green", "apricot", "iris", "petal", "slate", "gold", "lagoon", "berry"])
+        XCTAssertEqual(PlushAvatar.allCases.map(\.name), ["NexBot", "NexAgent", "杏糖", "紫苏", "桃桃", "墨团", "星砂", "泡泡", "丸子"])
         for avatar in PlushAvatar.allCases {
             let bytes = try JSONEncoder().encode(AppearanceChoice.plush(avatar))
             XCTAssertEqual(try JSONSerialization.jsonObject(with: bytes) as? [String: String], ["kind": "plush", "id": avatar.rawValue])

@@ -307,6 +307,18 @@ impl crate::postgres::PgRead {
         Ok(one!(self,"SELECT to_jsonb(cut_id) FROM control.wecom_cutover WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3",cut,epoch as i64).is_some())
     }
 
+    pub async fn wecom_idle_delay(&mut self, at: i64) -> Result<u64> {
+        let due: Option<i64> =
+            sqlx::query_scalar("SELECT min(due_at) FROM app.wecom_releases WHERE wid=$1")
+                .bind(self.context().wid())
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+        Ok(due.map_or(300_000, |t| {
+            t.saturating_sub(at).clamp(1000, 300_000) as u64
+        }))
+    }
+
     pub async fn wecom_releases(
         &mut self,
         through: i64,

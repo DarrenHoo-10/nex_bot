@@ -167,6 +167,10 @@ impl<'a> Progress<'a> {
         batch: Uuid,
     ) -> Result<()> {
         if self.action == Action::Primary && self.layout.approvals() {
+            sqlx::query("SELECT control.bind_batch($1)")
+                .bind(batch)
+                .execute(&mut *tx)
+                .await?;
             self.approvals
                 .as_ref()
                 .ok_or(Error::Integrity)?

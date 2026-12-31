@@ -1,0 +1,11 @@
+# Exact location on the authenticated private ingress. The public relay
+# always supplies the product host, never the private host.
+location = /_private/nexbot/activity-v1 {
+    if ($http_host != gcp-tw.nexbot.internal) { return 404; }
+    if ($ssl_client_verify != SUCCESS) { return 404; }
+    limit_except GET { deny all; }
+    alias /var/lib/nexbot-admin-export/current.json;
+    default_type application/json;
+    add_header Cache-Control "private, no-store" always;
+    access_log off;
+}

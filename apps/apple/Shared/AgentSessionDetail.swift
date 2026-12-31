@@ -4556,8 +4556,13 @@ struct AgentGuide: Equatable {
         var timeline: [CliItem] = []
         var footers: [String: Footer] = [:]
         var conclusions = Set<String>()
+        var turnEndCutoffs: [String: Int] = [:]
         for turn in turns {
             timeline.append(contentsOf: turn.items)
+            if let conclusion = turn.conclusion, !turn.showsProgress, turn.info.state != .running {
+                let cutoff = max(conclusion.ts, turn.info.endedAt ?? 0)
+                if cutoff > 0 { turnEndCutoffs[conclusion.id] = cutoff }
+            }
             guard t.loaded else { continue }
             let conclusion = turn.conclusion
             if let conclusion, !turn.showsProgress, conclusion.id != turn.info.provisionalId {
@@ -4589,34 +4594,28 @@ struct AgentGuide: Equatable {
         var seenAssistant = false
         var currentTurn: String?
         var userBlocks: [CliBlock] = []
-        let eligibleDispatches: [CliTeamWorkerView] = {
-            let runs = context.runs
-            guard !runs.isEmpty else { return [] }
-            var seen = Set<String>()
-            var out: [CliTeamWorkerView] = []
-            for run in runs {
-                for worker in run.visibleWorkers where worker.createdAt > 0 && seen.insert(worker.id).inserted {
-                    out.append(worker)
-                }
-            }
-            let sorted = out.sorted { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt }
-            guard t.more, let firstTs = timeline.first(where: { $0.ts > 0 })?.ts else { return sorted }
-            return sorted.filter { $0.createdAt >= firstTs }
-        }()
-        var dispatchIndex = 0
-        func flushDispatches(before untilTs: Int?) {
-            while dispatchIndex < eligibleDispatches.count {
-                let worker = eligibleDispatches[dispatchIndex]
-                if let untilTs, worker.createdAt >= untilTs { break }
+        var dispatchCursor = CliTeamDispatchCursor(
+            runs: context.runs,
+            firstBlockTs: timeline.first(where: { $0.ts > 0 })?.ts,
+            hasMoreOlder: t.more
+        )
+        @discardableResult
+        func flushDispatches(before untilTs: Int?, inclusive: Bool = false) -> Int {
+            let batch = dispatchCursor.take(before: untilTs, inclusive: inclusive)
+            for worker in batch {
                 rows.append(DisplayRow(id: "team-dispatch:" + worker.id, byline: false, ts: worker.createdAt,
                                        block: nil, teamDispatch: worker))
-                dispatchIndex += 1
             }
+            return batch.count
         }
         for item in timeline {
             if currentTurn != item.turnId {
-                if item.ts > 0 { flushDispatches(before: item.ts) }
+                if item.ts > 0 { flushDispatches(before: item.ts, inclusive: false) }
                 currentTurn = item.turnId
+                seenAssistant = false
+            }
+            if let cutoff = CliTeamDispatchCursor.cutoff(for: item, conclusionEndCutoff: turnEndCutoffs[item.id]),
+               flushDispatches(before: cutoff.ts, inclusive: cutoff.inclusive) > 0 {
                 seenAssistant = false
             }
             let footer = footers[item.id]
@@ -4638,7 +4637,9 @@ struct AgentGuide: Equatable {
             rows.append(DisplayRow(id: block.id, byline: byline, ts: item.ts > 0 ? item.ts : nil,
                                    block: block, footer: footer))
         }
-        flushDispatches(before: nil)
+        if flushDispatches(before: nil, inclusive: true) > 0 {
+            seenAssistant = false
+        }
         let queuedRows = rowsWithQueue(rows, items: t.items, context: context)
         let translatable = t.loaded ? CliTranscript.translatableReplies(t.items, running: context.running) : []
         let resolvedTurns = timelineCache.resolve(from: userBlocks)

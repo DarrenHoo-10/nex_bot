@@ -289,6 +289,7 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
         engine: Arc::new(Engine::new(supervisor, Arc::new(Fake))),
         sync: None,
         vault: None,
+        job_concurrency: None,
         store,
         ctx,
         fence,

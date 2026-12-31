@@ -108,9 +108,12 @@ impl PgWrite {
     }
 
     pub async fn cli_resume_translation(&mut self, source: &str) -> Result<()> {
-        sqlx::query("UPDATE app.cli_tasks SET state='pending',due_at=$2,result=NULL,updated_at=$2
+        let changed = sqlx::query("UPDATE app.cli_tasks SET state='pending',due_at=$2,result=NULL,updated_at=$2
           WHERE wid=app.current_wid() AND kind='translation' AND source_key=$1 AND state IN ('done','failed')")
             .bind(source).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        if changed.rows_affected() > 0 {
+            self.wake_cli_task("translation");
+        }
         Ok(())
     }
 

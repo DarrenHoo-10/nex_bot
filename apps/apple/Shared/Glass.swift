@@ -375,6 +375,9 @@ extension AgentAppearance {
         case .iris: return 0x7846C0
         case .petal: return 0xBF405D
         case .slate: return 0x465C7F
+        case .gold: return 0x966000
+        case .lagoon: return 0x00778C
+        case .berry: return 0xAC174B
         }
     }
     var accent: Color { Color(hex: accentHex) }

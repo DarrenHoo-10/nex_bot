@@ -82,7 +82,8 @@
   box-shadow: var(--hub-shadow);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  /* Keep focus from scrolling the avatar dock into the aura's 20px overhang. */
+  overflow: clip;
   animation: createHubPop 240ms var(--hub-ease);
 }
 
@@ -380,12 +381,12 @@
   margin-top: -6px;
 }
 
-/* Single-row 7-slot adaptive dock (6 plush + 1 custom upload), zero horizontal scroll */
+/* Two rows keep the nine companions and upload slot at the original tap size. */
 .create-hub-dock {
   width: 100%;
-  max-width: 356px;
+  max-width: 256px;
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
   padding: 5px;
   border-radius: 16px;

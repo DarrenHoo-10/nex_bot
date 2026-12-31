@@ -127,6 +127,26 @@ impl<M: Send> PgTx<M> {
         }
     }
 }
+/// Validated outside the device critical section. The device identifier is
+/// bound by the authenticated caller, never by a field in the incoming JSON.
+pub struct AccountSnapshot {
+    device: String,
+    rows: Vec<Value>,
+    encoded: String,
+}
+
+impl AccountSnapshot {
+    pub fn parse(device: &str, input: &Value) -> Result<Self> {
+        let rows = accounts::snapshot(device, input)?;
+        let encoded = serde_json::to_string(&rows).map_err(|_| CoreError::Invalid)?;
+        Ok(Self {
+            device: device.to_owned(),
+            rows,
+            encoded,
+        })
+    }
+}
+
 impl PgWrite {
     pub async fn cli_save_alias(
         &mut self,
@@ -169,31 +189,52 @@ impl PgWrite {
     }
     pub async fn cli_replace_accounts(
         &mut self,
-        dev: &str,
         socket: Uuid,
-        rows: &Value,
+        snapshot: AccountSnapshot,
     ) -> Result<Vec<Value>> {
-        let accounts = accounts::snapshot(dev, rows)?;
-        let w = self.context().wid();
-        // Serialize whole-snapshot replacement with disconnect/rebind, including empty snapshots.
-        sqlx::query("SELECT id FROM app.devices WHERE wid=$1 AND id=$2 AND connection=$3 AND status='bound' FOR UPDATE")
- .bind(w).bind(dev).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||cli(Code::DeviceOffline,""))?;
-        self.cli_clear_accounts(dev).await?;
-        sqlx::query(r#"INSERT INTO app.cli_agent_accounts(wid,device_id,account_id,engine,name,built_in,is_default,shared_home,continuation_key,dir_label,status,status_detail,quota_json,api_json,pool_json,team,updated_at)
- SELECT $1,$2,id,engine,name,"builtIn","isDefault","sharedHome","continuationKey","dirLabel",status,"statusDetail",nullif(weekly::text,'[]'),api::text,"agyPool"::text,coalesce(team,false),$4
- FROM jsonb_to_recordset($3::jsonb) AS a(id text,engine text,name text,"builtIn" boolean,"isDefault" boolean,"sharedHome" boolean,"continuationKey" text,"dirLabel" text,status text,"statusDetail" text,weekly jsonb,api jsonb,"agyPool" jsonb,team boolean)"#)
- .bind(w).bind(dev).bind(sqlx::types::Json(&accounts)).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
-        Ok(accounts)
+        // Even an empty/duplicate snapshot must belong to the current connection.
+        if !self.cli_lock_current(&snapshot.device, socket).await? {
+            return Err(cli(Code::DeviceOffline, ""));
+        }
+        self.apply_accounts_locked(snapshot).await
     }
-    pub async fn cli_clear_accounts(&mut self, dev: &str) -> Result<()> {
+
+    // Both full frames and operation receipts already hold the same device row.
+    // Delete absent ids and touch only changed rows. The two sets are disjoint.
+    async fn apply_accounts_locked(&mut self, snapshot: AccountSnapshot) -> Result<Vec<Value>> {
         let w = self.context().wid();
-        sqlx::query("DELETE FROM app.cli_agent_accounts WHERE wid=$1 AND device_id=$2")
-            .bind(w)
-            .bind(dev)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(())
+        sqlx::query(r#"WITH incoming AS MATERIALIZED (
+            SELECT id,engine,name,"builtIn" AS built_in,"isDefault" AS is_default,
+                   "sharedHome" AS shared_home,"continuationKey" AS continuation_key,
+                   "dirLabel" AS dir_label,status,"statusDetail" AS status_detail,
+                   nullif(weekly::text,'[]') AS quota_json,api::text AS api_json,"agyPool"::text AS pool_json,coalesce(team,false) AS team
+            FROM jsonb_to_recordset($3::text::jsonb) AS a(id text,engine text,name text,
+                "builtIn" boolean,"isDefault" boolean,"sharedHome" boolean,"continuationKey" text,
+                "dirLabel" text,status text,"statusDetail" text,weekly jsonb,api jsonb,"agyPool" jsonb,team boolean)
+        ), removed AS (
+            DELETE FROM app.cli_agent_accounts old WHERE old.wid=$1 AND old.device_id=$2
+              AND NOT EXISTS (SELECT FROM incoming i WHERE i.id=old.account_id)
+        )
+        INSERT INTO app.cli_agent_accounts(wid,device_id,account_id,engine,name,built_in,is_default,
+            shared_home,continuation_key,dir_label,status,status_detail,quota_json,api_json,pool_json,team,updated_at)
+        SELECT $1,$2,i.id,i.engine,i.name,i.built_in,i.is_default,i.shared_home,i.continuation_key,
+               i.dir_label,i.status,i.status_detail,i.quota_json,i.api_json,i.pool_json,i.team,$4
+        FROM incoming i
+        LEFT JOIN app.cli_agent_accounts a ON a.wid=$1 AND a.device_id=$2 AND a.account_id=i.id
+        WHERE a.account_id IS NULL OR
+          (a.engine,a.name,a.built_in,a.is_default,a.shared_home,a.continuation_key,a.dir_label,
+           a.status,a.status_detail,a.quota_json,a.api_json,a.pool_json,a.team) IS DISTINCT FROM
+          (i.engine,i.name,i.built_in,i.is_default,i.shared_home,i.continuation_key,i.dir_label,
+           i.status,i.status_detail,i.quota_json,i.api_json,i.pool_json,i.team)
+        ON CONFLICT (wid,device_id,account_id) DO UPDATE SET
+          (engine,name,built_in,is_default,shared_home,continuation_key,dir_label,
+           status,status_detail,quota_json,api_json,pool_json,team,updated_at) =
+          (excluded.engine,excluded.name,excluded.built_in,excluded.is_default,excluded.shared_home,
+           excluded.continuation_key,excluded.dir_label,excluded.status,excluded.status_detail,
+           excluded.quota_json,excluded.api_json,excluded.pool_json,excluded.team,excluded.updated_at)"#)
+            .bind(w).bind(&snapshot.device).bind(&snapshot.encoded).bind(now_ms())
+            .execute(self.connection()).await.map_err(db_error)?;
+        Ok(snapshot.rows)
     }
 }
 

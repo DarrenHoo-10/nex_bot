@@ -442,6 +442,7 @@ impl PgWrite {
             self.cli_reap_settled_changes().await?;
         }
         self.cli_unstop_empty(target.as_deref()).await?;
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         Ok(valid)
     }
 
@@ -651,6 +652,7 @@ impl PgWrite {
                 WHERE wid=app.current_wid() AND op_id=$1")
                 .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).bind(targeted.then_some("not_sent")).execute(self.connection()).await.map_err(db_error)?;
             self.cli_withdraw_pending(field(&row, "id")?, wb, c).await?;
+            self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
             if producer {
                 // Only the uncertainty created by a lost claim belongs to
                 // this proof. Preserve user, failure, switch and retained pauses.

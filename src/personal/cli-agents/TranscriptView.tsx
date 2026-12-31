@@ -29,7 +29,7 @@ import { agentWorkspaceScope, localCacheScope } from "../local-content-cache";
 import { cachedTranscript, persistOlderPage, persistTranscript, readOlderPage, readTail, rememberTranscript, type ReadingPosition, type StoredTail } from "./transcript-cache";
 import type { CliQueueEntry } from "./api";
 import { applyTranscriptDelta, applyTranscriptSnapshot, findPendingInsertIndex, guidePreview, guideTimeline, hasNewAgentItem, isGuideSnapshot, type GuideMessage, conversationTurns, groupItems, replyTails, mergeItems, oldestId, prependItems, settlePending, shouldLoadEarlierTurns, type ConversationTurn, type Block, type TranscriptDelta, type TranscriptSyncState } from "./transcript";
-import { parseTeamCard, teamDispatchCard, visibleTeamWorkers, type CliTeamRunView, type CliTeamWorkerView } from "./team";
+import { createTeamDispatchCursor, parseTeamCard, teamDispatchCard, teamDispatchCutoffForBlock, visibleTeamWorkers, type CliTeamRunView, type CliTeamWorkerView } from "./team";
 import { TeamMessageCard } from "./TeamMessageCard";
 import { extractTimelineTurns, MessageTimeline, type TimelineTurn } from "./MessageTimeline";
 import { fileName, parseFileRef, type FileRef } from "../../../shared/cli-files";
@@ -1996,29 +1996,33 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
     const ts = turnStartTs(turn);
     if (ts > 0) { firstBlockTs = ts; break; }
   }
-  const eligibleDispatches = more && firstBlockTs > 0
-    ? dispatchWorkers.filter((worker) => worker.createdAt >= firstBlockTs)
-    : dispatchWorkers;
-  let dispatchIdx = 0;
-  const flushDispatches = (untilTs?: number) => {
-    while (dispatchIdx < eligibleDispatches.length) {
-      const worker = eligibleDispatches[dispatchIdx]!;
-      if (untilTs !== undefined && worker.createdAt >= untilTs) break;
+  const dispatchCursor = createTeamDispatchCursor(dispatchWorkers, firstBlockTs, more);
+  const flushDispatches = (untilTs?: number, inclusive = false): number => {
+    const batch = dispatchCursor.take(untilTs, inclusive);
+    for (const worker of batch) {
       renderedRows.push(
         <div key={`team-dispatch:${worker.id}`} className="na-dispatch-row" data-testid="cli-team-dispatch">
           <TeamMessageCard card={teamDispatchCard(worker, engine)} liveStatus={worker.status} onSelectSession={onSelectSession} />
         </div>,
       );
-      dispatchIdx++;
     }
+    return batch.length;
   };
   for (const turn of turns) {
     const startTs = turnStartTs(turn);
-    if (startTs > 0) flushDispatches(startTs);
+    if (startTs > 0) flushDispatches(startTs, false);
     seenAssistant = false;
     pendingStart = undefined;
     for (const row of turn.blocks) {
       const queued = outbox.bubbles.get(row.id);
+      const blockTs = row.kind === "user" || row.kind === "assistant" ? row.item.ts : undefined;
+      const cutoff = teamDispatchCutoffForBlock(
+        { id: row.id, kind: row.kind, ts: blockTs },
+        { conclusion: turn.conclusion, state: turn.info.state, endedAt: turn.info.endedAt },
+      );
+      if (cutoff && !(queued?.status === "pending" && pendingStart !== undefined)) {
+        if (flushDispatches(cutoff.ts, cutoff.inclusive) > 0) seenAssistant = false;
+      }
       if (queued?.status === "pending") pendingStart ??= renderedRows.length;
       else pendingStart = undefined;
       if (queued) {
@@ -2050,17 +2054,22 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
       const keptTurnClosed = Boolean(directEcho && settledEndedAt.current.has(turn.id) && (echoShown || turn.blocks.some(b => pendingKnown?.has(b.id))));
       const meta = turn !== pendingTurn && turn.info.hasDetails && (turn.info.state !== "running" || keptTurnClosed) ? executionMeta(turn, keptTurnClosed) : null;
       const hasLink = Boolean(meta && (meta.onOpen ? (meta.hasDetails || meta.duration || meta.plan) : meta.plan));
-      if (hasLink || pages?.length) renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
-        {pages?.length ? <PageCards sessionKey={sessionKey} paths={pages}/> : null}
-        {hasLink && meta && <div className="na-reply-actions"><TurnExecution turnId={turn.id} hasDetails={meta.hasDetails} duration={meta.duration} onOpen={meta.onOpen} plan={meta.plan} planOpen={openPlans.has(turn.id)} onTogglePlan={togglePlan}/></div>}
-      </div>);
+      if (hasLink || pages?.length) {
+        const footerCutoff = turn.info.endedAt ?? (keptTurnClosed ? settledEndedAt.current.get(turn.id) : undefined);
+        if (footerCutoff && footerCutoff > 0 && flushDispatches(footerCutoff, true) > 0) seenAssistant = false;
+        renderedRows.push(<div key={`delivery:${turn.id}`} className="cli-msg is-assistant">
+          {pages?.length ? <PageCards sessionKey={sessionKey} paths={pages}/> : null}
+          {hasLink && meta && <div className="na-reply-actions"><TurnExecution turnId={turn.id} hasDetails={meta.hasDetails} duration={meta.duration} onOpen={meta.onOpen} plan={meta.plan} planOpen={openPlans.has(turn.id)} onTogglePlan={togglePlan}/></div>}
+        </div>);
+      }
     }
     if (openPlans.has(turn.id) && turn.info.state !== "running" && hasTurnPlan(turn.info.plan)) {
+      if (turn.info.endedAt && turn.info.endedAt > 0 && flushDispatches(turn.info.endedAt, true) > 0) seenAssistant = false;
       renderedRows.push(<SettledTurnPlan key={`plan:${turn.id}`} plan={turn.info.plan} title={turnPlanTitle(turn, "本轮任务")} info={turn.info}
         mark={<HarnessMark agentId={engine ?? "claude"} size="sm"/>}/>);
     }
   }
-  flushDispatches();
+  if (flushDispatches(undefined, true) > 0) seenAssistant = false;
   if (editRow && !placedEditor) renderedRows.push(editRow);
   // Only the trailing queue belongs below the current stream. An explicit guide
   // or a later reply ends that suffix. Keep one keyed indicator across handoffs.
@@ -2184,7 +2193,7 @@ export const TranscriptView = memo(function TranscriptView({ stream, sessionKey,
           {renderedRows}
           {queueNotice}
           {loading && !showWorking && !items.length && !echo ? <div className="cli-empty" role="status">正在读取…</div> : null}
-          {!loading && !showWorking && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size && !eligibleDispatches.length ? <div className="cli-empty">暂无记录</div> : null}
+          {!loading && !showWorking && !error && !items.length && !echo && !settledPending.length && !outbox.bubbles.size && !dispatchCursor.total ? <div className="cli-empty">暂无记录</div> : null}
           {error ? <div className="cli-notice" data-level="error" role="alert"><FailureNotice text={error}/><button type="button" className="text-button" onClick={() => void loadFirst()}>重试</button></div> : null}
         </div>
       </div>

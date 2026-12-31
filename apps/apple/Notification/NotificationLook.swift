@@ -7,7 +7,7 @@ import UserNotifications
 /// artwork an app may choose there, and unlike the app icon it is never served from the system's icon cache.
 /// Raw values are the `look` field Core sends. A Bot with an uploaded picture has none and keeps the app icon.
 enum NotificationLook: String {
-    case blue, green, apricot, iris, petal, slate
+    case blue, green, apricot, iris, petal, slate, gold, lagoon, berry
     case grok = "external-grok", muse = "external-muse", dot = "external-dot"
 
     static let category = "nexbot.message"
@@ -21,6 +21,9 @@ enum NotificationLook: String {
         case .iris: (0.46, 0.56, 0.41, 4.9)
         case .petal: (0.52, 0.62, 0.38, 6.6)
         case .slate: (0.54, 0.56, 0.41, -2)
+        case .gold: (0.524, 0.509, 0.394, -6.5)
+        case .lagoon: (0.377, 0.584, 0.385, 5)
+        case .berry: (0.521, 0.458, 0.41, -4.1)
         case .grok, .muse, .dot: nil
         }
     }
@@ -34,6 +37,9 @@ enum NotificationLook: String {
         case .iris: UIColor(red: 0.91, green: 0.87, blue: 1, alpha: 1)
         case .petal: UIColor(red: 1, green: 0.88, blue: 0.89, alpha: 1)
         case .slate: UIColor(red: 0.86, green: 0.89, blue: 0.94, alpha: 1)
+        case .gold: UIColor(red: 1, green: 0.96, blue: 0.85, alpha: 1)
+        case .lagoon: UIColor(red: 0.88, green: 0.96, blue: 0.98, alpha: 1)
+        case .berry: UIColor(red: 0.98, green: 0.90, blue: 0.93, alpha: 1)
         case .grok, .muse, .dot: .white
         }
     }
