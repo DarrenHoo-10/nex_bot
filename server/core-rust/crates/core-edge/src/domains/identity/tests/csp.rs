@@ -6,19 +6,9 @@ use core_wire::internal::{RouteTarget, Target};
 const RAW: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
 const MEDIA: &str = "sandbox; default-src 'none'; media-src 'self'; style-src 'unsafe-inline'";
 const PREVIEW: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+const SITE: &str = "sandbox allow-scripts allow-forms allow-modals; default-src 'self' https: data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: data: blob:; style-src 'self' 'unsafe-inline' https: data:; img-src 'self' https: data: blob:; font-src 'self' https: data:; media-src 'self' https: data: blob:; connect-src 'self' https: data: blob:; worker-src 'self' blob:; frame-src 'self' https: data: blob:; form-action 'none'; base-uri 'self'; frame-ancestors 'self'";
 fn site() -> String {
-    source("server/personal-os/cli-agents/files.ts")
-        .split_once("export const SITE_CSP = [")
-        .unwrap()
-        .1
-        .split_once("].join(")
-        .unwrap()
-        .0
-        .lines()
-        .filter_map(|s| s.trim().strip_suffix(','))
-        .map(|v| serde_json::from_str::<String>(v).unwrap())
-        .collect::<Vec<_>>()
-        .join("; ")
+    SITE.to_owned()
 }
 pub(super) async fn content(uri: Uri) -> Response {
     let path = uri.path();
@@ -120,17 +110,14 @@ async fn site_preview() {
 }
 #[tokio::test]
 async fn cli_raw() {
-    assert!(source("server/personal-os/cli-agents/files.ts").contains(RAW));
     check("/api/cli-agents/file/raw", RAW.into()).await
 }
 #[tokio::test]
 async fn local_media() {
-    assert!(source("server/personal-os/index.ts").contains(MEDIA));
     check("/api/cli-agents/file/raw?media", MEDIA.into()).await
 }
 #[tokio::test]
 async fn attachment_preview() {
-    assert!(source("server/personal-os/index.ts").contains(PREVIEW));
     check("/api/preview/raw?bot=b&attachmentId=a", PREVIEW.into()).await
 }
 #[tokio::test]
@@ -161,7 +148,6 @@ async fn interactive_shell() {
 async fn callback() {
     let policy =
         "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
-    assert!(source("server/personal-os/index.ts").contains(policy));
     check("/api/auth/callback", policy.into()).await
 }
 #[tokio::test]

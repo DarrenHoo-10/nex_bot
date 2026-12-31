@@ -542,3 +542,62 @@ export function teamDispatchCard(worker: CliTeamWorkerView, leadEngine?: CliEngi
     outcome: worker.status === "failed" ? "failed" : undefined,
   };
 }
+
+export interface TeamDispatchCutoff {
+  readonly ts: number;
+  readonly inclusive: boolean;
+}
+
+export interface TeamDispatchCursor {
+  readonly total: number;
+  /** Consume eligible workers whose `createdAt` precedes `untilTs` (`<` when exclusive, `<=` when inclusive). */
+  take(untilTs?: number, inclusive?: boolean): CliTeamWorkerView[];
+}
+
+export function createTeamDispatchCursor(
+  workers: readonly CliTeamWorkerView[],
+  firstBlockTs: number,
+  hasMoreOlder: boolean,
+): TeamDispatchCursor {
+  const eligible = hasMoreOlder && firstBlockTs > 0
+    ? workers.filter((worker) => worker.createdAt >= firstBlockTs)
+    : workers;
+  let index = 0;
+  return {
+    total: eligible.length,
+    take(untilTs?: number, inclusive = false): CliTeamWorkerView[] {
+      const batch: CliTeamWorkerView[] = [];
+      while (index < eligible.length) {
+        const worker = eligible[index]!;
+        if (untilTs !== undefined && (inclusive ? worker.createdAt > untilTs : worker.createdAt >= untilTs)) {
+          break;
+        }
+        batch.push(worker);
+        index++;
+      }
+      return batch;
+    },
+  };
+}
+
+/**
+ * Returns the causal flush cutoff before a transcript block inside a turn:
+ * - Before a `user` block: flush strictly earlier workers (`< ts`), keeping workers spawned by that prompt below it.
+ * - Before an `assistant` block: flush at-or-earlier workers (`<= cutoff`), using `max(ts, turn.endedAt)` for a
+ *   settled conclusion so workers spawned during the turn appear above the lead's final conclusion.
+ */
+export function teamDispatchCutoffForBlock(
+  block: { readonly id: string; readonly kind: string; readonly ts?: number },
+  turn: { readonly conclusion?: string; readonly state: string; readonly endedAt?: number },
+): TeamDispatchCutoff | null {
+  if (block.kind === "user") {
+    return block.ts && block.ts > 0 ? { ts: block.ts, inclusive: false } : null;
+  }
+  if (block.kind === "assistant") {
+    const base = block.ts && block.ts > 0 ? block.ts : 0;
+    const isSettledConclusion = block.id === turn.conclusion && turn.state !== "running";
+    const ts = isSettledConclusion ? Math.max(base, turn.endedAt ?? 0) : base;
+    return ts > 0 ? { ts, inclusive: true } : null;
+  }
+  return null;
+}

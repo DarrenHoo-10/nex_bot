@@ -1,5 +1,7 @@
 # Verifying OpenMausBot
 
+- [NexBot 管理站独立部署验收（2026-12-31）](bot-admin-20261231.md)
+
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
 
 - [0.9.122 全量四端与 GCP 台湾 4c16g 源站迁移发布验收 · 核心列表缓存、设备心跳韧性、iOS 通知主线程修复与 `tw-n2d-01` 无 ZeroTier 切流（2026-12-31）](release-09122-20261231.md)

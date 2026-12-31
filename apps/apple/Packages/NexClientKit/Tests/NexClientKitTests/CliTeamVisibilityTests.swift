@@ -221,4 +221,86 @@ final class CliTeamVisibilityTests: XCTestCase {
         XCTAssertEqual(cycle["d1"]?.map(\.key), [cycA.key])
         XCTAssertEqual(cycle["d2"]?.map(\.key), [cycB.key])
     }
+
+    func testInlineDispatchCursorPlacesWorkersAboveSettledConclusion() {
+        let workers = [
+            CliTeamWorkerView(id: "w1", runId: "r1", name: "agy-2", engine: .agy, status: .reported, createdAt: 2000, updatedAt: 2100),
+            CliTeamWorkerView(id: "w2", runId: "r1", name: "agy-3", engine: .agy, status: .reported, createdAt: 2500, updatedAt: 2600),
+            CliTeamWorkerView(id: "w3", runId: "r1", name: "codex-5", engine: .codex, status: .reported, createdAt: 5020, updatedAt: 5040),
+        ]
+        let run = CliTeamRunView(id: "r1", leadKey: "d1:codex:lead", title: "协作", status: .finished, workers: workers)
+        let timeline = [
+            CliItem(id: "u1", ts: 1000, kind: .user, text: "实现 Board", turnId: "t1"),
+            CliItem(id: "a1", ts: 5000, kind: .assistant, text: "已完成 Board 第一版实现", turnId: "t1"),
+            CliItem(id: "u2", ts: 6000, kind: .user, text: "现在什么情况了？", turnId: "t2"),
+        ]
+        let conclusionEndCutoffs = ["a1": 5050]
+
+        var cursor = CliTeamDispatchCursor(runs: [run], firstBlockTs: 1000, hasMoreOlder: false)
+        var rows: [String] = []
+        var currentTurn: String?
+        for item in timeline {
+            if currentTurn != item.turnId {
+                if item.ts > 0 {
+                    rows.append(contentsOf: cursor.take(before: item.ts, inclusive: false).map { "dispatch:\($0.name)" })
+                }
+                currentTurn = item.turnId
+            }
+            if let cutoff = CliTeamDispatchCursor.cutoff(for: item, conclusionEndCutoff: conclusionEndCutoffs[item.id]) {
+                rows.append(contentsOf: cursor.take(before: cutoff.ts, inclusive: cutoff.inclusive).map { "dispatch:\($0.name)" })
+            }
+            rows.append("\(item.kind.rawValue):\(item.id)")
+        }
+        rows.append(contentsOf: cursor.take(before: nil, inclusive: true).map { "dispatch:\($0.name)" })
+
+        XCTAssertEqual(rows, [
+            "user:u1",
+            "dispatch:agy-2",
+            "dispatch:agy-3",
+            "dispatch:codex-5",
+            "assistant:a1",
+            "user:u2",
+        ])
+    }
+
+    func testInlineDispatchCursorKeepsIdleReviewerBetweenTurns() {
+        let workers = [
+            CliTeamWorkerView(id: "w1", runId: "r1", name: "agy-1", engine: .agy, status: .reported, createdAt: 1200, updatedAt: 1300),
+            CliTeamWorkerView(id: "w2", runId: "r1", name: "codex-1", engine: .codex, status: .running, createdAt: 3000, updatedAt: 3100),
+        ]
+        let run = CliTeamRunView(id: "r1", leadKey: "d1:codex:lead", title: "协作", status: .active, workers: workers)
+        let timeline = [
+            CliItem(id: "u1", ts: 1000, kind: .user, text: "开工", turnId: "t1"),
+            CliItem(id: "a1", ts: 1450, kind: .assistant, text: "已派发 agy-1", turnId: "t1"),
+            CliItem(id: "u2", ts: 4500, kind: .user, text: "汇报", turnId: "t2"),
+            CliItem(id: "a2", ts: 4950, kind: .assistant, text: "全部完成", turnId: "t2"),
+        ]
+        let conclusionEndCutoffs = ["a1": 1500, "a2": 5000]
+
+        var cursor = CliTeamDispatchCursor(runs: [run], firstBlockTs: 1000, hasMoreOlder: false)
+        var rows: [String] = []
+        var currentTurn: String?
+        for item in timeline {
+            if currentTurn != item.turnId {
+                if item.ts > 0 {
+                    rows.append(contentsOf: cursor.take(before: item.ts, inclusive: false).map { "dispatch:\($0.name)" })
+                }
+                currentTurn = item.turnId
+            }
+            if let cutoff = CliTeamDispatchCursor.cutoff(for: item, conclusionEndCutoff: conclusionEndCutoffs[item.id]) {
+                rows.append(contentsOf: cursor.take(before: cutoff.ts, inclusive: cutoff.inclusive).map { "dispatch:\($0.name)" })
+            }
+            rows.append("\(item.kind.rawValue):\(item.id)")
+        }
+        rows.append(contentsOf: cursor.take(before: nil, inclusive: true).map { "dispatch:\($0.name)" })
+
+        XCTAssertEqual(rows, [
+            "user:u1",
+            "dispatch:agy-1",
+            "assistant:a1",
+            "dispatch:codex-1",
+            "user:u2",
+            "assistant:a2",
+        ])
+    }
 }

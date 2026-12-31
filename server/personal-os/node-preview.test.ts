@@ -14,7 +14,7 @@ import {
 } from "../../shared/computer-preview.ts";
 import type { CapturedFrame, FrameCaptureParams } from "./computer.ts";
 import { DeviceNode } from "./node.ts";
-import { hash, now } from "./store.ts";
+import { hash, now } from "./node-utils.ts";
 
 type SentMessage = Record<string, unknown>;
 
