@@ -1647,5 +1647,7 @@ async fn failed_codex_async_answer_emits_terminal_resolution_and_closes_card() {
     .await;
 }
 
+#[path = "mobile_notify_tests.rs"]
+mod mobile_notify;
 #[path = "team_hub_tests.rs"]
 mod team_hub;

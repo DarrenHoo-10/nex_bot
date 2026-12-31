@@ -323,6 +323,8 @@ mod proofs;
 pub use pastes::paste_layout;
 
 #[cfg(all(test, feature = "test-support"))]
+mod mobile_notify_tests;
+#[cfg(all(test, feature = "test-support"))]
 mod permission_lookup_tests;
 #[cfg(all(test, feature = "test-support"))]
 mod postgres_tests;

@@ -1293,7 +1293,8 @@ mod tests {
                     "environment": "sandbox",
                     "bundleId": "cn.example.app",
                     "cliEnabled": true,
-                    "replyMode": "all"
+                    "replyMode": "all",
+                    "replyBotIds": []
                 }),
                 "cn.example.app",
             )
@@ -1457,6 +1458,188 @@ mod tests {
             assert_eq!(
                 worker_json["aps"]["alert"]["body"],
                 "工人 w1：允许读取文件：读取配置"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn live_activity_matches_attention_and_ignores_last_activity_churn() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[17; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let stable_since = now - 45_000;
+            let reply_enc = cipher.encrypt("结论：已完成接口重构。").unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'33333333-3333-3333-3333-333333333333');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','33333333-3333-3333-3333-333333333333');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:lead','dev1','pi','lead','','/src','重构主会话','idle',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:w1','dev1','pi','w1','','/src','工人1','running',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:done','dev1','pi','done','','/src','已完成会话','idle',false,{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_reason,seen_at,asked,reply) VALUES
+                       (app.current_wid(),'dev1:pi:lead','personal','local-owner','working',{stable_since},NULL,NULL,0,false,NULL),
+                       (app.current_wid(),'dev1:pi:done','personal','local-owner','done',{stable_since},{stable_since},'end',0,false,'{reply_enc}');
+                     INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tr-live','dev1:pi:lead','dev1','协作','/src','{{}}','active',{stable_since},{stable_since});
+                     INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,parked,created_at,updated_at)
+                       VALUES(app.current_wid(),'tw-live','tr-live','w1','pi','dev1','dev1:pi:w1','/src','default','active',false,{stable_since},{stable_since});
+                     INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tt-live','tr-live','tw-live','任务','spec','running',{stable_since},{stable_since});
+                     INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'td-live','tt-live','tw-live','running',{stable_since},{stable_since});"
+                ),
+            )
+            .await;
+
+            let token = "12".repeat(32);
+            let live_token = "34".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": []
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let live_ref = PushRef {
+                channel: Channel::Activity,
+                version,
+                digest: hash(&live_token),
+                event: "live:update:0".into(),
+                expires_ms: exp,
+            };
+
+            let p1 = reader
+                .current(&job, &live_ref, "sess-live", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("activity renders");
+            let j1: Value = serde_json::from_str(&p1.body).unwrap();
+            let state1 = &j1["aps"]["content-state"];
+            assert_eq!(state1["working"], 1);
+            assert_eq!(state1["unread"], 1);
+            assert_eq!(state1["items"][0]["key"], "dev1:pi:done");
+            assert_eq!(state1["items"][0]["preview"], "结论：已完成接口重构。");
+            assert_eq!(state1["items"][0]["since"], stable_since);
+            assert_eq!(state1["items"][1]["key"], "dev1:pi:lead");
+            assert_eq!(state1["items"][1]["since"], stable_since);
+            assert_eq!(state1["items"][1]["team"], json!({"total": 1, "done": 0}));
+
+            // Advancing ONLY last_activity_at must produce the exact same content-state
+            // and schedule_activity must produce ZERO new outbox updates (activity_seq stays 1)!
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let devs = tx.activity_devices("cn.example.app").await.unwrap();
+            tx.schedule_activity(&devs[0], state1, now).await.unwrap();
+            tx.commit().await.unwrap();
+
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_agent_sessions SET last_activity_at = {} WHERE wid = app.current_wid()",
+                    now + 5_000
+                ),
+            )
+            .await;
+
+            let live_ref_seq1 = PushRef {
+                event: "live:update:1".into(),
+                ..live_ref
+            };
+            let p2 = reader
+                .current(&job, &live_ref_seq1, "sess-live", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("activity renders at seq 1");
+            let j2: Value = serde_json::from_str(&p2.body).unwrap();
+            let state2 = &j2["aps"]["content-state"];
+            assert_eq!(
+                state1, state2,
+                "last_activity_at-only change must not alter Live Activity content-state"
+            );
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let devs2 = tx.activity_devices("cn.example.app").await.unwrap();
+            tx.schedule_activity(&devs2[0], state2, now + 5_000).await.unwrap();
+            assert!(
+                tx.push_activity_device(version, &hash(&live_token), "sess-live", Some(1))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "identical content-state after last_activity_at churn must not bump activity_seq"
+            );
+            tx.commit().await.unwrap();
+
+            // Also verify APNs alert for done reads real conclusion even with empty cli_mobile_pending,
+            // and rejects >2min stale events.
+            let done_ref = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: format!("dev1:pi:done:done:{stable_since}"),
+                expires_ms: exp,
+            };
+            let done_alert = reader
+                .current(&job, &done_ref, "sess-live", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("done alert renders real conclusion");
+            let done_json: Value = serde_json::from_str(&done_alert.body).unwrap();
+            assert_eq!(done_json["aps"]["alert"]["body"], "结论：已完成接口重构。");
+
+            let stale_since = now - 180_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_session_attention SET turn_ended_at = {stale_since}, phase_since = {stale_since}
+                     WHERE wid = app.current_wid() AND session_key = 'dev1:pi:done'"
+                ),
+            )
+            .await;
+            let stale_ref = PushRef {
+                event: format!("dev1:pi:done:done:{stale_since}"),
+                ..done_ref
+            };
+            assert!(
+                reader
+                    .current(&job, &stale_ref, "sess-live", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                ">2min stale event must not deliver APNs alert on restart"
             );
         })
         .await;
@@ -2295,7 +2478,8 @@ mod tests {
                     "environment": "sandbox",
                     "bundleId": "cn.example.app",
                     "cliEnabled": true,
-                    "replyMode": "all"
+                    "replyMode": "all",
+                    "replyBotIds": []
                 }),
                 "cn.example.app",
             )
