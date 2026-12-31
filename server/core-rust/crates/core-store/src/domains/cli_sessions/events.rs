@@ -216,7 +216,7 @@ impl PgWrite {
                     (false, None)
                 };
                 sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,asked,reply)
- VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8,turn_by_bot=$9,asked=$10,reply=$11 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
+ VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(wid,session_key) DO UPDATE SET workspace_id=CASE WHEN old.workspace_id='' THEN excluded.workspace_id ELSE old.workspace_id END,owner_user_id=CASE WHEN old.owner_user_id='' THEN excluded.owner_user_id ELSE old.owner_user_id END,phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8,turn_by_bot=$9,asked=$10,reply=$11 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
  .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(ended_at).bind(reason).bind(error).bind(i64::from(automated)).bind(asked).bind(reply_enc).execute(self.connection()).await.map_err(db_error)?;
                 self.notify_push_activity();
             }

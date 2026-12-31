@@ -179,14 +179,19 @@ async fn running_heartbeat_keeps_stable_since_and_skips_attention_rewrite() {
         )
         .await
         .unwrap();
-        let (phase1, since1): (Option<String>, Option<i64>) = sqlx::query_as(
-            "SELECT phase, phase_since FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1",
-        )
-        .bind(MAIN)
-        .fetch_one(tx.connection())
-        .await
-        .unwrap();
+        let (phase1, since1, ws1, owner1): (Option<String>, Option<i64>, String, String) =
+            sqlx::query_as(
+                "SELECT phase, phase_since, workspace_id, owner_user_id
+                 FROM app.cli_session_attention
+                 WHERE wid=app.current_wid() AND session_key=$1",
+            )
+            .bind(MAIN)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
         assert_eq!(phase1.as_deref(), Some("working"));
+        assert_eq!(ws1, "personal");
+        assert_eq!(owner1, "local-owner");
         let since1 = since1.expect("phase_since set on idle->running");
 
         let att1 = tx

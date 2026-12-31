@@ -491,7 +491,13 @@ impl Hub {
                 let frame = core_store::domains::cli_sessions::PreparedDirectory::parse(d, v)?;
                 let team = self.0.teams.get().filter(|_| v["full"] == true);
                 let mut tx = self.write(job, &self.call()).await?;
-                let removes = tx.apply_directory_frame(frame, socket).await?;
+                let (workspace, owner) = self
+                    .gateway()
+                    .map(|g| (g.owner.workspace.clone(), g.owner.user.clone()))
+                    .unwrap_or_default();
+                let removes = tx
+                    .apply_directory_frame(frame, socket, &workspace, &owner)
+                    .await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
                 let mut full = None;
                 let mut repaired = vec![];
