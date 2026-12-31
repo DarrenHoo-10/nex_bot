@@ -109,22 +109,6 @@ pub struct PushActivityRoutineReport {
     pub reported_at: i64,
 }
 
-pub struct PushActivityCli {
-    pub key: String,
-    pub title: Option<String>,
-    pub state: String,
-    pub last_activity: i64,
-    pub att_phase: Option<String>,
-    pub phase_since: Option<i64>,
-    pub seen_at: i64,
-    pub turn_ended_at: i64,
-    pub turn_reason: Option<String>,
-    pub turn_error: Option<String>,
-    pub has_req: bool,
-    pub has_any_req: bool,
-    pub has_decide: bool,
-}
-
 impl<M: Send> PgTx<M> {
     pub async fn push_alert_device(
         &mut self,
@@ -720,61 +704,6 @@ impl<M: Send> PgTx<M> {
                 })
             })
             .collect()
-    }
-
-    pub async fn push_activity_cli(&mut self, at: i64) -> Result<Vec<PushActivityCli>> {
-        let wid = self.context().wid();
-        let rows = sqlx::query(
-            "SELECT s.key, s.title, s.state, s.last_activity_at,
-                    a.phase AS att_phase, a.phase_since, a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
-                    EXISTS(SELECT FROM app.cli_agent_requests q
-                      WHERE q.wid=s.wid AND q.session_key=s.key AND q.status='pending' AND NOT q.team_held AND q.expires_at>$2
-                        AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=q.wid AND ar.source<>'NexBot' AND ar.request_id=q.id AND ar.deadline>$2)) AS has_req,
-                    EXISTS(SELECT FROM app.cli_agent_requests q
-                      WHERE q.wid=s.wid AND q.session_key=s.key AND q.status='pending' AND q.expires_at>$2) AS has_any_req,
-                    EXISTS(SELECT FROM app.cli_team_reviews g JOIN app.cli_team_runs tr ON (tr.wid,tr.id)=(g.wid,g.run_id)
-                      WHERE g.wid=s.wid AND tr.lead_key=s.key AND tr.status IN ('active','paused') AND g.phase='needs_decision') AS has_decide
-             FROM app.cli_agent_sessions s
-             LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
-             WHERE s.wid=$1 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
-             ORDER BY s.last_activity_at DESC, s.key
-             LIMIT 200",
-        )
-        .bind(wid)
-        .bind(at)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        let mut out = Vec::with_capacity(rows.len());
-        let mut keys = Vec::with_capacity(rows.len());
-        for row in rows {
-            let key: String = row.try_get("key").map_err(db_error)?;
-            keys.push(key.clone());
-            out.push(PushActivityCli {
-                key,
-                title: row.try_get("title").map_err(db_error)?,
-                state: row.try_get("state").map_err(db_error)?,
-                last_activity: row.try_get("last_activity_at").map_err(db_error)?,
-                att_phase: row.try_get("att_phase").map_err(db_error)?,
-                phase_since: row.try_get("phase_since").map_err(db_error)?,
-                seen_at: row
-                    .try_get::<Option<i64>, _>("seen_at")
-                    .map_err(db_error)?
-                    .unwrap_or(0),
-                turn_ended_at: row
-                    .try_get::<Option<i64>, _>("turn_ended_at")
-                    .map_err(db_error)?
-                    .unwrap_or(0),
-                turn_reason: row.try_get("turn_reason").map_err(db_error)?,
-                turn_error: row.try_get("turn_error").map_err(db_error)?,
-                has_req: row.try_get("has_req").map_err(db_error)?,
-                has_any_req: row.try_get("has_any_req").map_err(db_error)?,
-                has_decide: row.try_get("has_decide").map_err(db_error)?,
-            });
-        }
-        let roots = self.cli_mobile_roots(&keys).await?;
-        out.retain(|item| roots.contains(&item.key));
-        Ok(out)
     }
 
     pub async fn push_bot_appearance(

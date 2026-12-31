@@ -22,11 +22,10 @@ use core_store::{
 };
 use core_wire::domains::sync_push::{Channel, PushRef};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const DONE_REPORT_MAX_AGE_MS: i64 = 12 * 60 * 60 * 1000;
 const ALERT_REPORT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
-const CLI_GRACE_MS: i64 = 20_000;
 
 pub(super) struct Authoritative {
     store: PgStore,
@@ -599,6 +598,7 @@ impl Authoritative {
                 since: row.created_at,
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
             });
         }
 
@@ -631,6 +631,7 @@ impl Authoritative {
                 },
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
             });
         }
 
@@ -704,6 +705,7 @@ impl Authoritative {
                 since: row.reported_at,
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
             });
         }
 
@@ -741,6 +743,7 @@ impl Authoritative {
                 since: row.reported_at,
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
             });
         }
         Ok(())
@@ -753,66 +756,87 @@ impl Authoritative {
         at: i64,
         out: &mut Vec<ActivityItem>,
     ) -> Result<()> {
-        for row in tx.push_activity_cli(at).await? {
-            let title = mobile_session_title(masks, row.title.as_deref().unwrap_or(""));
-            let picked = if row.has_req {
-                Some((
-                    "needs_you",
-                    10,
-                    row.phase_since.unwrap_or(row.last_activity),
-                    "需要你确认一下".to_owned(),
-                ))
-            } else if row.has_decide {
-                Some((
-                    "decide",
-                    11,
-                    row.phase_since.unwrap_or(row.last_activity),
-                    "需要你拍板决定".to_owned(),
-                ))
-            } else if row.state == "waiting" && !row.has_any_req {
-                Some((
-                    "needs_you",
-                    10,
-                    row.last_activity,
-                    "需要你确认一下".to_owned(),
-                ))
-            } else if row.state == "running" {
-                Some(("working", 30, row.last_activity, String::new()))
-            } else if matches!(row.att_phase.as_deref(), Some("error" | "done"))
-                && row.turn_ended_at > row.seen_at
-                && row.turn_ended_at.saturating_add(CLI_GRACE_MS) <= at
-                && row.turn_reason.as_deref() != Some("interrupted")
-            {
-                if row.att_phase.as_deref() == Some("error") {
-                    let clean_err = row
-                        .turn_error
-                        .as_deref()
-                        .map(|e| notification_text(masks, e, false, false))
-                        .unwrap_or_default();
-                    Some((
-                        "error",
-                        0,
-                        row.turn_ended_at,
-                        format_error_line(&clean_err, "运行出错"),
-                    ))
-                } else {
-                    Some(("done", 20, row.turn_ended_at, "查看最新回复".to_owned()))
-                }
-            } else {
-                None
-            };
-            if let Some((phase, rank, since, preview)) = picked {
-                out.push(ActivityItem {
-                    key: row.key,
-                    phase,
-                    rank,
-                    title,
-                    preview,
-                    since,
-                    source: "agent",
-                    bot_id: None,
-                });
+        let empty_live = HashMap::new();
+        let empty_watched = HashSet::new();
+        let output = tx
+            .compute_cli_attention(&core_store::domains::cli_sessions::AttentionInput {
+                now_ms: at,
+                boot_ms: 0,
+                online_devices: None,
+                live_sessions: &empty_live,
+                watched_keys: Some(&empty_watched),
+                cipher: Some(&self.cipher),
+                masks: Some(masks),
+            })
+            .await?;
+        let Some(sessions) = output.frame["sessions"].as_array() else {
+            return Ok(());
+        };
+        for v in sessions {
+            if v.get("dispatch").is_some() {
+                continue;
             }
+            // Only mobile-eligible main sessions receive `mobileTitle` from compute_cli_attention.
+            let Some(title) = v["mobileTitle"].as_str() else {
+                continue;
+            };
+            let Some(key) = v["key"].as_str() else {
+                continue;
+            };
+            let (phase, rank) = match v["phase"].as_str().unwrap_or("") {
+                "error" => ("error", 0),
+                "needs_you" => ("needs_you", 10),
+                "decide" => ("decide", 11),
+                "asked" => ("asked", 15),
+                "done" => ("done", 20),
+                "working" => ("working", 30),
+                _ => continue,
+            };
+            let since = v["since"].as_i64().unwrap_or(at);
+            let raw_preview = v["mobilePreview"].as_str().unwrap_or("");
+            let preview = match phase {
+                "working" => String::new(),
+                "error" => format_error_line(raw_preview, "运行出错"),
+                "decide" => {
+                    if raw_preview.is_empty() {
+                        "需要你拍板决定".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+                "asked" => {
+                    if raw_preview.is_empty() {
+                        "有个问题等你确认".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+                "done" => {
+                    if raw_preview.is_empty() {
+                        "查看最新回复".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+                _ => {
+                    if raw_preview.is_empty() {
+                        "需要你确认一下".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+            };
+            out.push(ActivityItem {
+                key: key.to_owned(),
+                phase,
+                rank,
+                title: title.to_owned(),
+                preview,
+                since,
+                source: "agent",
+                bot_id: None,
+                team: v.get("mobileTeam").cloned(),
+            });
         }
         Ok(())
     }
@@ -828,6 +852,7 @@ struct ActivityItem {
     since: i64,
     source: &'static str,
     bot_id: Option<String>,
+    team: Option<Value>,
 }
 
 fn build_activity_state(
@@ -867,6 +892,9 @@ fn build_activity_state(
             });
             if let Some(bot_id) = &v.bot_id {
                 row["botId"] = json!(bot_id);
+            }
+            if let Some(team) = &v.team {
+                row["team"] = team.clone();
             }
             row
         })
@@ -1215,6 +1243,7 @@ mod tests {
             let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
             let vault = VaultKey::from_root(&[7; 32], None).unwrap();
             let now = now_ms();
+            let ended = now - 30_000;
             let exp = now + 600_000;
             let req_summary = cipher.encrypt_json(&json!({"summary":"读取配置"})).unwrap();
             db.seed(
@@ -1235,7 +1264,7 @@ mod tests {
                        (app.current_wid(),'dev1:pi:side','dev1','pi','side','','/src','侧会话','waiting',false,{now},1,{now}),
                        (app.current_wid(),'dev1:pi:worker','dev1','pi','worker','','/src','工人会话','waiting',false,{now},1,{now});
                      INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_reason,seen_at)
-                       VALUES(app.current_wid(),'dev1:pi:turn','personal','local-owner','done',2000,2000,'end',500);
+                       VALUES(app.current_wid(),'dev1:pi:turn','personal','local-owner','done',{ended},{ended},'end',500);
                      INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,created_at,updated_at)
                        VALUES(app.current_wid(),'wb-side','dev1:pi:side','dev1','pi','side',1,1);
                      INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
@@ -1285,13 +1314,13 @@ mod tests {
                 expires_ms: exp,
             };
 
-            // 1. Stale turn (since=1000 != turn_ended_at=2000) is suppressed; exact turn (2000) fires while idle.
+            // 1. Stale turn (mismatched since or >2 min old) is suppressed; exact recent turn fires while idle.
             assert!(
                 reader
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:turn:done:1000".into(),
+                            event: format!("dev1:pi:turn:done:{}", ended - 10_000),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1307,7 +1336,7 @@ mod tests {
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:turn:done:2000".into(),
+                            event: format!("dev1:pi:turn:done:{ended}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1318,7 +1347,7 @@ mod tests {
                     .unwrap()
                     .is_some()
             );
-            // Once a new turn starts (state='running'), even exact turn_ended_at=2000 is suppressed.
+            // Once a new turn starts (state='running'), even exact turn_ended_at is suppressed.
             db.seed(
                 &store,
                 &job,
@@ -1331,7 +1360,7 @@ mod tests {
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:turn:done:2000".into(),
+                            event: format!("dev1:pi:turn:done:{ended}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1343,13 +1372,14 @@ mod tests {
                     .is_none()
             );
 
-            // 2. Waiting session with only a team_held request does NOT trigger needs_you alert or Live Activity waiting.
+            // 2. Waiting session with only a team_held request does NOT trigger needs_you alert;
+            // unheld worker card forwards onto the lead session in Live Activity and APNs.
             assert!(
                 reader
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:held:needs_you:1000".into(),
+                            event: format!("dev1:pi:held:needs_you:{ended}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1378,10 +1408,17 @@ mod tests {
                 .unwrap()
                 .expect("activity renders");
             let act_json: Value = serde_json::from_str(&act.body).unwrap();
-            assert_eq!(act_json["aps"]["content-state"]["waiting"], 0);
+            // `dev1:pi:held` is NOT waiting; `dev1:pi:turn` has 1 forwarded worker card.
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 1);
+            assert_eq!(act_json["aps"]["content-state"]["items"][0]["key"], "dev1:pi:turn");
+            assert_eq!(
+                act_json["aps"]["content-state"]["items"][0]["preview"],
+                "工人 w1：允许读取文件：读取配置"
+            );
 
-            // 3. Derived sub-session, side workbench, and team worker cards are all blocked.
-            for card in ["card:card-derived", "card:card-side", "card:card-worker"] {
+            // 3. Derived sub-session and side workbench cards are blocked, while unheld team worker
+            // card forwards onto its lead session with "工人 w1：" prefix.
+            for card in ["card:card-derived", "card:card-side"] {
                 assert!(
                     reader
                         .current(
@@ -1400,6 +1437,27 @@ mod tests {
                     "{card} must be filtered"
                 );
             }
+            let worker_card = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        event: "card:card-worker".into(),
+                        ..base.clone()
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("unheld worker card must forward to lead");
+            let worker_json: Value = serde_json::from_str(&worker_card.body).unwrap();
+            assert_eq!(worker_json["cliSessionKey"], "dev1:pi:turn");
+            assert_eq!(worker_json["aps"]["alert"]["title"], "主会话");
+            assert_eq!(
+                worker_json["aps"]["alert"]["body"],
+                "工人 w1：允许读取文件：读取配置"
+            );
         })
         .await;
     }
