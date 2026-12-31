@@ -7,6 +7,7 @@ import NexClientKit
 final class PushAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AgentNotifier.shared.installDelegate()
+        NotificationActionRunner.shared.install()
         let allow = UNNotificationAction(
             identifier: NotificationActionID.allow,
             title: "批准",

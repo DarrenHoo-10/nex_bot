@@ -29,7 +29,10 @@ final class AgentNotifier: NSObject, CliNotifying {
     var remoteRegistered = false
     /// Returns the loaded notification preference for the connected workspace, if available.
     var currentNotificationPreference: (@MainActor () -> MobileNotificationPreference?)?
+    /// Handles interactive Allow / Deny / Reply actions from iOS notifications.
+    var onActionResponse: (@MainActor (_ actionIdentifier: String, _ replyText: String?, _ context: NotificationActionContext, _ notificationIdentifier: String) async -> Void)?
     private var sessionID: String?
+    var activeSessionID: String? { sessionID }
     private var lastSound: [String: Date] = [:]
     private var activityLink: (scope: String, target: ActivityTarget)?
     private var visibleCliSessions: [UUID: (workspaceID: ObjectIdentifier, keys: Set<CliSessionKey>)] = [:]
@@ -387,7 +390,28 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let info = response.notification.request.content.userInfo
+        let content = response.notification.request.content
+        let info = content.userInfo
+        let finish = NotificationCallbackBox(value: completionHandler)
+        #if os(iOS)
+        let actionID = response.actionIdentifier
+        if actionID == NotificationActionID.allow
+            || actionID == NotificationActionID.deny
+            || actionID == NotificationActionID.reply {
+            let replyText = (response as? UNTextInputNotificationResponse)?.userText
+            let context = NotificationActionContext(
+                userInfo: info,
+                title: content.title,
+                category: content.categoryIdentifier
+            )
+            let notificationID = response.notification.request.identifier
+            Task { @MainActor in
+                await AgentNotifier.shared.onActionResponse?(actionID, replyText, context, notificationID)
+                finish.value()
+            }
+            return
+        }
+        #endif
         let cliKey = info["cliSessionKey"] as? String
         let botID = info["botID"] as? String
         let session = info["pushSession"] as? String
@@ -396,10 +420,9 @@ extension AgentNotifier: UNUserNotificationCenterDelegate {
         // never infer a decision from the human-readable notification body.
         let candidate = cliKey != nil ? kind == nil || kind == "request" || kind == "waiting" : kind == "approval"
         let waiting = candidate ? WaitingNotification(
-            key: cliKey, botID: botID, requestID: info["requestID"] as? String,
-            preview: kind == nil ? response.notification.request.content.body : nil
+            key: cliKey, botID: botID, requestID: NotificationWithdrawPayload.requestID(in: info),
+            preview: kind == nil ? content.body : nil
         ) : nil
-        let finish = NotificationCallbackBox(value: completionHandler)
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 AgentNotifier.shared.open(session: session, cliKey: cliKey, botID: botID, waiting: waiting)
