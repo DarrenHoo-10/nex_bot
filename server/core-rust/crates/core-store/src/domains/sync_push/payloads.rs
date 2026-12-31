@@ -3,7 +3,7 @@ use crate::{
     ReadTx,
     postgres::{PgTx, db_error},
 };
-use core_domain::Result;
+use core_domain::{Result, domains::sync_push::NotificationRules};
 use sqlx::Row;
 
 pub struct PushAlertDevice {
@@ -11,6 +11,8 @@ pub struct PushAlertDevice {
     pub reply_all: bool,
     pub reply_bots: Vec<String>,
     pub muted_bots: Vec<String>,
+    pub rules: Option<NotificationRules>,
+    pub features: Vec<String>,
 }
 
 pub struct PushApprovalAlert {
@@ -35,6 +37,7 @@ pub struct PushReplyAlert {
     pub job_title: Option<String>,
     pub routine_name: Option<String>,
     pub task_status: Option<String>,
+    pub duration_ms: Option<i64>,
 }
 
 pub struct PushCliCard {
@@ -61,6 +64,7 @@ pub struct PushCliAttention {
     pub turn_error: Option<String>,
     pub asked: bool,
     pub reply_enc: Option<String>,
+    pub turn_duration_ms: Option<i64>,
 }
 
 pub struct PushActivityDevice {
@@ -125,8 +129,15 @@ impl<M: Send> PgTx<M> {
         at: i64,
     ) -> Result<Option<PushAlertDevice>> {
         let wid = self.context().wid();
-        let row: Option<(bool, bool, Vec<String>, Vec<String>)> = sqlx::query_as(
-            "SELECT cli_enabled, reply_all_bots, reply_bot_ids, muted_bot_ids
+        let row: Option<(
+            bool,
+            bool,
+            Vec<String>,
+            Vec<String>,
+            Option<serde_json::Value>,
+            Vec<String>,
+        )> = sqlx::query_as(
+            "SELECT cli_enabled, reply_all_bots, reply_bot_ids, muted_bot_ids, rules_json, features
              FROM app.apns_devices
              WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND session_id=$4
                AND alerts_enabled AND retry_after<=$5",
@@ -140,11 +151,18 @@ impl<M: Send> PgTx<M> {
         .await
         .map_err(db_error)?;
         Ok(row.map(
-            |(cli_enabled, reply_all, reply_bots, muted_bots)| PushAlertDevice {
-                cli_enabled,
-                reply_all,
-                reply_bots,
-                muted_bots,
+            |(cli_enabled, reply_all, reply_bots, muted_bots, rules_json, features)| {
+                let rules = rules_json
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<NotificationRules>(v.clone()).ok());
+                PushAlertDevice {
+                    cli_enabled,
+                    reply_all,
+                    reply_bots,
+                    muted_bots,
+                    rules,
+                    features,
+                }
             },
         ))
     }
@@ -196,7 +214,10 @@ impl<M: Send> PgTx<M> {
         let row = sqlx::query(
             "SELECT m.id, m.bot_id, b.name, m.content, m.kind, m.source_key,
                     r.state AS job_state, r.summary AS job_summary, r.question AS job_question,
-                    j.title AS job_title, o.name AS routine_name, t.status AS task_status
+                    j.title AS job_title, o.name AS routine_name, t.status AS task_status,
+                    CASE WHEN t.created_at IS NOT NULL AND t.created_at > 0
+                         THEN GREATEST(0::bigint, COALESCE(t.ended_at, m.created_at) - t.created_at)
+                    END AS duration_ms
              FROM app.chat_visible m
              JOIN app.bots b ON b.wid=$1 AND b.id=m.bot_id
              JOIN app.inbox i ON i.wid=$1 AND i.bot_id=m.bot_id
@@ -242,6 +263,7 @@ impl<M: Send> PgTx<M> {
             job_title: row.try_get("job_title").map_err(db_error)?,
             routine_name: row.try_get("routine_name").map_err(db_error)?,
             task_status: row.try_get("task_status").map_err(db_error)?,
+            duration_ms: row.try_get("duration_ms").map_err(db_error)?,
         }))
     }
 
@@ -436,7 +458,19 @@ impl<M: Send> PgTx<M> {
                       JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(x.wid,x.id,x.connection)
                       WHERE x.wid=s.wid AND x.id=s.device_id AND x.status='bound') AS online,
                     a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
-                    COALESCE(a.asked, false) AS asked, a.reply
+                    COALESCE(a.asked, false) AS asked, a.reply,
+                    CASE WHEN a.turn_ended_at IS NOT NULL THEN COALESCE(
+                      (SELECT GREATEST(0::bigint, COALESCE(t.ended_at, a.turn_ended_at) - t.started_at)
+                       FROM app.cli_agent_turns t
+                       WHERE t.wid = s.wid AND t.session_key = s.key
+                         AND t.started_at <= a.turn_ended_at
+                       ORDER BY t.started_at DESC, t.legacy_seq DESC LIMIT 1),
+                      (SELECT GREATEST(0::bigint, COALESCE(sp.ended_at, a.turn_ended_at) - sp.started_at)
+                       FROM app.cli_agent_spans sp
+                       WHERE sp.wid = s.wid AND sp.session_key = s.key
+                         AND sp.started_at <= a.turn_ended_at
+                       ORDER BY sp.started_at DESC, sp.id DESC LIMIT 1)
+                    ) END AS turn_duration_ms
              FROM app.cli_agent_sessions s
              LEFT JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status<>'revoked'
              LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
@@ -471,6 +505,7 @@ impl<M: Send> PgTx<M> {
             turn_error: row.try_get("turn_error").map_err(db_error)?,
             asked: row.try_get("asked").map_err(db_error)?,
             reply_enc: row.try_get("reply").map_err(db_error)?,
+            turn_duration_ms: row.try_get("turn_duration_ms").map_err(db_error)?,
         }))
     }
 

@@ -82,7 +82,7 @@ impl<M: Send> PgTx<M> {
 impl PgWrite {
     pub async fn push_binding(&mut self, b: &Binding, take: bool) -> Result<bool> {
         let w = self.context().wid();
-        if b.hashes.is_empty() || b.hashes.len() > 2 || b.target.is_nil() || b.version.is_nil() {
+        if b.hashes.is_empty() || b.hashes.len() > 3 || b.target.is_nil() || b.version.is_nil() {
             return Err(CoreError::Invalid);
         }
         let mut hashes = b.hashes.clone();
@@ -160,8 +160,16 @@ impl PgWrite {
         prior: &PriorBindings,
     ) -> Result<()> {
         let w = self.context().wid();
+        let now = now_ms();
         let digest = hash(&r.token);
         let activity = r.activity.as_deref().map(hash);
+        let start_hash = r.start_token.as_deref().map(hash);
+        let rules_json = r
+            .rules
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| CoreError::Invalid)?;
         let device = c
             .device_id
             .as_deref()
@@ -189,7 +197,7 @@ impl PgWrite {
         }
         if !prior.detached.is_empty() {
             let count = sqlx::query(
-                "UPDATE app.apns_devices SET activity_hash=NULL,activity_token=NULL
+                "UPDATE app.apns_devices SET activity_hash=NULL,activity_token=NULL,activity_token_at=0
                 WHERE wid=$1 AND activity_hash=$2 AND token_hash<>$3 AND binding=ANY($4)",
             )
             .bind(w)
@@ -204,18 +212,38 @@ impl PgWrite {
                 return Err(CoreError::Conflict);
             }
         }
+        if !prior.detached_start.is_empty() {
+            let count = sqlx::query(
+                "UPDATE app.apns_devices SET start_hash=NULL,start_token=NULL
+                WHERE wid=$1 AND start_hash=$2 AND token_hash<>$3 AND binding=ANY($4)",
+            )
+            .bind(w)
+            .bind(&start_hash)
+            .bind(&digest)
+            .bind(&prior.detached_start)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if count != prior.detached_start.len() as u64 {
+                return Err(CoreError::Conflict);
+            }
+        }
         // Never fall back to INSERT for a missing prior token. The primary
         // and device keys turn racing first registrations into conflicts.
         let sql = if prior.token.is_some() {
             "UPDATE app.apns_devices AS d SET token_ciphertext=$3,session_id=$6,device_id=$7,environment=$8,bundle_id=$9,
              cli_enabled=$10,reply_bot_ids=$11,updated_at=greatest(d.updated_at+1,$12),activity_token=$13,activity_hash=$14,
              activity_bot_enabled=$15,activity_cli_enabled=$16,alerts_enabled=$17,reply_all_bots=$18,muted_bot_ids=$19,appearance=$20,binding=$21,activity_seq=0,activity_fingerprint='',
+             start_token=$22,start_hash=$23,rules_json=$24,features=$25,
+             activity_token_at=CASE WHEN $14 IS NULL THEN 0 WHEN d.activity_hash IS DISTINCT FROM $14 THEN $12 ELSE d.activity_token_at END,
+             activity_dismissed_round=CASE WHEN $14 IS NOT NULL THEN false WHEN d.activity_hash IS NOT NULL AND $14 IS NULL AND d.activity_had_active THEN true ELSE d.activity_dismissed_round END,
              last_error=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.last_error END,
              retry_after=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.retry_after ELSE 0 END
-             WHERE wid=$1 AND token_hash=$2 AND workspace_id=$4 AND owner_user_id=$5 AND binding=$22"
+             WHERE wid=$1 AND token_hash=$2 AND workspace_id=$4 AND owner_user_id=$5 AND binding=$26"
         } else {
-            "INSERT INTO app.apns_devices(wid,token_hash,token_ciphertext,workspace_id,owner_user_id,session_id,device_id,platform,environment,bundle_id,cli_enabled,reply_bot_ids,created_at,updated_at,activity_token,activity_hash,activity_bot_enabled,activity_cli_enabled,alerts_enabled,reply_all_bots,muted_bot_ids,appearance,binding)
-             VALUES($1,$2,$3,$4,$5,$6,$7,'ios',$8,$9,$10,$11,$12,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)"
+            "INSERT INTO app.apns_devices(wid,token_hash,token_ciphertext,workspace_id,owner_user_id,session_id,device_id,platform,environment,bundle_id,cli_enabled,reply_bot_ids,created_at,updated_at,activity_token,activity_hash,activity_bot_enabled,activity_cli_enabled,alerts_enabled,reply_all_bots,muted_bot_ids,appearance,binding,start_token,start_hash,rules_json,features,activity_token_at)
+             VALUES($1,$2,$3,$4,$5,$6,$7,'ios',$8,$9,$10,$11,$12,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,CASE WHEN $14 IS NOT NULL THEN $12 ELSE 0 END)"
         };
         let mut query = sqlx::query(sql)
             .bind(w)
@@ -229,7 +257,7 @@ impl PgWrite {
             .bind(&r.topic)
             .bind(r.cli)
             .bind(&r.reply)
-            .bind(now_ms())
+            .bind(now)
             .bind(
                 r.activity
                     .as_deref()
@@ -243,7 +271,16 @@ impl PgWrite {
             .bind(r.all)
             .bind(&r.muted)
             .bind(&r.appearance)
-            .bind(version);
+            .bind(version)
+            .bind(
+                r.start_token
+                    .as_deref()
+                    .map(|t| cipher.encrypt(t))
+                    .transpose()?,
+            )
+            .bind(start_hash)
+            .bind(rules_json)
+            .bind(&r.features);
         if let Some(expected) = prior.token {
             query = query.bind(expected);
         }

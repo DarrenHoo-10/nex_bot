@@ -100,8 +100,10 @@ pub(super) struct PriorBindings {
     pub token: Option<Uuid>,
     pub replaced: Vec<Uuid>,
     pub detached: Vec<Uuid>,
+    pub detached_start: Vec<Uuid>,
     session: (String, i64),
     activity: Option<(String, i64)>,
+    start: Option<(String, i64)>,
 }
 
 pub(super) fn session_key(session: &str) -> String {
@@ -154,29 +156,40 @@ impl PriorBindings {
             ..Self::default()
         };
         let activity = r.activity.as_deref().map(hash);
-        // There is no UNIQUE constraint on activity_hash in legacy imports.
+        let start = r.start_token.as_deref().map(hash);
+        // There is no UNIQUE constraint on activity_hash or start_hash in legacy imports.
         // Two first claims on different devices must not both succeed.
         if let Some(digest) = &activity {
             let key = format!("apns-activity:{digest}");
             let revision = tx.push_revision(&key).await?;
             prior.activity = Some((key, revision));
         }
-        let rows = sqlx::query_as::<_, (Uuid, bool, bool, bool)>(
-            "SELECT binding,token_hash=$2,device_id=$4 AND bundle_id=$5 AND environment=$6,
-                    workspace_id=$7 AND owner_user_id=$8
+        if let Some(digest) = &start {
+            let key = format!("apns-start:{digest}");
+            let revision = tx.push_revision(&key).await?;
+            prior.start = Some((key, revision));
+        }
+        let rows = sqlx::query_as::<_, (Uuid, bool, bool, bool, bool, bool)>(
+            "SELECT binding,
+                    token_hash=$2,
+                    device_id=$5 AND bundle_id=$6 AND environment=$7,
+                    workspace_id=$8 AND owner_user_id=$9,
+                    activity_hash IS NOT DISTINCT FROM $3 AND $3 IS NOT NULL,
+                    start_hash IS NOT DISTINCT FROM $4 AND $4 IS NOT NULL
              FROM app.apns_devices WHERE wid=$1 AND
-             (token_hash=$2 OR activity_hash=$3 OR (device_id=$4 AND bundle_id=$5 AND environment=$6))",
+             (token_hash=$2 OR activity_hash=$3 OR start_hash=$4 OR (device_id=$5 AND bundle_id=$6 AND environment=$7))",
         )
         .bind(tx.context().wid())
         .bind(hash(&r.token))
         .bind(activity)
+        .bind(start)
         .bind(device)
         .bind(&r.topic)
         .bind(&r.environment)
         .bind(&c.workspace_id)
         .bind(&c.user_id)
         .fetch_all(tx.connection()).await.map_err(db_error)?;
-        for (binding, same_token, same_device, same_owner) in rows {
+        for (binding, same_token, same_device, same_owner, same_activity, same_start) in rows {
             if !same_owner {
                 return Err(CoreError::Forbidden);
             }
@@ -185,14 +198,22 @@ impl PriorBindings {
             } else if same_device {
                 prior.replaced.push(binding);
             } else {
-                prior.detached.push(binding);
+                if same_activity {
+                    prior.detached.push(binding);
+                }
+                if same_start {
+                    prior.detached_start.push(binding);
+                }
             }
         }
         Ok(prior)
     }
 
     pub(super) async fn advance(&self, tx: &mut PgWrite) -> Result<()> {
-        for (key, expected) in std::iter::once(&self.session).chain(&self.activity) {
+        for (key, expected) in std::iter::once(&self.session)
+            .chain(&self.activity)
+            .chain(&self.start)
+        {
             let result = if *expected == 0 {
                 sqlx::query(
                     "INSERT INTO app.capacity_revisions(wid,budget,revision)
@@ -272,6 +293,7 @@ impl Registration for PushBindingResult<'_> {
             c.owner,
             hash(&r.token),
             r.activity.as_deref().map(hash),
+            r.start_token.as_deref().map(hash),
             r.topic,
             r.environment,
             r.cli,
@@ -281,7 +303,9 @@ impl Registration for PushBindingResult<'_> {
             r.alerts,
             r.live_bot,
             r.live_cli,
-            r.appearance
+            r.appearance,
+            r.rules,
+            r.features
         ]);
         if !tx
             .first_delivery_result("push.binding", self.version, &input)
@@ -291,7 +315,7 @@ impl Registration for PushBindingResult<'_> {
         }
         tx.apply_push(self.session, c, r, self.cipher, self.version, &self.prior)
             .await?;
-        if r.activity.is_some() {
+        if r.activity.is_some() || r.start_token.is_some() {
             tx.notify_push_activity();
         }
         Ok(())

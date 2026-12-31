@@ -246,6 +246,7 @@ pub struct Alert<'a> {
     pub subtitle: Option<&'a str>,
     pub body: &'a str,
     pub look: Option<&'a str>,
+    pub quiet: bool,
     pub target: Target<'a>,
 }
 #[derive(Default)]
@@ -288,6 +289,7 @@ impl Sounds {
         {
             message["subtitle"] = json!(sub)
         }
+        let passive = passive || alert.quiet;
         let mut aps = json!({"alert":message,"thread-id":thread,"mutable-content":1,"category":"nexbot.message","interruption-level":if passive{"passive"}else{"active"}});
         if !completion && !passive {
             let mut last = self.0.lock().map_err(|_| CoreError::Internal)?;

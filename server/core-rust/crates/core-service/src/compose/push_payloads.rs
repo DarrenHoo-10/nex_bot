@@ -10,7 +10,9 @@ use core_domain::{
     access::{WorkspaceContext, WriteFence},
     domains::{
         bots,
-        sync_push::{Payload, Pending, now_ms, preview::*},
+        sync_push::{
+            NotificationRules, NotifyCategory, Payload, Pending, RuleDecision, now_ms, preview::*,
+        },
         vault::{Masks, VaultKey},
     },
     legacy_crypto::WorkspaceCipher,
@@ -138,7 +140,16 @@ impl Authoritative {
 
         if let Some(approval_id) = event.event.strip_prefix("approval:") {
             return self
-                .approval_alert(tx, masks, approval_id, session, &event.event, sounds, at)
+                .approval_alert(
+                    tx,
+                    masks,
+                    approval_id,
+                    dev.rules.as_ref(),
+                    session,
+                    &event.event,
+                    sounds,
+                    at,
+                )
                 .await;
         }
         if let Some(message_id) = event.event.strip_prefix("reply:") {
@@ -150,6 +161,7 @@ impl Authoritative {
                     dev.reply_all,
                     &dev.reply_bots,
                     &dev.muted_bots,
+                    dev.rules.as_ref(),
                     session,
                     &event.event,
                     sounds,
@@ -162,11 +174,28 @@ impl Authoritative {
         }
         if let Some(card_id) = event.event.strip_prefix("card:") {
             return self
-                .cli_card_alert(tx, masks, card_id, session, &event.event, sounds, at)
+                .cli_card_alert(
+                    tx,
+                    masks,
+                    card_id,
+                    dev.rules.as_ref(),
+                    session,
+                    &event.event,
+                    sounds,
+                    at,
+                )
                 .await;
         }
-        self.cli_attention_alert(tx, masks, session, &event.event, sounds, at)
-            .await
+        self.cli_attention_alert(
+            tx,
+            masks,
+            dev.rules.as_ref(),
+            session,
+            &event.event,
+            sounds,
+            at,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -175,11 +204,17 @@ impl Authoritative {
         tx: &mut PgRead,
         masks: &Masks,
         approval_id: &str,
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
+        let quiet = match rules.map(|r| r.evaluate(NotifyCategory::Attention, None, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
+        };
         let Some(row) = tx.push_approval_alert(approval_id, at).await? else {
             return Ok(None);
         };
@@ -198,6 +233,7 @@ impl Authoritative {
                 subtitle: None,
                 body: &body,
                 look: look.as_deref(),
+                quiet,
                 target: Target::Bot {
                     id: &row.bot_id,
                     approval: true,
@@ -221,6 +257,7 @@ impl Authoritative {
         reply_all: bool,
         reply_bots: &[String],
         muted_bots: &[String],
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
@@ -326,6 +363,19 @@ impl Authoritative {
             }
         };
 
+        let category = if urgent {
+            NotifyCategory::Attention
+        } else if report {
+            NotifyCategory::Completion
+        } else {
+            NotifyCategory::Reply
+        };
+        let quiet = match rules.map(|r| r.evaluate(category, row.duration_ms, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
+        };
+
         let look = bot_look(tx, &bot_id).await?;
         Ok(Some(sounds.payload(
             Alert {
@@ -333,6 +383,7 @@ impl Authoritative {
                 subtitle: None,
                 body: &body,
                 look: look.as_deref(),
+                quiet,
                 target: Target::Bot {
                     id: &bot_id,
                     approval: false,
@@ -385,11 +436,17 @@ impl Authoritative {
         tx: &mut PgRead,
         masks: &Masks,
         card_id: &str,
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
+        let quiet = match rules.map(|r| r.evaluate(NotifyCategory::Attention, None, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
+        };
         let Some(row) = tx.push_cli_card(card_id, at).await? else {
             return Ok(None);
         };
@@ -419,6 +476,7 @@ impl Authoritative {
                 subtitle: subtitle.as_deref(),
                 body: &body,
                 look: None,
+                quiet,
                 target: Target::Cli {
                     session: &row.session_key,
                     completed: false,
@@ -430,10 +488,12 @@ impl Authoritative {
         )?))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn cli_attention_alert(
         &self,
         tx: &mut PgRead,
         masks: &Masks,
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
@@ -448,6 +508,16 @@ impl Authoritative {
         }
         let Some(row) = tx.push_cli_attention(&key, since).await? else {
             return Ok(None);
+        };
+        let category = if phase == "done" {
+            NotifyCategory::Completion
+        } else {
+            NotifyCategory::Attention
+        };
+        let quiet = match rules.map(|r| r.evaluate(category, row.turn_duration_ms, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
         };
 
         let mut decide_reason_enc: Option<String> = None;
@@ -537,6 +607,7 @@ impl Authoritative {
                 subtitle: subtitle.as_deref(),
                 body: &body,
                 look: None,
+                quiet,
                 target: Target::Cli {
                     session: &key,
                     completed: phase == "done",
@@ -2949,6 +3020,222 @@ mod tests {
                 .expect("empty decide falls back");
             let alert_empty_json: Value = serde_json::from_str(&alert_empty.body).unwrap();
             assert_eq!(alert_empty_json["aps"]["alert"]["body"], "需要你拍板决定");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn push_rules_and_quiet_hours_are_reevaluated_at_send_time() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[17; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let reply_enc = cipher.encrypt("部署已完成，一切正常。").unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,3);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                       VALUES(app.current_wid(),'c1','b1','local-owner','open','对话');
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+                       VALUES(app.current_wid(),'m-rep','b1','local-owner',1,'assistant','message','answer:1','你好呀',{now},'c1');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','修复任务','idle',{now},1,{now}),
+                             (app.current_wid(),'dev1:pi:err','dev1','pi','err','','/src','出错任务','idle',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,seen_at,asked,reply)
+                       VALUES(app.current_wid(),'dev1:pi:s1','personal','local-owner','done',{now},{now},{now},'end',NULL,0,0,false,'{reply_enc}'),
+                             (app.current_wid(),'dev1:pi:err','personal','local-owner','error',{now},{now},{now},'error','构建失败',0,0,false,NULL);
+                     INSERT INTO app.cli_agent_spans(wid,id,session_key,state,started_at,ended_at)
+                       VALUES(app.current_wid(),1,'dev1:pi:s1','running',{short_start},{now});",
+                    short_start = now - 60_000,
+                ),
+            )
+            .await;
+
+            let token = "aa".repeat(32);
+            let start_token = "bb".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "startToken": start_token,
+                    "activityCliEnabled": true,
+                    "features": ["withdraw"],
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": [],
+                    "rules": {
+                        "attention": true,
+                        "completion": "long",
+                        "replies": false,
+                        "quiet": false,
+                        "quietStart": 1320,
+                        "quietEnd": 480,
+                        "timeZone": "UTC"
+                    }
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[17; 32], None).unwrap(),
+                vault,
+            );
+            let sounds = Sounds::default();
+
+            // 1. Short (<300s) done turn is suppressed under completion=long; error is NOT completion so it delivers!
+            let done_ref = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: format!("dev1:pi:s1:done:{now}"),
+                expires_ms: exp,
+            };
+            assert!(
+                reader
+                    .current(&job, &done_ref, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "short 60s turn must be suppressed under completion=long"
+            );
+            let err_ref = PushRef {
+                event: format!("dev1:pi:err:error:{now}"),
+                ..done_ref.clone()
+            };
+            let err_payload = reader
+                .current(&job, &err_ref, "sess-1", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("error is attention, not completion");
+            let err_json: Value = serde_json::from_str(&err_payload.body).unwrap();
+            assert_eq!(err_json["aps"]["interruption-level"], "active");
+            assert_eq!(err_json["aps"]["sound"], "default");
+
+            // 2. Ordinary Bot reply is suppressed when rules.replies=false.
+            let rep_ref = PushRef {
+                event: "reply:m-rep".into(),
+                ..done_ref.clone()
+            };
+            assert!(
+                reader
+                    .current(&job, &rep_ref, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 3. Turn >= 300s passes completion=long.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_agent_spans SET started_at={} WHERE wid=app.current_wid() AND id=1",
+                    now - 305_000
+                ),
+            )
+            .await;
+            assert!(
+                reader
+                    .current(&job, &done_ref, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "305s turn must deliver under completion=long"
+            );
+
+            // 4. Re-register with quiet hours covering the current UTC minute -> re-evaluated at send time:
+            //    completion suppressed, attention delivered as passive without sound!
+            let wall = core_domain::zone::Zone::parse("UTC")
+                .unwrap()
+                .wall(now_ms())
+                .unwrap();
+            let cur_min = (wall.hour() as u16) * 60 + (wall.minute() as u16);
+            let q_start = cur_min;
+            let q_end = (cur_min + 60) % 1440;
+            let version2 = Uuid::new_v4();
+            let reg_quiet = Registration::parse(
+                &json!({
+                    "token": token,
+                    "startToken": start_token,
+                    "activityCliEnabled": true,
+                    "features": ["withdraw"],
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": [],
+                    "rules": {
+                        "attention": true,
+                        "completion": "always",
+                        "replies": true,
+                        "quiet": true,
+                        "quietStart": q_start,
+                        "quietEnd": q_end,
+                        "timeZone": "UTC"
+                    }
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg_quiet, &cipher, version2)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let done_ref2 = PushRef {
+                version: version2,
+                ..done_ref
+            };
+            assert!(
+                reader
+                    .current(&job, &done_ref2, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "quiet hours must suppress completion"
+            );
+            let err_ref2 = PushRef {
+                version: version2,
+                ..err_ref
+            };
+            let sounds_fresh = Sounds::default();
+            let quiet_err = reader
+                .current(&job, &err_ref2, "sess-1", &sounds_fresh, &call())
+                .await
+                .unwrap()
+                .expect("quiet hours must still deliver attention passively");
+            let quiet_json: Value = serde_json::from_str(&quiet_err.body).unwrap();
+            assert_eq!(quiet_json["aps"]["interruption-level"], "passive");
+            assert!(quiet_json["aps"].get("sound").is_none());
         })
         .await;
     }

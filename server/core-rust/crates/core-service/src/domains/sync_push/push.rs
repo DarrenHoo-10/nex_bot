@@ -64,7 +64,15 @@ pub(super) async fn register(
     if let Some(admitted) = admitted {
         let r = Registration::parse(&data, topic)?;
         let mut hashes = vec![hash(&r.token)];
-        hashes.extend(r.activity.as_deref().map(hash));
+        for extra in [r.activity.as_deref(), r.start_token.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let h = hash(extra);
+            if !hashes.contains(&h) {
+                hashes.push(h);
+            }
+        }
         let binding = Binding {
             target: ctx.wid(),
             version: Uuid::new_v4(),
