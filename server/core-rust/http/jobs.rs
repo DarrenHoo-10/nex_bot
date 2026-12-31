@@ -26,6 +26,9 @@ pub enum Schedule {
     /// early on matching commit notices and respects the exact returned `Instant`
     /// without idle backoff stretching.
     ExactDue,
+    /// Like ExactDue, but the callback budgets its own DB sections. Recovery
+    /// drains the same queue as a tick, so its returned deadline is authoritative.
+    LongExactDue,
     /// Long-running turn/network job (e.g. LLM dispatch or auto-approval review)
     /// that wakes early on notices and backs off when idle, without holding a
     /// `JobConcurrency` DB-tick permit across its turn (preventing deadlock with
@@ -81,12 +84,15 @@ impl Job {
     pub fn uses_notices(&self) -> bool {
         matches!(
             self.schedule,
-            Schedule::Due | Schedule::ExactDue | Schedule::LongDue
+            Schedule::Due | Schedule::ExactDue | Schedule::LongDue | Schedule::LongExactDue
         ) || !self.wake_topics.is_empty()
     }
 
     pub fn uses_concurrency_limit(&self) -> bool {
-        !matches!(self.schedule, Schedule::LongLived(_) | Schedule::LongDue)
+        !matches!(
+            self.schedule,
+            Schedule::LongLived(_) | Schedule::LongDue | Schedule::LongExactDue
+        )
     }
 
     pub fn uses_idle_backoff(&self) -> bool {
@@ -106,6 +112,12 @@ impl Job {
 pub struct JobConcurrency {
     permits: std::sync::Arc<tokio::sync::Semaphore>,
     acquire_timeout: Duration,
+    // Independent from DB permits. A slow provider must never prevent queue
+    // dispatch, cancellation or another job from recording a finished result.
+    effects: std::sync::Arc<tokio::sync::Semaphore>,
+    // Preserve the bound on concurrent tool batches independently from
+    // provider calls, which may themselves depend on tool completion.
+    tools: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl JobConcurrency {
@@ -113,7 +125,10 @@ impl JobConcurrency {
     const MIN_SLOW_WAIT_WARN: Duration = Duration::from_secs(15);
 
     pub fn new(permits: std::sync::Arc<tokio::sync::Semaphore>) -> Self {
+        let capacity = permits.available_permits().max(1);
         Self {
+            effects: std::sync::Arc::new(tokio::sync::Semaphore::new(capacity)),
+            tools: std::sync::Arc::new(tokio::sync::Semaphore::new(capacity)),
             permits,
             acquire_timeout: Self::DEFAULT_ACQUIRE_TIMEOUT,
         }
@@ -201,6 +216,37 @@ pub async fn acquire_db_permit(
     limiter
         .acquire_permit(job_name, revoked, &state.shutdown)
         .await
+}
+
+impl Run {
+    pub async fn db_permit(&self, name: &str) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        acquire_db_permit(&self.state, name, &self.state.store()?.revoked()).await
+    }
+
+    /// Acquire outside DB transactions, before irreversible work is claimed.
+    pub async fn effect_permit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        self.acquire_external(|limit| limit.effects.clone()).await
+    }
+
+    pub async fn tool_permit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        self.acquire_external(|limit| limit.tools.clone()).await
+    }
+
+    async fn acquire_external(
+        &self,
+        select: fn(&JobConcurrency) -> std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let Some(limit) = self.state.optional_service::<JobConcurrency>() else {
+            return Ok(None);
+        };
+        let revoked = self.state.store()?.revoked();
+        tokio::select! {
+            biased;
+            () = revoked.cancelled() => Err(CoreError::StaleFence),
+            () = self.stop.cancelled() => Err(CoreError::Busy),
+            p = select(&limit).acquire_owned() => p.map(Some).map_err(|_| CoreError::Busy),
+        }
+    }
 }
 
 /// Deterministic per-(workspace, job) startup jitter in `[0, max)` for
@@ -434,7 +480,7 @@ fn is_interactive_startup_job(name: &str) -> bool {
     matches!(
         name,
         "runtime.dispatch"
-            | "runtime.tools"
+            | "runtime.tool"
             | "runtime.stop"
             | "push.send"
             | "cli.queue"
@@ -452,7 +498,7 @@ fn is_deferred_startup_job(name: &str) -> bool {
             | "library.drafts"
             | "library.matters"
             | "models.recover"
-            | "runtime.maintain"
+            | "runtime.maintenance"
             | "runtime.prune"
             | "queue.prune"
             | "sync.prune"
@@ -472,7 +518,15 @@ fn startup_stagger(wid: uuid::Uuid, name: &str, schedule: &Schedule) -> Duration
     }
     let (floor, cap) = match schedule {
         Schedule::LongLived(_) => unreachable!(),
-        Schedule::ExactDue => (Duration::ZERO, MAX_INTERACTIVE_STARTUP_STAGGER),
+        Schedule::ExactDue if is_deferred_startup_job(name) => {
+            (MIN_DEFERRED_STARTUP_STAGGER, MAX_DEFERRED_STARTUP_STAGGER)
+        }
+        Schedule::LongExactDue if matches!(name, "cli.translation" | "cli.fork") => {
+            (Duration::ZERO, MAX_STARTUP_STAGGER)
+        }
+        Schedule::ExactDue | Schedule::LongExactDue => {
+            (Duration::ZERO, MAX_INTERACTIVE_STARTUP_STAGGER)
+        }
         Schedule::Every(period) if is_interactive_startup_job(name) => (
             Duration::ZERO,
             (*period).min(MAX_INTERACTIVE_STARTUP_STAGGER),
@@ -565,8 +619,8 @@ impl Retry {
         let delay = if let Some(seed) = self.jitter_seed {
             let base_ms = base.as_millis().min(u128::from(u64::MAX)) as u64;
             let span_ms = (base_ms / 2).max(1);
-            let jitter_ms = mix_u64(seed ^ self.attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                % span_ms;
+            let jitter_ms =
+                mix_u64(seed ^ self.attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) % span_ms;
             base.saturating_add(Duration::from_millis(jitter_ms))
                 .min(MAX_RETRY)
         } else {
@@ -791,7 +845,16 @@ async fn run_loop_inner(
         }
         let mut earliest = Instant::now() + FIRST_RETRY;
         let (due, wait_for_notice, backoff) = match result {
-            Ok(_) if recover => {
+            // Exact schedulers that already did their work in Recover
+            // return a deadline. A recovery-only pass still requests a Tick.
+            Ok(next)
+                if recover
+                    && (next.is_none()
+                        || !matches!(
+                            job.schedule,
+                            Schedule::ExactDue | Schedule::LongExactDue
+                        )) =>
+            {
                 retry.reset();
                 idle.reset();
                 woke_by_timer = false;
@@ -799,6 +862,7 @@ async fn run_loop_inner(
                 continue;
             }
             Ok(Some(next)) => {
+                recover = false;
                 retry.reset();
                 let due = if job.uses_idle_backoff() {
                     idle.schedule(Instant::now(), next, woke_by_timer)
@@ -861,7 +925,7 @@ async fn run_once(job: &Job, run: Run, revoked: &CancellationToken) -> Result<Op
         },
         result=&mut work=>result.map(|next|match job.schedule {
             Schedule::Every(period)|Schedule::LongLived(period)=>Instant::now().checked_add(period),
-            Schedule::Due|Schedule::ExactDue|Schedule::LongDue=>next,
+            Schedule::Due|Schedule::ExactDue|Schedule::LongDue|Schedule::LongExactDue=>next,
         }),
     }
 }

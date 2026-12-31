@@ -564,7 +564,12 @@ impl Hub {
         self.0.store.write(ctx, &fence).await
     }
     async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
-        let mut list = self.0.store.read(ctx).await?.cli_list(key).await?;
+        let mut read = self.0.store.read(ctx).await?;
+        let mut list = match key {
+            Some(key) => read.cli_list(Some(key)).await?,
+            None => read.cli_display_sessions().await?,
+        };
+        drop(read);
         let links = self.links()?;
         for s in &mut list {
             let unknown = s
@@ -1237,6 +1242,8 @@ impl Hub {
                 eprintln!("CLI queue notification deferred");
                 (now + Duration::from_secs(1 << attempt), attempt)
             });
+        drop(pending);
+        self.0.store.wake_cli_queue();
     }
 
     async fn retry_queue_notices(&self, now: Instant, stop: &tokio_util::sync::CancellationToken) {
@@ -1355,41 +1362,33 @@ impl Sessions for Hub {
 }
 
 macro_rules! worker {
-    ($kind:literal,$seconds:literal) => {
+    ($kind:literal) => {
         jobs::Job {
             name: concat!("cli.", $kind),
             owner: jobs::Owner::Workspace,
-            schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
+            schedule: jobs::Schedule::LongExactDue,
             stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
             wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
                     let h = run.state.service::<Hub>()?;
                     h.bind_sync_from_state(&run.state);
-                    h.tick($kind, &run).await?;
-                    Ok(None)
+                    h.tick($kind, concat!("cli.", $kind), &run).await.map(Some)
                 })
             },
         }
     };
 }
-/// Attention notifications and the durable queue run without Assistance.
-pub const QUEUE_JOBS: &[jobs::Job] = JOBS.split_at(5).1;
-/// Translation reconciliation worker (only enabled when Assistance is bound).
-pub const TRANSLATION_JOBS: &[jobs::Job] = JOBS.split_at(1).1.split_at(1).0;
-/// Next-step suggestion worker (only enabled when Assistance is bound).
-pub const NEXT_STEP_JOBS: &[jobs::Job] = JOBS.split_at(2).1.split_at(1).0;
-/// Supervision automation worker (only enabled when Assistance proves PG write lease).
-pub const SUPERVISION_JOBS: &[jobs::Job] = JOBS.split_at(3).1.split_at(1).0;
-/// Fork receipt reconciliation worker (only enabled when Assistance + D07 are bound).
-pub const FORK_JOBS: &[jobs::Job] = JOBS.split_at(4).1.split_at(1).0;
+/// Assistance workers are registered separately from the always-on queue.
+pub const TRANSLATION_JOBS: &[jobs::Job] = JOBS.split_at(1).0;
+pub const SUPERVISION_JOBS: &[jobs::Job] = JOBS.split_at(1).1.split_at(1).0;
+pub const FORK_JOBS: &[jobs::Job] = JOBS.split_at(2).1.split_at(1).0;
+pub const QUEUE_JOBS: &[jobs::Job] = JOBS.split_at(3).1;
 pub const JOBS: &[jobs::Job] = &[
-    worker!("summary", 30),
-    worker!("translation", 15),
-    worker!("next_step", 1),
-    worker!("supervision", 1),
-    worker!("fork", 15),
-    worker!("attention", 1),
+    worker!("translation"),
+    worker!("supervision"),
+    worker!("fork"),
+    worker!("attention"),
     jobs::Job {
         name: "cli.image_sweep",
         owner: jobs::Owner::Workspace,
@@ -1413,7 +1412,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "cli.requests",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(30)),
+        schedule: jobs::Schedule::ExactDue,
         stop: jobs::Stop::Cancel,
         wake_topics: &[
             core_store::postgres::topics::CLI_REQUESTS,
@@ -1425,28 +1424,43 @@ pub const JOBS: &[jobs::Job] = &[
                 h.bind_sync_from_state(&run.state);
                 let mut expired_cli = Vec::new();
                 let mut had_vault_expired = false;
-                loop {
-                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    let expired = tx.cli_expire().await?;
-                    let more = expired.len() == 100;
-                    let had_cli_expired = !expired.is_empty();
-                    if let Some(hooks) = h.0.teams.get() {
-                        for (key, id) in &expired {
-                            hooks.team_request_closed(&mut tx, key, id).await?;
+                let store = run.state.store()?;
+                let mut delay = store
+                    .read(&run.context)
+                    .await?
+                    .cli_expiry_delay(now_ms())
+                    .await?;
+                if delay.is_some_and(|ms| ms <= 0) {
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        let expired = tx.cli_expire().await?;
+                        let more = expired.len() == 100;
+                        let had_cli_expired = !expired.is_empty();
+                        if let Some(hooks) = h.0.teams.get() {
+                            for (key, id) in &expired {
+                                hooks.team_request_closed(&mut tx, key, id).await?;
+                            }
+                        }
+                        let (vault_expired, more_vault) = tx.vault_expire_cli().await?;
+                        if had_cli_expired || vault_expired > 0 {
+                            tx.commit().await?;
+                            expired_cli.extend(expired);
+                            had_vault_expired |= vault_expired > 0;
+                        } else {
+                            drop(tx);
+                        }
+                        if !more && !more_vault {
+                            break;
                         }
                     }
-                    let (vault_expired, more_vault) = tx.vault_expire_cli().await?;
-                    if had_cli_expired || vault_expired > 0 {
-                        tx.commit().await?;
-                        expired_cli.extend(expired);
-                        had_vault_expired |= vault_expired > 0;
-                    } else {
-                        drop(tx);
-                    }
-                    if !more && !more_vault {
-                        break;
-                    }
+                    delay = store
+                        .read(&run.context)
+                        .await?
+                        .cli_expiry_delay(now_ms())
+                        .await?;
                 }
+                let next = Instant::now()
+                    + Duration::from_millis(delay.unwrap_or(300_000).clamp(250, 300_000) as u64);
                 if !expired_cli.is_empty() {
                     h.overview_remove_cli_requests(&expired_cli).await;
                 }
@@ -1455,14 +1469,14 @@ pub const JOBS: &[jobs::Job] = &[
                     h.sync_overview_best_effort(&run.context).await;
                 }
                 h.sync_vault_cli_requests().await?;
-                Ok(None)
+                Ok(Some(next))
             })
         },
     },
     jobs::Job {
         name: "cli.queue",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(1)),
+        schedule: jobs::Schedule::LongExactDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &[core_store::postgres::topics::CLI_QUEUE],
         run: |run| {
@@ -1470,6 +1484,36 @@ pub const JOBS: &[jobs::Job] = &[
                 let h = run.state.service::<Hub>()?;
                 h.bind_sync_from_state(&run.state);
                 let restart = matches!(run.phase, jobs::Phase::Recover);
+                let permit = run.db_permit("cli.queue").await?;
+                if !restart
+                    && !h
+                        .0
+                        .store
+                        .read(&run.context)
+                        .await?
+                        .cli_queue_active()
+                        .await?
+                {
+                    drop(permit);
+                    h.sync_overview_tick(&run.context, false).await?;
+                    h.retry_queue_notices(Instant::now(), &run.stop).await;
+                    let fallback = Instant::now()
+                        + Duration::from_secs(30)
+                        + jobs::startup_jitter(
+                            run.context.wid(),
+                            "cli.queue",
+                            Duration::from_secs(30),
+                        );
+                    let next =
+                        h.0.queue_notices
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .values()
+                            .map(|(at, _)| *at)
+                            .min()
+                            .unwrap_or(fallback);
+                    return Ok(Some(next.min(fallback)));
+                }
                 if restart {
                     let mut recovery = run.state.store()?.write(&run.context, &run.fence).await?;
                     recovery.cli_end_producer(None, h.0.boot_ms).await?;
@@ -1496,8 +1540,10 @@ pub const JOBS: &[jobs::Job] = &[
                         break;
                     }
                 }
+                drop(permit);
                 let _ = h.retry_image_revocations(None).await;
                 if restart {
+                    let _permit = run.db_permit("cli.queue").await?;
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
@@ -1540,7 +1586,9 @@ pub const JOBS: &[jobs::Job] = &[
                 {
                     let _ = h.0.queue_recovered.set(());
                 }
-                Ok(None)
+                // While active, re-check timeouts and uncertain receipts at the
+                // original cadence. A single empty probe returns to idle mode.
+                Ok(Some(Instant::now() + Duration::from_secs(1)))
             })
         },
     },

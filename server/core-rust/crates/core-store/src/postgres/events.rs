@@ -166,7 +166,10 @@ impl PgWrite {
         self.commit_with(db_error, false).await
     }
 
-    async fn finish_write(&mut self, batch: bool) -> Result<(Option<Cursor>, bool)> {
+    async fn finish_write(
+        &mut self,
+        batch: bool,
+    ) -> Result<(Option<Cursor>, bool, Option<String>, Option<String>)> {
         let wid = self.context.wid();
         if self.edge {
             sqlx::query("SELECT control.check_writer($1)")
@@ -178,16 +181,19 @@ impl PgWrite {
                 .execute(&mut *self.sql)
                 .await
                 .map_err(db_error)?;
-            return Ok((None, false));
+            return Ok((None, false, None, None));
         }
-        let (seq, queued): (Option<i64>, bool) =
-            sqlx::query_as("SELECT published,queued FROM control.finish_sync($1,$2)")
-                .bind(wid)
-                .bind(batch)
-                .fetch_one(&mut *self.sql)
-                .await
-                .map_err(db_error)?;
-        Ok((seq.map(cursor).transpose()?, queued))
+        let (seq, queued, inbox, cli): (Option<i64>, bool, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT published,queued,nullif(current_setting('app.inbox_dirty',true),''),
+                nullif(current_setting('app.cli_dirty',true),'') FROM control.finish_sync($1,$2)",
+            )
+            .bind(wid)
+            .bind(batch)
+            .fetch_one(&mut *self.sql)
+            .await
+            .map_err(db_error)?;
+        Ok((seq.map(cursor).transpose()?, queued, inbox, cli))
     }
 
     // Only an idempotent registration may retry an ambiguous COMMIT.
@@ -204,7 +210,7 @@ impl PgWrite {
         }
         let wid = self.context.wid();
         // No further business DML after flushing the deferred events.
-        let (cursor, queued) = self.finish_write(batch).await.inspect_err(|error| {
+        let (cursor, queued, inbox, cli) = self.finish_write(batch).await.inspect_err(|error| {
             if *error == CoreError::StaleFence {
                 self.mode.revoked.cancel();
             }
@@ -215,7 +221,15 @@ impl PgWrite {
         for check in &self.mode.commit_checks {
             check()?;
         }
+        if let Some(views) = &self.mode.views {
+            views.begin(inbox.as_deref(), cli.as_deref());
+        }
+        // A cancelled/ambiguous COMMIT deliberately leaves the affected view
+        // bypassed for this boot. Its eventual visibility is unknown.
         self.sql.commit().await.map_err(commit_error)?;
+        if let Some(views) = &self.mode.views {
+            views.committed(inbox.is_some(), cli.is_some());
+        }
         let has_effects = !self.mode.effects.is_empty();
         if queued {
             self.mode.sync_pending.send_replace(());

@@ -174,6 +174,9 @@ impl PgWrite {
 }
 impl PgWrite {
     pub async fn cli_hold_boards(&mut self, source: &str, plan: &[Value]) -> Result<()> {
+        if !plan.is_empty() {
+            self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
+        }
         for step in plan {
             let id = field(step, "id")?;
             let version = counter(&step["version"])?;

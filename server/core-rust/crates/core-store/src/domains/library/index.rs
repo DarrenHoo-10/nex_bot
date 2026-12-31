@@ -166,6 +166,9 @@ impl PgWrite {
         self.drop_library_projections(ids).await
     }
     async fn drop_library_projections(&mut self, ids: &[&str]) -> Result<()> {
+        if !ids.is_empty() {
+            self.notify_on_commit("library.drafts");
+        }
         let wid = self.context().wid();
         let removed: Vec<Value> = sqlx::query_scalar(
             "DELETE FROM app.library_drafts d USING app.library_inputs i,unnest($2::text[]) k

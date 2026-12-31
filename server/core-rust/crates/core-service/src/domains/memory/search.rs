@@ -878,6 +878,9 @@ pub(super) struct PreparedEmbeddings {
     version: Option<i64>,
 }
 impl PreparedEmbeddings {
+    pub(super) fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
     fn result(&self, n: usize) -> Value {
         json!({"embedded":n,"pending":self.pending.saturating_sub(n),"embeddingEnabled":self.version.is_some()})
     }

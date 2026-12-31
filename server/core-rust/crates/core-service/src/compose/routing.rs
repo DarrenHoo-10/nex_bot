@@ -369,7 +369,6 @@ fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
         for name in [
             "memory.health",
             "cli.translation",
-            "cli.next_step",
             "cli.supervision",
             "cli.fork",
             "cli.queue",
@@ -388,7 +387,7 @@ fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
                 "{name}"
             );
         }
-        for unscheduled in ["cli.summary"] {
+        for unscheduled in ["cli.summary", "cli.next_step"] {
             assert_eq!(
                 registry
                     .iter()

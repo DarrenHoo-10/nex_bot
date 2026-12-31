@@ -189,7 +189,32 @@ impl<M> PgTx<M> {
         }
         Ok((v, waiting))
     }
+    /// The queue also owns interrupted handoffs, operation deadlines and
+    /// image registration. A disconnected device can still have recovery work.
+    /// A paused queue or uncertainty without a definitive receipt cannot make
+    /// progress on a timer. Resume, edit and receipt commits wake us instead.
+    pub async fn cli_queue_active(&mut self) -> Result<bool> {
+        sqlx::query_scalar("SELECT
+            EXISTS(SELECT FROM app.cli_agent_ops WHERE wid=app.current_wid() AND status='sent')
+            OR EXISTS(SELECT FROM app.cli_agent_outbox q
+                JOIN app.cli_agent_queue_state s USING (wid,workbench_id)
+                WHERE q.wid=app.current_wid() AND q.status='pending' AND s.paused=0)
+            OR EXISTS(SELECT FROM app.cli_agent_outbox q
+                WHERE q.wid=app.current_wid() AND q.status='claimed' AND q.op_id IS NOT NULL)
+            OR EXISTS(SELECT FROM app.cli_agent_outbox q
+                JOIN app.cli_agent_ops o ON o.wid=q.wid AND o.id=q.op_id
+                WHERE q.wid=app.current_wid() AND q.status='uncertain'
+                  AND (o.status='succeeded' OR (o.status='failed' AND o.error_code<>'unknown')))
+            OR EXISTS(SELECT FROM app.cli_bridge_images WHERE wid=app.current_wid())
+            OR EXISTS(SELECT FROM app.cli_board_changes WHERE wid=app.current_wid())
+            OR EXISTS(SELECT FROM app.cli_agent_abandoned_starts WHERE wid=app.current_wid() AND stopped=0)")
+            .fetch_one(self.connection()).await.map_err(db_error)
+    }
+
     pub async fn cli_heads(&mut self, devices: &[String]) -> Result<Vec<String>> {
+        if devices.is_empty() {
+            return Ok(vec![]);
+        }
         sqlx::query_scalar(READY_HEADS)
             .bind(devices)
             .bind(now_ms())
@@ -604,6 +629,7 @@ impl PgWrite {
         ))
     }
     pub async fn cli_clear_pause(&mut self, wb: &str, retain: bool) -> Result<()> {
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         if retain {
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=1,pause_reason='uncertain_retained',updated_at=$2 WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason IN ('failed','uncertain') AND EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND status='pending')")
             .bind(wb).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
@@ -684,6 +710,7 @@ impl PgWrite {
         data: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         if action == "queue/resume" {
             if data.get("closeUnknownOpId").is_some() {
                 return self.cli_close_unknown_change(data, cipher).await;
