@@ -163,6 +163,23 @@ impl VaultCliSync {
         self.resolved.push_back(id.to_owned());
     }
 }
+#[derive(Default)]
+struct MobileRootsCache {
+    /// Last known DB `cli_mobile_roots` eligibility per session key.
+    known: HashMap<String, bool>,
+    /// Keys emitted without `mobileNotify` after lookup failure, pending backfill.
+    pending_backfill: std::collections::HashSet<String>,
+    backfill_scheduled: bool,
+    backfill_backoff_secs: u64,
+    backfill_abort: Option<tokio::task::AbortHandle>,
+}
+impl Drop for MobileRootsCache {
+    fn drop(&mut self) {
+        if let Some(handle) = self.backfill_abort.take() {
+            handle.abort();
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
@@ -173,9 +190,14 @@ struct Inner {
     #[cfg(test)]
     fail_overview_rebuild: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    fail_mobile_roots: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    mobile_roots_backfill_unit_ms: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
     test_auto_context: OnceLock<auto_context::TestAutoContextFn>,
     auto_context: Mutex<auto_context::State>,
     attention: attention::AttentionState,
+    mobile_roots: Mutex<MobileRootsCache>,
     overview: overview::OverviewState,
     sync: OnceLock<Weak<crate::domains::sync_push::Sync>>,
     vault: OnceLock<Arc<core_domain::domains::vault::VaultKey>>,
@@ -284,9 +306,14 @@ impl Hub {
             #[cfg(test)]
             fail_overview_rebuild: Default::default(),
             #[cfg(test)]
+            fail_mobile_roots: Default::default(),
+            #[cfg(test)]
+            mobile_roots_backfill_unit_ms: Default::default(),
+            #[cfg(test)]
             test_auto_context: OnceLock::new(),
             auto_context: Mutex::default(),
             attention: Default::default(),
+            mobile_roots: Mutex::default(),
             overview: Default::default(),
             sync: OnceLock::new(),
             vault: OnceLock::new(),
@@ -600,6 +627,53 @@ impl Hub {
         let fence = ctx.claim(&self.0.store, call).await?;
         self.0.store.write(ctx, &fence).await
     }
+    async fn query_mobile_roots_once(
+        &self,
+        ctx: &WorkspaceContext,
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        #[cfg(test)]
+        if self
+            .0
+            .fail_mobile_roots
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(CoreError::Busy);
+        }
+        let mut read = self.0.store.read(ctx).await?;
+        read.cli_mobile_roots(keys).await
+    }
+
+    async fn query_mobile_roots_with_retry(
+        &self,
+        ctx: &WorkspaceContext,
+        keys: &[String],
+    ) -> Result<std::collections::HashSet<String>> {
+        match self.query_mobile_roots_once(ctx, keys).await {
+            Ok(roots) => Ok(roots),
+            Err(_) => self.query_mobile_roots_once(ctx, keys).await,
+        }
+    }
+
+    fn remember_mobile_roots(
+        &self,
+        keys: &[String],
+        roots: &std::collections::HashSet<String>,
+    ) {
+        let Ok(mut cache) = self.0.mobile_roots.lock() else {
+            return;
+        };
+        for k in keys {
+            cache.known.insert(k.clone(), roots.contains(k));
+            cache.pending_backfill.remove(k);
+        }
+    }
+
     async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
         let mut read = self.0.store.read(ctx).await?;
         let list = match key {
@@ -612,6 +686,7 @@ impl Hub {
             .collect();
         let roots = read.cli_mobile_roots(&keys).await?;
         drop(read);
+        self.remember_mobile_roots(&keys, &roots);
         self.merge_live_sessions(list, &roots)
     }
 
@@ -623,10 +698,11 @@ impl Hub {
         if keys.is_empty() {
             return Ok(vec![]);
         }
+        let roots = self.query_mobile_roots_once(ctx, keys).await?;
         let mut read = self.0.store.read(ctx).await?;
         let list = read.cli_list_keys(keys).await?;
-        let roots = read.cli_mobile_roots(keys).await?;
         drop(read);
+        self.remember_mobile_roots(keys, &roots);
         self.merge_live_sessions(list, &roots)
     }
 
@@ -675,22 +751,125 @@ impl Hub {
         Ok(list)
     }
 
+    fn apply_mobile_notify_for_session(s: &mut Value, db_root: bool) {
+        let eligible = db_root
+            && s["hidden"] != true
+            && s["archived"] != true
+            && s.get("forkOf").is_none_or(Value::is_null)
+            && s.get("sideOf").is_none_or(Value::is_null);
+        s["mobileNotify"] = json!(eligible);
+    }
+
     pub(super) fn apply_mobile_notify(
         sessions: &mut [Value],
         roots: &std::collections::HashSet<String>,
     ) {
         for s in sessions {
-            let eligible = s["hidden"] != true
-                && s["archived"] != true
-                && s.get("forkOf").is_none_or(Value::is_null)
-                && s.get("sideOf").is_none_or(Value::is_null)
-                && s["key"].as_str().is_some_and(|k| roots.contains(k));
-            s["mobileNotify"] = json!(eligible);
+            let db_root = s["key"].as_str().is_some_and(|k| roots.contains(k));
+            Self::apply_mobile_notify_for_session(s, db_root);
+        }
+    }
+
+    fn schedule_mobile_roots_backfill(&self) {
+        let Ok(mut cache) = self.0.mobile_roots.lock() else {
+            return;
+        };
+        if cache.backfill_scheduled || cache.pending_backfill.is_empty() {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let next_secs = attention::next_attention_retry_secs(cache.backfill_backoff_secs);
+        cache.backfill_backoff_secs = next_secs;
+        cache.backfill_scheduled = true;
+        #[cfg(test)]
+        let unit_ms = match self
+            .0
+            .mobile_roots_backfill_unit_ms
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            0 => 1_000,
+            ms => ms,
+        };
+        #[cfg(not(test))]
+        let unit_ms = 1_000_u64;
+        let delay = Duration::from_millis(next_secs.saturating_mul(unit_ms));
+        let weak = Arc::downgrade(&self.0);
+        let handle = rt.spawn(async move {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let revoked = inner.store.revoked();
+            drop(inner);
+            tokio::select! {
+                _ = revoked.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            Hub(inner).run_mobile_roots_backfill().await;
+        });
+        cache.backfill_abort = Some(handle.abort_handle());
+    }
+
+    async fn run_mobile_roots_backfill(&self) {
+        let keys: Vec<String> = {
+            let Ok(mut cache) = self.0.mobile_roots.lock() else {
+                return;
+            };
+            cache.backfill_abort = None;
+            if self.0.events.receiver_count() == 0 || cache.pending_backfill.is_empty() {
+                cache.backfill_scheduled = false;
+                cache.backfill_backoff_secs = 0;
+                return;
+            }
+            cache.pending_backfill.iter().cloned().collect()
+        };
+
+        match self.sessions_by_keys(&self.0.job, &keys).await {
+            Ok(upserts) => {
+                let need_more = {
+                    let Ok(mut cache) = self.0.mobile_roots.lock() else {
+                        return;
+                    };
+                    // `remember_mobile_roots` removed resolved keys; clear any
+                    // vanished keys from this batch as well.
+                    for k in &keys {
+                        cache.pending_backfill.remove(k);
+                    }
+                    cache.backfill_scheduled = false;
+                    cache.backfill_backoff_secs = 0;
+                    !cache.pending_backfill.is_empty() && self.0.events.receiver_count() > 0
+                };
+                if !upserts.is_empty() && self.0.events.receiver_count() > 0 {
+                    self.emit(json!({"type":"list.delta","upserts":upserts,"removes":[]}));
+                }
+                if need_more {
+                    self.schedule_mobile_roots_backfill();
+                }
+            }
+            Err(_) => {
+                let retry = {
+                    let Ok(mut cache) = self.0.mobile_roots.lock() else {
+                        return;
+                    };
+                    cache.backfill_scheduled = false;
+                    !cache.pending_backfill.is_empty() && self.0.events.receiver_count() > 0
+                };
+                if retry {
+                    self.schedule_mobile_roots_backfill();
+                }
+            }
         }
     }
 
     /// Single exit for every `list.delta` carrying session upserts.
     /// Skips the DB query when nobody is subscribed to workspace stream events.
+    /// Retries once on DB failure; if still failing, reuses the last remembered
+    /// eligibility per key, or omits `mobileNotify` and schedules a backfill for
+    /// keys with no prior result so mobile Live Activity is never wrongly dropped.
     pub(super) async fn emit_list_delta(
         &self,
         ctx: &WorkspaceContext,
@@ -698,25 +877,64 @@ impl Hub {
         removes: Vec<String>,
         devices: Option<Vec<Value>>,
     ) {
+        if !removes.is_empty()
+            && let Ok(mut cache) = self.0.mobile_roots.lock()
+        {
+            for k in &removes {
+                cache.known.remove(k);
+                cache.pending_backfill.remove(k);
+            }
+        }
         if self.0.events.receiver_count() == 0 {
             return;
         }
+        let mut need_backfill = false;
         if !upserts.is_empty() {
             let keys: Vec<String> = upserts
                 .iter()
                 .filter_map(|s| s["key"].as_str().map(str::to_owned))
                 .collect();
-            let roots = match self.0.store.read(ctx).await {
-                Ok(mut read) => read.cli_mobile_roots(&keys).await.unwrap_or_default(),
-                Err(_) => std::collections::HashSet::new(),
-            };
-            Self::apply_mobile_notify(&mut upserts, &roots);
+            match self.query_mobile_roots_with_retry(ctx, &keys).await {
+                Ok(roots) => {
+                    self.remember_mobile_roots(&keys, &roots);
+                    Self::apply_mobile_notify(&mut upserts, &roots);
+                }
+                Err(_) => {
+                    if let Ok(mut cache) = self.0.mobile_roots.lock() {
+                        for s in &mut upserts {
+                            let cached = s["key"]
+                                .as_str()
+                                .and_then(|k| cache.known.get(k).copied());
+                            if let Some(db_root) = cached {
+                                Self::apply_mobile_notify_for_session(s, db_root);
+                            } else {
+                                if let Some(obj) = s.as_object_mut() {
+                                    obj.remove("mobileNotify");
+                                }
+                                if let Some(k) = s["key"].as_str() {
+                                    cache.pending_backfill.insert(k.to_owned());
+                                }
+                            }
+                        }
+                        need_backfill = !cache.pending_backfill.is_empty();
+                    } else {
+                        for s in &mut upserts {
+                            if let Some(obj) = s.as_object_mut() {
+                                obj.remove("mobileNotify");
+                            }
+                        }
+                    }
+                }
+            }
         }
         let mut delta = json!({"type":"list.delta","upserts":upserts,"removes":removes});
         if let Some(devices) = devices {
             delta["devices"] = json!(devices);
         }
         self.emit(delta);
+        if need_backfill {
+            self.schedule_mobile_roots_backfill();
+        }
     }
     pub(super) async fn ensure_agy_desktop_takeover(
         &self,

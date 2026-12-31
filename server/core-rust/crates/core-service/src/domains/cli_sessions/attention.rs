@@ -13,6 +13,15 @@ use std::{
 const ATTENTION_DEBOUNCE: Duration = Duration::from_millis(300);
 const ATTENTION_MAX_WAIT: Duration = Duration::from_millis(1_500);
 const ATTENTION_MIN_INTERVAL: Duration = Duration::from_millis(1_000);
+const ATTENTION_RETRY_MAX_SECS: u64 = 30;
+
+pub(super) fn next_attention_retry_secs(prev: u64) -> u64 {
+    if prev == 0 {
+        1
+    } else {
+        prev.saturating_mul(2).min(ATTENTION_RETRY_MAX_SECS)
+    }
+}
 
 #[derive(Default)]
 struct AttentionCache {
@@ -21,6 +30,8 @@ struct AttentionCache {
     last_compute_at: Option<Instant>,
     grace_at_ms: Option<i64>,
     in_flight: bool,
+    retry_backoff_secs: u64,
+    retry_after: Option<Instant>,
     last_published_json: Option<String>,
     last_needs_you: Option<i64>,
     timer_gen: u64,
@@ -39,6 +50,10 @@ impl Drop for AttentionCache {
 pub(super) struct AttentionState {
     cache: Mutex<AttentionCache>,
     listing_subscribers: AtomicUsize,
+    #[cfg(test)]
+    pub(super) fail_broadcasts: AtomicUsize,
+    #[cfg(test)]
+    pub(super) backoff_unit_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Hub {
@@ -235,6 +250,8 @@ impl Hub {
                 cache.dirty = false;
                 cache.first_dirty_at = None;
                 cache.last_compute_at = Some(now_inst);
+                cache.retry_backoff_secs = 0;
+                cache.retry_after = None;
             }
             let changed = if let Some(next_json) = json_str {
                 let diff = cache.last_published_json.as_deref() != Some(next_json.as_str());
@@ -272,20 +289,26 @@ impl Hub {
         if cache.dirty {
             let first = cache.first_dirty_at.unwrap_or(now);
             let target = (now + ATTENTION_DEBOUNCE).min(first + ATTENTION_MAX_WAIT);
-            let floored = match cache.last_compute_at {
+            let mut floored = match cache.last_compute_at {
                 Some(last) => target.max(last + ATTENTION_MIN_INTERVAL),
                 None => target,
             };
+            if let Some(retry_after) = cache.retry_after {
+                floored = floored.max(retry_after);
+            }
             due = Some(floored);
         }
         if let Some(grace_ms) = cache.grace_at_ms {
             let wall = now_ms();
             let delta = grace_ms.saturating_sub(wall).max(0) as u64;
             let grace_inst = now + Duration::from_millis(delta);
-            let floored = match cache.last_compute_at {
+            let mut floored = match cache.last_compute_at {
                 Some(last) => grace_inst.max(last + ATTENTION_MIN_INTERVAL),
                 None => grace_inst,
             };
+            if let Some(retry_after) = cache.retry_after {
+                floored = floored.max(retry_after);
+            }
             due = Some(due.map_or(floored, |d| d.min(floored)));
         }
         let Some(due) = due else {
@@ -339,9 +362,23 @@ impl Hub {
             cache.first_dirty_at = None;
         }
 
-        let computed = match self.0.store.read(&self.0.job).await {
-            Ok(mut read) => self.compute_attention_in_tx(&mut read).await.ok(),
-            Err(_) => None,
+        #[cfg(test)]
+        let injected_fail = self
+            .0
+            .attention
+            .fail_broadcasts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+        #[cfg(not(test))]
+        let injected_fail = false;
+
+        let computed = if injected_fail {
+            None
+        } else {
+            match self.0.store.read(&self.0.job).await {
+                Ok(mut read) => self.compute_attention_in_tx(&mut read).await.ok(),
+                Err(_) => None,
+            }
         };
 
         let now_inst = Instant::now();
@@ -350,8 +387,10 @@ impl Hub {
                 return;
             };
             cache.in_flight = false;
-            cache.last_compute_at = Some(now_inst);
             if let Some(out) = &computed {
+                cache.last_compute_at = Some(now_inst);
+                cache.retry_backoff_secs = 0;
+                cache.retry_after = None;
                 let prev_needs = cache.last_needs_you;
                 cache.last_needs_you = Some(out.needs_you);
                 cache.grace_at_ms = out.next_grace_at;
@@ -363,7 +402,21 @@ impl Hub {
                     && (cache.dirty || cache.grace_at_ms.is_some());
                 (changed, needs_changed, rearm)
             } else {
-                let rearm = self.has_listing_subscribers() && cache.dirty;
+                // DB read failed: restore dirty and schedule exponential backoff
+                // retry (1, 2, 4, ... up to 30s) so updates are never lost.
+                cache.dirty = true;
+                cache.first_dirty_at.get_or_insert(now_inst);
+                let next_secs = next_attention_retry_secs(cache.retry_backoff_secs);
+                cache.retry_backoff_secs = next_secs;
+                #[cfg(test)]
+                let unit_ms = match self.0.attention.backoff_unit_ms.load(Ordering::Acquire) {
+                    0 => 1_000,
+                    ms => ms,
+                };
+                #[cfg(not(test))]
+                let unit_ms = 1_000_u64;
+                cache.retry_after = Some(now_inst + Duration::from_millis(next_secs.saturating_mul(unit_ms)));
+                let rearm = self.has_listing_subscribers();
                 (false, false, rearm)
             }
         };

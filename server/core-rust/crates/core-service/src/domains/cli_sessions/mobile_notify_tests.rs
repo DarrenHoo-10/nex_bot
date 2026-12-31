@@ -310,3 +310,166 @@ async fn hub_attention_broadcast_dedupes_running_heartbeats_and_matches_overview
     })
     .await;
 }
+
+#[tokio::test]
+async fn hub_attention_broadcast_retries_with_backoff_on_db_failure() {
+    assert_eq!(attention::next_attention_retry_secs(0), 1);
+    assert_eq!(attention::next_attention_retry_secs(1), 2);
+    assert_eq!(attention::next_attention_retry_secs(2), 4);
+    assert_eq!(attention::next_attention_retry_secs(4), 8);
+    assert_eq!(attention::next_attention_retry_secs(8), 16);
+    assert_eq!(attention::next_attention_retry_secs(16), 30);
+    assert_eq!(attention::next_attention_retry_secs(30), 30);
+
+    isolated(|db| async move {
+        let now = now_ms();
+        let (h, socket, _user) = setup_hub(&db, "").await;
+        h.listing_subscribed();
+        h.0.attention
+            .backoff_unit_ms
+            .store(20, std::sync::atomic::Ordering::Release);
+        h.0.attention
+            .fail_broadcasts
+            .store(2, std::sync::atomic::Ordering::Release);
+
+        let mut rx = h.0.events.subscribe();
+        let mut frames = IncomingFrames::new(Round::default());
+        let mut dir = json!({
+            "type": "cli.sessions",
+            "full": true,
+            "seq": 1,
+            "upserts": [{"engine":"pi","nativeId":"main","cwd":"/repo","configDir":"","state":"running","title":"主会话","lastActivityAt":now}],
+            "removes": []
+        });
+        h.receive_frame("d", socket, &mut frames, &mut dir)
+            .await
+            .unwrap();
+        h.mark_attention_dirty();
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.unwrap();
+                if ev["type"] == "attention" {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("attention broadcast must recover and emit after transient DB failures");
+        assert_eq!(frame["sessions"][0]["key"], "d:pi:main");
+        assert_eq!(frame["sessions"][0]["phase"], "working");
+        assert_eq!(
+            h.0.attention
+                .fail_broadcasts
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "both injected failures must have been retried"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hub_emit_list_delta_retries_reuses_cache_and_backfills_unknown() {
+    isolated(|db| async move {
+        let now = now_ms();
+        let (h, socket, user) = setup_hub(&db, "").await;
+        h.0.mobile_roots_backfill_unit_ms
+            .store(25, std::sync::atomic::Ordering::Release);
+
+        let mut rx = h.0.events.subscribe();
+        let mut frames = IncomingFrames::new(Round::default());
+
+        // Seed `d:pi:known` and `d:pi:unknown` in DB without sending delta first.
+        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+        tx.cli_directory(
+            "d",
+            &json!({
+                "full": true,
+                "seq": 1,
+                "upserts": [
+                    {"engine":"pi","nativeId":"known","cwd":"/repo","configDir":"","state":"idle","title":"已知主会话","lastActivityAt":now},
+                    {"engine":"pi","nativeId":"unknown","cwd":"/repo","configDir":"","state":"idle","title":"新主会话","lastActivityAt":now}
+                ],
+                "removes": []
+            }),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // 1. Single transient failure -> retry succeeds immediately and emits mobileNotify: true.
+        h.0.fail_mobile_roots
+            .store(1, std::sync::atomic::Ordering::Release);
+        h.emit_list_delta(
+            &user,
+            vec![json!({"key":"d:pi:known","hidden":false,"archived":false,"state":"idle"})],
+            vec![],
+            None,
+        )
+        .await;
+        let ev1 = rx.try_recv().expect("delta after retry");
+        assert_eq!(ev1["type"], "list.delta");
+        assert_eq!(ev1["upserts"][0]["key"], "d:pi:known");
+        assert_eq!(ev1["upserts"][0]["mobileNotify"], true);
+        assert_eq!(
+            h.0.fail_mobile_roots
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // 2. Both initial + retry fail:
+        //    - `d:pi:known` reuses remembered `true` (NEVER flips to false!)
+        //    - `d:pi:unknown` (no prior result) omits `mobileNotify` and schedules backfill.
+        h.0.fail_mobile_roots
+            .store(2, std::sync::atomic::Ordering::Release);
+        h.emit_list_delta(
+            &user,
+            vec![
+                json!({"key":"d:pi:known","hidden":false,"archived":false,"state":"running"}),
+                json!({"key":"d:pi:unknown","hidden":false,"archived":false,"state":"running"}),
+            ],
+            vec![],
+            None,
+        )
+        .await;
+        let ev2 = rx.try_recv().expect("fallback delta");
+        assert_eq!(ev2["type"], "list.delta");
+        let upserts2 = ev2["upserts"].as_array().unwrap();
+        let known_row = upserts2.iter().find(|u| u["key"] == "d:pi:known").unwrap();
+        let unknown_row = upserts2.iter().find(|u| u["key"] == "d:pi:unknown").unwrap();
+        assert_eq!(
+            known_row["mobileNotify"], true,
+            "known session must reuse cached true instead of emitting false"
+        );
+        assert!(
+            unknown_row.get("mobileNotify").is_none(),
+            "unknown session must omit mobileNotify on failure: {unknown_row}"
+        );
+
+        // 3. Scheduled backfill completes once DB recovers and emits mobileNotify: true for `d:pi:unknown`.
+        let backfill = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = rx.recv().await.unwrap();
+                if ev["type"] == "list.delta"
+                    && ev["upserts"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|u| u["key"] == "d:pi:unknown"))
+                {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("backfill list.delta must arrive for unknown session");
+        let bf_row = backfill["upserts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["key"] == "d:pi:unknown")
+            .unwrap();
+        assert_eq!(bf_row["mobileNotify"], true);
+        let _ = (socket, &mut frames);
+    })
+    .await;
+}
