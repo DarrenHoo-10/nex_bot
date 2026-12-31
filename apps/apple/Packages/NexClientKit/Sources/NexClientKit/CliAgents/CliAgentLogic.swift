@@ -31,6 +31,100 @@ public struct CliDeviceGroup: Sendable, Hashable, Identifiable {
     public var id: String { device.id }
 }
 
+/// Resolve the directory before choosing a device, searching or ranking activity.
+/// The original sessions keep their real device, checkout and action targets.
+public struct CliSessionDirectory: Sendable {
+    public let groups: [CliDeviceGroup]
+    public let rootByKey: [CliSessionKey: CliSessionKey]
+    public let parentByKey: [CliSessionKey: CliSessionKey]
+    private let archivedRoots: [String: Int]
+
+    public func archivedCount(for deviceID: String?) -> Int {
+        guard let deviceID else { return archivedRoots.values.reduce(0, +) }
+        return archivedRoots[deviceID] ?? 0
+    }
+
+    /// Failed workers may still need a reply in the attention section only.
+    public let attentionOnly: [CliSession]
+
+    public init(
+        devices: [CliDevice] = [], deviceNames: [String: String] = [:],
+        sessions: [CliSession], meta: [CliSessionKey: CliWorkbenchMeta] = [:],
+        teams: CliTeamIndex = .empty, deleted: Set<CliSessionKey> = [],
+        archived: Bool? = false, isArchived: (CliSession) -> Bool = CliSessions.isArchived
+    ) {
+        var byKey: [CliSessionKey: CliSession] = [:]
+        var parents: [CliSessionKey: CliSessionKey] = [:]
+        var hidden = Set<CliSessionKey>()
+        var failed = Set<CliSessionKey>()
+        // A malformed/self-referential assignment can have no usable owner in
+        // workerBySession. It must still never turn into a standalone session.
+        let workerKeys = Set(teams.runs.lazy.flatMap(\.workers).compactMap(\.sessionKey))
+        for session in sessions {
+            let key = session.key
+            let row = meta[key]
+            guard byKey[key] == nil, !deleted.contains(key), row?.deleted != true,
+                  row?.kind != .side, session.nativeSideParentKey == nil else { continue }
+            let binding = teams.workerBySession[key]
+            guard binding?.worker.unused != true else { continue }
+            // The current run owns a reused native session, even if workbench
+            // metadata still points to a previous checkout or lead.
+            let workbenchParent = row?.parent.flatMap { $0.isEmpty ? nil : $0 }
+            // A declared workbench parent may still be loading. Do not attach
+            // the child to a different native branch while it is unresolved.
+            let nativeParent = row?.parentId?.isEmpty == false ? nil : session.nativeForkParentKey
+            let parent = binding?.run.leadKey ?? workbenchParent ?? nativeParent
+            if let parent, !parent.isEmpty {
+                parents[key] = parent
+            } else if row?.kind == .worker || row?.kind == .fork
+                        || row?.parentId?.isEmpty == false || workerKeys.contains(key) {
+                continue
+            }
+            if binding?.worker.isVisible == false { failed.insert(key) }
+            if isArchived(session) { hidden.insert(key) }
+            byKey[key] = session
+        }
+
+        // Resolve each path once. Encountering an already visited node without
+        // a root means either a cycle or an earlier rejected path.
+        var roots: [CliSessionKey: CliSessionKey] = [:]
+        var visited = Set<CliSessionKey>()
+        for key in byKey.keys where !visited.contains(key) {
+            var path: [CliSessionKey] = []
+            var cursor = key
+            while visited.insert(cursor).inserted {
+                path.append(cursor)
+                guard let parent = parents[cursor] else {
+                    roots[cursor] = cursor
+                    break
+                }
+                guard byKey[parent] != nil, !failed.contains(parent),
+                      hidden.contains(parent) == hidden.contains(cursor) else { break }
+                cursor = parent
+            }
+            if let root = roots[cursor] {
+                for member in path { roots[member] = root }
+            }
+        }
+
+        rootByKey = roots
+        parentByKey = parents.filter { roots[$0.key] != nil }
+        var counts: [String: Int] = [:]
+        for key in hidden where roots[key] == key {
+            if let session = byKey[key] { counts[session.deviceId, default: 0] += 1 }
+        }
+        archivedRoots = counts
+        attentionOnly = failed.compactMap { roots[$0] != nil && !hidden.contains($0) ? byKey[$0] : nil }
+        var included = Set<CliSessionKey>()
+        groups = CliSessions.group(devices: devices, sessions: sessions, deviceNames: deviceNames) { session in
+            let key = session.key
+            guard let root = roots[key], !failed.contains(key), included.insert(key).inserted else { return nil }
+            if let archived, hidden.contains(key) != archived { return nil }
+            return byKey[root]
+        }
+    }
+}
+
 public enum CliTone: String, Sendable { case offline, running, waiting, idle, stopped }
 
 public enum CliComposerMode: Sendable, Equatable {
@@ -195,6 +289,15 @@ public enum CliSessions {
         showHidden: Bool = false,
         deviceNames: [String: String] = [:]
     ) -> [CliDeviceGroup] {
+        let visible = sessions.filter { showHidden || !isArchived($0) }
+        return group(devices: devices, sessions: visible, deviceNames: deviceNames) { $0 }
+    }
+
+    /// Keep the device picker even when all its sessions are hosted elsewhere.
+    fileprivate static func group(
+        devices: [CliDevice], sessions: [CliSession], deviceNames: [String: String],
+        projectAnchor: (CliSession) -> CliSession?
+    ) -> [CliDeviceGroup] {
         var known: [String: CliDevice] = [:]
         var order: [String] = []
         for d in devices where known[d.id] == nil {
@@ -203,24 +306,27 @@ public enum CliSessions {
             known[d.id] = sanitized
             order.append(d.id)
         }
-        let visible = sessions.filter { showHidden || !isArchived($0) }
-        for s in visible where known[s.deviceId] == nil {
+        for s in sessions where known[s.deviceId] == nil {
             let name = deviceNames[s.deviceId] ?? (UUID(uuidString: s.deviceId) != nil ? CliDeviceCatalog.unknownDeviceName : s.deviceId)
             known[s.deviceId] = CliDevice(id: s.deviceId, name: name, online: s.online)
             order.append(s.deviceId)
         }
-        let byDevice = Dictionary(grouping: visible, by: \.deviceId)
-        let recent: (CliSession, CliSession) -> Bool = { $0.lastActivityAt > $1.lastActivityAt }
+        var byDevice: [String: [(session: CliSession, project: String?)]] = [:]
+        var rootCounts: [String: Int] = [:]
+        for session in sessions {
+            guard let anchor = projectAnchor(session) else { continue }
+            byDevice[anchor.deviceId, default: []].append((session, projectRoot(anchor)))
+            if session.key == anchor.key { rootCounts[anchor.deviceId, default: 0] += 1 }
+        }
         var groups: [CliDeviceGroup] = []
         for id in order {
             guard let device = known[id] else { continue }
-            let mine = (byDevice[id] ?? []).sorted(by: recent)
+            let mine = (byDevice[id] ?? []).sorted { $0.session.lastActivityAt > $1.session.lastActivityAt }
             var folders: [String: CliFolderGroup] = [:]
             var folderOrder: [String] = []
             // a worktree sits under the repository it was made from; folders that show the same name are one project,
             // wherever they are (two `workspace` folders list once), and it starts new sessions in the one used last
-            for s in mine {
-                let project = projectRoot(s)
+            for (s, project) in mine {
                 let scratch = project == nil
                 let root = project ?? ""
                 let label = scratch ? scratchLabel : folderLabel(root)
@@ -236,7 +342,7 @@ public enum CliSessions {
                 if $0.scratch != $1.scratch { return !$0.scratch }
                 return ($0.sessions.first?.lastActivityAt ?? 0) > ($1.sessions.first?.lastActivityAt ?? 0)
             }
-            groups.append(CliDeviceGroup(device: device, folders: sortedFolders, count: mine.count))
+            groups.append(CliDeviceGroup(device: device, folders: sortedFolders, count: rootCounts[id] ?? 0))
         }
         return groups.sorted {
             if $0.device.online != $1.device.online { return $0.device.online }
@@ -245,81 +351,6 @@ public enum CliSessions {
     }
 
     public static func hiddenCount(_ sessions: [CliSession]) -> Int { sessions.filter(isArchived).count }
-
-    /// Resolves the visible ancestor lead a team worker attaches to within `byKey`.
-    /// Returns `session` itself when not a worker, when its parent is absent, or when a cycle is detected.
-    public static func workerAnchor(
-        for session: CliSession,
-        in byKey: [CliSessionKey: CliSession],
-        isWorker: (CliSession) -> Bool,
-        parentOf: (CliSession) -> CliSessionKey?
-    ) -> CliSession {
-        guard isWorker(session) else { return session }
-        var cur = session
-        var seen: Set<CliSessionKey> = [session.key]
-        while isWorker(cur), let parentKey = parentOf(cur), let next = byKey[parentKey] {
-            if !seen.insert(next.key).inserted { return session }
-            cur = next
-        }
-        return cur
-    }
-
-    /// Partitions directory sessions into per-device buckets.
-    /// When `crossDevice` is true (all-devices view), a team worker whose lead is visible in `sessions`
-    /// is hosted in its lead's device bucket so it nests under the lead without duplication.
-    /// When `crossDevice` is false (single-device filter) or the lead is not visible, the worker stays
-    /// in its own real device bucket.
-    public static func partitionDirectorySessionsByDevice(
-        deviceIds: [String],
-        sessions: [CliSession],
-        crossDevice: Bool,
-        isWorker: (CliSession) -> Bool,
-        parentOf: (CliSession) -> CliSessionKey?
-    ) -> [String: [CliSession]] {
-        var buckets: [String: [CliSession]] = [:]
-        for id in deviceIds { buckets[id] = [] }
-        let byKey = crossDevice
-            ? Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-            : [:]
-        for session in sessions {
-            let host = crossDevice ? workerAnchor(for: session, in: byKey, isWorker: isWorker, parentOf: parentOf) : session
-            let hostId = buckets[host.deviceId] != nil ? host.deviceId : session.deviceId
-            buckets[hostId, default: []].append(session)
-        }
-        return buckets
-    }
-
-    /// Re-groups a device bucket's sessions into project folders so team workers sit in their anchor lead's project.
-    /// Folder `cwd` and `roots` are derived from the anchor lead, never from a hosted remote worker.
-    public static func directoryProjectFolders(
-        sessions: [CliSession],
-        order: [String],
-        isWorker: (CliSession) -> Bool,
-        parentOf: (CliSession) -> CliSessionKey?
-    ) -> [CliFolderGroup] {
-        let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-        var folders: [String: CliFolderGroup] = [:]
-        var folderOrder: [String] = []
-        for s in sessions.sorted(by: { $0.lastActivityAt > $1.lastActivityAt }) {
-            let anchor = workerAnchor(for: s, in: byKey, isWorker: isWorker, parentOf: parentOf)
-            let project = projectRoot(anchor)
-            let scratch = project == nil
-            let root = project ?? ""
-            let label = scratch ? scratchLabel : folderLabel(root)
-            let name = scratch ? scratchKey : label.lowercased()
-            if folders[name] == nil {
-                folders[name] = CliFolderGroup(cwd: root, label: label, sessions: [], scratch: scratch)
-                folderOrder.append(name)
-            }
-            if !scratch, folders[name]?.roots.contains(root) == false { folders[name]?.roots.append(root) }
-            folders[name]?.sessions.append(s)
-        }
-        let sorted = folderOrder.compactMap { folders[$0] }.sorted {
-            if $0.scratch != $1.scratch { return !$0.scratch }
-            return ($0.sessions.first?.lastActivityAt ?? 0) > ($1.sessions.first?.lastActivityAt ?? 0)
-        }
-        return orderProjects(sorted, saved: order)
-    }
 
     /// Session keys owned by `deviceId` in `folder` whose hidden state should flip (never touches hosted remote workers).
     public static func projectHideKeys(

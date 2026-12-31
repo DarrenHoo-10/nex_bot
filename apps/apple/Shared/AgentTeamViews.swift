@@ -448,6 +448,84 @@ struct AgentTeamPanel: View {
     }
 }
 
+/// Directory-only disclosure. A reused session belongs to a different task
+/// now, so show the saved deliveries without linking to its live transcript.
+struct AgentSessionHistoryRun: View {
+    let run: CliTeamRunView
+    let searching: Bool
+    let deviceName: (String) -> String?
+    @State private var expanded = false
+
+    var body: some View {
+        let open = searching || expanded
+        let workers = run.workers.filter { !$0.unused }
+        let detail = "\(workers.count) 人 · \(run.status.label)"
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(run.title).font(Theme.font(12.5, weight: .semibold)).lineLimit(2)
+                    Spacer(minLength: 4)
+                    Text(detail).font(.caption).monospacedDigit().fixedSize()
+                }
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(Theme.nexAgentMuted)
+                #if os(iOS)
+                .frame(minHeight: 44)
+                #else
+                .padding(.vertical, 4)
+                #endif
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(searching)
+            .accessibilityLabel("\(run.title)，\(detail)")
+            .accessibilityValue(open ? "已展开" : "已折叠")
+
+            if open {
+                if let summary = run.summary, !summary.isEmpty {
+                    Text(summary).font(.caption).foregroundStyle(Theme.nexAgentInk)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                ForEach(workers) { worker in
+                    report(worker)
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Theme.nexAgentInset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func report(_ worker: CliTeamWorkerView) -> some View {
+        let remote = run.remoteDeviceName(for: worker, deviceName: deviceName)
+        let findings = worker.findingsCount.flatMap { $0 > 0 ? "\($0) 个问题" : nil }
+        let permission = CliPermissions.label(engine: worker.engine, mode: worker.permissions)
+        let info = [worker.name, worker.role, permission, remote, findings].compactMap { $0 }.joined(separator: " · ")
+        let issues = worker.gate?.issues ?? []
+        let accepted = worker.status != .failed && worker.gate?.phase == "accepted"
+        let label = accepted ? (worker.gate?.state?.label ?? worker.status.label) : worker.status.label
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                AgentEngineIcon(engine: worker.engine, tone: .idle, size: 18, showStatusDot: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(worker.title).font(Theme.font(12.5, weight: .medium)).foregroundStyle(Theme.nexAgentInk).lineLimit(2)
+                    Text(info).font(.caption).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                teamStatusPill(label, tone: accepted ? .reported : workerTone(worker.status))
+            }
+            if let summary = worker.summary, !summary.isEmpty {
+                Text(summary).font(.caption).foregroundStyle(Theme.nexAgentInk)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if !issues.isEmpty { CliReviewIssueList(issues: issues, size: 12) }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 private struct WorkerRowContextMenu: ViewModifier {
     let sessionKey: CliSessionKey?
     let enabled: Bool

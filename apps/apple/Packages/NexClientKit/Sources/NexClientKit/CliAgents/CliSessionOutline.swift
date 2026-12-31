@@ -4,19 +4,20 @@ import Foundation
 /// its visible parents. A descendant raises its entire branch in the ranking.
 public struct CliSessionOutline: Identifiable, Equatable, Sendable {
     public let id: CliSessionKey
+    public let rootKey: CliSessionKey
     public let depth: Int
     public let childCount: Int
     /// Visible ancestor rails that continue below this row, capped at phone width.
     public let guides: [Int]
 
-    /// Only follow links within the caller's eligible set. Hidden or missing
-    /// parents leave a root, and a malformed cycle cannot lose an entire family.
-    /// Optional `orderChildren` fixes sibling order inside each parent while keeping root branches ranked by `ranked`.
+    /// A ranked hit needs an unbroken eligible path to a root. Invalid paths
+    /// are discarded as a unit, even when the hit is selected or waiting.
     public static func rows(
         ranked: [CliSessionKey],
         eligible: Set<CliSessionKey>,
         parent: (CliSessionKey) -> CliSessionKey?,
         closed: (CliSessionKey) -> Bool,
+        orderRoots: (([CliSessionKey]) -> [CliSessionKey])? = nil,
         orderChildren: (([CliSessionKey]) -> [CliSessionKey])? = nil
     ) -> [Self] {
         var roots: [CliSessionKey] = []
@@ -30,7 +31,8 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
                 path.append(node)
                 cursor = parent(node)
             }
-            var anchor = cursor.flatMap { added.contains($0) ? $0 : nil }
+            if let cursor, !added.contains(cursor) { continue }
+            var anchor = cursor
             for node in path.reversed() {
                 if let anchor { children[anchor, default: []].append(node) }
                 else { roots.append(node) }
@@ -39,16 +41,17 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
             }
         }
         var rows: [Self] = []
-        var stack = roots.reversed().map { ($0, 0, [Int]()) }
-        while let (node, depth, guides) = stack.popLast() {
+        let sortedRoots = orderRoots?(roots) ?? roots
+        var stack = sortedRoots.reversed().map { ($0, $0, 0, [Int]()) }
+        while let (node, root, depth, guides) = stack.popLast() {
             let rawKids = children[node] ?? []
             let kids = rawKids.count > 1 ? (orderChildren?(rawKids) ?? rawKids) : rawKids
-            rows.append(Self(id: node, depth: depth, childCount: kids.count, guides: guides))
+            rows.append(Self(id: node, rootKey: root, depth: depth, childCount: kids.count, guides: guides))
             if !kids.isEmpty && !closed(node) {
                 for child in kids.reversed() {
                     let level = min(depth + 1, 4)
                     let extend = child != kids.last && !guides.contains(level)
-                    stack.append((child, depth + 1, extend ? guides + [level] : guides))
+                    stack.append((child, root, depth + 1, extend ? guides + [level] : guides))
                 }
             }
         }

@@ -115,7 +115,97 @@ final class CliTeamVisibilityTests: XCTestCase {
         XCTAssertNil(run.remoteDeviceName(for: sameDevice, deviceName: { names[$0] }))
     }
 
-    func testCrossDeviceDirectoryPartitionHostsWorkersUnderVisibleLeadAndProtectsFolderMetadata() {
+    func testReusedSessionHasOneCurrentOwnerAndIndependentRunReports() throws {
+        let lead = "d1:claude:lead", key = "d1:codex:thread"
+        let first = CliTeamWorkerView(id: "w", runId: "old", name: "codex-1", engine: .codex, sessionKey: key,
+                                      title: "检查缓存", status: .reported, summary: "旧轮交付")
+        let next = CliTeamWorkerView(id: "w", runId: "new", name: "codex-1", engine: .codex, sessionKey: key,
+                                     title: "修复刷新", status: .running)
+        let old = CliTeamRunView(id: "old", leadKey: lead, status: .finished, workers: [first, first], finishedAt: 900)
+        let live = CliTeamRunView(id: "new", leadKey: lead, status: .paused, workers: [next, first, next], updatedAt: 100)
+        for runs in [[old, live], [live, old, old]] {
+            let index = CliTeamIndex.build(runs)
+            XCTAssertEqual(index.workerKeysByLead[lead], [key])
+            XCTAssertEqual(index.workerBySession[key]?.worker.title, "修复刷新")
+            XCTAssertEqual(index.activeRunByLead[lead]?.workers, [next])
+            XCTAssertEqual(index.historyByLead[lead]?.map(\.id), ["old"])
+            let history = try XCTUnwrap(index.historyByLead[lead]?.first)
+            XCTAssertEqual(history.workers, [first])
+            XCTAssertTrue(history.matchesHistory("缓存 旧轮交付"))
+            XCTAssertFalse(history.matchesHistory("修复刷新"))
+        }
+
+        var closed = live
+        closed.status = .finished
+        closed.finishedAt = 1000
+        closed.workers = [next]
+        closed.workers[0].status = .reported
+        closed.workers[0].summary = "新轮交付"
+        let index = CliTeamIndex.build([old, live, closed])
+        XCTAssertNil(index.activeRunByLead[lead])
+        XCTAssertEqual(index.workerKeysByLead[lead], [key])
+        XCTAssertEqual(index.workerBySession[key]?.isActiveRun, false)
+        XCTAssertEqual(index.historyByLead[lead]?.map(\.id), ["new", "old"])
+        XCTAssertEqual(index.historyByLead[lead]?.compactMap { $0.workers.first?.summary }, ["新轮交付", "旧轮交付"])
+    }
+
+    func testHistoryOnlyIncludesNonemptyRunsAndUnboundDeliveries() throws {
+        let lead = "d1:claude:lead"
+        let unused = try worker(#","unused":true"#)
+        let empty = CliTeamRunView(id: "r1", leadKey: lead, status: .finished, summary: "  ", workers: [unused])
+        XCTAssertNil(CliTeamIndex.build([empty]).historyByLead[lead])
+
+        var delivered = try worker(#","stats":{"tokens":42},"pendingRequest":{"id":"q","kind":"question","tool":"Prompt","summary":"新轮提问"},"summary":"原始交付""#)
+        delivered.status = .waiting
+        let run = CliTeamRunView(id: "r1", leadKey: lead, status: .cancelled, workers: [delivered], finishedAt: 40)
+        let summary = CliTeamRunView(id: "r2", leadKey: lead, status: .finished, summary: "总结", finishedAt: 30)
+        let index = CliTeamIndex.build([summary, run])
+        XCTAssertTrue(index.workerBySession.isEmpty)
+        XCTAssertEqual(index.historyByLead[lead]?.count, 2)
+        let snapshot = try XCTUnwrap(index.historyByLead[lead]?.first?.workers.first)
+        XCTAssertEqual(snapshot.summary, "原始交付")
+        XCTAssertNil(snapshot.pendingRequest)
+        XCTAssertNil(snapshot.stats)
+        XCTAssertFalse(snapshot.status.isLive)
+        XCTAssertEqual(index.historyByLead[lead]?.filter { $0.matchesHistory("总结") }.map(\.id), ["r2"])
+    }
+
+    func testHistoryFollowsNestedBranchesAndFoldsEvenWithoutChildren() {
+        let lead = "d1:claude:lead", child = "d1:codex:branch"
+        let index = CliTeamIndex.build([
+            CliTeamRunView(id: "r1", leadKey: lead, status: .finished, summary: "父会话交付"),
+            CliTeamRunView(id: "r2", leadKey: child, status: .finished, summary: "分支交付")
+        ])
+        let outline = CliSessionOutline.rows(ranked: [child, lead], eligible: [lead, child],
+                                             parent: { $0 == child ? lead : nil }, closed: { _ in false })
+        XCTAssertEqual(outline.map(\.childCount), [1, 0])
+        let open = index.historyFooters(in: outline, closed: { _ in false })
+        XCTAssertNil(open[lead])
+        XCTAssertEqual(open[child]?.map(\.id), [child, lead])
+        let foldedChild = index.historyFooters(in: outline, closed: { $0 == child })
+        XCTAssertEqual(foldedChild[child]?.map(\.id), [lead])
+        let folded = CliSessionOutline.rows(ranked: [child], eligible: [lead, child],
+                                            parent: { $0 == child ? lead : nil }, closed: { $0 == lead })
+        XCTAssertEqual(folded.map(\.id), [lead])
+        XCTAssertTrue(index.historyFooters(in: folded, closed: { $0 == lead }).isEmpty)
+    }
+
+    func testHistoricalLeadCannotClaimReassignedNativeWorker() {
+        let key = "d1:codex:thread"
+        let old = CliTeamRunView(id: "old", leadKey: "d1:claude:old", status: .finished, workers: [
+            CliTeamWorkerView(id: "w1", runId: "old", name: "codex-1", engine: .codex, sessionKey: key)
+        ])
+        let live = CliTeamRunView(id: "new", leadKey: "d1:claude:new", workers: [
+            CliTeamWorkerView(id: "w2", runId: "new", name: "codex-2", engine: .codex, sessionKey: key, status: .running)
+        ])
+        let index = CliTeamIndex.build([old, live])
+        XCTAssertEqual(index.workerBySession[key]?.run.leadKey, live.leadKey)
+        XCTAssertEqual(index.workerKeysByLead[live.leadKey], [key])
+        XCTAssertNil(index.workerKeysByLead[old.leadKey])
+        XCTAssertEqual(index.historyByLead[old.leadKey]?.first?.workers.first?.id, "w1")
+    }
+
+    func testCrossDeviceDirectoryPartitionHostsWorkersUnderVisibleLeadAndProtectsFolderMetadata() throws {
         let lead = cliSession("d1:codex:native-lead", device: "d1", cwd: "/work/alpha", liveIn: .terminal, at: 2000, engine: .codex, title: "原生主会话")
         let localWorker = cliSession("d1:agy:w-local", device: "d1", cwd: "/work/alpha-wt", at: 2100, engine: .agy, title: "本机工人")
         let remoteWorker = cliSession("d2:codex:w-remote", device: "d2", cwd: "/Users/me/beta", at: 2200, engine: .codex, title: "远端工人")
@@ -130,26 +220,11 @@ final class CliTeamVisibilityTests: XCTestCase {
             ]
         )
         let index = CliTeamIndex.build([run])
-        let isWorker: (CliSession) -> Bool = { index.workerBySession[$0.key] != nil }
-        let parentOf: (CliSession) -> CliSessionKey? = { index.workerBySession[$0.key]?.run.leadKey }
-
-        let partitioned = CliSessions.partitionDirectorySessionsByDevice(
-            deviceIds: ["d1", "d2"],
-            sessions: [lead, localWorker, remoteWorker],
-            crossDevice: true,
-            isWorker: isWorker,
-            parentOf: parentOf
-        )
-        XCTAssertEqual(partitioned["d1"]?.map(\.key), [lead.key, localWorker.key, remoteWorker.key])
-        XCTAssertEqual(partitioned["d2"]?.map(\.key), [])
-
-        // Host folder derives cwd/roots strictly from lead, never from remoteWorker's /Users/me/beta.
-        let folders = CliSessions.directoryProjectFolders(
-            sessions: partitioned["d1"] ?? [],
-            order: [],
-            isWorker: isWorker,
-            parentOf: parentOf
-        )
+        let tree = CliSessionDirectory(sessions: [lead, localWorker, remoteWorker], teams: index)
+        XCTAssertEqual(tree.groups.first { $0.id == "d1" }?.count, 1)
+        XCTAssertEqual(tree.groups.first { $0.id == "d2" }?.count, 0)
+        XCTAssertEqual(tree.groups.first { $0.id == "d2" }?.folders, [])
+        let folders = tree.groups.first { $0.id == "d1" }?.folders ?? []
         XCTAssertEqual(folders.map(\.label), ["alpha"])
         XCTAssertEqual(folders.first?.cwd, "/work/alpha")
         XCTAssertEqual(folders.first?.roots, ["/work/alpha"])
@@ -157,7 +232,7 @@ final class CliTeamVisibilityTests: XCTestCase {
 
         // Batch project hide on d1 touches only d1 sessions, never the hosted d2 worker.
         let hideKeys = CliSessions.projectHideKeys(
-            in: folders[0],
+            in: try XCTUnwrap(folders.first),
             deviceId: "d1",
             hidden: true,
             isArchived: CliSessions.isArchived
@@ -166,60 +241,137 @@ final class CliTeamVisibilityTests: XCTestCase {
         XCTAssertFalse(hideKeys.contains(remoteWorker.key))
     }
 
-    func testCrossDeviceDirectoryPartitionKeepsWorkerOnRealDeviceWhenFilteredOrLeadHiddenAndBreaksCycles() {
-        let lead = cliSession("d1:claude:lead", device: "d1", cwd: "/work/alpha", at: 1000)
-        let mid = cliSession("d2:codex:mid", device: "d2", cwd: "/work/beta", at: 1100, engine: .codex)
-        let leaf = cliSession("d3:agy:leaf", device: "d3", cwd: "/work/gamma", at: 1200, engine: .agy)
-        let parents: [CliSessionKey: CliSessionKey] = [mid.key: lead.key, leaf.key: mid.key]
+    func testNestedWorkerAndForkFollowRootDeviceAndProjectDuringSearchAndAttention() throws {
+        let lead = cliSession("win:claude:lead", device: "win", cwd: "/w/alpha")
+        let mac = cliSession("mac:claude:local", device: "mac", cwd: "/w/local")
+        let worker = cliSession("mac:claude:worker", device: "mac", cwd: "/w/beta")
+        var fork = cliSession("mac:claude:fork", device: "mac", cwd: "/tmp/gamma")
+        fork.forkOf = "worker"
+        let leaf = cliSession("mac:claude:leaf", device: "mac", cwd: "/tmp/delta", state: .waiting)
+        let team = CliTeamIndex.build([CliTeamRunView(id: "run", leadKey: lead.key, workers: [
+            CliTeamWorkerView(id: "w", runId: "run", name: "worker", engine: .claude, sessionKey: worker.key, status: .running)
+        ])])
+        let tree = CliSessionDirectory(sessions: [leaf, mac, fork, worker, lead, leaf], meta: [
+            worker.key: CliWorkbenchMeta(id: "w", version: 1, title: "", parent: mac.key, kind: .worker),
+            leaf.key: CliWorkbenchMeta(id: "other", version: 1, title: "", parent: fork.key)
+        ], teams: team)
+        let win = try XCTUnwrap(tree.groups.first { $0.id == "win" })
+        let local = try XCTUnwrap(tree.groups.first { $0.id == "mac" })
+        XCTAssertEqual(local.folders.flatMap(\.sessions), [mac])
+        XCTAssertEqual(win.folders.map(\.label), ["alpha"])
+        XCTAssertEqual(win.folders.first?.roots, [lead.cwd])
+        XCTAssertEqual(win.folders.flatMap(\.sessions).first { $0.key == leaf.key }, leaf)
+        let all = tree.groups.flatMap(\.folders).flatMap(\.sessions)
+        for rows in [all, win.folders.flatMap(\.sessions)] {
+            let outline = CliSessionOutline.rows(ranked: [leaf.key], eligible: Set(rows.map(\.key)),
+                                                 parent: { tree.parentByKey[$0] }, closed: { _ in false })
+            XCTAssertEqual(outline.map(\.id), [lead.key, worker.key, fork.key, leaf.key])
+            XCTAssertEqual(outline.map(\.depth), [0, 1, 2, 3])
+            XCTAssertTrue(outline.allSatisfy { $0.rootKey == lead.key })
+            XCTAssertEqual(CliAttention.stepSession(visibleKeys: outline.map(\.id), selectedKey: lead.key, delta: 1), worker.key)
+        }
+        let folded = CliSessionOutline.rows(ranked: [leaf.key], eligible: Set(all.map(\.key)),
+                                            parent: { tree.parentByKey[$0] }, closed: { $0 == worker.key })
+        XCTAssertEqual(folded.map(\.id), [lead.key, worker.key])
+        XCTAssertEqual(folded.last?.childCount, 1)
+        let held = CliAttention.orderActive([], attention: CliAttentionSnapshot(sessions: [], needsYou: 0, unread: 0),
+                                            selectedKey: leaf.key, pin: CliAttentionPin(key: leaf.key, index: 0),
+                                            allSessions: [mac.key: mac])
+        XCTAssertTrue(held.sessions.isEmpty)
+        XCTAssertNil(held.nextPin)
+    }
 
-        // Single-device filter (crossDevice: false) keeps every worker on its real device.
-        let isolated = CliSessions.partitionDirectorySessionsByDevice(
-            deviceIds: ["d1", "d2", "d3"],
-            sessions: [lead, mid, leaf],
-            crossDevice: false,
-            isWorker: { parents[$0.key] != nil },
-            parentOf: { parents[$0.key] }
-        )
-        XCTAssertEqual(isolated["d1"]?.map(\.key), [lead.key])
-        XCTAssertEqual(isolated["d2"]?.map(\.key), [mid.key])
-        XCTAssertEqual(isolated["d3"]?.map(\.key), [leaf.key])
+    func testInvalidParentsAndTheirDescendantsStayOutOfDirectoryAndArchive() {
+        let rows = ["root", "worker", "fork", "missing", "unresolved", "cycleA", "cycleB", "nested", "self", "deleted", "side", "child"]
+            .map { cliSession($0, state: .waiting) }
+        func meta(_ parent: String? = nil, kind: CliWorkbenchKind = .main) -> CliWorkbenchMeta {
+            CliWorkbenchMeta(id: "test", version: 1, title: "", parent: parent, kind: kind)
+        }
+        let metadata: [String: CliWorkbenchMeta] = [
+            "worker": meta(kind: .worker), "fork": meta(kind: .fork), "missing": meta("gone"),
+            "unresolved": CliWorkbenchMeta(id: "x", version: 1, title: "", parentId: "not-loaded"),
+            "cycleA": meta("cycleB"), "cycleB": meta("cycleA"), "nested": meta("cycleB"),
+            "self": meta("self"), "side": meta("root", kind: .side), "child": meta("deleted")
+        ]
+        for archived in [false, true] {
+            let sessions = rows.map { session in
+                var copy = session
+                copy.archived = archived
+                return copy
+            }
+            let tree = CliSessionDirectory(sessions: sessions, meta: metadata, deleted: ["deleted"], archived: archived)
+            XCTAssertEqual(tree.groups.flatMap(\.folders).flatMap(\.sessions).map(\.key), ["root"])
+            XCTAssertTrue(tree.attentionOnly.isEmpty)
+            XCTAssertEqual(tree.archivedCount(for: nil), archived ? 1 : 0)
+        }
+    }
 
-        // Multi-hop chain hosts all descendants under visible root lead in all-devices view.
-        let chain = CliSessions.partitionDirectorySessionsByDevice(
-            deviceIds: ["d1", "d2", "d3"],
-            sessions: [lead, mid, leaf],
-            crossDevice: true,
-            isWorker: { parents[$0.key] != nil },
-            parentOf: { parents[$0.key] }
-        )
-        XCTAssertEqual(chain["d1"]?.map(\.key), [lead.key, mid.key, leaf.key])
-        XCTAssertEqual(chain["d2"]?.map(\.key), [])
-        XCTAssertEqual(chain["d3"]?.map(\.key), [])
+    func testFailedWorkerCanOnlyReceiveAttentionUnderItsEligibleLead() {
+        let lead = cliSession("win:claude:lead", device: "win")
+        let worker = cliSession("mac:claude:worker", device: "mac", state: .waiting)
+        var child = cliSession("mac:claude:fork", device: "mac")
+        child.forkOf = "worker"
+        let teams = CliTeamIndex.build([CliTeamRunView(id: "run", leadKey: lead.key, workers: [
+            CliTeamWorkerView(id: "w", runId: "run", name: "worker", engine: .claude,
+                              sessionKey: worker.key, status: .failed)
+        ])])
+        let tree = CliSessionDirectory(sessions: [worker, child, lead], teams: teams)
+        XCTAssertEqual(tree.groups.flatMap(\.folders).flatMap(\.sessions), [lead])
+        XCTAssertEqual(tree.attentionOnly, [worker])
+        XCTAssertEqual(tree.parentByKey[worker.key], lead.key)
+        XCTAssertNil(tree.rootByKey[child.key])
+        let deleted = CliSessionDirectory(sessions: [worker, lead], teams: teams, deleted: [lead.key])
+        XCTAssertTrue(deleted.attentionOnly.isEmpty)
+        XCTAssertTrue(deleted.groups.flatMap(\.folders).isEmpty)
+    }
 
-        // Invisible lead (omitted from visible sessions) keeps worker on its real device.
-        let leadHidden = CliSessions.partitionDirectorySessionsByDevice(
-            deviceIds: ["d1", "d2"],
-            sessions: [mid],
-            crossDevice: true,
-            isWorker: { parents[$0.key] != nil },
-            parentOf: { parents[$0.key] }
-        )
-        XCTAssertEqual(leadHidden["d1"]?.map(\.key), [])
-        XCTAssertEqual(leadHidden["d2"]?.map(\.key), [mid.key])
+    func testSelfAssignedRunCannotCreateARootFromMissingMetadata() {
+        let worker = cliSession("mac:claude:w", device: "mac")
+        let teams = CliTeamIndex.build([CliTeamRunView(id: "run", leadKey: worker.key, workers: [
+            CliTeamWorkerView(id: "w", runId: "run", name: "worker", engine: .claude, sessionKey: worker.key)
+        ])])
+        let tree = CliSessionDirectory(sessions: [worker], teams: teams)
+        XCTAssertTrue(tree.groups.flatMap(\.folders).isEmpty)
+        XCTAssertTrue(tree.rootByKey.isEmpty)
+    }
 
-        // Cross-device cycle keeps each session on its own device without loss.
-        let cycA = cliSession("d1:claude:ca", device: "d1", cwd: "/work/a", at: 1000)
-        let cycB = cliSession("d2:codex:cb", device: "d2", cwd: "/work/b", at: 1001, engine: .codex)
-        let cycleParents: [CliSessionKey: CliSessionKey] = [cycA.key: cycB.key, cycB.key: cycA.key]
-        let cycle = CliSessions.partitionDirectorySessionsByDevice(
-            deviceIds: ["d1", "d2"],
-            sessions: [cycA, cycB],
-            crossDevice: true,
-            isWorker: { _ in true },
-            parentOf: { cycleParents[$0.key] }
-        )
-        XCTAssertEqual(cycle["d1"]?.map(\.key), [cycA.key])
-        XCTAssertEqual(cycle["d2"]?.map(\.key), [cycB.key])
+    func testArchivedParentAndWorkerMustShareTheSameVisibleScope() {
+        var lead = cliSession("win:claude:lead", device: "win", hidden: true)
+        var worker = cliSession("mac:claude:child", device: "mac", state: .waiting)
+        let meta = [worker.key: CliWorkbenchMeta(id: "w", version: 1, title: "", parent: lead.key, kind: .worker)]
+        let hidden = CliSessionDirectory(sessions: [worker, lead], meta: meta)
+        XCTAssertTrue(hidden.groups.flatMap(\.folders).isEmpty)
+        XCTAssertNil(hidden.rootByKey[worker.key])
+        worker.archived = true
+        let archive = CliSessionDirectory(sessions: [worker, lead], meta: meta, archived: true)
+        XCTAssertEqual(archive.archivedCount(for: "win"), 1)
+        XCTAssertEqual(archive.archivedCount(for: "mac"), 0)
+        XCTAssertEqual(archive.rootByKey[worker.key], lead.key)
+        XCTAssertTrue(archive.groups.first { $0.id == "mac" }?.folders.isEmpty == true)
+        lead.hidden = false
+        let missing = CliSessionDirectory(sessions: [worker, lead], meta: meta, archived: true)
+        XCTAssertTrue(missing.groups.flatMap(\.folders).isEmpty)
+    }
+
+    func testHistoryUsesOriginalLeadEvenWhenWorkerMustRemainInteractive() {
+        let lead = cliSession("win:claude:lead", device: "win")
+        let worker = cliSession("mac:claude:child", device: "mac")
+        let teams = CliTeamIndex.build([CliTeamRunView(id: "closed", leadKey: lead.key, status: .finished, workers: [
+            CliTeamWorkerView(id: "w", runId: "closed", name: "report", engine: .claude,
+                              sessionKey: worker.key, status: .reported, summary: "result")
+        ])])
+        let tree = CliSessionDirectory(sessions: [worker, lead], teams: teams)
+        let sessions = tree.groups.flatMap(\.folders).flatMap(\.sessions)
+        let ordinary = teams.nativeDirectoryRows(sessions, parents: tree.parentByKey, query: "result", keepSession: { _ in false })
+        XCTAssertEqual(ordinary.map(\.key), [lead.key])
+        XCTAssertEqual(teams.historyByLead[lead.key]?.first?.id, "closed")
+        let kept = teams.nativeDirectoryRows(sessions, parents: tree.parentByKey, query: "", keepSession: { $0 == worker.key })
+        let outline = CliSessionOutline.rows(ranked: [worker.key], eligible: Set(kept.map(\.key)),
+                                             parent: { tree.parentByKey[$0] }, closed: { _ in false })
+        XCTAssertEqual(outline.map(\.id), [lead.key, worker.key])
+        XCTAssertEqual(outline.map(\.depth), [0, 1])
+        let missing = CliSessionDirectory(sessions: [worker], teams: teams)
+        XCTAssertTrue(missing.groups.flatMap(\.folders).isEmpty)
     }
 
     func testInlineDispatchCursorPlacesWorkersAboveSettledConclusion() {

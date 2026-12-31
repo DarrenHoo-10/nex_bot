@@ -285,71 +285,39 @@ export function forkParentKey(session: CliSessionView): CliSessionKey | null {
   return key && key !== session.key ? key : null;
 }
 
-/** Resolves the visible ancestor lead a worker attaches to within `byKey`.
- * Returns `session` itself when not a worker, when its parent is absent from `byKey`, or when a cycle is detected. */
-export function resolveWorkerAnchor(
-  session: CliSessionView,
-  byKey: ReadonlyMap<CliSessionKey, CliSessionView>,
-  isWorker: (session: CliSessionView) => boolean,
+/** Build complete branches before filtering by device or project. Only genuine
+ * roots seed the walk, so missing parents and cycles cannot become top-level rows. */
+export function indexSessionTree(
+  rows: readonly CliSessionView[],
   parentOf: (session: CliSessionView) => CliSessionKey | null | undefined,
-): CliSessionView {
-  if (!isWorker(session)) return session;
-  let cur = session;
-  const seen = new Set<CliSessionKey>([session.key]);
-  while (isWorker(cur)) {
-    const parentKey = parentOf(cur);
-    if (!parentKey) break;
-    const next = byKey.get(parentKey);
-    if (!next) break;
-    if (seen.has(next.key)) return session;
-    seen.add(next.key);
-    cur = next;
-  }
-  return cur;
-}
-
-/** Partitions listed sessions into per-device directory buckets.
- * In all-devices mode (`crossDevice = true`), a team worker whose lead is visible in `sessions`
- * is hosted in its lead's device bucket so it nests under the lead without duplication;
- * when filtered to a single device (`crossDevice = false`) or when the lead is not visible,
- * the worker remains in its own real device bucket. */
-export function partitionDirectorySessionsByDevice(
-  deviceIds: readonly string[],
-  sessions: readonly CliSessionView[],
-  crossDevice: boolean,
-  isWorker: (session: CliSessionView) => boolean,
-  parentOf: (session: CliSessionView) => CliSessionKey | null | undefined,
-): Map<string, CliSessionView[]> {
-  const buckets = new Map<string, CliSessionView[]>(deviceIds.map((id) => [id, []]));
-  const byKey = crossDevice ? new Map(sessions.map((s) => [s.key, s] as const)) : null;
-  for (const session of sessions) {
-    const host = byKey ? resolveWorkerAnchor(session, byKey, isWorker, parentOf) : session;
-    const hostId = buckets.has(host.deviceId) ? host.deviceId : session.deviceId;
-    const list = buckets.get(hostId);
-    if (list) list.push(session);
-    else buckets.set(hostId, [session]);
-  }
-  return buckets;
-}
-
-/** Tree parent per session key within `rows`: the parent only counts when it is in `rows`, and a loop is
- * cut so every session stays reachable from a root. */
-export function treeParents(rows: readonly CliSessionView[], parentOf: (row: CliSessionView) => CliSessionKey | null | undefined): Map<CliSessionKey, CliSessionKey | null> {
-  const keys = new Set(rows.map((row) => row.key));
+  isChild: (session: CliSessionView) => boolean = isChildSession,
+) {
+  const children = new Map<CliSessionKey, CliSessionView[]>();
   const parents = new Map<CliSessionKey, CliSessionKey | null>();
+  const roots = new Map<CliSessionKey, CliSessionView>();
+  const queue: CliSessionView[] = [];
   for (const row of rows) {
     const parent = parentOf(row);
-    parents.set(row.key, parent && parent !== row.key && keys.has(parent) ? parent : null);
-  }
-  for (const row of rows) {
-    const seen = new Set([row.key]);
-    for (let p = parents.get(row.key); p; p = parents.get(p)) {
-      if (p === row.key) { parents.set(row.key, null); break; }
-      if (seen.has(p)) break;
-      seen.add(p);
+    if (parent) {
+      const siblings = children.get(parent);
+      if (siblings) siblings.push(row);
+      else children.set(parent, [row]);
+    } else if (!isChild(row)) {
+      roots.set(row.key, row);
+      parents.set(row.key, null);
+      queue.push(row);
     }
   }
-  return parents;
+  for (let i = 0; i < queue.length; i++) {
+    const parent = queue[i]!;
+    for (const child of children.get(parent.key) ?? []) {
+      if (roots.has(child.key)) continue;
+      parents.set(child.key, parent.key);
+      roots.set(child.key, roots.get(parent.key)!);
+      queue.push(child);
+    }
+  }
+  return { parents, roots };
 }
 
 /** Follow only eligible parents. The newest hit ranks its entire branch,
@@ -369,15 +337,16 @@ export function recentSessionOutline(
     if (added.has(hit.key)) continue;
     const path: CliSessionView[] = [];
     const visiting = new Set<CliSessionKey>();
-    let node = byKey.get(hit.key);
-    // Cut cycles at the first repeated node. Each eligible row attaches once.
-    while (node && !added.has(node.key) && !visiting.has(node.key)) {
-      visiting.add(node.key);
+    let anchor: CliSessionKey | null = hit.key;
+    // A hit must reach a root or a previously attached branch.
+    while (anchor && !added.has(anchor)) {
+      const node = byKey.get(anchor);
+      if (!node || visiting.has(anchor)) break;
+      visiting.add(anchor);
       path.push(node);
-      const key = parentOf(node);
-      node = key ? byKey.get(key) : undefined;
+      anchor = parentOf(node) ?? null;
     }
-    let anchor = node && added.has(node.key) ? node.key : null;
+    if (anchor && !added.has(anchor)) continue;
     for (const entry of path.reverse()) {
       const siblings: CliSessionView[] = children.get(anchor) ?? [];
       siblings.push(entry);
