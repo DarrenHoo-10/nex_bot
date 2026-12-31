@@ -11,6 +11,8 @@ import { CodexQuestions } from "./codex-questions.ts";
 import { FakeHc } from "./fake-hc.ts";
 import { HookServer, type HookServerOptions } from "./hooks.ts";
 import { CliLocalStore } from "./local-store.ts";
+import { resolveCodexHomeLayout } from "./codex-shadow-home.ts";
+import { workerHome } from "./worker-home.ts";
 
 const git = vi.hoisted(() => ({ branch: "topic", changes: "", diff: "", head: "a".repeat(40), descendant: true }));
 vi.mock("./device-git.ts", async importOriginal => ({
@@ -39,17 +41,28 @@ afterEach(async () => {
   Object.assign(git, { branch: "topic", changes: "", diff: "", head: "a".repeat(40), descendant: true });
 });
 
-async function fixture(noDaemon = true, live = false) {
+async function fixture(noDaemon = true, live = false, isolated = false) {
   const root = mkdtempSync(path.join(os.tmpdir(), "worker-resume-"));
   roots.push(root);
-  const home = path.join(root, "home"), cwd = path.join(root, "repo"), dir = path.join(root, "device");
+  const accountHome = path.join(root, "home"), cwd = path.join(root, "repo"), dir = path.join(root, "device");
+  const dbFile = path.join(dir, "cli-agents.db");
+  const store = new CliLocalStore(dbFile);
+  store.ensureBuiltInAccount("codex", accountId, true);
+  store.setSessionAccount(ref, accountId);
+  const row = store.getAccount(accountId)!;
+  store.close();
+  const layout = resolveCodexHomeLayout({ sharedHome: accountHome, platform: process.platform });
+  const original = { row, effectiveDir: accountHome, continuationKey: layout.continuationKey, codexLayout: layout, dirLabel: "", managed: false };
+  const account = isolated ? workerHome(dir, original, process.platform) : original;
+  const home = account.effectiveDir;
   const endedAt = Date.now() - 120_000;
   const day = new Date(endedAt);
   const folder = path.join(home, "sessions", ...day.toISOString().slice(0, 10).split("-"));
   mkdirSync(folder, { recursive: true });
   mkdirSync(path.join(home, "thread-writer-locks"));
   mkdirSync(cwd);
-  const auth = path.join(home, "auth.json");
+  mkdirSync(accountHome, { recursive: true });
+  const auth = path.join(accountHome, "auth.json");
   writeFileSync(auth, JSON.stringify({ tokens: { account_id: "fixture" } }));
   const file = path.join(folder, `rollout-2026-12-01T00-00-00-${id}.jsonl`);
   const record = (type: string, payload: object) => JSON.stringify({ type, timestamp: day.toISOString(), payload }) + "\n";
@@ -64,13 +77,7 @@ async function fixture(noDaemon = true, live = false) {
   state.prepare("INSERT INTO threads VALUES(?,?,?,0)").run(id, cwd, file);
   state.close();
 
-  const dbFile = path.join(dir, "cli-agents.db");
-  const store = new CliLocalStore(dbFile);
-  store.ensureBuiltInAccount("codex", accountId, true);
-  store.setSessionAccount(ref, accountId);
-  const row = store.getAccount(accountId)!;
-  store.close();
-  const context = recovery.workerContext({ row, effectiveDir: home, continuationKey: "", dirLabel: "", managed: false }, cwd);
+  const context = recovery.workerContext(account, cwd, undefined, accountHome);
   const repository = await recovery.workerRepository(cwd);
   const seal = await recovery.sealDelivery(file, id, cwd, offset, turnId, endedAt);
   const delivery = { launchId, context, repository, ...seal, turnId, endedAt };
@@ -84,7 +91,7 @@ async function fixture(noDaemon = true, live = false) {
   const fresh = vi.fn(async () => id);
   let call: HookServerOptions["teamCall"];
   const bridge = new CliAgentBridge({
-    dir, hc, codexHomes: [home], claudeDirs: [], homedir: root, env: { CODEX_HOME: home },
+    dir, hc, codexHomes: [accountHome], claudeDirs: [], homedir: root, env: { CODEX_HOME: accountHome },
     resolveCli: async engine => engine === "codex" ? path.join(root, "codex") : null,
     cliVersion: async () => "codex-cli 0.177.3",
     codexHasNoDaemonFlag: async () => noDaemon,
@@ -145,6 +152,24 @@ async function fixture(noDaemon = true, live = false) {
 }
 
 describe("managed Codex worker recovery", () => {
+  it("recovers a private worker using the same history root and original account login", async () => {
+    const t = await fixture(true, false, true);
+    const prior = t.bridge.sessions().find(session => session.nativeId === id);
+    expect(prior?.workerSpace).toBe(true);
+    expect(prior?.configDir).not.toBe(path.dirname(t.auth));
+    expect(await t.start("private-resume")).toMatchObject({ ok: true, result: { ref, teamBindingId: bindingId } });
+    expect(t.hc.last().env.CODEX_HOME).toBe(prior?.configDir);
+    expect(t.hc.last().env.CODEX_SQLITE_HOME).toBe(prior?.configDir);
+    expect(t.fresh).not.toHaveBeenCalled();
+  });
+
+  it("rejects a changed account login before opening a private worker", async () => {
+    const t = await fixture(true, false, true);
+    writeFileSync(t.auth, JSON.stringify({ tokens: { account_id: "different" } }));
+    expect(await t.start("private-login-changed")).toMatchObject({ ok: false });
+    expect(t.hc.runs).toHaveLength(0);
+  });
+
   it("requires a private backend and never falls through to a new launch", async () => {
     const t = await fixture(false);
     expect(t.bridge.capability().features).not.toContain("teamResumeV1");

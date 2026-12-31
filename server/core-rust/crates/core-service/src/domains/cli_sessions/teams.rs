@@ -151,6 +151,7 @@ impl Hub {
                 "engines": link.cap.engines,
                 "team": link.cap.has("team"),
                 "teamResumeV1": link.cap.has("teamResumeV1"),
+                "workerHistoryV1": link.cap.has("workerHistoryV1"),
                 "accountApi": link.cap.has("accountApi") || link.cap.has("accounts"),
                 "catalogs": link.meta.catalogs,
                 "accounts": link.meta.accounts,

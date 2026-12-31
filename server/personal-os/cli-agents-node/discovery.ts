@@ -65,6 +65,8 @@ export interface SessionDiscoveryOptions {
   changingSettings?: (ref: string) => boolean;
   /** Active or paused collaboration lead refs prioritized inside `MAX_SESSIONS` without displacing other live rows. */
   activeLeadRefs?: () => ReadonlySet<CliSessionRef>;
+  /** Preserve the pre-archive discovery priority of workers archived by the organizer. */
+  workerArchiveHints?: () => ReadonlySet<CliSessionRef>;
   /** Maximum rows retained per snapshot (defaults to MAX_SESSIONS; tests may pass a smaller cap). */
   maxSessions?: number;
   /** Codex threads loaded in a shared app-server daemon, per CODEX_HOME: `threads` is the last known
@@ -77,6 +79,7 @@ export interface SessionDiscoveryOptions {
   onChange?: (diff: SessionsDiff) => void;
   onError?: (error: unknown) => void;
   resolveAccountId?: (row: LocalSession) => string | undefined;
+  isWorkerHome?: (row: LocalSession) => boolean;
   liveMs?: number;
   historyMs?: number;
   coalesceMs?: number;
@@ -128,7 +131,7 @@ export class SessionDiscovery {
     const allCodexHomes = [...new Set([...this.baseCodexHomes, ...(options.extraCodexHomes ?? [])])];
     const codexOpts: CodexScannerOptions = {
       ...options.codex,
-      includeIds: () => this.activeLeadIdsFor("codex"),
+      includeIds: () => this.includedIdsFor("codex"),
       onError: (error) => { options.codex?.onError?.(error); this.fail(error); },
     };
     this.scanners = allCodexHomes.map((home) => new CodexScanner(home, codexOpts));
@@ -145,11 +148,13 @@ export class SessionDiscovery {
     return this.desktopRoots;
   }
 
-  private activeLeadIdsFor(engine: "claude" | "codex"): Set<string> {
+  private includedIdsFor(engine: "claude" | "codex"): Set<string> {
     const out = new Set<string>();
     const prefix = `${engine}:`;
-    for (const ref of this.options.activeLeadRefs?.() ?? []) {
-      if (ref.startsWith(prefix)) out.add(ref.slice(prefix.length));
+    for (const refs of [this.options.activeLeadRefs?.(), this.options.workerArchiveHints?.()]) {
+      for (const ref of refs ?? []) {
+        if (ref.startsWith(prefix)) out.add(ref.slice(prefix.length));
+      }
     }
     return out;
   }
@@ -170,7 +175,7 @@ export class SessionDiscovery {
       for (const home of this.codex.keys()) if (!keep.has(home)) this.codex.delete(home);
       const codexOpts: CodexScannerOptions = {
         ...this.options.codex,
-        includeIds: () => this.activeLeadIdsFor("codex"),
+        includeIds: () => this.includedIdsFor("codex"),
         onError: (error) => { this.options.codex?.onError?.(error); this.fail(error); },
       };
       this.scanners = merged.map((home) => byHome.get(home) ?? new CodexScanner(home, codexOpts));
@@ -433,11 +438,11 @@ export class SessionDiscovery {
         this.fail(error);
       }
       const sidebar = desktopAlwaysListed(this.desktopIndex);
-      const activeClaudeLeads = [...this.activeLeadIdsFor("claude")];
+      const included = [...this.includedIdsFor("claude")];
       await Promise.all(
         this.claudeDirs.map(async (dir) => {
           try {
-            const include = [...(this.live.get(dir) ?? []).map((l) => l.sessionId), ...sidebar, ...activeClaudeLeads];
+            const include = [...(this.live.get(dir) ?? []).map((l) => l.sessionId), ...sidebar, ...included];
             this.history.set(dir, await scanHistory(dir, { now: this.now(), include, onError: (error) => this.fail(error) }));
           } catch (error) {
             this.fail(error);
@@ -485,7 +490,9 @@ export class SessionDiscovery {
         return;
       }
       const existing = merged.get(ref);
-      if (!existing || row.lastActivityAt > existing.lastActivityAt) merged.set(ref, row);
+      if (!existing || row.lastActivityAt > existing.lastActivityAt) {
+        merged.set(ref, this.options.isWorkerHome?.(row) ? { ...row, workerSpace: true } : row);
+      }
     };
     for (const dir of this.claudeDirs) {
       for (const row of mergeClaude(dir, this.live.get(dir) ?? [], this.history.get(dir) ?? [], { desktop: this.desktopIndex, now: this.now() })) add(row);
@@ -570,9 +577,14 @@ export class SessionDiscovery {
       .filter(([ref]) => !liveRefs.has(ref) && activeLeads.has(ref as CliSessionRef))
       .slice(0, afterLiveBudget);
     const pinnedRefs = new Set(pinnedLeads.map(([ref]) => ref));
+    // Moving a worker to the archive must not itself evict it from the
+    // snapshot and remove the restore action. Keep its old recency rank.
+    const hints = this.options.workerArchiveHints?.();
     const stopped = sorted
-      .filter(([ref, row]) => !row.archived && row.state === "stopped" && !pinnedRefs.has(ref))
+      .filter(([ref, row]) => row.state === "stopped" && !pinnedRefs.has(ref) &&
+        (!row.archived || hints?.has(ref as CliSessionRef)))
       .slice(0, Math.max(0, afterLiveBudget - pinnedLeads.length));
+    for (const [ref] of stopped) pinnedRefs.add(ref);
     const archived = sorted
       .filter(([ref, row]) => row.archived === true && !pinnedRefs.has(ref))
       .slice(0, Math.max(0, afterLiveBudget - pinnedLeads.length - stopped.length));
@@ -674,6 +686,7 @@ function toWire(row: Row, resolveAccountId?: (row: Row) => string | undefined): 
   if (row.cliVersion !== undefined) wire.cliVersion = row.cliVersion;
   if (row.context !== undefined) wire.context = { ...row.context };
   if (row.archived === true) wire.archived = true;
+  if (row.workerSpace) wire.workerSpace = true;
   if (row.writerUnknown !== undefined) wire.writerUnknown = row.writerUnknown;
   const accountId = resolveAccountId?.(row);
   if (accountId) wire.accountId = accountId;

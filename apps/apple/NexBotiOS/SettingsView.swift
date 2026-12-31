@@ -124,7 +124,7 @@ struct SettingsDetailView: View {
                     case .account: account
                     case .model: SettingsModelView(workspace: workspace, form: modelForm)
                     case .library: SettingsMemoryView(workspace: workspace)
-                    case .team: AgentTeamSettingsView(workspace: workspace)
+                    case .team: AgentTeamSettingsView(workspace: workspace, onSessionsChanged: { await agents.refresh() })
                     case .stats: EmptyView() // Owns its scroll view and refresh action.
                     case .connectors: ConnectorsView(workspace: workspace)
                     case .secrets: SecretsManagementView(workspace: workspace, focusItemID: nav.secretFocusItemID, focusNonce: nav.secretFocusNonce)

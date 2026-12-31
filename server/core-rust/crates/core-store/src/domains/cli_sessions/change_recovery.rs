@@ -22,6 +22,61 @@ impl<M> PgTx<M> {
 }
 
 impl PgWrite {
+    /// cli_reply holds the op lock and has ruled out a replay. The original
+    /// single-key reservation is the only authority to edit the board. A
+    /// stale success cannot be reassigned to the current owner of the key.
+    pub(super) async fn cli_settle_worker_history(
+        &mut self,
+        op_id: &str,
+        device: &str,
+        key: Option<&str>,
+        args: &Value,
+        result: &Value,
+    ) -> Result<bool> {
+        let (Some(key), Some(archived), Some(reference)) =
+            (key, args["archived"].as_bool(), args["ref"].as_str())
+        else {
+            return Ok(false);
+        };
+        if session_key(key) != Some((device, reference))
+            || !args["workerHistoryAt"].as_i64().is_some_and(|at| at > 0)
+            || result
+                .get("archived")
+                .is_some_and(|value| value != &args["archived"])
+        {
+            return Ok(false);
+        }
+        let changed = sqlx::query(
+            "WITH pinned AS (
+                SELECT g.wid,g.workbench_id,g.version
+                FROM app.cli_op_receipts r JOIN app.cli_board_changes g
+                  ON g.wid=r.wid AND r.source_key='lifecycle:'||g.source AND g.sources=ARRAY[r.source_key]
+                WHERE r.wid=app.current_wid() AND r.op_id=$1 AND r.reply IS NULL
+                  AND g.source LIKE 'board:%'
+                  AND NOT EXISTS (SELECT FROM app.cli_board_changes other
+                      WHERE other.wid=g.wid AND other.workbench_id<>g.workbench_id
+                        AND (other.source=g.source OR r.source_key=ANY(other.sources)))
+                FOR UPDATE OF g
+             )
+             UPDATE app.cli_agent_workbench b
+             SET archived=$3,version=b.version+1,updated_at=$4
+             FROM pinned p WHERE (b.wid,b.id,b.version)=(p.wid,p.workbench_id,p.version)
+               AND b.session_key=$2 AND b.kind='worker' AND b.deleted_at IS NULL
+               AND b.device_id=split_part($2,':',1) AND b.engine=split_part($2,':',2)
+               AND b.pending_handoff_json IS NULL
+               AND NOT EXISTS (SELECT FROM app.cli_agent_workbench_segments g
+                   WHERE (g.wid,g.workbench_id)=(b.wid,b.id) AND g.session_key<>$2)",
+        )
+        .bind(op_id)
+        .bind(key)
+        .bind(i64::from(archived))
+        .bind(now_ms())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(changed.rows_affected() == 1)
+    }
+
     /// The caller has applied a complete directory on this socket. The
     /// missing page and directory may arrive in either order. Never infer
     /// the outcome of sends, starts or operations from the current socket.
@@ -33,8 +88,17 @@ impl PgWrite {
         c: &WorkspaceCipher,
     ) -> Result<()> {
         self.cli_connected(device, socket).await?;
-        let rows: Vec<(String, String, String, Option<bool>)> = sqlx::query_as(
-            "SELECT o.id,o.op,o.session_key,(o.args_json::jsonb->>'archived')::boolean
+        let rows: Vec<(String, String, String, Option<bool>, Option<bool>)> = sqlx::query_as(
+            "SELECT o.id,o.op,o.session_key,(o.args_json::jsonb->>'archived')::boolean,
+               CASE WHEN o.op='archive' AND o.args_json::jsonb ? 'workerHistoryAt' THEN EXISTS (
+                 SELECT FROM app.cli_agent_sessions s
+                 JOIN app.cli_agent_workbench b ON (b.wid,b.session_key)=(s.wid,s.key)
+                 JOIN app.cli_board_changes g ON (g.wid,g.workbench_id,g.version)=(b.wid,b.id,b.version)
+                 WHERE (s.wid,s.device_id,s.key)=(o.wid,o.device_id,o.session_key)
+                   AND s.last_activity_at::text=o.args_json::jsonb->>'workerHistoryAt'
+                   AND s.state='stopped' AND b.kind='worker' AND b.deleted_at IS NULL
+                   AND g.sources=ARRAY[r.source_key]
+               ) END
              FROM app.cli_agent_ops o JOIN app.cli_op_receipts r
                ON r.wid=o.wid AND r.op_id=o.id
              WHERE o.wid=app.current_wid() AND o.device_id=$1 AND o.status='unknown'
@@ -49,7 +113,7 @@ impl PgWrite {
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        for (id, op, key, requested_archive) in rows {
+        for (id, op, key, requested_archive, worker_matches) in rows {
             let session = directory.get(&key);
             let state = session.map(|(state, _)| state.as_str());
             let reply = match (op.as_str(), state) {
@@ -57,6 +121,23 @@ impl PgWrite {
                     json!({"opId":id,"ok":true,"result":{"stopped":true}})
                 }
                 ("delete", None) => json!({"opId":id,"ok":true,"result":{}}),
+                // A worker never treats absence as proof. With the original
+                // single-key guard and checkpoint, the new socket's full
+                // directory can settle either direction without redispatch.
+                ("archive", _) if worker_matches.is_some() => {
+                    let (Some(true), Some(("stopped", archived)), Some(want)) = (
+                        worker_matches,
+                        session.map(|(s, a)| (s.as_str(), *a)),
+                        requested_archive,
+                    ) else {
+                        continue;
+                    };
+                    if archived == want {
+                        json!({"opId":id,"ok":true,"result":{"archived":archived}})
+                    } else {
+                        json!({"opId":id,"ok":false,"error":{"code":"busy"}})
+                    }
+                }
                 ("archive", _) if requested_archive == Some(true) => {
                     // A stopped process may still be in the unarchived directory.
                     if session.is_none_or(|(_, archived)| *archived) {

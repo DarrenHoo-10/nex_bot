@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,18 +24,30 @@ function fixture() {
   const store = new CliLocalStore(":memory:"), team = { ...DEFAULT_TEAM_DEVICE_CONFIG };
   const requests: CliRequestWire[] = [], ended = vi.fn(), chunk = vi.fn();
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, FIXTURE_LOG: log };
-  const runtime = new PiRuntime({
-    dir, dataDir: dir, store, platform: process.platform, env,
+  const teamEnv = vi.fn(async (_id: string, _worker: boolean) => ({}));
+  const open = (account = dir) => new PiRuntime({
+    dir: account, dataDir: dir, store, platform: process.platform, env,
     origin: () => "", executable: async () => executable, teamConfig: () => team,
-    proxy: async () => ({}), teamEnv: async () => ({}), writers: async () => [],
+    proxy: async () => ({}), teamEnv, writers: async () => [],
     changed: vi.fn(), onStreamChunk: chunk, onStreamDone: vi.fn(), ended,
     emit: (e: DeviceCliMessage) => { if (e.type === "cli.request") requests.push(e); },
   });
-  runtime.setVersion("0.83.0");
-  cleanups.push(async () => { await runtime.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const runtimes: PiRuntime[] = [];
+  const restart = (account = dir) => {
+    const runtime = open(account);
+    runtime.setVersion("0.83.0");
+    runtimes.push(runtime);
+    return runtime;
+  };
+  const runtime = restart();
+  cleanups.push(async () => {
+    for (const instance of runtimes) await instance.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
   const done = async (n: number) => vi.waitFor(() => expect(ended).toHaveBeenCalledTimes(n));
   const launches = () => readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  return { runtime, dir, team, env, requests, done, ended, chunk, launches, store };
+  return { runtime, dir, team, env, requests, done, ended, chunk, launches, store, restart, teamEnv };
 }
 
 it("reads context windows from the Pi --list-models table, including abbreviated token counts", () => {
@@ -53,6 +65,54 @@ it("reads context windows from the Pi --list-models table, including abbreviated
 });
 
 describe.skipIf(process.platform === "win32")("Pi RPC lifecycle (POSIX fixture launcher)", () => {
+  it.each(["0.73.0", "1.0.4"])("isolates Pi %s workers across accounts, restart, forks and archival", async version => {
+    const { runtime, restart, teamEnv, dir, launches, done, env } = fixture();
+    runtime.setVersion(version);
+    if (version === "0.73.0") env.PI_FIXTURE_UPSTREAM = "1";
+    const id = await runtime.start(dir, {}, true);
+    const worker = runtime.rows()[0];
+    const file = worker.transcript;
+    expect(worker).toMatchObject({ workerSpace: true, configDir: dir });
+    expect(file.startsWith(path.join(dir, "workers", "pi") + path.sep)).toBe(true);
+    expect(existsSync(path.join(dir, "sessions"))).toBe(false);
+    expect(teamEnv).toHaveBeenCalledWith(id, true);
+    expect(launches()[0].args).toEqual(expect.arrayContaining(["--session", file, "--session-dir", path.dirname(file)]));
+    await runtime.send(id, "worker task");
+    await done(1);
+    await runtime.close();
+
+    const other = restart(path.join(dir, "other"));
+    await other.scan();
+    expect(other.rows()).toHaveLength(0);
+    const next = restart();
+    next.setVersion(version);
+    await next.scan();
+    expect(next.rows()[0]).toMatchObject({ workerSpace: true, nativeId: id, transcript: file, configDir: dir });
+    teamEnv.mockClear();
+    await next.resume(next.rows()[0], {});
+    expect(teamEnv).toHaveBeenCalledWith(id, true);
+    expect(launches()[1].args).toEqual(expect.arrayContaining(["--session", file, "--session-dir", path.dirname(file)]));
+    const fork = await next.start(dir, {}, false, id);
+    await next.stopSession(fork);
+    await next.archiveSession(id, true);
+    await next.scan();
+    const ordinary = next.rows().find(r => r.nativeId === fork)!;
+    expect(ordinary.workerSpace).toBeUndefined();
+    expect(ordinary.forkOf).toBe(id);
+    expect(ordinary.transcript.startsWith(path.join(dir, "sessions") + path.sep)).toBe(true);
+    expect(next.rows().find(r => r.nativeId === id)).toMatchObject({ workerSpace: true, archived: true });
+    await next.deleteSession(id);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(ordinary.transcript)).toBe(true);
+  });
+
+  it("rejects redirected worker storage before launch", async () => {
+    const { runtime, dir } = fixture();
+    symlinkSync(dir, path.join(dir, "workers"), "dir");
+    await expect(runtime.start(dir, {}, true)).rejects.toMatchObject({ code: "invalid" });
+    expect(existsSync(path.join(dir, "pi"))).toBe(false);
+  });
+
   it("streams before the first flush, converges after steering, resumes, compacts and forks", async () => {
     const { runtime: r, dir, done, chunk, launches, team, store } = fixture();
     const id = await r.start(dir, { model: "cpa/alpha", effort: "high" });

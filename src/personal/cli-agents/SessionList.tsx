@@ -20,6 +20,8 @@ import { AttentionStatus, DispatchMenuItems, focusMenuItem, type DispatchActions
 import { SESSION_LIST_LAYOUT_EVENT } from "./SessionPeek";
 import { isLaunchKey } from "./launch-key";
 import { formatRelativeTime } from "./board";
+import { WorkerHistoryDialog } from "./WorkerHistoryDialog";
+import { workerHistoryText } from "./worker-history-i18n";
 
 // Keep raw tool payloads, credential prompts and URLs out of the phone directory.
 function phoneSummary(raw?: string): string | undefined {
@@ -451,6 +453,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
   const [hiddenProjects,setHiddenProjectsState]=useState<HiddenProjects>(readHiddenProjects);
   /** the device whose projects the manager dialog is open for */
   const [managing,setManaging]=useState<string|null>(null);
+  const [workerHistoryOpen,setWorkerHistoryOpen]=useState(false);
   const listRef=useRef<HTMLElement>(null);
   const activeBeforeCommitRef=useRef<HTMLElement|null>(null);
   const currentActiveEl=typeof document!=="undefined"?document.activeElement:null;
@@ -1611,6 +1614,12 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       <summary><ChevronRight size={13}/>Harness 图标示例<small>{Object.keys(HARNESS_SAMPLES).length}</small></summary>
       <ul>{Object.entries(HARNESS_SAMPLES).map(([id,label])=><li key={id}><HarnessMark agentId={id} size="sm"/><span>{label}</span></li>)}</ul>
     </details>}
+    {archived && !review && wbActions ? (
+      <button type="button" className="text-button na-archive-toggle na-worker-history-toggle" onClick={() => setWorkerHistoryOpen(true)}>
+        <ArchiveRestore size={14} aria-hidden="true" />
+        <span>{workerHistoryText("workerHistory.entry")}</span>
+      </button>
+    ) : null}
     {review||wbActions?<button className="text-button na-archive-toggle" onClick={()=>{setStatusFilter(null);setArchived(!archived)}}><Archive size={14}/>{archived?"返回会话目录":"已归档"}</button>:null}
     {active&&menu&&createPortal(<div className="na-menu" ref={menuRef} role="menu" aria-label="会话操作" onKeyDown={focusMenuItem}
       onBlur={e=>{if(e.relatedTarget && !e.currentTarget.contains(e.relatedTarget) && !trigger.current?.contains(e.relatedTarget))setMenu(null)}}
@@ -1707,6 +1716,24 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
         onReorder={next=>saveOrder(managing,next)}
         onSetHidden={(keys,next)=>setProjectsHidden(managing,keys,next)}
         onClose={()=>setManaging(null)}/>;
+    })():null}
+    {workerHistoryOpen?(()=>{
+      const host=listRef.current?.closest(".cli-app");
+      const themeVars:Record<string,string>={};
+      if(host){
+        const computed=getComputedStyle(host);
+        for(const name of PM_THEME_VARS){
+          const value=computed.getPropertyValue(name).trim();
+          if(value)themeVars[name]=value;
+        }
+      }
+      const dark=(document.documentElement.dataset.dark??host?.getAttribute("data-dark"))==="1";
+      return <WorkerHistoryDialog
+        open={workerHistoryOpen}
+        themeVars={themeVars as CSSProperties}
+        dark={dark}
+        onSessionsChanged={reloadSessions}
+        onClose={()=>setWorkerHistoryOpen(false)}/>;
     })():null}
     {dialog&&createPortal(<div className="modal-backdrop"><form className="modal na-dialog" role="dialog" aria-modal="true" onKeyDown={e=>{
       if(e.key!=="Tab")return;

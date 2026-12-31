@@ -158,17 +158,22 @@ export function parsePiHistory(raw: string, file: string, dir: string, mtime: nu
 }
 
 // Resolve file names from discovery only. Never follow parentSession or a symlink supplied by a transcript.
-export async function checkPiPath(dir: string, file: string) {
+export async function checkPiPath(dir: string, file: string, workerSpace = false) {
   const root = path.join(dir, "sessions"), parent = path.dirname(file);
-  if (path.dirname(parent) !== root || !file.endsWith(".jsonl") || !(await lstat(parent)).isDirectory() ||
-    !(await lstat(file)).isFile() || path.dirname(path.dirname(await realpath(file))) !== await realpath(root)) {
+  if (path.dirname(parent) !== root || !file.endsWith(".jsonl") || !(await lstat(parent)).isDirectory()) {
     throw new PiError("invalid", "无效的 Pi 会话路径");
   }
+  const info = await lstat(file);
+  if (!info.isFile() || (workerSpace && info.nlink !== 1) ||
+    path.dirname(path.dirname(await realpath(file))) !== await realpath(root)) {
+    throw new PiError("invalid", "无效的 Pi 会话路径");
+  }
+  return info;
 }
 
-export async function readPiHistory(dir: string, file: string, leaf?: string, windows?: ReadonlyMap<string, number>, images = false) {
-  await checkPiPath(dir, file);
-  const info = await lstat(file);
+export async function readPiHistory(dir: string, file: string, leaf?: string, windows?: ReadonlyMap<string, number>,
+  images = false, workerSpace = false) {
+  const info = await checkPiPath(dir, file, workerSpace);
   return parsePiHistory(await readFile(file, "utf8"), file, dir, info.mtimeMs, leaf, windows, images);
 }
 
@@ -183,13 +188,13 @@ export async function createPiSessionFile(dir: string, cwd: string, id: string) 
   return file;
 }
 
-export async function forkPiHistory(source: PiHistory, cwd: string, id: string, itemId?: string) {
+export async function forkPiHistory(source: PiHistory, cwd: string, id: string, itemId?: string, dir = source.row.configDir) {
   const { row, header, entries } = source;
   const seq = itemId ? source.items.find(i => i.id === itemId)?.seq : undefined;
   if (itemId && !seq) throw new PiError("invalid", "分叉位置已变化");
   if (!entries.length) throw new PiError("invalid", "此会话没有本地记录，无法分叉");
   const selected = seq ? entries.slice(0, Math.floor(seq / OVERLAY_SEQ_STRIDE)) : entries;
-  const folder = piSessionDir(row.configDir, cwd);
+  const folder = piSessionDir(dir, cwd);
   await mkdir(folder, { recursive: true, mode: 0o700 });
   if (!(await lstat(folder)).isDirectory()) throw new PiError("invalid", "无效的 Pi 会话路径");
   const timestamp = new Date().toISOString();
@@ -199,18 +204,26 @@ export async function forkPiHistory(source: PiHistory, cwd: string, id: string, 
   return file;
 }
 
-export async function scanPiHistory(dir: string, store: CliLocalStore, windows: ReadonlyMap<string, number>, leaves: ReadonlyMap<string, string>) {
-  const root = path.join(dir, "sessions");
+export async function scanPiHistory(dir: string, store: CliLocalStore, windows: ReadonlyMap<string, number>,
+  leaves: ReadonlyMap<string, string>, workerDir?: string) {
   const result = new Map<string, LocalSession>(), byFile = new Map<string, string>(), parents = new Map<string, string>();
   const cutoff = Date.now() - HISTORY_DAYS * 86_400_000;
-  for (const sub of await readdir(root, { withFileTypes: true }).catch(() => [])) {
-    if (!sub.isDirectory()) continue;
-    const folder = path.join(root, sub.name);
+  const folders = async (base: string) => {
+    const root = path.join(base, "sessions");
+    const subs = await readdir(root, { withFileTypes: true }).catch(() => []);
+    return subs.filter(sub => sub.isDirectory()).map(sub => ({ base, folder: path.join(root, sub.name) }));
+  };
+  // Resolve parentSession references only among discovered files, including
+  // an ordinary fork of a worker (or a new team worker forked from a lead).
+  const paths = await folders(dir);
+  if (workerDir) paths.push(...await folders(workerDir));
+  for (const { base, folder } of paths) {
     for (const name of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
       if (!name.isFile() || !name.name.endsWith(".jsonl")) continue;
       const file = path.join(folder, name.name);
       try {
-        const { size, mtimeMs: modified } = await lstat(file);
+        const { size, mtimeMs: modified, nlink } = await lstat(file);
+        if (base === workerDir && nlink !== 1) continue;
         // scan_files.mtime_ms is an INTEGER, while file systems can provide fractional ms.
         const mtimeMs = Math.round(modified);
         if (mtimeMs < cutoff || !size || store.isClosed) continue;
@@ -218,7 +231,7 @@ export async function scanPiHistory(dir: string, store: CliLocalStore, windows: 
         let cached = hit?.engine === "pi" && hit.size === size && hit.mtimeMs === mtimeMs
           ? hit.head as { row: LocalSession; parent?: string; leaf?: string } : undefined;
         if (!cached || cached.leaf !== leaf) {
-          const { row, parent } = await readPiHistory(dir, file, leaf, windows);
+          const { row, parent } = await readPiHistory(base, file, leaf, windows, false, base === workerDir);
           cached = { row, parent, leaf };
           // Cache failure must not hide a readable transcript from discovery.
           if (!store.isClosed) {
@@ -226,7 +239,11 @@ export async function scanPiHistory(dir: string, store: CliLocalStore, windows: 
             catch { /* Read it again next scan. */ }
           }
         }
-        const row = { ...cached.row }, id = row.nativeId;
+        const row = { ...cached.row, configDir: dir }, id = row.nativeId;
+        if (base === workerDir) {
+          if (result.has(id)) continue;
+          row.workerSpace = true;
+        }
         if (row.context && row.model && windows.has(row.model)) row.context = { ...row.context, window: windows.get(row.model) };
         if (store.isArchived(cliRef("pi", id))) row.archived = true;
         if (cached.parent) parents.set(id, cached.parent);
