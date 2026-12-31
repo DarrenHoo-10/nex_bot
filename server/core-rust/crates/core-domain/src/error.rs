@@ -79,6 +79,38 @@ impl CoreError {
         code: Some("unsupported"),
     };
 
+    /// Exhaustive, desensitized error category for operational logs (never falls back to "other").
+    pub fn diagnostic_category(&self) -> &'static str {
+        match self {
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::InputMismatch => "input_mismatch",
+            Self::Conflict => "conflict",
+            Self::Invalid => "invalid",
+            Self::MalformedBody => "malformed_body",
+            Self::RateLimited => "rate_limited",
+            Self::StaleFence => "stale_fence",
+            Self::ServiceStopping => "service_stopping",
+            Self::Busy => "busy",
+            Self::UnknownEffect => "unknown_effect",
+            Self::Internal => "internal",
+            Self::MissingService => "missing_service",
+            Self::Timeout => "timeout",
+            Self::TooLarge => "too_large",
+            Self::Identity { .. } => "identity",
+            Self::Vault { .. } => "vault",
+            Self::TodoConflict(_) => "todo_conflict",
+            Self::NicknameRateLimited(_) => "nickname_rate_limited",
+            Self::Cli { .. } => "cli",
+            Self::Legacy { status, .. } => match *status {
+                400..=499 => "legacy_client_error",
+                500..=599 => "legacy_server_error",
+                _ => "legacy_status",
+            },
+        }
+    }
+
     pub fn public(&self) -> PublicError {
         match self {
             Self::Unauthorized => failure(401, "Unauthorized", None),

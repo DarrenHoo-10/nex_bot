@@ -1,6 +1,7 @@
 // Self-contained worker contract types for the standalone Rust Core pi-runner.
 // Source semantics: server/personal-os/contracts.ts and server/personal-os/handover-format.ts.
 import type { FileEntry } from "@earendil-works/pi-coding-agent";
+import type { MaintenanceOutcome, SummarySegment } from "./protocol.ts";
 
 export interface HandoverJobReport {
   ref: string;
@@ -35,6 +36,8 @@ export interface PreparedHandoverBrief {
   startedAt: number;
   endedAt: number;
   body: string;
+  segments?: SummarySegment[];
+  ruleRevision?: number;
   createdAt: number;
 }
 
@@ -80,4 +83,21 @@ export interface WorkerEvent {
   cacheWrite?: number;
   // The worker's own estimate of the request this receipt (inputTokens) belongs to.
   estimatedTokens?: number;
+  // Shared cooldown & incremental compaction metadata.
+  checkpointId?: string;
+  strategy?: string;
+  savedTokens?: number;
+  batchScalePct?: number;
+  segments?: SummarySegment[];
+  ruleRevision?: number;
+  decisionReason?: string;
+  // Staged latency metadata (monotonic ms, metadata-only).
+  firstValidTextMs?: number;
+  contextPrepMs?: number;
+  emptyHeartbeatCount?: number;
+  // Finish metadata for maintenance outcomes and post-turn pressure scheduling.
+  maintenanceOutcome?: MaintenanceOutcome;
+  contextEstimate?: number;
+  contextWindow?: number;
+  preparedDeferredReason?: string;
 }

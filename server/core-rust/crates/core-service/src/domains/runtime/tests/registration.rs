@@ -222,7 +222,8 @@ async fn usage_exhaustion_then_expiry_keeps_billing_unknown_without_automatic_re
         for key in ["accounted","lost"] {
             let Message::ModelPermit{invoke_id,..}=tx.model_permit(&run,key,Purpose::Answer,"mock",128,&Fake).await.unwrap() else {panic!()};
             receipts.push(Usage{invoke_id,purpose:Purpose::Answer,status:ModelStatus::Succeeded,
-                input_tokens:21,output_tokens:5,cache_read:9,cache_write:2,estimated_tokens:None});
+                input_tokens:21,output_tokens:5,cache_read:9,cache_write:2,estimated_tokens:None,
+                first_valid_text_ms:None,context_prep_ms:None,empty_heartbeat_count:None});
         }
         tx.commit().await.unwrap();
         d.store.register_result(&d.ctx,&d.fence,&UsageReceipt{run:&run,usage:&receipts[0]}).await.unwrap();

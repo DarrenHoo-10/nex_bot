@@ -675,6 +675,7 @@ async fn scan(t: &dyn Transport, token: &str, m: &Value, mut state: Value) -> Re
                         &n.to_string(),
                         format!("{repo}：新 PR #{n} {title}（{author} → {base}）"),
                     )
+                    .with_pr(n)
                     .alias(&repo, &n.to_string()),
                 )
             }

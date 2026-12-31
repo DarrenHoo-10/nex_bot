@@ -1,4 +1,5 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
+import { BotLatencyTracker, detectClientPlatform, hasVisibleAssistantBody } from "./bot-latency";
 import { useEventCallback } from "./use-event-callback";
 import { canAppendHistory, expireCallDetails, isCallRetention, isExplicitRewindEvent, isOlderSync, isPrivacyUpdate, mergeHistoryMessages, PRIVACY_CHANGE, refreshHistory, reuseWorkspaceRows, sameDurableHistory, sameHistory, syncWorkspaceId, type HistoryWindow } from "./workspace-sync";
 import {
@@ -397,9 +398,33 @@ export const RichText = memo(function RichText({ value, onPreviewFile, onOpenFil
 });
 
 /** The reply as it arrives, played out at a reading pace with each new word settling in from a faint tint. */
-function StreamingReply({ text, active = true, initialLength = 0, onPreviewFile }: { text: string; active?: boolean; initialLength?: number; onPreviewFile: ChatFileHandler }) {
+function StreamingReply({
+  text,
+  active = true,
+  initialLength = 0,
+  onPreviewFile,
+  onRenderedText,
+}: {
+  text: string;
+  active?: boolean;
+  initialLength?: number;
+  onPreviewFile: ChatFileHandler;
+  onRenderedText?: (shownText: string) => void;
+}) {
   const shown = useStreamReveal(text, active, initialLength);
-  return <div className="bubble"><RichText value={shown} pending onPreviewFile={onPreviewFile}/><StreamingEdge text={shown} active={active}/></div>;
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!onRenderedText || !hasVisibleAssistantBody(shown)) return;
+    const el = bubbleRef.current;
+    if (!el || !el.isConnected || !(el.textContent ?? "").trim()) return;
+    const raf = requestAnimationFrame(() => {
+      if (!bubbleRef.current?.isConnected) return;
+      if (!(bubbleRef.current.textContent ?? "").trim()) return;
+      onRenderedText(shown);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [shown, onRenderedText]);
+  return <div className="bubble" ref={bubbleRef}><RichText value={shown} pending onPreviewFile={onPreviewFile}/><StreamingEdge text={shown} active={active}/></div>;
 }
 
 type LiveReply = { taskId: string; text: string };
@@ -1385,6 +1410,71 @@ export function AgentDesktop() {
     recent.set(window.key, { ...window, messages: window.messages.slice(-250), olderEnd: window.messages.length <= 250 && window.olderEnd });
     if (recent.size > 12) recent.delete(recent.keys().next().value!);
   };
+  const latencyTrackerRef = useRef<BotLatencyTracker | null>(null);
+  if (!latencyTrackerRef.current) latencyTrackerRef.current = new BotLatencyTracker();
+  const clientPlatform = useMemo(() => detectClientPlatform(desktop?.platform), [desktop?.platform]);
+  const isForegroundDocument = useCallback(
+    () => typeof document === "undefined" || document.visibilityState === "visible",
+    [],
+  );
+  const reportClientLatency = useCallback((sample: { botId: string; taskId: string; firstVisibleMs: number; platform: string } | undefined) => {
+    if (!sample) return;
+    void api("agents/client-timing", sample).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") latencyTrackerRef.current?.invalidateAll();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+  useEffect(() => {
+    if (!chatVisible) {
+      latencyTrackerRef.current?.invalidateAll();
+    } else if (draftKey) {
+      latencyTrackerRef.current?.invalidateOutside(draftKey);
+    }
+  }, [chatVisible, draftKey]);
+  const reportRenderedStreamingBody = useCallback((taskId: string, shownText: string) => {
+    const tracker = latencyTrackerRef.current;
+    if (!tracker || !tracker.pendingCount()) return;
+    const key = destination.current;
+    const fg = chatInViewRef.current && isForegroundDocument() && Boolean(key);
+    const sample = tracker.observeVisible(taskId, key, shownText, {
+      role: "assistant",
+      kind: "message",
+      isReplay: false,
+      foreground: fg,
+    }, clientPlatform);
+    if (sample) reportClientLatency(sample);
+  }, [clientPlatform, isForegroundDocument, reportClientLatency]);
+  useEffect(() => {
+    const tracker = latencyTrackerRef.current;
+    if (!tracker || !tracker.pendingCount() || !chatVisible || !isForegroundDocument() || !draftKey || focusedMessage) return;
+    const container = transcriptInner.current;
+    if (!container || !container.isConnected) return;
+    const key = draftKey;
+    const bodyEls = Array.from(container.querySelectorAll<HTMLElement>("[data-assistant-body-task]"));
+    if (!bodyEls.length) return;
+    const raf = requestAnimationFrame(() => {
+      const fg = chatInViewRef.current && isForegroundDocument() && destination.current === key;
+      for (const el of bodyEls) {
+        if (!el.isConnected) continue;
+        const taskId = el.dataset.assistantBodyTask;
+        const renderedText = el.textContent ?? "";
+        if (!taskId || !hasVisibleAssistantBody(renderedText)) continue;
+        const sample = tracker.observeVisible(taskId, key, renderedText, {
+          role: "assistant",
+          kind: el.dataset.assistantBodyKind || "message",
+          isReplay: false,
+          foreground: fg,
+        }, clientPlatform);
+        if (sample) reportClientLatency(sample);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [rawMessages, chatVisible, draftKey, focusedMessage, clientPlatform, isForegroundDocument, reportClientLatency]);
   const cancelDeltaRaf = useCallback(() => {
     if (deltaRafRef.current !== null) {
       cancelAnimationFrame(deltaRafRef.current);
@@ -1401,6 +1491,8 @@ export function AgentDesktop() {
       for (const item of next) {
         const prev = revealedSeedRef.current.get(item.taskId) ?? 0;
         if (item.text.length > prev) revealedSeedRef.current.set(item.taskId, item.text.length);
+        // Replayed / pre-existing stream text must never fabricate a foreground first-visible sample.
+        latencyTrackerRef.current?.invalidateTask(item.taskId);
       }
     }
     setStreaming((current) => (
@@ -2637,12 +2729,16 @@ export function AgentDesktop() {
       });
     }
     void run(async () => {
+      const askClientId = crypto.randomUUID();
+      latencyTrackerRef.current?.beginSubmit(askClientId, target, draftKey, chatVisible && isForegroundDocument());
       try {
-        const result = await api<{ messageId?: string }>("agents/input", { botId: target, text, clientId: crypto.randomUUID(), attachments: [], ...card, ...(topicMode && conversation ? { conversationId: conversation } : {}) });
+        const result = await api<{ messageId?: string; taskId?: string }>("agents/input", { botId: target, text, clientId: askClientId, attachments: [], ...card, ...(topicMode && conversation ? { conversationId: conversation } : {}) });
+        latencyTrackerRef.current?.bindTask(askClientId, result.taskId);
         if (state?.bots.find((b) => b.id === target)?.external_platform) setExternalWait({ botId: target, messageId: result.messageId, at: Date.now() });
         if (card?.askAction === "discuss" && destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
         pendingSend.current = { botId: target, acceptedAfter: serial.current };
       } catch (error) {
+        latencyTrackerRef.current?.cancelSubmit(askClientId);
         setSendingBotId((id) => id === target ? undefined : id);
         if (previewText && previousPreview) {
           const rollback = previousPreview;
@@ -2736,11 +2832,13 @@ export function AgentDesktop() {
     setMessages((shown) => shown.some((row) => row.id === optKey) ? shown : [...shown, optimisticOutgoing(clientId, outgoing)]);
     setSendPinNonce((n) => n + 1);
     void run(async () => {
+      latencyTrackerRef.current?.beginSubmit(clientId, target, originKey, chatVisible && isForegroundDocument());
       try {
-        const result = await api<{ conversationId?: string; messageId?: string }>("agents/input", {
+        const result = await api<{ conversationId?: string; messageId?: string; taskId?: string }>("agents/input", {
           botId:target, text:content, clientId, attachments:attachmentIds,
           ...(topicMode && replyConversation ? {conversationId:replyConversation} : startsNewTopic ? {newConversation:true, sourceContext:{channel:"nexbot"}} : {}),
         });
+        latencyTrackerRef.current?.bindTask(clientId, result.taskId);
         if (state?.bots.find((b) => b.id === target)?.external_platform) setExternalWait({ botId: target, messageId: result.messageId, at: Date.now() });
         if (destination.current === originKey) {
           if (startsNewTopic && !conversation && result.conversationId) openTopic(result.conversationId);
@@ -2749,6 +2847,7 @@ export function AgentDesktop() {
         setFiles(originKey, [], false);
         if (retries.current.get(originKey)?.id === clientId) retries.current.delete(originKey);
       } catch (error) {
+        latencyTrackerRef.current?.cancelSubmit(clientId);
         pendingSend.current = undefined;
         setSendingBotId((id) => id === target ? undefined : id);
         setMessages((shown) => shown.filter((row) => row.id !== optKey));
@@ -3984,7 +4083,7 @@ export function AgentDesktop() {
             return <article className={`message assistant streaming ${link ? "a2a-reply" : ""}`} key={s.taskId}>
               <Avatar bot={bot} allBots={state.bots} size={26} state={avatarState}/>
               <div className="message-body">
-                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "助手"} pending/></> : <><StreamingReply text={s.text} active={revealActive} initialLength={revealedSeedRef.current.get(s.taskId) ?? 0} onPreviewFile={openFilePreview}/>{livePlans.some((plan) => plan.taskId === s.taskId) ? null : <span className="muted">正在回复…</span>}</>}
+                {link ? <><div className="message-author"><strong>{bot?.name}</strong></div><FoldedReply content={s.text} recipient={str(peer?.name) || "助手"} pending/></> : <><StreamingReply text={s.text} active={revealActive} initialLength={revealedSeedRef.current.get(s.taskId) ?? 0} onPreviewFile={openFilePreview} onRenderedText={(shownText) => reportRenderedStreamingBody(s.taskId, shownText)}/>{livePlans.some((plan) => plan.taskId === s.taskId) ? null : <span className="muted">正在回复…</span>}</>}
               </div>
             </article>;
           })}
@@ -4509,7 +4608,7 @@ const AgentMessage = memo(function AgentMessage({ onLibrarySettings, todoNavigat
       </>}</MoreContent> : null}
       {screenStep ? <AgentScreen step={screenStep} live={steps.some((step) => step.status === "executing" || step.status === "running")}/> : null}
       {m.kind === "error" && m.role !== "user" ? <FailureNotice text={str(m.content)}/> : <>
-      {document ? <DocumentCard markdown={text} onExpand={onDetach}><AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={text} onPreviewFile={onPreviewFile}/></AnnotatedMessage></DocumentCard> : (text || files?.length) ? <div className="bubble">
+      {document ? <div data-assistant-body-task={assistant && m.kind !== "system" && str(m.task_id) ? str(m.task_id) : undefined} data-assistant-body-kind={assistant ? (str(m.kind) || "message") : undefined}><DocumentCard markdown={text} onExpand={onDetach}><AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={text} onPreviewFile={onPreviewFile}/></AnnotatedMessage></DocumentCard></div> : (text || files?.length) ? <div className="bubble" data-assistant-body-task={assistant && m.kind !== "system" && text && str(m.task_id) ? str(m.task_id) : undefined} data-assistant-body-kind={assistant ? (str(m.kind) || "message") : undefined}>
         {text && <AnnotatedMessage id={msgId} notes={notes} onNotes={onNotes} disabled={annotationsDisabled}><RichText value={text} onPreviewFile={onPreviewFile}/></AnnotatedMessage>}
         {!!files?.length && <div className="message-files">
           {files.map((file, index) => <MessageFileCard key={`${file.url}:${index}`} file={file} preview={onPreviewFile} pending={isOptimistic}/>)}

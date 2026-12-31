@@ -113,6 +113,7 @@ pub fn workspace_routes() -> Vec<(&'static str, &'static str)> {
     routes.extend([
         ("GET", "/api/memory/library/unknown"),
         ("POST", "/api/memory/library/close-unknown"),
+        ("POST", "/api/agents/client-timing"),
     ]);
     routes.sort_unstable();
     routes.dedup();

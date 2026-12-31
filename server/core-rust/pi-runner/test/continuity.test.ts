@@ -42,6 +42,25 @@ function fixture(): Snapshot {
     checkpoint: { schema_version: 1, through: 4, branch_head: "note", branch_id: "alt", summary_id: "note", model: "mock", privacy_epoch: 1,
       conversation_id: "c", pending_call_ids: [], pending_input_ids: [] } };
 }
+function withUncoveredTurns(history: Snapshot, repeat = 800): Snapshot {
+  const base = { schema_version: 1 as const, conversation_id: "c", created_ms: 2000, source_ref: null };
+  let seq = history.checkpoint.through;
+  let parent = history.checkpoint.branch_head;
+  const push = (event_id: string, kind: Entry["kind"], payload: Record<string, unknown>) => {
+    seq += 1;
+    history.events.push({ ...base, event_id, seq, parent_id: parent, kind, payload } as Entry);
+    parent = event_id;
+  };
+  push("older-in", "input", { input_seq: 1, request_hash: "h-older", delivery: "prompt", content: [{ type: "text", text: "earlier context ".repeat(repeat) }] });
+  push("older-out", "assistant", { content: [{ type: "text", text: "earlier reply ".repeat(repeat) }] });
+  push("mid-in", "input", { input_seq: 2, request_hash: "h-mid", delivery: "prompt", content: [{ type: "text", text: "second turn question" }] });
+  push("mid-out", "assistant", { content: [{ type: "text", text: "second turn answer" }] });
+  push("recent-in", "input", { input_seq: 3, request_hash: "h-recent", delivery: "prompt", content: [{ type: "text", text: "recent question" }] });
+  push("recent-out", "assistant", { content: [{ type: "text", text: "recent answer" }] });
+  history.checkpoint.through = seq;
+  history.checkpoint.branch_head = parent;
+  return history;
+}
 
 async function mockModel(replies: string[]) {
   const requests: { body: string; auth?: string; headers: typeof import("node:http").IncomingMessage.prototype.headers }[] = [];
@@ -276,15 +295,26 @@ test("new prompts and credential on every request, media, usage and UTF-16 progr
   assert.deepEqual(more.at(-1)?.payload.output, [{ type: "text", text: "stub after finished" }]);
 });
 
-test("maintenance prepares handover with compact permit and no task or tool", async t => {
-  const fake = await mockModel(["## Note\nKeep"]);
+test("maintenance prepares incremental handover with compact permit and skips when no uncovered turns exist", async t => {
+  const fake = await mockModel(["## Note\nKeep key context (entry:older-in)"]);
   t.after(fake.close);
-  const history = fixture();
+  const history = withUncoveredTurns(fixture());
+  const eventCountBefore = history.events.length;
   const frames = await attempt(history, fake.endpoint, [], { maintain: true });
   assert.equal(frames.find(f => f.type === "ModelPermitRequest")?.payload.purpose, "compact");
   assert.equal(frames.find(f => f.type === "Usage")?.payload.status, "succeeded");
-  assert.equal(frames.find(f => f.type === "Compact")?.payload.compactMode, "prepare");
-  assert.equal(history.events.length, 5);
+  const compact = frames.find(f => f.type === "Compact")?.payload;
+  assert.equal(compact?.compactMode, "prepare");
+  assert.equal(compact?.firstEntry, "older-in");
+  assert.equal(compact?.lastEntry, "older-out");
+  assert(Array.isArray(compact?.segments) && compact.segments.length === 1);
+  assert.equal((frames.at(-1)?.payload.maintenanceOutcome as { status?: string } | undefined)?.status, "succeeded");
+  assert.equal(history.events.length, eventCountBefore);
+
+  // Without uncovered turns past the previous handover, maintenance skips remote compaction cleanly.
+  const idleFrames = await attempt(fixture(), fake.endpoint, [], { maintain: true });
+  assert(!idleFrames.some(f => f.type === "ModelPermitRequest"));
+  assert.equal((idleFrames.at(-1)?.payload.maintenanceOutcome as { status?: string } | undefined)?.status, "not_needed");
 });
 
 test("steer arriving at Finish stays pending and is applied once on the next attempt", async t => {
@@ -415,11 +445,12 @@ test("foreground topic activates an existing summary or discards an invalid one"
 test("maintenance advertises custom guidelines and reports classified summary failure", async t => {
   const fake = await mockModel(["missing heading"]);
   t.after(fake.close);
-  const frames = await attempt(fixture(), fake.endpoint, [], { maintain: true, extension: true });
+  const frames = await attempt(withUncoveredTurns(fixture()), fake.endpoint, [], { maintain: true, extension: true });
   assert(fake.requests[0].body.includes("custom lookup") && fake.requests[0].body.includes("use carefully"));
   const failure = frames.find(f => f.type === "Compact" && f.payload.compactMode === "record_failure");
   assert.equal(failure?.payload.failure, "invalid_summary");
   assert(!failure?.payload.text);
+  assert.equal((frames.at(-1)?.payload.maintenanceOutcome as { status?: string } | undefined)?.status, "retryable_failure");
 });
 
 test("HTTP failures produce safe categories", async t => {
@@ -431,8 +462,8 @@ test("HTTP failures produce safe categories", async t => {
   }
 });
 
-test("fresh foreground handover is activated before the answer", async t => {
-  const fake = await mockModel(["## New\nHand over the prior task.", "answer"]);
+test("foreground explicit topic without prepared handover answers directly without waiting on remote compaction", async t => {
+  const fake = await mockModel(["answer"]);
   t.after(fake.close);
   const history = fixture();
   history.events.push({ ...history.events[0], event_id: "older", parent_id: "note", seq: 5, kind: "input",
@@ -440,7 +471,20 @@ test("fresh foreground handover is activated before the answer", async t => {
   history.checkpoint.through = 5;
   history.checkpoint.branch_head = "older";
   const frames = await attempt(history, fake.endpoint, [input("new", 2)], { override: { openingGap: { inputId: "new", gapMs: 0, topic: true } } });
-  assert(frames.some(f => f.type === "Compact" && f.payload.compactMode === "activate"));
+  assert(!frames.some(f => f.type === "Compact"));
+  assert.deepEqual(frames.filter(f => f.type === "Usage").map(f => f.payload.purpose), ["answer"]);
+  assert.equal(history.events.filter(e => e.kind === "handover").length, 1);
+});
+
+test("foreground emergency overflow triggers single bounded compaction before answering", async t => {
+  const fake = await mockModel(["## Emergency\nPreserve prior constraint (entry:older-in)", "answer"]);
+  t.after(fake.close);
+  const history = withUncoveredTurns(fixture(), 2200);
+  const frames = await attempt(history, fake.endpoint, [input("new", 4)], {
+    override: { contextWindow: 12000, maxOutputTokens: 1024 },
+  });
+  const compact = frames.find(f => f.type === "Compact" && f.payload.compactMode === "activate");
+  assert(compact, "overflow past hard limit should run single bounded emergency compaction");
   assert.deepEqual(frames.filter(f => f.type === "Usage").map(f => f.payload.purpose), ["compact", "answer"]);
   assert.equal(history.events.filter(e => e.kind === "handover").length, 2);
 });
@@ -524,19 +568,22 @@ function trimmed(): Snapshot {
   return history;
 }
 
-test("cropped source bounds preserve backoff, preparation and activation across an anchor", async t => {
-  const fake = await mockModel(["## Note\nKeep", "answer"]);
+test("cropped source bounds preserve legacy backoff, segmented preparation and activation across an anchor", async t => {
+  const fake = await mockModel(["## Note\nKeep across anchor (entry:older-in)", "answer"]);
   t.after(fake.close);
-  const blocked = await attempt(trimmed(), fake.endpoint, [], { maintain: true, override: {
-    blockedRanges: [{ firstEntry: "old", lastEntry: "masked" }],
+  // Historical compatibility: legacy callers without `compactionState` still honor `blockedRanges`.
+  const blocked = await attempt(withUncoveredTurns(trimmed()), fake.endpoint, [], { maintain: true, override: {
+    blockedRanges: [{ firstEntry: "old", lastEntry: "older-out" }],
   } });
   assert(!blocked.some(f => f.type === "ModelPermitRequest"));
-  const prepared = await attempt(trimmed(), fake.endpoint, [], { maintain: true });
+  const prepared = await attempt(withUncoveredTurns(trimmed()), fake.endpoint, [], { maintain: true });
   const p = prepared.find(f => f.type === "Compact")?.payload;
   assert.equal(p?.firstEntry, "old");
   assert.equal(p?.startedAt, 1000);
   assert.equal(p?.historyThrough, undefined);
   assert.equal(p?.privacyEpoch, undefined);
+  assert(Array.isArray(p?.segments) && p.segments.length >= 2);
+  // Historical compatibility: legacy single-body prepared handover still activates across an anchor.
   const next = trimmed();
   const frames = await attempt(next, fake.endpoint, [input("fresh", 2)], { override: {
     preparedHandover: { branchHead: "masked", firstEntry: "old", lastEntry: "masked", historyThrough: 4, privacyEpoch: 1,

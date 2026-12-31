@@ -95,6 +95,14 @@ pub enum Message {
         output: Vec<Content>,
         consumed_input_ids: Vec<String>,
         progress_length: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maintenance_outcome: Option<MaintenanceOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_estimate: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prepared_deferred_reason: Option<String>,
     },
     /// With requestId: an RPC was refused. Without it: terminal worker failure.
     Failure {
@@ -216,6 +224,8 @@ pub struct StartRun {
     pub blocked_ranges: Vec<BlockedRange>,
     pub opening_gap: Option<OpeningGap>,
     pub prepared_handover: Option<PreparedHandover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_state: Option<CompactionState>,
     pub handover_idle_timeout_ms: Option<u64>,
     pub handover_total_timeout_ms: Option<u64>,
     pub handover_extended_timeout_ms: Option<u64>,
@@ -314,6 +324,114 @@ pub struct Usage {
     pub cache_read: u64,
     pub cache_write: u64,
     pub estimated_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_valid_text_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_prep_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_heartbeat_count: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceOutcomeKind {
+    Succeeded,
+    LocalOnly,
+    NotNeeded,
+    Interrupted,
+    RetryableFailure,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaintenanceOutcome {
+    pub status: MaintenanceOutcomeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionCooldown {
+    pub checkpoint_id: String,
+    pub strategy: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub next_at: i64,
+    pub batch_scale_pct: u32,
+    pub exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_class: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummarySegment {
+    pub id: String,
+    pub index: u32,
+    pub first_entry: String,
+    pub last_entry: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub original_tokens: u64,
+    pub summary_tokens: u64,
+    pub body: String,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheTelemetry {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    pub known_samples: u32,
+    pub cache_hit_samples: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cache_read_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_answer_at: Option<i64>,
+    #[serde(default)]
+    pub model_or_route_changed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_first_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_last_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepared_segments: Vec<SummarySegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_telemetry: Option<CacheTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<CompactionCooldown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_topic_boundary_entry: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -331,6 +449,10 @@ pub struct PreparedHandover {
     pub started_at: i64,
     pub ended_at: i64,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<SummarySegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_revision: Option<i64>,
     pub created_at: i64,
 }
 
@@ -392,6 +514,20 @@ pub struct Compact {
     pub invoke_id: Option<String>,
     pub notes_snapshot: Option<std::collections::BTreeMap<String, i64>>,
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_scale_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<SummarySegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
 }
 
 /// Ordered, zero-based parts. data is standard padded Base64 of a slice of

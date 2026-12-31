@@ -1,6 +1,7 @@
 use super::*;
 #[macro_use]
 mod candidate;
+mod maintenance;
 use candidate::DueRun;
 
 impl DueRun {
@@ -159,6 +160,12 @@ impl DueRun {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClaimMetrics {
+    pub queue_ms: Option<i64>,
+    pub recall_ms: Option<i64>,
+}
+
 impl PgWrite {
     pub async fn claim_run(
         &mut self,
@@ -168,7 +175,8 @@ impl PgWrite {
         let Some(candidate) = self.next_due(maintenance, &[]).await? else {
             return Ok(None);
         };
-        self.claim_candidate(candidate, ports).await
+        self.claim_candidate_with_metrics(candidate, ClaimMetrics::default(), ports)
+            .await
     }
 
     pub async fn claim_candidate(
@@ -176,10 +184,25 @@ impl PgWrite {
         candidate: DueRun,
         ports: &Ports,
     ) -> Result<Option<(Run, StartRun)>> {
+        self.claim_candidate_with_metrics(candidate, ClaimMetrics::default(), ports)
+            .await
+    }
+
+    pub async fn claim_candidate_with_metrics(
+        &mut self,
+        candidate: DueRun,
+        metrics: ClaimMetrics,
+        ports: &Ports,
+    ) -> Result<Option<(Run, StartRun)>> {
         if !candidate.current(self).await? {
             return Ok(None);
         }
         let maintenance = candidate.reason.is_some();
+        // An old recovery pass may have scheduled a failed or expired chat.
+        // Discard that idle digest before resolving the inbox, prompt or model.
+        if candidate.discard_stale_digest(self, now()).await? {
+            return Ok(None);
+        }
         let model_task = &candidate.task;
         let generation = candidate.generation;
         if self.retired_task(model_task).await? {
@@ -187,7 +210,13 @@ impl PgWrite {
             candidate.defer(self, i64::MAX).await?;
             return Ok(None);
         }
-        let owner = self.authorize_inbox(&candidate.bot).await?;
+        let owner = match self.authorize_inbox(&candidate.bot).await {
+            Err(CoreError::Legacy { status: 404, .. }) if maintenance => {
+                candidate.discard_maintenance(self).await?;
+                return Ok(None);
+            }
+            other => other?,
+        };
         let reason = candidate.reason.as_deref().map(|s| {
             if s == "budget" {
                 MaintainReason::Budget
@@ -206,18 +235,33 @@ impl PgWrite {
             reason,
             estimate: candidate.estimate,
         };
+        let mut invalid_selection = false;
         let planned = async {
             let settings = ports.run_options(self, &work).await?;
             // Maintenance inherits the last task's pinned selection but has
             // no task principal, tool privileges or input delivery of its own.
             let model = ports
                 .task_model(self, &work.bot, model_task, &work.selection)
-                .await?;
+                .await
+                .map_err(|err| {
+                    // Only local selection errors from the model resolver qualify.
+                    // Never classify unrelated legacy HTTP errors as bad settings.
+                    if matches!(err, CoreError::Legacy { status: 400 | 404 | 422, .. }) {
+                        invalid_selection = true;
+                        CoreError::Invalid
+                    } else {
+                        err
+                    }
+                })?;
             model.plan(settings)
         }
         .await;
         let mut plan = match planned {
             Ok(plan) => plan,
+            Err(CoreError::Invalid) if maintenance && invalid_selection => {
+                candidate.pause_model(self, work.selection["connectionId"].as_str()).await?;
+                return Ok(None);
+            }
             // A capacity/gate failure for one bot must not indefinitely hold
             // the head of the queue for unrelated conversations.
             Err(CoreError::Busy | CoreError::RateLimited | CoreError::Timeout) => {
@@ -278,16 +322,7 @@ impl PgWrite {
                         self.notify_on_commit(DUE);
                     }
                 } else {
-                    exec!(
-                        self,
-                        "DELETE FROM app.runtime_maintenance_due WHERE conversation_id=$1
-                        AND generation=$2 AND due_ms=$3 AND reason=$4 AND estimate=$5",
-                        &work.conversation,
-                        generation,
-                        candidate.due,
-                        &candidate.reason,
-                        candidate.estimate
-                    );
+                    candidate.discard_maintenance(self).await?;
                 }
                 return Ok(None);
             }
@@ -305,10 +340,13 @@ impl PgWrite {
             if needs_pin {
                 self.remember_selection(task, &plan.selection).await?;
             }
+            let queue_ms = metrics
+                .queue_ms
+                .or_else(|| Some(time.saturating_sub(candidate.created_at).max(0)));
             exec!(self,"INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,
-               worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
-               VALUES(app.current_wid(),$1,$2,'personal',$3,$4,$5,$6,$7,$1,$8,$9,$10,'active',$11)",
-               &run_id,task,owner,&work.conversation,&work.bot,&work.runtime,generation,plan.selection.connection_id,plan.connection_version,&plan.start.model,time);
+               worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,queue_ms,recall_ms)
+               VALUES(app.current_wid(),$1,$2,'personal',$3,$4,$5,$6,$7,$1,$8,$9,$10,'active',$11,$12,$13)",
+               &run_id,task,owner,&work.conversation,&work.bot,&work.runtime,generation,plan.selection.connection_id,plan.connection_version,&plan.start.model,time,queue_ms,metrics.recall_ms);
             self.adopt_legacy_calls(task).await?;
         } else {
             // maintenance_target can delete an unnecessary schedule. Only
@@ -316,9 +354,14 @@ impl PgWrite {
             if !self.maintenance_target(&mut work, &plan.start).await? {
                 return Ok(None);
             }
+            let recorded_reason = match (work.reason, candidate.reason.as_deref()) {
+                (Some(MaintainReason::Budget), _) => "budget",
+                (Some(MaintainReason::Prepare), Some("prepare")) => "prepare",
+                _ => "digest",
+            };
             exec!(self,"INSERT INTO app.maintenance_runs(wid,id,conversation_id,bot_id,runtime_session_id,model_id,reason,status,estimate,started_at)
                 VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'active',$7,$8)",&run_id,&work.conversation,&work.bot,&work.runtime,
-                &plan.start.model,if matches!(work.reason,Some(MaintainReason::Budget)){"budget"}else{"digest"},work.estimate,time);
+                &plan.start.model,recorded_reason,work.estimate,time);
         }
         let through: i64 = val!(
             self,
