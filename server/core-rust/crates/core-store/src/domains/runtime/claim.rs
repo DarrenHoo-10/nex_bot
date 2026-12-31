@@ -206,16 +206,29 @@ impl PgWrite {
             reason,
             estimate: candidate.estimate,
         };
-        let planned = async {
-            let settings = ports.run_options(self, &work).await?;
-            // Maintenance inherits the last task's pinned selection but has
-            // no task principal, tool privileges or input delivery of its own.
-            let model = ports
-                .task_model(self, &work.bot, model_task, &work.selection)
-                .await?;
-            model.plan(settings)
-        }
-        .await;
+        let planned = match ports.run_options(self, &work).await {
+            Err(error) => Err(error),
+            Ok(settings) => {
+                // Only a local model-selection failure may postpone a maintenance
+                // pass. Preserve the pin and generation for the next attempt.
+                match ports
+                    .task_model(self, &work.bot, model_task, &work.selection)
+                    .await
+                {
+                    Err(CoreError::Legacy {
+                        status: 400 | 404 | 422,
+                        ..
+                    }) if maintenance => {
+                        candidate
+                            .defer(self, now().saturating_add(15 * 60_000))
+                            .await?;
+                        return Ok(None);
+                    }
+                    Err(error) => Err(error),
+                    Ok(model) => model.plan(settings),
+                }
+            }
+        };
         let mut plan = match planned {
             Ok(plan) => plan,
             // A capacity/gate failure for one bot must not indefinitely hold

@@ -87,7 +87,22 @@ impl PgWrite {
         let n=sqlx::query("INSERT INTO app.agent_bootstrap(wid,id,completed_at) VALUES(app.current_wid(),1,$1) ON CONFLICT DO NOTHING")
             .bind(now()).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         if n > 0 {
-            links.update(self, "", Update::Bootstrap).await?;
+            // The adapter anchors an inbox for one real bot. An empty
+            // workspace is already initialized. Future creates anchor their
+            // own inbox in the creation transaction.
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT b.id FROM app.bots b
+                 WHERE b.wid=app.current_wid() AND b.status='active'
+                   AND b.workspace_id='personal' AND b.owner_user_id='local-owner'
+                   AND NOT EXISTS (SELECT FROM app.inbox i WHERE (i.wid,i.bot_id)=(b.wid,b.id))
+                 ORDER BY b.id FOR SHARE OF b",
+            )
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            for id in ids {
+                links.update(self, &id, Update::Bootstrap).await?;
+            }
         }
         Ok(())
     }
