@@ -129,6 +129,24 @@ data class NotificationRequestMeta(
 internal fun canShowReplyButton(status: NoticeStatus, request: NotificationRequestMeta?): Boolean =
     request == null && (status == NoticeStatus.Question || status == NoticeStatus.Done || status == NoticeStatus.Reply)
 
+/**
+ * Execution-side safety gate for Android notification broadcast actions.
+ * Mirrors the display gate so stale or crafted intents can never approve or deny a non-quick card.
+ */
+internal fun canExecuteDecisionAction(
+    action: String,
+    request: NotificationRequestMeta?,
+    stage: String?,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+): Boolean {
+    if (request == null || stage != "needs_you") return false
+    return when (action) {
+        NotificationActionReceiver.ACTION_ALLOW -> request.canShowApproveButton(sdkInt, stage)
+        NotificationActionReceiver.ACTION_DENY -> request.canQuickApprove(stage)
+        else -> false
+    }
+}
+
 internal data class ActionFailureFeedback(
     val body: String,
     val isStale: Boolean,

@@ -373,7 +373,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
                 val allowPending = PendingIntent.getBroadcast(
                     context,
                     requestCodeFor("allow:$kind:${request.id}", targetId),
-                    buildActionIntent(NotificationActionReceiver.ACTION_ALLOW, kind, targetId, title, accountDigest, request),
+                    buildActionIntent(NotificationActionReceiver.ACTION_ALLOW, kind, targetId, title, accountDigest, stage, request),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
                 val allowAction = NotificationCompat.Action.Builder(0, context.getString(R.string.approval_allow), allowPending)
@@ -385,7 +385,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
             val denyPending = PendingIntent.getBroadcast(
                 context,
                 requestCodeFor("deny:$kind:${request.id}", targetId),
-                buildActionIntent(NotificationActionReceiver.ACTION_DENY, kind, targetId, title, accountDigest, request),
+                buildActionIntent(NotificationActionReceiver.ACTION_DENY, kind, targetId, title, accountDigest, stage, request),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val denyAction = NotificationCompat.Action.Builder(0, context.getString(R.string.approval_deny), denyPending)
@@ -407,7 +407,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
             val replyPending = PendingIntent.getBroadcast(
                 context,
                 requestCodeFor("reply:$kind", targetId),
-                buildActionIntent(NotificationActionReceiver.ACTION_REPLY, kind, targetId, title, accountDigest, null),
+                buildActionIntent(NotificationActionReceiver.ACTION_REPLY, kind, targetId, title, accountDigest, stage, null),
                 replyFlags,
             )
             val replyAction = NotificationCompat.Action.Builder(0, context.getString(R.string.notification_reply), replyPending)
@@ -426,6 +426,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
         targetId: String,
         title: String,
         accountDigest: String,
+        stage: String?,
         request: NotificationRequestMeta?,
     ): Intent = Intent(context, NotificationActionReceiver::class.java).apply {
         this.action = action
@@ -440,8 +441,13 @@ class NotificationNotifier(private val context: Context) : Notifier {
         else putExtra(EXTRA_BOT, targetId)
         putExtra(EXTRA_ACCOUNT_DIGEST, accountDigest)
         putExtra(NotificationActionReceiver.EXTRA_TITLE, title)
+        if (!stage.isNullOrBlank()) {
+            putExtra(NotificationActionReceiver.EXTRA_STAGE, stage)
+        }
         if (request != null) {
             putExtra(NotificationActionReceiver.EXTRA_REQUEST_ID, request.id)
+            putExtra(NotificationActionReceiver.EXTRA_REQUEST_KIND, request.kind)
+            putExtra(NotificationActionReceiver.EXTRA_REQUEST_QUICK, request.quick == true)
             if (!request.hash.isNullOrBlank()) {
                 putExtra(NotificationActionReceiver.EXTRA_REQUEST_HASH, request.hash)
             }

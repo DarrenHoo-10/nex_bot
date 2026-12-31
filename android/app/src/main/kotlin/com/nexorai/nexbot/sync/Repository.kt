@@ -1937,9 +1937,14 @@ class Repository(
         expectedAccountDigest: String,
     ) {
         val core = verifiedClientForNotification(expectedAccountDigest)
+        val liveApproval = _state.value.approvals.firstOrNull { it.id == approvalId }
+            ?: core.state(summary = true).approvals.firstOrNull { it.id == approvalId }
+            ?: throw CoreException(404, "该请求已处理或已过期", code = "not_found")
+        if (liveApproval.quick != true) {
+            throw CoreException(400, "该请求不支持快捷操作", code = "quick_not_allowed")
+        }
         val hash = argumentHash?.takeIf { it.isNotBlank() }
-            ?: _state.value.approvals.firstOrNull { it.id == approvalId }?.argumentHash?.takeIf { it.isNotBlank() }
-            ?: core.state(summary = true).approvals.firstOrNull { it.id == approvalId }?.argumentHash?.takeIf { it.isNotBlank() }
+            ?: liveApproval.argumentHash.takeIf { it.isNotBlank() }
             ?: throw CoreException(404, "该请求已处理或已过期", code = "not_found")
         core.decide(approvalId = approvalId, argumentHash = hash, allow = allow)
     }

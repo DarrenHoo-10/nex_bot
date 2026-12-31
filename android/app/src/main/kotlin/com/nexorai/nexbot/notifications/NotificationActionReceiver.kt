@@ -3,6 +3,7 @@ package com.nexorai.nexbot.notifications
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import androidx.core.app.RemoteInput
 import com.nexorai.nexbot.NexBotApp
 import com.nexorai.nexbot.core.CoreException
@@ -30,6 +31,13 @@ class NotificationActionReceiver : BroadcastReceiver() {
         }?.takeIf { it.isNotBlank() } ?: return
         val accountDigest = intent.getStringExtra(NotificationNotifier.EXTRA_ACCOUNT_DIGEST)
         val requestId = intent.getStringExtra(EXTRA_REQUEST_ID)?.takeIf { it.isNotBlank() }
+        val requestKind = intent.getStringExtra(EXTRA_REQUEST_KIND)?.takeIf { it.isNotBlank() }
+        val requestQuick: Boolean? = if (intent.hasExtra(EXTRA_REQUEST_QUICK)) {
+            intent.getBooleanExtra(EXTRA_REQUEST_QUICK, false)
+        } else {
+            null
+        }
+        val stage = intent.getStringExtra(EXTRA_STAGE)?.takeIf { it.isNotBlank() }
         val requestHash = intent.getStringExtra(EXTRA_REQUEST_HASH)?.takeIf { it.isNotBlank() }
         val title = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: "NexBot"
         val replyText = if (action == ACTION_REPLY) {
@@ -51,7 +59,20 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val verifiedDigest = accountDigest ?: return
 
         if (action == ACTION_REPLY && replyText.isNullOrBlank()) return
-        if ((action == ACTION_ALLOW || action == ACTION_DENY) && requestId == null) return
+        val requestMeta = if (requestId != null && requestKind != null) {
+            NotificationRequestMeta(
+                id = requestId,
+                kind = requestKind,
+                quick = requestQuick,
+                hash = requestHash,
+            )
+        } else {
+            null
+        }
+        if (action == ACTION_ALLOW || action == ACTION_DENY) {
+            // Defense-in-depth: re-verify quick=true, kind=permission, stage=needs_you (and API 31+ for allow).
+            if (!canExecuteDecisionAction(action, requestMeta, stage, Build.VERSION.SDK_INT)) return
+        }
 
         val pending = goAsync()
         scope.launch {
@@ -112,6 +133,9 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val ACTION_REPLY = "com.nexorai.nexbot.action.NOTIFY_REPLY"
         const val KEY_REPLY_TEXT = "com.nexorai.nexbot.extra.REPLY_TEXT"
         const val EXTRA_REQUEST_ID = "com.nexorai.nexbot.extra.REQUEST_ID"
+        const val EXTRA_REQUEST_KIND = "com.nexorai.nexbot.extra.REQUEST_KIND"
+        const val EXTRA_REQUEST_QUICK = "com.nexorai.nexbot.extra.REQUEST_QUICK"
+        const val EXTRA_STAGE = "com.nexorai.nexbot.extra.STAGE"
         const val EXTRA_REQUEST_HASH = "com.nexorai.nexbot.extra.REQUEST_HASH"
         const val EXTRA_TITLE = "com.nexorai.nexbot.extra.TITLE"
 

@@ -67,6 +67,18 @@ class NotificationPolicyTest {
         assertTrue(canShowReplyButton(NoticeStatus.Reply, null))
         assertFalse(canShowReplyButton(NoticeStatus.Approval, quickPerm))
         assertFalse(canShowReplyButton(NoticeStatus.Error, null))
+
+        // Execution-side safety gate enforces quick=true, kind=permission, stage=needs_you (and API 31+ for allow).
+        assertTrue(canExecuteDecisionAction(NotificationActionReceiver.ACTION_ALLOW, quickPerm, "needs_you", Build.VERSION_CODES.S))
+        assertTrue(canExecuteDecisionAction(NotificationActionReceiver.ACTION_DENY, quickPerm, "needs_you", Build.VERSION_CODES.R))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_ALLOW, quickPerm, "needs_you", Build.VERSION_CODES.R))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_ALLOW, quickPerm, null, Build.VERSION_CODES.S))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_ALLOW, quickPerm, "done", Build.VERSION_CODES.S))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_DENY, quickPerm, "done", Build.VERSION_CODES.S))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_ALLOW, NotificationRequestMeta("r1", "permission", quick = false), "needs_you", Build.VERSION_CODES.S))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_DENY, NotificationRequestMeta("r1", "permission", quick = null), "needs_you", Build.VERSION_CODES.S))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_ALLOW, NotificationRequestMeta("r1", "question", quick = true), "needs_you", Build.VERSION_CODES.S))
+        assertFalse(canExecuteDecisionAction(NotificationActionReceiver.ACTION_ALLOW, null, "needs_you", Build.VERSION_CODES.S))
     }
 
     @Test
