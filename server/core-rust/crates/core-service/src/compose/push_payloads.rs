@@ -77,23 +77,8 @@ impl Payloads for Authoritative {
         topic: &'a str,
         call: &'a Call,
     ) -> Pending<'a, ()> {
-        let empty = HashSet::new();
         Box::pin(async move {
-            self.refresh_activity_inner(job, fence, topic, &empty, now_ms(), call)
-                .await
-        })
-    }
-
-    fn refresh_activity_with_foreground<'a>(
-        &'a self,
-        job: &'a WorkspaceContext,
-        fence: &'a WriteFence,
-        topic: &'a str,
-        foreground_sessions: &'a HashSet<String>,
-        call: &'a Call,
-    ) -> Pending<'a, ()> {
-        Box::pin(async move {
-            self.refresh_activity_inner(job, fence, topic, foreground_sessions, now_ms(), call)
+            self.refresh_activity_inner(job, fence, topic, now_ms(), call)
                 .await
         })
     }
@@ -105,7 +90,6 @@ impl Authoritative {
         job: &WorkspaceContext,
         fence: &WriteFence,
         topic: &str,
-        foreground_sessions: &HashSet<String>,
         at: i64,
         call: &Call,
     ) -> Result<()> {
@@ -138,19 +122,17 @@ impl Authoritative {
                 candidates.extend(cli_items.iter().cloned());
             }
             let (state, meta) = build_activity_state_meta(candidates, &device.theme);
-            let is_foreground = foreground_sessions.contains(&device.session);
-            updates.push((device, state, meta, is_foreground));
+            updates.push((device, state, meta));
         }
         call.check()?;
         let mut tx = self.store.write(job, fence).await?;
-        for (device, state, meta, is_foreground) in &updates {
+        for (device, state, meta) in &updates {
             tx.schedule_activity_with_context(
                 device,
                 &core_store::domains::sync_push::ActivityContext {
                     state,
                     waiting_sig: &meta.waiting_sig,
                     has_online_active: meta.has_online_active,
-                    is_foreground: *is_foreground,
                 },
                 at,
             )
@@ -3617,10 +3599,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_activity_pacing_keepalive_remote_start_and_foreground_suppression() {
+    async fn live_activity_pacing_keepalive_and_remote_start() {
         use core_domain::domains::sync_push::{
             ApnsPushType, LIVE_COALESCE_MS, LIVE_KEEPALIVE_MS, LIVE_MIN_INTERVAL_MS,
-            LIVE_START_COOLDOWN_MS, LIVE_TOKEN_MAX_AGE_MS, ProviderResult,
+            LIVE_START_COOLDOWN_MS, LIVE_START_DELAY_MS, LIVE_TOKEN_MAX_AGE_MS, ProviderResult,
         };
         use core_store::domains::sync_push::ActivityContext;
 
@@ -3677,32 +3659,9 @@ mod tests {
                 WorkspaceCipher::from_root(&[29; 32], None).unwrap(),
                 vault,
             );
-            // Foreground suppresses remote start completely.
-            let mut fg = HashSet::new();
-            fg.insert("sess-live-v3".to_owned());
+            // Active task with no card token schedules remote start with +5s due directly.
             reader
-                .refresh_activity_inner(&job, &fence, "cn.example.app", &fg, now, &call())
-                .await
-                .unwrap();
-            let outbox_fg: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push'",
-            )
-            .bind(db.wid)
-            .fetch_one(&db.admin)
-            .await
-            .unwrap();
-            assert_eq!(outbox_fg, 0, "foreground session must not trigger remote Live Activity push");
-
-            // Reset had_active to idle, then background refresh triggers remote start.
-            db.seed(
-                &store,
-                &job,
-                &fence,
-                "UPDATE app.apns_devices SET activity_had_active=false,activity_fingerprint='' WHERE wid=app.current_wid()",
-            )
-            .await;
-            reader
-                .refresh_activity_inner(&job, &fence, "cn.example.app", &HashSet::new(), now, &call())
+                .refresh_activity_inner(&job, &fence, "cn.example.app", now - LIVE_START_DELAY_MS - 500, &call())
                 .await
                 .unwrap();
             let mut tx = store.write(&job, &fence).await.unwrap();
@@ -3749,7 +3708,6 @@ mod tests {
                     &job,
                     &fence,
                     "cn.example.app",
-                    &HashSet::new(),
                     now + LIVE_START_COOLDOWN_MS + 300_000,
                     &call(),
                 )
@@ -3799,7 +3757,6 @@ mod tests {
                     state: &state_work1,
                     waiting_sig: "",
                     has_online_active: true,
-                    is_foreground: false,
                 },
                 now,
             )
@@ -3840,7 +3797,6 @@ mod tests {
                     state: &state_work2,
                     waiting_sig: "",
                     has_online_active: true,
-                    is_foreground: false,
                 },
                 sent_at + 1_000,
             )
@@ -3882,7 +3838,6 @@ mod tests {
                     state: &state_wait,
                     waiting_sig: "dev1:pi:s1:needs_you:card-la1",
                     has_online_active: true,
-                    is_foreground: false,
                 },
                 sent_at + 2_000,
             )
@@ -3916,7 +3871,6 @@ mod tests {
                     state: &state_wait,
                     waiting_sig: "dev1:pi:s1:needs_you:card-la1",
                     has_online_active: false,
-                    is_foreground: false,
                 },
                 sent_at + LIVE_KEEPALIVE_MS + 10_000,
             )
@@ -3940,7 +3894,6 @@ mod tests {
                     state: &state_wait,
                     waiting_sig: "dev1:pi:s1:needs_you:card-la1",
                     has_online_active: true,
-                    is_foreground: false,
                 },
                 sent_at + LIVE_KEEPALIVE_MS + 10_000,
             )
@@ -3990,7 +3943,6 @@ mod tests {
                     state: &state_work1,
                     waiting_sig: "",
                     has_online_active: true,
-                    is_foreground: false,
                 },
                 now + LIVE_TOKEN_MAX_AGE_MS + 60_000,
             )

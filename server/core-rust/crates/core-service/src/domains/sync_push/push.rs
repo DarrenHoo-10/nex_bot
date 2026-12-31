@@ -137,12 +137,6 @@ async fn preflight(
         None
     };
     let wid = run.context.wid();
-    if p.channel == Channel::Activity
-        && let Some(addr) = address.as_ref()
-        && sync.streams.has_active_session(wid, &addr.session)
-    {
-        return Ok(Preflight::Skip);
-    }
     let binding = Binding {
         target: wid,
         version: p.version,
@@ -183,16 +177,10 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             deadline: Instant::now() + Duration::from_secs(5),
             cancel: run.stop.child_token(),
         };
-        let foreground = sync.streams.active_sessions(run.context.wid());
         let _ = timeout_at(
             call.deadline,
-            push.provider.refresh_activity_with_foreground(
-                run.context.wid(),
-                &run.fence,
-                topic,
-                &foreground,
-                &call,
-            ),
+            push.provider
+                .refresh_activity(run.context.wid(), &run.fence, topic, &call),
         )
         .await;
     }

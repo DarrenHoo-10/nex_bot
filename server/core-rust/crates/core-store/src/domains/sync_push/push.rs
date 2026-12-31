@@ -8,8 +8,9 @@ use core_domain::{
     CoreError, Result,
     domains::sync_push::{
         Client, LIVE_COALESCE_MS, LIVE_KEEPALIVE_MS, LIVE_MIN_INTERVAL_MS,
-        LIVE_START_COOLDOWN_MS, LIVE_TOKEN_MAX_AGE_MS, PUSH_DELIVERY_RETENTION_MS, ProviderResult,
-        Registration, WITHDRAW_COALESCE_MS, WITHDRAW_MIN_INTERVAL_MS, fit_withdraw_batch, now_ms,
+        LIVE_START_COOLDOWN_MS, LIVE_START_DELAY_MS, LIVE_TOKEN_MAX_AGE_MS,
+        PUSH_DELIVERY_RETENTION_MS, ProviderResult, Registration, WITHDRAW_COALESCE_MS,
+        WITHDRAW_MIN_INTERVAL_MS, fit_withdraw_batch, now_ms,
     },
     legacy_crypto::WorkspaceCipher,
     legacy_digest::{JsValue, hash, json_stringify},
@@ -967,7 +968,6 @@ pub struct ActivityContext<'a> {
     pub state: &'a serde_json::Value,
     pub waiting_sig: &'a str,
     pub has_online_active: bool,
-    pub is_foreground: bool,
 }
 impl<M: Send> PgTx<M> {
     pub async fn activity_devices(&mut self, topic: &str) -> Result<Vec<ActivityDevice>> {
@@ -1086,7 +1086,6 @@ impl PgWrite {
                 state,
                 waiting_sig: &fallback_sig,
                 has_online_active: true,
-                is_foreground: false,
             },
             at,
         )
@@ -1095,8 +1094,8 @@ impl PgWrite {
 
     /// Call in the publication/CLI transition transaction with the device's masked
     /// activity state. Handles urgent priority-10 waiting transitions, 2.5s coalesced
-    /// + 30s rate-limited priority-5 updates, 20-min online-only keepalives, remote
-    /// push-to-start with 10-min/round/dismissal/8h guards, and foreground suppression.
+    /// + 30s rate-limited priority-5 updates, 20-min online-only keepalives, and
+    /// remote push-to-start with 5s delay + 10-min/round/dismissal/8h guards.
     pub async fn schedule_activity_with_context(
         &mut self,
         device: &ActivityDevice,
@@ -1135,29 +1134,6 @@ impl PgWrite {
                 .map_err(db_error)?;
                 active_digest = None;
             }
-        }
-
-        // Foreground app updates locally; Core must not duplicate remote pushes.
-        if ctx.is_foreground {
-            sqlx::query(
-                "UPDATE app.apns_devices
-                 SET activity_fingerprint=$4,
-                     activity_waiting_sig=$5,
-                     activity_had_active=$6,
-                     activity_start_round=CASE WHEN $6 THEN activity_start_round ELSE false END,
-                     activity_dismissed_round=CASE WHEN $6 THEN activity_dismissed_round ELSE false END
-                 WHERE wid=$1 AND binding=$2 AND token_hash=$3",
-            )
-            .bind(w)
-            .bind(device.version)
-            .bind(&device.token_hash)
-            .bind(&fingerprint)
-            .bind(ctx.waiting_sig)
-            .bind(has_active)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-            return Ok(());
         }
 
         if let Some(digest) = active_digest {
@@ -1364,14 +1340,14 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
             if let Some(seq) = seq {
-                let due = at.min(now_ms());
+                let due = at.saturating_add(LIVE_START_DELAY_MS);
                 self.queue_notification(
                     PushRef {
                         channel: Channel::Activity,
                         version: device.version,
                         digest: start_hash.to_owned(),
                         event: format!("live:start:{seq}"),
-                        expires_ms: at.max(now_ms()) + 120_000,
+                        expires_ms: due.max(now_ms()) + 120_000,
                     },
                     due,
                 )
@@ -1451,20 +1427,39 @@ impl PgWrite {
         }
         if !retry
             && let Ok(p) = serde_json::from_str::<PushRef>(&a.payload_ref)
-            && p.channel == Channel::Apns
-            && let Some(batch_str) = p.event.strip_prefix("withdraw:")
-            && let Ok(batch_id) = Uuid::parse_str(batch_str)
         {
-            sqlx::query(
-                "DELETE FROM app.push_withdraw_queue
-                 WHERE wid=$1 AND token_hash=$2 AND batch_id=$3",
-            )
-            .bind(w)
-            .bind(&p.digest)
-            .bind(batch_id)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+            if p.channel == Channel::Apns
+                && let Some(batch_str) = p.event.strip_prefix("withdraw:")
+                && let Ok(batch_id) = Uuid::parse_str(batch_str)
+            {
+                sqlx::query(
+                    "DELETE FROM app.push_withdraw_queue
+                     WHERE wid=$1 AND token_hash=$2 AND batch_id=$3",
+                )
+                .bind(w)
+                .bind(&p.digest)
+                .bind(batch_id)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            } else if p.channel == Channel::Activity
+                && p.event.starts_with("live:start:")
+                && let Ok(seq) = live_seq(&p.event)
+            {
+                sqlx::query(
+                    "UPDATE app.apns_devices
+                     SET activity_start_round=false,
+                         activity_had_active=CASE WHEN activity_hash IS NULL THEN false ELSE activity_had_active END
+                     WHERE wid=$1 AND binding=$2 AND start_hash=$3 AND activity_seq=$4",
+                )
+                .bind(w)
+                .bind(p.version)
+                .bind(&p.digest)
+                .bind(seq)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            }
         }
         Ok(())
     }

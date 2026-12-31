@@ -2137,3 +2137,210 @@ async fn separate_start_and_withdraw_backoffs_never_block_alerts_or_lock_start_f
     })
     .await;
 }
+
+#[tokio::test]
+async fn live_activity_ignores_sse_stream_and_delays_remote_start_by_5s() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[33; 32]).unwrap();
+        let now = now_ms();
+        let tok = "c1".repeat(32);
+        let act_tok = "c2".repeat(32);
+        let start_tok = "c3".repeat(32);
+
+        // 1. Live SSE stream on "fixture" must NOT suppress Live Activity push delivery.
+        let reg_live = Registration::parse(
+            &json!({
+                "token": tok, "activityToken": act_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let ver1 = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("fixture", &client(), &reg_live, &cipher, ver1)
+            .await
+            .unwrap();
+        let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+        tx.schedule_activity(
+            &dev,
+            &json!({"working":0,"waiting":1,"unread":0,"phase":"needs_you","key":"dev1:pi:s1","items":[{"key":"dev1:pi:s1","phase":"needs_you","request":{"id":"c1"}}]}),
+            now,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mock = Arc::new(Mock(AtomicUsize::new(0)));
+        let source = Arc::new(Sample(ctx.clone()));
+        let app = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            source.clone(),
+        )
+        .with_service(Sync {
+            access: source.clone(),
+            workspace_core_id: "personal".into(),
+            streams: Streams::default(),
+            projection: source,
+            push: Some(Push {
+                topic: Some("example".into()),
+                cipher: WorkspaceCipher::from_workspace_key(&[33; 32]).unwrap(),
+                directory: mock.clone(),
+                provider: mock.clone(),
+            }),
+        });
+
+        // Open a real active /api/events SSE stream for "fixture" and hold it open.
+        let mut stream = http::router(&[ROUTES], app.clone())
+            .oneshot(
+                Request::get("/api/events?after=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"id: 0\n"));
+
+        push::dispatch(jobs::Run {
+            state: app.clone(),
+            fence: fence.clone(),
+            context: ctx.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.0.load(Ordering::SeqCst),
+            1,
+            "active SSE connection must NOT suppress Live Activity updates"
+        );
+        drop(stream);
+
+        // 2. Running task with startToken and no card token queues live:start with +5s due,
+        // and state changes during the 5s window keep the start valid.
+        let tok_start = "c4".repeat(32);
+        let mut client_start = client();
+        client_start.device_id = Some("phone-start".into());
+        let reg_start = Registration::parse(
+            &json!({
+                "token": tok_start, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let ver2 = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-start", &client_start, &reg_start, &cipher, ver2)
+            .await
+            .unwrap();
+        let dev = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_start))
+            .unwrap();
+        let t0 = now_ms();
+        tx.schedule_activity(
+            &dev,
+            &json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]}),
+            t0,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (start_payload, due_ms): (String, i64) = sqlx::query_as(
+            "SELECT payload_ref, (extract(epoch FROM due_at)*1000)::bigint
+             FROM app.outbox WHERE wid=$1 AND kind='push' AND state='ready'
+             ORDER BY due_at DESC LIMIT 1",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        let start_ref: PushRef = serde_json::from_str(&start_payload).unwrap();
+        assert!(start_ref.event.starts_with("live:start:"));
+        assert!(
+            due_ms >= t0 + 4_500,
+            "remote start due must be delayed by 5s (got delta {}ms)",
+            due_ms - t0
+        );
+
+        // State changes 2s later while still waiting to send -> start remains valid at same seq.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev2 = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_start))
+            .unwrap();
+        tx.schedule_activity(
+            &dev2,
+            &json!({"working":0,"waiting":1,"unread":0,"phase":"needs_you","key":"dev1:pi:s1","items":[]}),
+            t0 + 2_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.push_address(&start_ref).await.unwrap().is_some(),
+            "state change within 5s window must keep queued live:start valid"
+        );
+        tx.commit().await.unwrap();
+
+        // 3. If app uploads activityToken within the 5s window -> start MUST NOT fire.
+        let ver3 = Uuid::new_v4();
+        let act_tok2 = "c5".repeat(32);
+        let reg_both = Registration::parse(
+            &json!({
+                "token": tok_start, "activityToken": act_tok2, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-start", &client_start, &reg_both, &cipher, ver3)
+            .await
+            .unwrap();
+        assert!(
+            tx.push_address(&start_ref).await.unwrap().is_none(),
+            "uploading activityToken during 5s delay must prevent remote start"
+        );
+        let same_ver_ref = PushRef {
+            version: ver3,
+            event: "live:start:0".into(),
+            ..start_ref
+        };
+        assert!(
+            tx.push_address(&same_ver_ref).await.unwrap().is_none(),
+            "presence of fresh activityToken must block live:start even at matching binding"
+        );
+        tx.commit().await.unwrap();
+    })
+    .await;
+}

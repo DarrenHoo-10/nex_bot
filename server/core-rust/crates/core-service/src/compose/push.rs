@@ -36,17 +36,6 @@ pub trait Payloads: Send + Sync {
         let _ = (job, fence, topic, call);
         Box::pin(async { Ok(()) })
     }
-    fn refresh_activity_with_foreground<'a>(
-        &'a self,
-        job: &'a WorkspaceContext,
-        fence: &'a WriteFence,
-        topic: &'a str,
-        foreground_sessions: &'a std::collections::HashSet<String>,
-        call: &'a Call,
-    ) -> Pending<'a, ()> {
-        let _ = foreground_sessions;
-        self.refresh_activity(job, fence, topic, call)
-    }
 }
 
 fn provider_from_lookup(
@@ -217,32 +206,6 @@ impl Notifications for Sender {
             self.content
                 .source
                 .refresh_activity(&self.content.job, fence, topic, call)
-                .await
-        })
-    }
-
-    fn refresh_activity_with_foreground<'a>(
-        &'a self,
-        wid: Uuid,
-        fence: &'a WriteFence,
-        topic: &'a str,
-        foreground_sessions: &'a std::collections::HashSet<String>,
-        call: &'a Call,
-    ) -> Pending<'a, ()> {
-        Box::pin(async move {
-            call.check()?;
-            if wid != self.content.job.wid() {
-                return Err(CoreError::Forbidden);
-            }
-            self.content
-                .source
-                .refresh_activity_with_foreground(
-                    &self.content.job,
-                    fence,
-                    topic,
-                    foreground_sessions,
-                    call,
-                )
                 .await
         })
     }

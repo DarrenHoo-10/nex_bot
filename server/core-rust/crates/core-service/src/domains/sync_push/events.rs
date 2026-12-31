@@ -89,28 +89,6 @@ impl Streams {
             }
         }
     }
-    /// Returns the set of active foreground login session IDs for `wid` (clients
-    /// with a live, non-revoked, non-slow SSE `/api/events` stream).
-    pub fn active_sessions(&self, wid: Uuid) -> std::collections::HashSet<String> {
-        let Ok(map) = self.0.lock() else {
-            return std::collections::HashSet::new();
-        };
-        map.values()
-            .filter(|s| s.wid == wid && !s.revoked.is_cancelled() && !s.slow.is_cancelled())
-            .map(|s| s.session.clone())
-            .collect()
-    }
-    pub fn has_active_session(&self, wid: Uuid, session: &str) -> bool {
-        let Ok(map) = self.0.lock() else {
-            return false;
-        };
-        map.values().any(|s| {
-            s.wid == wid
-                && s.session == session
-                && !s.revoked.is_cancelled()
-                && !s.slow.is_cancelled()
-        })
-    }
     /// D08 supplies the masked chunk and D07's task origin/topic classification.
     pub fn publish(
         &self,

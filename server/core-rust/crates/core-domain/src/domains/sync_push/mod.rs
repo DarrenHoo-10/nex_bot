@@ -299,17 +299,6 @@ pub trait Notifications: Send + Sync {
         let _ = (wid, fence, topic, call);
         Box::pin(async { Ok(()) })
     }
-    fn refresh_activity_with_foreground<'a>(
-        &'a self,
-        wid: Uuid,
-        fence: &'a WriteFence,
-        topic: &'a str,
-        foreground_sessions: &'a std::collections::HashSet<String>,
-        call: &'a Call,
-    ) -> Pending<'a, ()> {
-        let _ = foreground_sessions;
-        self.refresh_activity(wid, fence, topic, call)
-    }
 }
 pub const WITHDRAW_MAX_IDS: usize = 40;
 pub const WITHDRAW_MAX_BYTES: usize = 4096;
@@ -319,6 +308,7 @@ pub const PUSH_DELIVERY_RETENTION_MS: i64 = 7 * 86_400_000;
 pub const LIVE_COALESCE_MS: i64 = 2_500;
 pub const LIVE_MIN_INTERVAL_MS: i64 = 30_000;
 pub const LIVE_KEEPALIVE_MS: i64 = 20 * 60 * 1_000;
+pub const LIVE_START_DELAY_MS: i64 = 5_000;
 pub const LIVE_START_COOLDOWN_MS: i64 = 10 * 60 * 1_000;
 pub const LIVE_TOKEN_MAX_AGE_MS: i64 = 8 * 60 * 60 * 1_000;
 
