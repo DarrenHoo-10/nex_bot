@@ -434,8 +434,8 @@ final class AgentNotifier: NSObject, CliNotifying {
         switch kind {
         case .approval: "needs_you"
         case .report: "done"
-        case .urgentReply: "decide"
-        case .reply, .knowledgeReminder: nil
+        // Urgent covers failures as well as questions. Without Core's stage, say nothing rather than guess.
+        case .urgentReply, .reply, .knowledgeReminder: nil
         }
     }
     #endif
