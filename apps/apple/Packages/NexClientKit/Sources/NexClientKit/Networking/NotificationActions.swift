@@ -44,6 +44,14 @@ public struct NotificationRequestMetadata: Codable, Hashable, Sendable {
         self.command = dictionary["command"] as? Bool
         self.hash = (dictionary["hash"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
+
+    public var userInfoDictionary: [String: Any] {
+        var dict: [String: Any] = ["id": id, "kind": kind]
+        if let quick { dict["quick"] = quick }
+        if let command { dict["command"] = command }
+        if let hash, !hash.isEmpty { dict["hash"] = hash }
+        return dict
+    }
 }
 
 /// Platform-independent context extracted from a push notification `userInfo` or Live Activity item.

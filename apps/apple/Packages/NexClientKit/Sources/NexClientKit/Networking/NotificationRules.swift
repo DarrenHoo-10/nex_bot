@@ -135,3 +135,156 @@ public struct MobileNotificationRules: Codable, Equatable, Sendable {
         )
     }
 }
+
+/// Pure rule engine for iOS local fallback notifications, matching Core and Android `filterForRules`.
+public enum MobileLocalNotificationPolicy {
+    public enum EventKind: Equatable, Sendable {
+        /// Approvals, questions, decisions, errors, and urgent Bot replies.
+        case attention
+        /// Agent turn completion (`done`) or Bot routine/job completion report.
+        case completion
+        /// Ordinary Bot reply.
+        case reply
+        /// Proactive knowledge reminder digest.
+        case knowledgeReminder
+    }
+
+    public enum Decision: Equatable, Sendable {
+        case suppress
+        case deliver(quiet: Bool)
+    }
+
+    /// Evaluates whether a local fallback notification should be delivered and whether quiet-hours
+    /// passive/silent delivery applies.
+    ///
+    /// - Parameters:
+    ///   - rules: Active notification rules.
+    ///   - kind: Semantic notification category.
+    ///   - durationMs: Turn/job duration in milliseconds when known; `nil` is treated as satisfying `.long` so alerts are not missed.
+    ///   - at: Current time used to evaluate the quiet-hours window.
+    ///   - calendar: Calendar used to extract local hour/minute.
+    public static func evaluate(
+        rules: MobileNotificationRules,
+        kind: EventKind,
+        durationMs: Int? = nil,
+        at date: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Decision {
+        evaluate(
+            rules: rules,
+            kind: kind,
+            durationMs: durationMs,
+            minutesOfDay: MobileNotificationRules.currentMinutes(now: date, calendar: calendar)
+        )
+    }
+
+    /// Deterministic overload taking local minutes since midnight (`0...1439`).
+    public static func evaluate(
+        rules: MobileNotificationRules,
+        kind: EventKind,
+        durationMs: Int? = nil,
+        minutesOfDay: Int
+    ) -> Decision {
+        let quiet = rules.isQuiet(at: minutesOfDay)
+        switch kind {
+        case .attention:
+            guard rules.attention else { return .suppress }
+            return .deliver(quiet: quiet)
+        case .completion:
+            if quiet { return .suppress }
+            switch rules.completion {
+            case .off:
+                return .suppress
+            case .long:
+                if let durationMs, durationMs < MobileNotificationRules.Completion.longTurnSeconds * 1000 {
+                    return .suppress
+                }
+                return .deliver(quiet: false)
+            case .always:
+                return .deliver(quiet: false)
+            }
+        case .reply:
+            if quiet || !rules.replies { return .suppress }
+            return .deliver(quiet: false)
+        case .knowledgeReminder:
+            if quiet || !rules.replies { return .suppress }
+            return .deliver(quiet: false)
+        }
+    }
+
+    /// Maps an Agent local notification kind into the rule-engine category.
+    public static func eventKind(for cliKind: CliNotificationKind, stage: String? = nil) -> EventKind {
+        if cliKind == .reply || stage == "done" {
+            return .completion
+        }
+        return .attention
+    }
+
+    /// Maps a Bot local notification kind into the rule-engine category.
+    public static func eventKind(for botKind: BotNotificationKind) -> EventKind {
+        switch botKind {
+        case .approval, .urgentReply: return .attention
+        case .report: return .completion
+        case .reply: return .reply
+        case .knowledgeReminder: return .knowledgeReminder
+        }
+    }
+
+    /// Formats the lock-screen subtitle matching Core (`状态 · 设备` for Agent, `状态` for Bot reports/approvals, nil for ordinary Bot replies).
+    public static func formattedSubtitle(
+        stage: String?,
+        request: NotificationRequestMetadata?,
+        deviceSubtitle: String?
+    ) -> String? {
+        let status = statusLabel(stage: stage, request: request)
+        let device = deviceSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDevice = (device?.isEmpty == false) ? device : nil
+        switch (status, cleanDevice) {
+        case (let s?, let d?): return "\(s) · \(d)"
+        case (let s?, nil): return s
+        case (nil, let d?): return d
+        case (nil, nil): return nil
+        }
+    }
+
+    /// Status phrase agreed with Core (`t21` section 1).
+    public static func statusLabel(stage: String?, request: NotificationRequestMetadata?) -> String? {
+        if let request {
+            switch request.kind {
+            case "permission": return "等你批准"
+            case "question": return "等你回答"
+            case "secret", "secret-fill", "secret-reveal": return "等你填密钥"
+            default: break
+            }
+        }
+        guard let stage, !stage.isEmpty else { return nil }
+        switch stage {
+        case "needs_you": return "等你批准"
+        case "decide": return "等你定"
+        case "asked": return "等你回答"
+        case "error": return "出错了"
+        case "done": return "有结果了"
+        default: return nil
+        }
+    }
+
+    /// Resolves `aps.category` for local fallback notifications using the same safety gate as remote pushes.
+    public static func categoryIdentifier(
+        stage: String?,
+        request: NotificationRequestMetadata?,
+        isBot: Bool
+    ) -> String {
+        if NotificationActionPolicy.canQuickApprove(request: request, stage: stage) {
+            return NotificationCategoryID.approval
+        }
+        if NotificationActionPolicy.allowsReply(
+            stage: stage,
+            botID: isBot ? "bot" : nil,
+            cliSessionKey: isBot ? nil : "cli",
+            request: request
+        ) {
+            return NotificationCategoryID.reply
+        }
+        return NotificationCategoryID.message
+    }
+}

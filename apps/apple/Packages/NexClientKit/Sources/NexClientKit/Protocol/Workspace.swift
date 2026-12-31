@@ -19,6 +19,19 @@ public enum BotNotificationKind: String, Sendable {
     public var silentActive: Bool { self == .reply || self == .report }
 }
 
+/// Optional metadata accompanying a local Bot notification so iOS fallback alerts match remote pushes.
+public struct BotNotificationDetails: Equatable, Sendable {
+    public var stage: String?
+    public var request: NotificationRequestMetadata?
+    public var durationMs: Int?
+
+    public init(stage: String? = nil, request: NotificationRequestMetadata? = nil, durationMs: Int? = nil) {
+        self.stage = stage
+        self.request = request
+        self.durationMs = durationMs
+    }
+}
+
 /// An agent contact (`bots[]` of `/api/state`, merged with the contact summary).
 public struct Bot: RowBacked {
     public let row: Row
@@ -59,7 +72,14 @@ public struct Bot: RowBacked {
         return notificationTitle
     }
     /// Explicit null excludes internal receipts; missing preview means an older Core.
-    func mobileReply(after prior: Bot?) -> (title: String, body: String, kind: BotNotificationKind, seq: Int?)? {
+    public var notificationStage: String? {
+        row.string("notification_stage").flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// Turn/job duration in milliseconds for Bot completion reports, when Core provides it.
+    public var notificationDurationMs: Int? {
+        row.int("notification_duration_ms")
+    }
+    func mobileReply(after prior: Bot?) -> (title: String, body: String, kind: BotNotificationKind, seq: Int?, stage: String?, durationMs: Int?)? {
         let seq = row.int("notification_seq")
         if let seq {
             if seq <= 0 || seq <= (prior?.row.int("notification_seq") ?? 0) { return nil }
@@ -74,7 +94,7 @@ public struct Bot: RowBacked {
         let kind: BotNotificationKind = urgent ? .urgentReply : report ? .report : reminder ? .knowledgeReminder : .reply
         let title = report ? notificationReportTitle : notificationTitle
         let fallback = report ? "查看最新回复" : "发来新消息"
-        return (title, text.isEmpty ? fallback : text, kind, seq)
+        return (title, text.isEmpty ? fallback : text, kind, seq, notificationStage, notificationDurationMs)
     }
     public var instructions: String { row.string("instructions") ?? "" }
     /// Highest message seq the owner has read in the main conversation.
@@ -169,6 +189,14 @@ public struct Approval: RowBacked {
     }
     /// True when this pending approval originated inside a silent external group chat (Feishu / WeCom group).
     public var isExternalGroup: Bool { row.int("external_group") == 1 || row.bool("external_group") == true }
+    /// Core explicitly allows one-shot approve/deny on notifications or Live Activity. Client never infers `true`.
+    public var quick: Bool? { row.bool("quick") }
+    /// Core marks whether `mobilePreview` is a single shell command.
+    public var command: Bool? { row.bool("command") }
+    /// Core-sanitized mobile preview for notifications, when provided.
+    public var mobilePreview: String? {
+        row.string("mobile_preview").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    }
 }
 
 public struct ApprovalRule: RowBacked {
