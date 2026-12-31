@@ -187,7 +187,7 @@ public struct UserAvatarPreference: Codable, Hashable, Sendable {
 
 /// Built-in avatar IDs in the same order as shared/personal-appearance.ts.
 public enum PlushAvatar: String, CaseIterable, Sendable {
-    case blue, green, apricot, iris, petal, slate
+    case blue, green, apricot, iris, petal, slate, gold, lagoon, berry
 
     public var name: String {
         switch self {
@@ -197,6 +197,9 @@ public enum PlushAvatar: String, CaseIterable, Sendable {
         case .iris: "紫苏"
         case .petal: "桃桃"
         case .slate: "墨团"
+        case .gold: "星砂"
+        case .lagoon: "泡泡"
+        case .berry: "丸子"
         }
     }
 }

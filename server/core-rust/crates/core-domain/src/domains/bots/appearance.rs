@@ -18,7 +18,7 @@ pub fn appearance(v: &Value) -> Result<Value> {
     let valid = match v["kind"].as_str() {
         Some("plush") => matches!(
             id,
-            "blue" | "green" | "apricot" | "iris" | "petal" | "slate"
+            "blue" | "green" | "apricot" | "iris" | "petal" | "slate" | "gold" | "lagoon" | "berry"
         ),
         Some("external") => matches!(id, "grok" | "muse" | "dot"),
         Some("custom") => valid_id(id),
