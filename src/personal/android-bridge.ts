@@ -400,6 +400,7 @@ export function installAndroidBridge() {
     setActiveView: (view: { kind: "bot"; id: string } | { kind: "cli"; key: string } | { kind: "none" }) => action("activeView", JSON.stringify(view)),
     setCliNotifyPreference: (enabled: boolean) => action("cliNotifyPreference", enabled ? "1" : "0"),
     notificationState: () => action("notificationState"),
+    setNotificationRules: (rules: unknown) => action("setNotificationRules", JSON.stringify(rules)),
     openNotificationSettings: () => action("openNotificationSettings"),
     ensureMicrophone: () => action("ensureMicrophone") as Promise<string>,
     recentPhotos: (requestPermission = true) =>

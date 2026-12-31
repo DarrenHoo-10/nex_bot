@@ -6,16 +6,54 @@ import { MESSAGE_CONFIRM_TITLE, MESSAGE_CONFIRM_TOOL } from "./requests";
 
 const STORE_KEY = "nexbot.cliNotify";
 
+export type AndroidNotificationCompletion = "always" | "long" | "off";
+
+export interface AndroidNotificationRules {
+  attention: boolean;
+  completion: AndroidNotificationCompletion;
+  replies: boolean;
+  quiet: boolean;
+  quietStart: number;
+  quietEnd: number;
+}
+
 export interface AndroidNotificationState {
   enabled: boolean;
   permission: boolean;
   explicit?: boolean;
+  rules?: AndroidNotificationRules;
 }
 
 interface AndroidNotifyBridge {
   platform?: string;
   setCliNotifyPreference?(enabled: boolean): Promise<unknown>;
   notificationState?(): Promise<AndroidNotificationState>;
+  setNotificationRules?(rules: AndroidNotificationRules): Promise<AndroidNotificationState>;
+}
+
+export function anyAndroidRuleEnabled(rules: AndroidNotificationRules): boolean {
+  return rules.attention || rules.completion !== "off" || rules.replies;
+}
+
+export function clampNotificationMinutes(minutes: number): number {
+  if (!Number.isFinite(minutes)) return 0;
+  return Math.min(1439, Math.max(0, Math.trunc(minutes)));
+}
+
+export function formatMinutesHHMM(minutes: number): string {
+  const clamped = clampNotificationMinutes(minutes);
+  const hh = String(Math.floor(clamped / 60)).padStart(2, "0");
+  const mm = String(clamped % 60).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+export function parseMinutesHHMM(value: string, fallback: number): number {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return clampNotificationMinutes(fallback);
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return clampNotificationMinutes(fallback);
+  return h * 60 + m;
 }
 
 function androidBridge(): AndroidNotifyBridge | undefined {
@@ -87,6 +125,23 @@ export async function setAndroidNotificationsEnabled(enabled: boolean): Promise<
     await bridge.setCliNotifyPreference(enabled);
   }
   try { localStorage.setItem(STORE_KEY, enabled ? "1" : "0"); } catch { /* storage unavailable */ }
+}
+
+/** Updates full Android notification rules on the native side and mirrors enabled flag to `localStorage`. */
+export async function setAndroidNotificationRules(rules: AndroidNotificationRules): Promise<AndroidNotificationState | undefined> {
+  const bridge = androidBridge();
+  const normalized: AndroidNotificationRules = {
+    ...rules,
+    quietStart: clampNotificationMinutes(rules.quietStart),
+    quietEnd: clampNotificationMinutes(rules.quietEnd),
+  };
+  let latest: AndroidNotificationState | undefined;
+  if (bridge?.setNotificationRules) {
+    latest = await bridge.setNotificationRules(normalized);
+  }
+  const enabled = latest ? latest.enabled : anyAndroidRuleEnabled(normalized);
+  try { localStorage.setItem(STORE_KEY, enabled ? "1" : "0"); } catch { /* storage unavailable */ }
+  return latest;
 }
 
 export function notificationsSupported(): boolean {

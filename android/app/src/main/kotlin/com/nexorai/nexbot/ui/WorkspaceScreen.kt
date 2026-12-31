@@ -49,6 +49,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.compose.foundation.background
 import com.nexorai.nexbot.R
+import com.nexorai.nexbot.notifications.NotificationRules
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -1327,6 +1328,19 @@ internal class AndroidWorkspace(
                             .put("enabled", repository.cliNotificationsEnabled.value)
                             .put("permission", repository.areSystemNotificationsEnabled())
                             .put("explicit", repository.isNotificationPreferenceExplicit())
+                            .put("rules", repository.notificationRules.value.toJson())
+                        reply(generation, id, JSONObject().put("value", result), port)
+                        return@launch
+                    }
+                    "setNotificationRules" -> {
+                        val parsed = NotificationRules.fromJson(JSONObject(value))
+                            ?: error("无效的通知规则")
+                        repository.setNotificationRules(parsed)
+                        val result = JSONObject()
+                            .put("enabled", repository.cliNotificationsEnabled.value)
+                            .put("permission", repository.areSystemNotificationsEnabled())
+                            .put("explicit", repository.isNotificationPreferenceExplicit())
+                            .put("rules", repository.notificationRules.value.toJson())
                         reply(generation, id, JSONObject().put("value", result), port)
                         return@launch
                     }

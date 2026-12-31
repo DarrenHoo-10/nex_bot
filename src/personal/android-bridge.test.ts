@@ -730,3 +730,22 @@ it("reconciles Android notification preferences across legacy APKs, new APKs, an
   await okWrite;
   expect(store.get("nexbot.cliNotify")).toBe("0");
 });
+
+it("forwards Android notification rules updates over the native bridge", async () => {
+  connectNative();
+  const rules = {
+    attention: true,
+    completion: "long" as const,
+    replies: false,
+    quiet: true,
+    quietStart: 22 * 60,
+    quietEnd: 8 * 60,
+  };
+  const call = host.nex.setNotificationRules(rules);
+  expect(native.action).toHaveBeenCalledTimes(1);
+  const [id, name, val] = native.action.mock.calls[0];
+  expect(name).toBe("setNotificationRules");
+  expect(JSON.parse(val)).toEqual(rules);
+  host.__nexReply(id, { value: { enabled: true, permission: true, explicit: true, rules } });
+  expect(await call).toEqual({ enabled: true, permission: true, explicit: true, rules });
+});
