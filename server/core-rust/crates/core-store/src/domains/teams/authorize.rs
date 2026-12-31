@@ -247,7 +247,7 @@ impl PgWrite {
                 }
                 require(one!(self,"SELECT to_jsonb(
                NOT EXISTS(SELECT FROM app.cli_team_workers WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('starting','active'))
-               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('running','reviewing','needs_user'))
+               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('running','needs_user'))
                AND (NOT ($5::boolean OR $8::text IS NOT NULL) OR (
                    NOT EXISTS(SELECT FROM app.cli_team_runs WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused'))
                    AND NOT EXISTS(SELECT FROM app.cli_agent_ops o WHERE o.wid=app.current_wid() AND o.session_key=$1

@@ -18,7 +18,7 @@ import {
   type CliBoardWaitingItem,
   type CliBoardWaitingKind,
 } from "../../../shared/cli-board";
-import { parseDispatchChecks } from "../../../shared/cli-dispatch";
+import { isDispatchOpen, parseDispatchChecks, parseDispatchStatus } from "../../../shared/cli-dispatch";
 import { CLI_TEAM_RUN_STATUSES, isRunLive, type CliTeamRunStatus } from "../../../shared/cli-team";
 
 export const BOARD_WAITING_KINDS: readonly CliBoardWaitingKind[] = ["request", "decide", "error"];
@@ -26,12 +26,10 @@ export const BOARD_WAITING_SNOOZE_KEY = "nexbot.cliBoardSnooze";
 export const BOARD_SNOOZE_MS = 60 * 60 * 1000;
 const BOARD_SNOOZE_MAX = 200;
 
+export { isDispatchOpen };
+
 export const BOARD_DISPATCH_STATUSES: readonly CliBoardDispatchStatus[] = [
-  "running",
-  "reviewing",
-  "needs_user",
-  "accepted",
-  "cancelled",
+  "running", "needs_user", "completed", "failed", "cancelled",
 ];
 
 export const BOARD_TASK_STATUSES: readonly CliBoardTaskStatus[] = [
@@ -46,9 +44,9 @@ export const BOARD_TASK_STATUSES: readonly CliBoardTaskStatus[] = [
 
 export const BOARD_DISPATCH_STATUS_LABEL: Record<CliBoardDispatchStatus, string> = {
   running: "派活中",
-  reviewing: "待验收",
   needs_user: "待你决定",
-  accepted: "已验收",
+  completed: "已完成",
+  failed: "失败",
   cancelled: "已取消",
 };
 
@@ -89,10 +87,6 @@ function nonNegativeNumber(value: unknown): number | null {
 
 function nonNegativeInt(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-
-function isDispatchStatus(value: unknown): value is CliBoardDispatchStatus {
-  return typeof value === "string" && (BOARD_DISPATCH_STATUSES as readonly string[]).includes(value);
 }
 
 function isTaskStatus(value: unknown): value is CliBoardTaskStatus {
@@ -166,7 +160,8 @@ export function parseBoardDispatch(value: unknown): CliBoardDispatch | null {
   const botId = nonEmptyString(row.botId);
   const title = nonEmptyString(row.title);
   if (!id || !botId || typeof row.botName !== "string" || !title) return null;
-  if (!isCliKey(row.sessionKey) || !isDispatchStatus(row.status)) return null;
+  const status = parseDispatchStatus(row.status, row.resultReason ?? row.result_reason ?? row.reason);
+  if (!isCliKey(row.sessionKey) || !status) return null;
   const reworkCount = nonNegativeInt(row.reworkCount);
   const createdAt = nonNegativeNumber(row.createdAt);
   const updatedAt = nonNegativeNumber(row.updatedAt);
@@ -185,7 +180,7 @@ export function parseBoardDispatch(value: unknown): CliBoardDispatch | null {
     botName: row.botName.trim() || botId,
     sessionKey: row.sessionKey,
     title,
-    status: row.status,
+    status,
     reworkCount,
     doneWhen,
     checks: parseDispatchChecks(row.checks),
@@ -284,15 +279,16 @@ export function parseBoard(value: unknown): CliBoard {
   const runs = Array.isArray(root.runs)
     ? root.runs.map(parseBoardRun).filter((entry): entry is CliBoardRun => entry !== null).slice(0, BOARD_MAX_RUNS)
     : [];
+  // An old snapshot can still list a decision after the corresponding turn has ended.
+  const ended = new Set(dispatches.filter(d => !isDispatchOpen(d.status)).map(d => d.id));
   const waiting = Array.isArray(root.waiting)
-    ? root.waiting.map(parseBoardWaitingItem).filter((entry): entry is CliBoardWaitingItem => entry !== null).slice(0, BOARD_MAX_WAITING)
+    ? root.waiting.map(parseBoardWaitingItem)
+      .filter((entry): entry is CliBoardWaitingItem => entry !== null)
+      .filter(entry => entry.kind !== "decide" || !entry.dispatchId || !ended.has(entry.dispatchId))
+      .slice(0, BOARD_MAX_WAITING)
     : undefined;
   const at = nonNegativeNumber(root.at) ?? 0;
   return { dispatches, runs, ...(waiting !== undefined ? { waiting } : {}), at };
-}
-
-export function isDispatchOpen(status: CliBoardDispatchStatus): boolean {
-  return status === "running" || status === "reviewing" || status === "needs_user";
 }
 
 export function isBoardRunOpen(status: CliTeamRunStatus): boolean {

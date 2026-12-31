@@ -10,8 +10,10 @@ impl PgWrite {
         end: i64,
         now: i64,
     ) -> Result<()> {
+        // A long-running turn may already be past the ordinary inactivity
+        // deadline. Give the collector its normal grace period from this end.
         exec!(self,"UPDATE app.bot_cli_dispatches d SET pending_result_turn=$2,pending_result_end=$3,
-            pending_result_sent=sent_at,pending_result_due=$4
+            pending_result_sent=sent_at,pending_result_due=$4,next_check=greatest(next_check,$4::bigint+1800000)
             WHERE d.wid=app.current_wid() AND session_key=$1 AND status='running' AND after_turn<$2
               AND EXISTS(SELECT FROM app.cli_turn_end e WHERE e.wid=d.wid AND e.session_key=$1 AND e.turn=$2 AND e.ended_at=$3)
               AND (pending_result_sent,pending_result_turn,pending_result_end) IS DISTINCT FROM (sent_at,$2,$3)",key,turn,end,now);
@@ -24,9 +26,10 @@ impl PgWrite {
         }
         let now = self.team_time().await?;
         let candidate=one!(self,"WITH due AS (
-            SELECT d.wid,d.id FROM app.bot_cli_dispatches d
+            SELECT d.wid,d.id,a.turn_reason FROM app.bot_cli_dispatches d
             JOIN app.cli_turn_end e ON (e.wid,e.session_key,e.turn,e.ended_at)=(d.wid,d.session_key,d.pending_result_turn,d.pending_result_end)
             JOIN app.cli_agent_sessions x ON (x.wid,x.key)=(d.wid,d.session_key)
+            LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key,a.turn_device_ended_at)=(e.wid,e.session_key,e.ended_at)
             WHERE d.wid=app.current_wid() AND d.status='running' AND d.pending_result_due<=$1
               AND d.sent_at=d.pending_result_sent AND x.hidden=0 AND x.state<>'stopped'
               AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused')
@@ -35,7 +38,7 @@ impl PgWrite {
             UPDATE app.bot_cli_dispatches d SET pending_result_due=$1+30000::bigint
             FROM due WHERE (d.wid,d.id)=(due.wid,due.id)
             RETURNING jsonb_build_object('id',d.id,'key',d.session_key,'turn',d.pending_result_turn,'end',d.pending_result_end,
-              'sent',d.sent_at,'hash',d.prompt_hash,'bot',d.bot_id,'account',(SELECT x.account_id FROM app.cli_agent_sessions x
+              'sent',d.sent_at,'hash',d.prompt_hash,'bot',d.bot_id,'reason',due.turn_reason,'account',(SELECT x.account_id FROM app.cli_agent_sessions x
               WHERE (x.wid,x.key)=(d.wid,d.session_key)))",now);
         if candidate.is_null() || !self.team_session_available(s(&candidate, "key")).await? {
             return Ok(None);
@@ -72,7 +75,11 @@ impl PgWrite {
               AND x.account_id IS NOT DISTINCT FROM $7 AND d.prompt_hash IS NOT DISTINCT FROM $8
               AND NOT EXISTS(SELECT FROM app.external_bots ext WHERE (ext.wid,ext.bot_id)=(d.wid,d.bot_id))
             FOR UPDATE OF d",s(plan,"id"),key,sent,turn,plan["end"].as_i64(),s(plan,"bot"),plan["account"].as_str(),plan["hash"].as_str());
-        if result.is_null() {
+        if result.is_null()
+            || body.is_empty()
+                && (result["reason"] != plan["reason"]
+                    || !matches!(result["reason"].as_str(), Some("error" | "interrupted")))
+        {
             return Ok(false);
         }
         result["text"] = json!(body);

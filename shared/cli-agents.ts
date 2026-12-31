@@ -18,7 +18,16 @@ import {
   type CliTeamWorkerView,
   type CliDispatchLink,
 } from "./cli-team.ts";
-import { DISPATCH_DONE_WHEN_MAX, isDispatchCheckItem, type DispatchCheck } from "./cli-dispatch.ts";
+import {
+  DISPATCH_DONE_WHEN_MAX,
+  dispatchOutcome,
+  isDispatchCheckItem,
+  isDispatchOpen,
+  parseDispatchStatus,
+  type CliDispatchOutcome,
+  type CliOpenDispatchStatus,
+  type DispatchCheck,
+} from "./cli-dispatch.ts";
 import { parseCliOssDownload, type CliOssDownload } from "./cli-oss.ts";
 import { TURN_BYTES, type TurnDigest } from "./cli-timeline.ts";
 import { parseSecretCardView, type SecretCardView } from "./secrets.ts";
@@ -747,7 +756,7 @@ export type CliAnswerDecision = CliDeviceDecision | "discuss" | "skip";
 // Session attention (Agent area phase 2)
 
 /** What the Agent area shows about a session beyond its own state. */
-export type CliAttentionPhase = "error" | "needs_you" | "decide" | "asked" | "done" | "working" | "dispatched" | "reviewing" | "idle";
+export type CliAttentionPhase = "error" | "needs_you" | "decide" | "asked" | "done" | "working" | "dispatched" | CliDispatchOutcome | "idle";
 export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
   "error",
   "needs_you",
@@ -756,11 +765,13 @@ export const CLI_ATTENTION_PHASES: readonly CliAttentionPhase[] = [
   "done",
   "working",
   "dispatched",
-  "reviewing",
+  "completed",
+  "failed",
+  "cancelled",
   "idle",
 ];
-export type CliAttentionDispatchStatus = "running" | "reviewing" | "needs_user";
-export const CLI_ATTENTION_DISPATCH_STATUSES: readonly CliAttentionDispatchStatus[] = ["running", "reviewing", "needs_user"];
+export type CliAttentionDispatchStatus = CliOpenDispatchStatus;
+export const CLI_ATTENTION_DISPATCH_STATUSES: readonly CliAttentionDispatchStatus[] = ["running", "needs_user"];
 export interface CliAttentionDispatch {
   id: string;
   botId: string;
@@ -788,7 +799,7 @@ export interface CliAttentionView {
   workerCards?: { id: string; preview: string }[];
   key: CliSessionKey;
   phase: CliAttentionPhase;
-  /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, reviewing 32, idle 40 */
+  /** smaller first: error 0, needs_you 10, decide 11, asked 15, done 20, working 30, dispatched 31, idle or past dispatch 40 */
   rank: number;
   /** counted in the Agent badge: error, needs_you, decide */
   counted: boolean;
@@ -798,8 +809,9 @@ export interface CliAttentionView {
   pendingResult?: boolean;
   /** Mobile-only read receipt opportunity during the 20s grace after desktop auto-seen cleared desktop unread. */
   mobilePendingResult?: boolean;
+  /** Only active dispatches expose session actions. */
   dispatch?: CliAttentionDispatch;
-  /** the last turn's error text, only with phase "error" */
+  /** The last turn's error text, for a session error or failed dispatch. */
   error?: string;
 }
 
@@ -2413,14 +2425,13 @@ export function parseCliRequestView(value: unknown): CliRequestView | null {
   return guard(() => requestView(value));
 }
 
-function attentionDispatch(value: unknown): CliAttentionDispatch {
-  const o = rec(value);
+function attentionDispatch(o: Rec, status: CliAttentionDispatchStatus): CliAttentionDispatch {
   return pick({
     id: str(o.id, 128, 1),
     botId: str(o.botId, 128, 1),
     title: str(o.title, CLI_LIMITS.title),
-    status: oneOf(o.status, CLI_ATTENTION_DISPATCH_STATUSES),
-    reworkCount: int(o.reworkCount, 0, 100),
+    status,
+    reworkCount: int(o.reworkCount, 0, COUNTER_MAX),
     question: optStr(o, "question", CLI_LIMITS.requestQuestion),
     questionId: optStr(o, "questionId", 128),
     options: o.options === undefined ? undefined : arr(o.options, 4).map(entry => {
@@ -2433,14 +2444,25 @@ function attentionDispatch(value: unknown): CliAttentionDispatch {
 
 function attentionView(value: unknown): CliAttentionView {
   const o = rec(value);
-  const phase = oneOf(o.phase, CLI_ATTENTION_PHASES);
+  const raw = present(o, "dispatch") ? rec(o.dispatch) : undefined;
+  const reason = raw?.resultReason ?? raw?.result_reason ?? raw?.reason ?? o.turnReason;
+  const status = raw ? parseDispatchStatus(raw.status, reason) ?? fail() : undefined;
+  // A returned Bot turn is history. Keep independent session requests and unread results intact.
+  let phase: CliAttentionPhase = o.phase === "reviewing" ? dispatchOutcome(reason)
+    : o.phase === "accepted" ? "completed" : oneOf(o.phase, CLI_ATTENTION_PHASES);
+  if (status && !isDispatchOpen(status) && (phase === "dispatched" || phase === "decide" || o.phase === "reviewing")) {
+    phase = status;
+  }
+  const ended = phase === "completed" || phase === "failed" || phase === "cancelled";
+  const rank = int(o.rank, 0, 1000);
+  const counted = bool(o.counted);
   const error = optStr(o, "error", CLI_LIMITS.turnError);
-  if (error !== undefined && phase !== "error") fail();
+  if (error !== undefined && phase !== "error" && phase !== "failed") fail();
   return pick({
     key: key(o.key),
     phase,
-    rank: int(o.rank, 0, 1000),
-    counted: bool(o.counted),
+    rank: ended ? 40 : rank,
+    counted: ended ? false : counted,
     since: int(o.since, 0, COUNTER_MAX),
     pendingResult: optBool(o, "pendingResult"),
     mobilePendingResult: optBool(o, "mobilePendingResult"),
@@ -2453,7 +2475,7 @@ function attentionView(value: unknown): CliAttentionView {
       const card = rec(value);
       return { id: str(card.id, CLI_LIMITS.requestId, 1), preview: str(card.preview, 280, 1) };
     }) : undefined,
-    dispatch: present(o, "dispatch") ? attentionDispatch(o.dispatch) : undefined,
+    dispatch: !ended && raw && status && isDispatchOpen(status) ? attentionDispatch(raw, status) : undefined,
     error,
   });
 }

@@ -20,13 +20,20 @@ final class BotDispatchesTests: XCTestCase {
         XCTAssertEqual(old.badge, 2, "older Cores fall back to waiting")
     }
 
-    func testAcceptDispatchSendsOnlyCapturedId() async throws {
-        let core = StubCore()
-        core.handle { _ in .json(["ok": true]) }
-        try await core.client().acceptBotDispatch(id: "disp-decide")
-        let request = try XCTUnwrap(core.recorded("/api/bots/dispatches/accept").first)
-        XCTAssertEqual(request.json["id"] as? String, "disp-decide")
-        XCTAssertNil(request.json["key"])
+    func testDispatchMarkerIncludesLegacyResultsAndFollowUps() {
+        func state(_ event: String, reason: String = "end") -> CliBoardDispatchStatus {
+            AgentMessage(row: ["cli_dispatch_event": .string(event), "cli_dispatch_reason": .string(reason)]).cliDispatchState
+        }
+        XCTAssertEqual(state("start"), .running)
+        XCTAssertEqual(state("rework"), .running)
+        XCTAssertEqual(state("question"), .needsUser)
+        XCTAssertEqual(state("recovery"), .needsUser)
+        XCTAssertEqual(state("accepted", reason: "error"), .completed)
+        XCTAssertEqual(state("reviewing", reason: "interrupted"), .cancelled)
+        XCTAssertEqual(state("result", reason: "error"), .failed)
+        XCTAssertEqual(state("result"), .completed)
+        XCTAssertEqual(state("failed"), .failed)
+        XCTAssertEqual(AgentMessage(row: ["cli_dispatch_event": "interrupted"]).cliDispatchState, .cancelled)
     }
 
     func testFirstCreatedBotIdIgnoresListOrder() {

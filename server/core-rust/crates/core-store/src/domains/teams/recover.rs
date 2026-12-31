@@ -13,6 +13,25 @@ impl PgWrite {
             return Ok(true);
         }
         let now = self.team_time().await?;
+        // The old result was already recorded and queued for delivery. Do not
+        // re-send it, change its completion time or wait for the device to reconnect.
+        let settled = exec!(
+            self,
+            "WITH legacy AS (
+                SELECT wid,id FROM app.bot_cli_dispatches
+                WHERE wid=app.current_wid() AND status='reviewing'
+                ORDER BY legacy_seq LIMIT 50 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE app.bot_cli_dispatches d SET status=CASE d.result_reason
+                WHEN 'error' THEN 'failed' WHEN 'interrupted' THEN 'cancelled' ELSE 'completed' END
+             FROM legacy l WHERE (d.wid,d.id)=(l.wid,l.id) AND d.status='reviewing'"
+        );
+        if settled > 0 {
+            self.team_changed(now).await?;
+            if settled == 50 || self.batch_full() {
+                return Ok(true);
+            }
+        }
         let expired=exec!(self,"WITH old AS (
             SELECT wid,caller_key,command,request_id FROM app.cli_team_call_receipts
             WHERE wid=app.current_wid() AND status='done' AND updated_at<$1

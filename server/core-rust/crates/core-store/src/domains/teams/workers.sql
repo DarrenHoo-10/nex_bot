@@ -51,7 +51,7 @@ SELECT ARRAY(SELECT key FROM members ORDER BY key),
         SELECT FROM app.cli_team_dispatches d WHERE (d.wid,d.worker_id)=(w.wid,w.id)
           AND d.status IN ('starting','unknown')))
       OR EXISTS(SELECT FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid()
-        AND d.session_key IN (SELECT key FROM scope) AND d.status IN ('running','reviewing','needs_user')
+        AND d.session_key IN (SELECT key FROM scope) AND d.status IN ('running','needs_user')
         AND (d.send_uncertain OR EXISTS(SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
           WHERE e.wid=d.wid AND e.bot_dispatch_id=d.id AND e.operation='bot-send'
           AND o.state IN ('claimed','sending','unknown'))))

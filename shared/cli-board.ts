@@ -2,10 +2,10 @@
 // `GET /api/cli-agents/board` answers a `CliBoard`; owner-only like the other cli-agents routes.
 // Pure TypeScript with no Node or DOM APIs so Core and the Web UI share it.
 import type { CliRequestKind, CliSessionKey } from "./cli-agents.ts";
-import type { DispatchCheck } from "./cli-dispatch.ts";
+import type { CliDispatchStatus, DispatchCheck } from "./cli-dispatch.ts";
 import type { CliDispatchLink, CliTeamRunStatus } from "./cli-team.ts";
 
-export type CliBoardDispatchStatus = "running" | "reviewing" | "needs_user" | "accepted" | "cancelled";
+export type CliBoardDispatchStatus = CliDispatchStatus;
 export type CliBoardTaskStatus = "waiting" | "ready" | "running" | "succeeded" | "failed" | "blocked" | "cancelled";
 export type CliBoardWaitingKind = "request" | "decide" | "error";
 
@@ -38,7 +38,7 @@ interface CliBoardWaitingBase {
   dispatchId?: string;
 }
 
-/** Open dispatches always; accepted and cancelled ones while they ended within `BOARD_RECENT_MS`. */
+/** Open dispatches always, plus those that ended within `BOARD_RECENT_MS`. */
 export interface CliBoardDispatch {
   id: string;
   botId: string;
@@ -93,7 +93,7 @@ export interface CliBoardRun extends CliDispatchLink {
 }
 
 export interface CliBoard {
-  /** open first (needs_user, reviewing, running), then ended; newest first within each */
+  /** open first (needs_user, running), then ended; newest first within each */
   dispatches: CliBoardDispatch[];
   /** live first, then ended; newest first within each */
   runs: CliBoardRun[];

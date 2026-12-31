@@ -145,9 +145,8 @@ struct NativeGroupRows: View {
                         if !collapsed {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name).lineLimit(1)
-                                let work = group.archived ? nil : workspace.collaborationLine(.group(group.id))
-                                Text(group.archived ? "已归档" : work ?? group.preview.replacing(/[*_`#>]+/, with: "")).font(Theme.font(12))
-                                    .foregroundStyle(work != nil ? AnyShapeStyle(Theme.approval) : AnyShapeStyle(Theme.muted)).lineLimit(1)
+                                Text(group.archived ? "已归档" : group.preview.replacing(/[*_`#>]+/, with: "")).font(Theme.font(12))
+                                    .foregroundStyle(Theme.muted).lineLimit(1)
                             }
                             Spacer(minLength: 0)
                             if group.unread > 0 { Text("\(group.unread)").font(Theme.font(12)).foregroundStyle(Theme.brand) }
@@ -160,11 +159,6 @@ struct NativeGroupRows: View {
                 .buttonStyle(TonePressStyle(.row))
                 .toneGlideItem(id: "group:\(group.id)")
                 .accessibilityLabel(group.name)
-                if !collapsed && !group.archived {
-                    CollaborationJobs(workspace: workspace, scope: .group(group.id)) {
-                        select(.init(id: group.id))
-                    }
-                }
             }
             ForEach(hits) { hit in
                 Button { select(.init(id: hit.groupId, seq: hit.seq)) } label: {

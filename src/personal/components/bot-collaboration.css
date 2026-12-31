@@ -126,23 +126,7 @@
 .collab-marks { display: flex; gap: 4px; }
 .collab-more { flex: none; font-size: 13px; color: var(--muted-foreground); }
 
-/* 6. Hanging jobs under Bot / Group rows in the contact sidebar */
-.rk-workspace .contact-item-preview .is-waiting { color: var(--warning); font-weight: 500; }
-.contact-jobs { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding: 0 0 6px 50px; }
-.rk-workspace .contact-job { display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; min-width: 0; min-height: 32px; padding: 0 10px; border: 0; border-radius: 10px; background: transparent; font: inherit; font-size: 13px; line-height: 18px; color: var(--foreground); text-align: left; cursor: pointer; }
-.rk-workspace .contact-job:hover { background: var(--wash); }
-.rk-workspace .contact-job:active { background: var(--sidebar-accent); }
-.contact-job-marks { display: inline-flex; flex: none; align-items: center; }
-.contact-job-marks .harness-mark { width: 19px; height: 19px; border-radius: 5px; box-shadow: 0 0 0 2px var(--drawer-surface, var(--sidebar)); }
-.contact-job-marks .harness-mark + .harness-mark { margin-left: -4px; }
-.contact-job-title { flex: 1 1 0; min-width: 0; font-style: normal; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.contact-job-state { flex: none; font-size: 13px; font-weight: 500; color: var(--brand-ink, var(--brand)); white-space: nowrap; }
-.contact-job[data-tone="wait"] .contact-job-state { color: var(--warning); }
-.contact-job[data-tone="fail"] .contact-job-state { color: var(--destructive); }
-.contact-job[data-tone="done"] .contact-job-state { color: var(--success); }
-.rk-workspace .contact-job.is-more { color: var(--muted-foreground); font-size: 12.5px; }
-
-/* 7. Member live panel (desktop right drawer + mobile bottom sheet) */
+/* 6. Member live panel (desktop right drawer + mobile bottom sheet) */
 .rk-workspace .inspector.collab-panel { display: flex; flex-direction: column; gap: 0; }
 .collab-panel-tabs { display: flex; flex: none; align-items: center; gap: 4px; padding: 4px 4px 10px; }
 .collab-panel-solo { display: inline-flex; flex: 1; align-items: center; gap: 7px; min-width: 0; padding-left: 4px; font-size: 14px; font-weight: 600; }
@@ -218,7 +202,6 @@
   .rk-workspace .collab-takeover .send { width: 44px; min-height: 44px; }
   .collab-own-form textarea, .collab-takeover textarea { font-size: 16px; }
   .collab-bar .collab-clock { display: none; }
-  .rk-workspace .contact-job { min-height: 40px; }
 }
 @media (max-width: 720px) and (max-height: 540px) {
   .collab-sheet { height: calc(var(--nex-vh, 1dvh) * 92); max-height: calc(var(--nex-vh, 1dvh) * 96); padding: 6px 14px calc(10px + env(safe-area-inset-bottom, 0px)); }

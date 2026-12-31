@@ -24,18 +24,29 @@ async fn mobile_batch_matches_legacy_roots_and_turn_routing() {
         for d in fixture["dispatches"].as_array().unwrap() {
             sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) VALUES(app.current_wid(),$1,'b',$2,'work',$1,50,50,100)").bind(s(d,"status")).bind(s(d,"key")).execute(tx.connection()).await.unwrap();
         }
+        for status in ["completed", "failed"] {
+            sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
+                VALUES(app.current_wid(),$1,'b','dev:pi:bot-'||$1,'work',$1,50,50,100)")
+                .bind(status).execute(tx.connection()).await.unwrap();
+        }
+        let mut keys = fixture["keys"].as_array().unwrap().clone();
+        keys.extend([json!("dev:pi:bot-completed"), json!("dev:pi:bot-failed")]);
         // Exercise the pre-commit D25 hook before the inserted records are visible
         // on any other connection, including sessions outside the current team.
         for turn in fixture["turns"].as_array().unwrap() {
-            let mut v = frame(
-                fixture["keys"].as_array().unwrap(),
-                turn["since"].as_i64().unwrap(),
-            );
+            let mut v = frame(&keys, turn["since"].as_i64().unwrap());
             let mut expected = v.clone();
+            let legacy = turn["expected"].as_array().unwrap();
+            // Returned turns no longer suppress unrelated turns outside the dispatch.
             expected["mobileCompletions"]
                 .as_array_mut()
                 .unwrap()
-                .retain(|item| turn["expected"].as_array().unwrap().contains(&item["key"]));
+                .retain(|item| match s(item, "key") {
+                    "dev:pi:bot-reviewing" | "dev:pi:bot-completed" | "dev:pi:bot-failed" => {
+                        legacy.contains(&json!("dev:pi:bot-accepted"))
+                    }
+                    _ => legacy.contains(&item["key"]),
+                });
             tx.team_filter_mobile_completions(&mut v).await.unwrap();
             assert_eq!(v, expected);
         }

@@ -381,7 +381,11 @@ mod tests {
                 ],
                 _ => &[],
             };
-            let mut baseline = legacy.to_owned();
+            // The send brief now distinguishes a new dispatch from a follow-up.
+            let mut baseline = legacy.replace(
+                "cli.send(key,text,title?,attachmentIds?,team?,screens?)：派活附标题，",
+                "cli.send(key,text,title?,dispatchId?,attachmentIds?,team?,screens?) 新派活带 title，续派带 dispatchId 且不带 title，",
+            );
             let mut actual = common.clone();
             for name in changed {
                 let brief = catalog()
@@ -413,7 +417,12 @@ mod tests {
                         // The legacy catalog counted the retired Stock subscription.
                         expected["total"] = json!(expected["total"].as_u64().unwrap() - 1);
                     }
-                    assert_eq!(result.to_string(), expected.to_string());
+                    // A bound group callback can now omit its own dispatch ID.
+                    let expected = expected.to_string().replace(
+                        "续派本群已有单须带 dispatchId 且不带 title，不能引用私聊附件。",
+                        "续派不带 title，不能引用私聊附件。群内续派或调用 cli.review 须带原 dispatchId，已绑定原单的结果回调可省略。",
+                    );
+                    assert_eq!(result.to_string(), expected);
                 }
             }
         }

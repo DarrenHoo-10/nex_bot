@@ -1,6 +1,6 @@
 import type { CliItem, CliRequestView, CliSessionKey, CliSessionView } from "../../../shared/cli-agents";
 import type { CliWorkbenchSession } from "./api";
-import { isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
+import { attentionBadge, isUnreadResult, type AttentionSnapshot, type CliAttentionView } from "./attention";
 import { isLaunchKey } from "./launch-key";
 import { requestBody } from "./notifications";
 import { pendingOf, type RequestStore } from "./requests";
@@ -43,9 +43,9 @@ export function floatRows(sessions: readonly CliSessionView[], tree: readonly Cl
     const request = session.online ? pending[0]?.view : undefined;
     const view = attention?.byKey.get(key);
     const tone = view?.counted ? "waiting" : sessionTone(shown);
+    const badge = view && attentionBadge(view, pending.length);
     const label = request?.kind === "question" ? "等你选择" : request?.kind === "permission" ? "等你批准"
-      : view?.phase === "error" ? "出错" : view?.phase === "decide" ? "待你决定"
-      : view?.phase === "asked" ? "在问你" : sessionStatusLabel(shown);
+      : badge && (view?.counted || (tone !== "waiting" && tone !== "offline")) ? badge.label : sessionStatusLabel(shown);
     rows.push({ session, key, title: listTitle(session, meta?.title, workerName(key)), tone, label, request,
       attention: attention ? view ?? null : undefined });
   }

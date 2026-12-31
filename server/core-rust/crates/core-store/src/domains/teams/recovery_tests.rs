@@ -43,6 +43,49 @@ async fn seed_sweep(tx: &mut PgWrite, runs: i32) {
 }
 
 #[tokio::test]
+async fn sweep_retires_legacy_reviews_without_cancelling_results_or_replaying_callbacks() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, &format!("{HEAD}
+            INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,
+                result_reason,result_at,delivered_at,delivery_attempts)
+            SELECT app.current_wid(),reason,'b','dev:pi:'||reason,'old','reviewing',1,1,2,reason,2,3,1
+            FROM unnest(ARRAY['end','error','interrupted']) AS reasons(reason);
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,rework_count)
+            VALUES(app.current_wid(),'new','b','dev:pi:end','new','running',4,4,4,3);")).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        // Device sync is not a prerequisite for retiring results that already arrived.
+        for _ in 0..2 {
+            tx.team_sweep(&cipher, &Snapshot::default()).await.unwrap();
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id,status FROM app.bot_cli_dispatches WHERE wid=app.current_wid()
+             AND (id='new' OR (updated_at=2 AND result_at=2 AND delivered_at=3 AND delivery_attempts=1))
+             ORDER BY id",
+        )
+        .fetch_all(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("end".to_owned(), "completed".to_owned()),
+                ("error".to_owned(), "failed".to_owned()),
+                ("interrupted".to_owned(), "cancelled".to_owned()),
+                ("new".to_owned(), "running".to_owned()),
+            ]
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn sweep_bounds_busy_runs_commits_progress_and_revisits_the_tail() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid).await;

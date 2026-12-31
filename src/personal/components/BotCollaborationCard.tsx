@@ -395,7 +395,8 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
     && !answerPending;
   const showChosenAnswer = Boolean(shownAnswer) && !showDecisionBlock;
 
-  const showEndedSummaryOnly = !running && !expanded;
+  const showEndedSummaryOnly = !running && !expanded && !item.requests.length;
+  const endedAt = running ? null : item.endedAt ?? item.steps?.at(-1)?.endedAt ?? item.members.find(member => member.lead)?.seenAt;
 
   return (
     <section
@@ -414,7 +415,7 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
         <span className="collab-title-text">{item.title}</span>
         <span className="collab-head-meta">
           <span className="collab-state">{state.label}</span>
-          <Clock from={item.createdAt} to={item.endedAt} />
+          {endedAt !== undefined && <Clock from={item.createdAt} to={endedAt} />}
         </span>
       </button>
 

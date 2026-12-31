@@ -516,10 +516,6 @@
     font-size: 12px;
     line-height: 1.45;
   }
-  .rk-workspace .contact-item-preview .is-working {
-    color: var(--brand-ink);
-    font-weight: 500;
-  }
   @media (hover: hover) {
     .rk-workspace .assistant-contact-row:has(.assistant-more) .contact-item-heading {
       padding-right: 0;

@@ -30,7 +30,8 @@ import type {
 import { dispatchCheckLine } from "../../../shared/cli-dispatch";
 import { ConfirmDialog } from "../ui/Dialog";
 import { buildTeamReportBrief } from "./team";
-import { acceptDispatch, answerRequest, cancelDispatch, CliApiError, cliErrorText, fetchBoard } from "./api";
+import { answerRequest, cancelDispatch, CliApiError, cliErrorText, fetchBoard } from "./api";
+import { followUpLabel } from "./attention";
 import {
   BOARD_DISPATCH_STATUS_LABEL,
   BOARD_RUN_STATUS_LABEL,
@@ -462,7 +463,6 @@ function DispatchRow({
   onPeek,
   onPin,
   onCancel,
-  onAccept,
 }: {
   dispatch: CliBoardDispatch;
   narrow: boolean;
@@ -478,24 +478,24 @@ function DispatchRow({
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
   onCancel?(dispatch: CliBoardDispatch): void;
-  onAccept(id: string): Promise<void>;
 }) {
-  const [accepting, setAccepting] = useState(false);
   const statusLabel = BOARD_DISPATCH_STATUS_LABEL[dispatch.status];
   const hasCriteria = dispatch.doneWhen.length > 0;
-  const accepted = dispatch.status === "accepted";
   const question = dispatch.status === "needs_user" ? dispatch.question || decision?.text : undefined;
   const focus = linkedRuns?.find(run => run.tasks.some(isObstacle)) ?? linkedRuns?.[0];
   const criteria = expanded && hasCriteria ? (
     <ul className="tb-criteria" aria-label="完成标准">
-      {dispatch.doneWhen.map((criterion, index) => (
-        <li key={`${dispatch.id}-${index}`}>
-          <span className="tb-check" data-checked={accepted ? "1" : undefined} aria-hidden="true">
-            {accepted ? <Check size={10} strokeWidth={2.6} /> : null}
-          </span>
-          <span>{criterion}</span>
-        </li>
-      ))}
+      {dispatch.doneWhen.map((criterion, index) => {
+        const checked = dispatch.checks.some(check => check.item === criterion && check.ok === true);
+        return (
+          <li key={`${dispatch.id}-${index}`}>
+            <span className="tb-check" data-checked={checked ? "1" : undefined} aria-hidden="true">
+              {checked ? <Check size={10} strokeWidth={2.6} /> : null}
+            </span>
+            <span>{criterion}</span>
+          </li>
+        );
+      })}
     </ul>
   ) : null;
   return (
@@ -516,9 +516,9 @@ function DispatchRow({
             title={statusLabel}
           />
           <span className="tb-dispatch-body">
-            {narrow ? (
+            {narrow || !isDispatchOpen(dispatch.status) ? (
               <span className="tb-waiting-head">
-                <span className="tb-dispatch-title">{dispatch.title}</span>
+                <span className="tb-dispatch-title" title={dispatch.title}>{dispatch.title}</span>
                 <span className="tb-run-status" data-status={dispatch.status}>{statusLabel}</span>
               </span>
             ) : <span className="tb-dispatch-title" title={dispatch.title}>{dispatch.title}</span>}
@@ -531,7 +531,7 @@ function DispatchRow({
               {dispatch.reworkCount > 0 ? (
                 <>
                   <span className="tb-meta-sep" aria-hidden="true">·</span>
-                  <span className="tb-meta-rework">返工 {dispatch.reworkCount}/2</span>
+                  <span className="tb-meta-rework">{followUpLabel(dispatch.reworkCount)}</span>
                 </>
               ) : null}
               {relativeTime ? (
@@ -553,7 +553,7 @@ function DispatchRow({
         </button>
         {!narrow && <div className="tb-row-actions">
           <SessionActionButtons sessionKey={dispatch.sessionKey} onPeek={onPeek} onPin={onPin} />
-          {onCancel && isDispatchOpen(dispatch.status) && dispatch.status !== "needs_user" ? (
+          {onCancel ? (
             <button
               type="button"
               className="tb-action-btn"
@@ -586,25 +586,13 @@ function DispatchRow({
           {!isBoardRunOpen(run.status) && run.summary && <p className="tb-run-summary">{run.summary}</p>}
         </div>
       ))}
-      {dispatch.status === "needs_user" && onCancel && (!narrow || expanded) ? (
-        <div className="tb-decisions">
-          <div className="tb-seg">
-            <button type="button" disabled={accepting} onClick={async () => {
-              setAccepting(true);
-              try { await onAccept(dispatch.id); }
-              finally { setAccepting(false); }
-            }}>算完成</button>
-            <button type="button" data-tone="danger" disabled={accepting} onClick={() => onCancel(dispatch)}>取消这一单</button>
-          </div>
-        </div>
-      ) : null}
       {!narrow && criteria}
       {narrow && expanded && (
         <div className="tb-waiting-actions">
           <SessionActionButtons sessionKey={dispatch.sessionKey} onSelect={onSelect} onPeek={onPeek} onPin={onPin} />
           {decision && <button type="button" className="tb-waiting-btn" data-tone="muted"
-            disabled={accepting} onClick={() => onSnooze(decision)}>稍后 1 小时</button>}
-          {onCancel && dispatch.status !== "needs_user" && (
+            onClick={() => onSnooze(decision)}>稍后 1 小时</button>}
+          {onCancel && (
             <button type="button" className="tb-waiting-btn" data-tone="danger" onClick={() => onCancel(dispatch)}>取消派活</button>
           )}
         </div>
@@ -1021,7 +1009,7 @@ export function TaskBoard({
     [board],
   );
 
-  // Build across all dispatches so an ended collaboration card still links to an open/reviewing dispatch.
+  // Links between a run and its dispatch can cross the active/history tabs.
   const dispatchByRun = useMemo(
     () => (board ? dispatchByTeamRun(board.dispatches, board.runs) : new Map<string, CliBoardDispatch>()),
     [board],
@@ -1176,14 +1164,6 @@ export function TaskBoard({
         onPeek={onPeek}
         onPin={onPin}
         onCancel={isDispatchOpen(dispatch.status) ? setCancelling : undefined}
-        onAccept={async (id) => {
-          try {
-            await acceptDispatch(id);
-            await load();
-          } catch (cause) {
-            setError(cliErrorText(cause, "验收派活失败"));
-          }
-        }}
       />
     );
   }

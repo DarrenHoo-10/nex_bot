@@ -1,10 +1,11 @@
 // One piece of work a Bot handed to NexAgent, with everyone working on it. Core joins the dispatch, the session that
 // leads it, that session's `nex` workers and whatever waits for the user, so clients draw one card and never join these.
 import type { CliEngine, CliRequestView, CliSessionKey } from "./cli-agents.ts";
+import type { CliDispatchWireStatus } from "./cli-dispatch.ts";
 import type { CliTeamReviewView, CliTeamWorkerStatus } from "./cli-team.ts";
 import type { AskOption } from "./task-asks.ts";
 
-export type BotCollaborationStatus = "running" | "reviewing" | "needs_user" | "accepted" | "cancelled";
+export type BotCollaborationStatus = CliDispatchWireStatus;
 
 /** Who directs the workers. Only sessions do today; `bot` is reserved so clients need no change later. */
 export type BotCollaborationLead =
@@ -68,6 +69,10 @@ export interface BotCollaboration {
   botId: string;
   title: string;
   status: BotCollaborationStatus;
+  /** Older responses may only reflect the result in the lead member's status. */
+  resultReason?: string | null;
+  result_reason?: string | null;
+  reason?: string | null;
   lead: BotCollaborationLead;
   /** The lead first, then workers in the order they joined. */
   members: BotCollaborationMember[];
@@ -94,7 +99,7 @@ export interface BotCollaboration {
   group?: { id: string; messageId: string };
 }
 
-/** Every Bot's open work, for the contact list, then the most recently ended of `groupId` or `botId`: the chat on screen. */
+/** Every Bot's open work, then the most recently ended work of the chat on screen. */
 export interface BotCollaborationList {
   collaborations: BotCollaboration[];
 }

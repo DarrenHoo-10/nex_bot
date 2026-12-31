@@ -1,7 +1,7 @@
 use super::*;
 impl PgWrite {
-    /// D23 locks the dispatch row. Only the current sent_at can claim
-    /// a review. The corresponding D23 update is in this very same transaction.
+    /// The D23 claim checks the stored result and round under the dispatch
+    /// lock. The claim and the group delivery must commit together.
     pub async fn queue_group_dispatch(&mut self, port: &Port, dispatch: &Value) -> Result<bool> {
         trusted(self.context())?;
         let group = get(dispatch, "group_id")?;
@@ -15,9 +15,7 @@ impl PgWrite {
             JOIN app.native_groups g ON m.wid=g.wid AND m.group_id=g.id WHERE m.wid=$1 AND m.id=$2 AND m.group_id=$3 AND m.root_id=$4
             AND m.deleted_at IS NULL AND r.stopped=0 AND g.archived=0 AND g.lead_bot_id=$5")
             .bind(wid).bind(message).bind(group).bind(root).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let Some(msg) =
-            msg.filter(|_| dispatch["status"] == "reviewing" && dispatch["delivered_at"].is_null())
-        else {
+        let Some(msg) = msg.filter(|_| dispatch["delivered_at"].is_null()) else {
             return Ok(false);
         };
         if self
@@ -28,7 +26,7 @@ impl PgWrite {
         {
             return Ok(false);
         }
-        let prior:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries WHERE wid=$1 AND dispatch_id=$2 AND dispatch_sent_at=$3 AND bot_id=$4 AND status<>'stopped')")
+        let prior:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries WHERE wid=$1 AND dispatch_id=$2 AND dispatch_sent_at=$3 AND bot_id=$4)")
             .bind(wid).bind(id).bind(sent).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
         if prior
             || !port
@@ -36,19 +34,25 @@ impl PgWrite {
                     self,
                     group,
                     "claim-review",
-                    json!({"id":id,"botId":bot,"sentAt":sent}),
+                    json!({"id":id,"botId":bot,"sentAt":sent,"rootId":root,"messageId":message}),
                 )
                 .await?
         {
             return Ok(false);
         }
-        self.enqueue_group(
-            &msg,
-            bot,
-            &format!("review:{}", Uuid::new_v4()),
-            Some((id, sent)),
-        )
-        .await
+        if !self
+            .enqueue_group(
+                &msg,
+                bot,
+                &format!("review:{}", Uuid::new_v4()),
+                Some((id, sent)),
+            )
+            .await?
+        {
+            // Never commit a claim without the corresponding delivery.
+            return Err(CoreError::Conflict);
+        }
+        Ok(true)
     }
     /// D07 calls this in its withdrawal transaction. No deleted task may remain
     /// the source of a queued reply, a worker assignment or a cached projection.
@@ -164,7 +168,7 @@ impl PgWrite {
             self.cancel_deliveries(port, group, None, None, Some(&id))
                 .await?;
         }
-        // D23 withdraws screenshots, updates the locked answer and dispatch rows, then queues fresh reviews.
+        // Only open work moves to the new lead. Finished results stay with the original bot.
         if !port
             .dispatch(
                 self,

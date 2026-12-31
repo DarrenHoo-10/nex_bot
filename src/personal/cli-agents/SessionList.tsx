@@ -118,7 +118,7 @@ const ATTENTION_FILTERS: readonly { id: AttentionFilter; label: string; matches:
   { id: "needs_you", label: "等你处理", matches: (p) => p === "needs_you" },
   { id: "decide", label: "待你决定", matches: (p) => p === "decide" },
   { id: "done", label: "新结果", matches: isUnreadResult },
-  { id: "dispatched", label: "派活中", matches: (p) => p === "dispatched" || p === "reviewing" },
+  { id: "dispatched", label: "派活中", matches: (p) => p === "dispatched" },
 ];
 
 const ORDER_KEY="nexagent.projectOrder", TIME_KEY="nexagent.timeSort", MOBILE_TIME_KEY="nexagent.mobileTimeSort";

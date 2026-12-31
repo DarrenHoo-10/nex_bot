@@ -132,6 +132,75 @@ afterEach(async () => {
 });
 
 describe("AgentDesktop unread responsiveness and sidebar preview sync", () => {
+  it.each(["running", "reviewing"])("keeps Bot and group previews with a %s collaboration in chat", async status => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const sync = { coreId: "pub", workspaceCoreId: "ws-1", bootId: "boot-1", cursor: 2, revision: 1, privacyEpoch: 1 };
+    const state = makeState(sync, {
+      historySeq: 2,
+      bots: [{ id: "agent", name: "小助手", last_message: "收到消息", last_message_at: 2000, unread_count: 2 }],
+      tasks: [{ id: "busy", bot_id: "agent", origin: "owner", status: "running" }],
+    });
+    const item = {
+      id: "review", botId: "agent", title: "核对改动", status,
+      lead: { type: "session", sessionKey: "dev:codex:s1" },
+      members: [{ name: "lead", lead: true, engine: "codex", role: "把关", sessionKey: "dev:codex:s1",
+        activity: "核对改动", round: 1, status: status === "running" ? "running" : "reported" }],
+      requests: [], question: null, changes: null, createdAt: 1000, endedAt: null,
+    };
+    const start = { ...msg("m1", 1, "核对改动"), source_key: "cli-dispatch:start:review",
+      cli_session_key: "dev:codex:s1", cli_dispatch_id: item.id, cli_dispatch_event: "start" };
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route.startsWith("state?view=workspace")) return state;
+      if (route.startsWith("agents/messages")) return { sync, messages: [start, msg("m2", 2, "收到消息")], streaming: [], hasMore: false };
+      if (route.startsWith("bots/collaborations")) return { collaborations: [
+        item, { ...item, id: "decision", group: { id: "team", messageId: "g1" }, status: "needs_user", question: "选哪个版本" },
+      ] };
+      if (route.startsWith("groups/list")) return { groups: [
+        { id: "team", name: "工作群", memberIds: ["agent"], preview: "群里最新消息", unread: 3 },
+      ] };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    const contacts = container.querySelector(".contact-groups")!;
+    expect(contacts.querySelector('[data-agent="agent"] .contact-item-preview')?.textContent).toContain("收到消息");
+    expect(contacts.querySelector('[data-agent="agent"] .contact-unread')?.textContent).toBe("2");
+    expect(contacts.querySelector('[title="工作群"] .contact-item-preview')?.textContent).toContain("群里最新消息");
+    expect(contacts.querySelector('[title="工作群"] .contact-unread')?.textContent).toBe("3");
+    expect(contacts.textContent).not.toMatch(/核对改动|验收中|等你定|选哪个版本/);
+    const card = container.querySelector("#collaboration-review");
+    expect(card?.textContent).toContain("核对改动");
+    expect(card?.getAttribute("data-open")).toBe(status === "running" ? "1" : "0");
+    if (status === "reviewing") {
+      expect(card?.textContent).toContain("已完成");
+      expect(card?.textContent).not.toMatch(/验收|停止/);
+      expect(card?.querySelector(".collab-clock")).toBeNull();
+    }
+  });
+
+  it("shows terminal results and permission prompts when older chats only have dispatch markers", async () => {
+    const sync = { coreId: "pub", workspaceCoreId: "ws-1", bootId: "boot-1", cursor: 6, revision: 1, privacyEpoch: 1 };
+    const markers = [
+      ["accepted", "end"], ["reviewing", "error"], ["result", "interrupted"],
+      ["completed", "end"], ["failed", "error"], ["approval", ""],
+    ].map(([event, reason], i) => ({
+      ...msg(`m${i}`, i + 1, "旧派活提示"), source_key: `cli-dispatch:${i}`, cli_dispatch_id: `d${i}`,
+      cli_session_key: "dev:codex:s1", cli_dispatch_event: event, cli_dispatch_reason: reason,
+    }));
+    fixture.api.mockImplementation(async (route: string) => {
+      if (route.startsWith("state?view=workspace")) return makeState(sync, { historySeq: markers.length });
+      if (route.startsWith("agents/messages")) return { sync, messages: markers, streaming: [], hasMore: false };
+      if (route.startsWith("bots/collaborations")) return { collaborations: [] };
+      return {};
+    });
+    await act(async () => { root.render(createElement(AgentDesktop)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect([...container.querySelectorAll(".cli-dispatch-label")].map(label => label.textContent)).toEqual([
+      "NexAgent 已完成", "NexAgent 失败", "NexAgent 已取消", "NexAgent 已完成", "NexAgent 失败", "NexAgent 权限待审核",
+    ]);
+    expect(container.querySelectorAll("button.cli-dispatch-link")).toHaveLength(markers.length);
+  });
+
   it("optimistically clears sidebar unread badge on window focus while agents/read is still in flight", async () => {
     let focused = false;
     vi.spyOn(document, "hasFocus").mockImplementation(() => focused);

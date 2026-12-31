@@ -103,8 +103,10 @@ impl PgWrite {
         let group = origin.group.as_deref().ok_or(CoreError::Forbidden)?;
         // File reads recheck the delivery and membership after OSS I/O.
         let r = self.load_room(port, group, action != "group.file").await?;
-        let (bot,root,route):(String,String,String)=sqlx::query_as("SELECT d.bot_id,d.root_id,m.route FROM app.group_deliveries d
-          JOIN app.group_roots r ON r.wid=d.wid AND r.id=d.root_id JOIN app.group_messages m ON m.wid=d.wid AND m.id=d.message_id
+        type LiveDelivery = (String, String, String, String, Option<String>, Option<i64>);
+        let (bot, root, route, message_id, bound, sent): LiveDelivery = sqlx::query_as(
+          "SELECT d.bot_id,d.root_id,m.route,d.message_id,d.dispatch_id,d.dispatch_sent_at FROM app.group_deliveries d
+          JOIN app.group_roots r ON r.wid=d.wid AND r.id=d.root_id JOIN app.group_messages m ON (m.wid,m.id,m.group_id,m.root_id)=(d.wid,d.message_id,d.group_id,d.root_id)
           JOIN app.tasks t ON t.wid=d.wid AND t.id=d.task_id AND t.bot_id=d.bot_id
           WHERE d.wid=$1 AND d.group_id=$2 AND d.task_id=$3 AND d.status='running' AND r.stopped=0 AND m.deleted_at IS NULL AND t.ended_at IS NULL")
           .bind(wid).bind(group).bind(task).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(403,INACTIVE))?;
@@ -129,18 +131,29 @@ impl PgWrite {
             {
                 return Err(error(403, "只能操作本群派出的会话，请用 cli.start 新建"));
             }
-            if action == "cli.send"
-                && input["title"].as_str().is_none_or(|s| s.trim().is_empty())
-                && !port
-                    .dispatch(
-                        self,
-                        group,
-                        "validate-followup",
-                        json!({"key":key,"botId":bot,"dispatchId":input["dispatchId"]}),
-                    )
-                    .await?
+            if (action == "cli.send" && input["title"].as_str().is_none_or(|s| s.trim().is_empty()))
+                || action == "cli.review"
             {
-                return Err(invalid("群派活必须带 title，续派请核对本群 dispatchId"));
+                // A result callback may omit its own dispatchId. Never infer one
+                // from the most recent dispatch on an ordinary group turn.
+                let dispatch = match input.get("dispatchId") {
+                    Some(id) => id.as_str(),
+                    None => bound.as_deref(),
+                };
+                if dispatch.is_none()
+                    || (bound.is_some() && (bound.as_deref() != dispatch || sent.is_none()))
+                    || !port
+                        .dispatch(
+                            self,
+                            group,
+                            "validate-followup",
+                            json!({"key":key,"botId":bot,"dispatchId":dispatch,
+                                   "sentAt":sent,"rootId":root,"messageId":message_id}),
+                        )
+                        .await?
+                {
+                    return Err(invalid("请核对本群 dispatchId，新派活须带 title"));
+                }
             }
             if matches!(action, "cli.start" | "cli.send")
                 || action == "cli.review" && input["verdict"] == "rework"
