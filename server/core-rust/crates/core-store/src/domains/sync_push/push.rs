@@ -42,15 +42,14 @@ impl<M: Send> PgTx<M> {
         .await
         .map_err(db_error)?;
         let withdraw_due: Option<i64> = sqlx::query_scalar(
-            "SELECT min(GREATEST(q.due_at, d.withdraw_last_sent_at + $2))
+            "SELECT min(GREATEST(q.due_at, d.withdraw_last_sent_at + $2, d.withdraw_retry_at))
              FROM app.push_withdraw_queue q
              JOIN app.apns_devices d ON (d.wid, d.token_hash) = (q.wid, q.token_hash)
              WHERE q.wid=$1 AND q.batch_id IS NULL
-               AND 'withdraw' = ANY(d.features) AND d.retry_after <= $3",
+               AND 'withdraw' = ANY(d.features)",
         )
         .bind(w)
         .bind(WITHDRAW_MIN_INTERVAL_MS)
-        .bind(now)
         .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
@@ -91,11 +90,11 @@ impl<M: Send> PgTx<M> {
             "SELECT session_id,environment='sandbox',
  CASE WHEN $8 THEN start_token WHEN $4 THEN activity_token ELSE token_ciphertext END FROM app.apns_devices
  WHERE wid=$1 AND binding=$2 AND (CASE
- WHEN $8 THEN start_hash=$3 AND start_token IS NOT NULL AND retry_after<=$5 AND ($6::bigint IS NULL OR activity_seq=$6)
+ WHEN $8 THEN start_hash=$3 AND start_token IS NOT NULL AND activity_start_retry_at<=$5 AND ($6::bigint IS NULL OR activity_seq=$6)
    AND (activity_hash IS NULL OR activity_token IS NULL
         OR (CASE WHEN activity_token_at > 0 THEN activity_token_at ELSE updated_at END) + $9 <= $5)
  WHEN $4 THEN activity_hash=$3 AND activity_token IS NOT NULL AND ($6::bigint IS NULL OR activity_seq=$6)
- WHEN $7 THEN token_hash=$3 AND retry_after<=$5 AND 'withdraw'=ANY(features)
+ WHEN $7 THEN token_hash=$3 AND withdraw_retry_at<=$5 AND 'withdraw'=ANY(features)
  ELSE token_hash=$3 AND retry_after<=$5 AND alerts_enabled END)",
         )
         .bind(wid)
@@ -304,6 +303,8 @@ impl PgWrite {
              start_token=$22,start_hash=$23,rules_json=$24,features=$25,
              activity_token_at=CASE WHEN $14 IS NOT NULL AND d.activity_hash IS DISTINCT FROM $14 THEN $12 ELSE d.activity_token_at END,
              activity_dismissed_round=CASE WHEN $14 IS NOT NULL THEN false WHEN d.activity_hash IS NOT NULL AND $14 IS NULL AND d.activity_had_active THEN true ELSE d.activity_dismissed_round END,
+             activity_start_retry_at=CASE WHEN d.session_id=$6 AND d.environment=$8 AND d.start_hash IS NOT DISTINCT FROM $23 THEN d.activity_start_retry_at ELSE 0 END,
+             withdraw_retry_at=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.withdraw_retry_at ELSE 0 END,
              last_error=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.last_error END,
              retry_after=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.retry_after ELSE 0 END
              WHERE wid=$1 AND token_hash=$2 AND workspace_id=$4 AND owner_user_id=$5 AND binding=$26"
@@ -383,13 +384,15 @@ impl PgWrite {
                     .map_err(db_error)?;
                     sqlx::query(
                         "UPDATE app.apns_devices
-                         SET withdraw_last_sent_at=GREATEST(withdraw_last_sent_at, $4)
+                         SET withdraw_last_sent_at=GREATEST(withdraw_last_sent_at, $4),
+                             withdraw_retry_at=CASE WHEN $5 THEN 0 ELSE withdraw_retry_at END
                          WHERE wid=$1 AND binding=$2 AND token_hash=$3",
                     )
                     .bind(w)
                     .bind(p.version)
                     .bind(&p.digest)
                     .bind(now)
+                    .bind(matches!(result, ProviderResult::Accepted))
                     .execute(self.connection())
                     .await
                     .map_err(db_error)?;
@@ -452,7 +455,7 @@ impl PgWrite {
                     sqlx::query(
                         "UPDATE app.apns_devices
                          SET withdraw_last_sent_at=GREATEST(withdraw_last_sent_at, $4),
-                             retry_after=GREATEST(retry_after, $5)
+                             withdraw_retry_at=GREATEST(withdraw_retry_at, $5)
                          WHERE wid=$1 AND binding=$2 AND token_hash=$3",
                     )
                     .bind(w)
@@ -478,13 +481,15 @@ impl PgWrite {
                             "UPDATE app.apns_devices
                              SET activity_start_at=GREATEST(activity_start_at,$4),
                                  activity_start_round=true,
-                                 activity_last_sent_at=GREATEST(activity_last_sent_at,$4)
+                                 activity_last_sent_at=GREATEST(activity_last_sent_at,$4),
+                                 activity_start_retry_at=CASE WHEN $5 THEN 0 ELSE activity_start_retry_at END
                              WHERE wid=$1 AND binding=$2 AND start_hash=$3",
                         )
                         .bind(w)
                         .bind(p.version)
                         .bind(&p.digest)
                         .bind(now)
+                        .bind(matches!(result, ProviderResult::Accepted))
                         .execute(self.connection())
                         .await
                         .map_err(db_error)?;
@@ -503,7 +508,9 @@ impl PgWrite {
                     }
                     ProviderResult::NotExecuted => {
                         sqlx::query(
-                            "UPDATE app.apns_devices SET activity_start_round=false
+                            "UPDATE app.apns_devices
+                             SET activity_start_round=false,
+                                 activity_had_active=CASE WHEN activity_hash IS NULL THEN false ELSE activity_had_active END
                              WHERE wid=$1 AND binding=$2 AND start_hash=$3 AND activity_seq=$4",
                         )
                         .bind(w)
@@ -515,18 +522,21 @@ impl PgWrite {
                         .map_err(db_error)?;
                     }
                     ProviderResult::Rejected(code) => {
-                        let retry = now + if code >= 500 { 900000 } else { 60000 };
+                        // Explicit rejection means no card was started: never touch
+                        // activity_start_at (no 8h no-token lockout) and never touch
+                        // retry_after/last_error (must not block ordinary alerts).
+                        let backoff = if code >= 500 { 900_000 } else { 60_000 };
+                        let retry = now + backoff.max(LIVE_START_COOLDOWN_MS);
                         sqlx::query(
                             "UPDATE app.apns_devices
-                             SET activity_start_at=GREATEST(activity_start_at,$4),
-                                 activity_start_round=true,
-                                 retry_after=GREATEST(retry_after,$5)
+                             SET activity_start_retry_at=GREATEST(activity_start_retry_at,$4),
+                                 activity_start_round=false,
+                                 activity_had_active=CASE WHEN activity_hash IS NULL THEN false ELSE activity_had_active END
                              WHERE wid=$1 AND binding=$2 AND start_hash=$3",
                         )
                         .bind(w)
                         .bind(p.version)
                         .bind(&p.digest)
-                        .bind(now)
                         .bind(retry)
                         .execute(self.connection())
                         .await
@@ -750,7 +760,7 @@ impl PgWrite {
              FROM app.push_withdraw_queue q
              JOIN app.apns_devices d ON (d.wid, d.token_hash) = (q.wid, q.token_hash)
              WHERE q.wid=$1 AND q.batch_id IS NULL AND q.due_at<=$2
-               AND d.bundle_id=$3 AND d.retry_after<=$2
+               AND d.bundle_id=$3 AND d.withdraw_retry_at<=$2
                AND 'withdraw' = ANY(d.features)
                AND d.withdraw_last_sent_at + $4 <= $2
                AND NOT EXISTS (
@@ -949,9 +959,9 @@ pub struct ActivityDevice {
     pub activity_waiting_sig: String,
     pub activity_had_active: bool,
     pub activity_start_at: i64,
+    pub activity_start_retry_at: i64,
     pub activity_start_round: bool,
     pub activity_dismissed_round: bool,
-    pub retry_after: i64,
 }
 pub struct ActivityContext<'a> {
     pub state: &'a serde_json::Value,
@@ -972,7 +982,7 @@ impl<M: Send> PgTx<M> {
                         session_id,activity_bot_enabled,activity_cli_enabled,appearance,updated_at,
                         activity_fingerprint,activity_last_sent_at,activity_token_at,
                         activity_waiting_sig,activity_had_active,activity_start_at,
-                        activity_start_round,activity_dismissed_round,retry_after
+                        activity_start_retry_at,activity_start_round,activity_dismissed_round
                  FROM app.apns_devices
                  WHERE wid=$1 AND bundle_id=$2
                    AND (activity_bot_enabled OR activity_cli_enabled)
@@ -1015,13 +1025,15 @@ impl<M: Send> PgTx<M> {
                         .try_get("activity_had_active")
                         .map_err(db_error)?,
                     activity_start_at: row.try_get("activity_start_at").map_err(db_error)?,
+                    activity_start_retry_at: row
+                        .try_get("activity_start_retry_at")
+                        .map_err(db_error)?,
                     activity_start_round: row
                         .try_get("activity_start_round")
                         .map_err(db_error)?,
                     activity_dismissed_round: row
                         .try_get("activity_dismissed_round")
                         .map_err(db_error)?,
-                    retry_after: row.try_get("retry_after").map_err(db_error)?,
                 });
             }
             if !more {
@@ -1327,7 +1339,7 @@ impl PgWrite {
             && !device.activity_had_active
             && !device.activity_start_round
             && !device.activity_dismissed_round
-            && device.retry_after <= at
+            && device.activity_start_retry_at <= at
             && cooldown_ok
             && lockout_ok
         {

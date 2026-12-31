@@ -1910,3 +1910,230 @@ async fn withdraw_clears_unbatched_and_strips_post_batch_deliveries_with_timesta
     })
     .await;
 }
+
+#[tokio::test]
+async fn separate_start_and_withdraw_backoffs_never_block_alerts_or_lock_start_for_8h() {
+    use core_domain::domains::sync_push::LIVE_START_COOLDOWN_MS;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[32; 32]).unwrap();
+        let now = now_ms();
+        let exp = now + 3_600_000;
+        let tok = "b1".repeat(32);
+        let start_tok = "b2".repeat(32);
+
+        for code in [400_u16, 429, 503] {
+            let sess = format!("sess-iso-{code}");
+            let ver = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": tok, "startToken": start_tok, "platform": "ios",
+                    "environment": "sandbox", "bundleId": "example",
+                    "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                    "features": ["withdraw"]
+                }),
+                "example",
+            )
+            .unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.register_push(&sess, &client(), &reg, &cipher, ver)
+                .await
+                .unwrap();
+
+            // 1. live:start Rejected(code) must NOT block card: alerts or set retry_after/last_error.
+            let start_ref = PushRef {
+                channel: Channel::Activity,
+                version: ver,
+                digest: hash(&start_tok),
+                event: "live:start:0".into(),
+                expires_ms: exp,
+            };
+            tx.push_result(&start_ref, ProviderResult::Rejected(code))
+                .await
+                .unwrap();
+            let card_ref = PushRef {
+                channel: Channel::Apns,
+                version: ver,
+                digest: hash(&tok),
+                event: format!("card:after-start-{code}"),
+                expires_ms: exp,
+            };
+            assert!(
+                tx.push_address(&card_ref).await.unwrap().is_some(),
+                "live:start Rejected({code}) must not block card: push_address"
+            );
+            assert!(
+                tx.push_alert_device(ver, &hash(&tok), &sess, now_ms())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "live:start Rejected({code}) must not block push_alert_device"
+            );
+            assert_eq!(
+                tx.push_status(&sess, "example", now_ms()).await.unwrap(),
+                Some(false),
+                "live:start Rejected({code}) must not touch retry_after/last_error"
+            );
+            assert!(
+                tx.push_address(&start_ref).await.unwrap().is_none(),
+                "live:start Rejected({code}) must still back off live:start itself"
+            );
+
+            // Rejected start must NOT trigger 8h no-token lockout: after backoff+10m (16 min),
+            // a new remote start must be allowed again!
+            let active_state = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+            let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+            tx.schedule_activity(&dev, &active_state, now_ms() + 16 * 60_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let start_seq_after: i64 = sqlx::query_scalar(
+                "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+            )
+            .bind(db.wid)
+            .bind(hash(&tok))
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(
+                start_seq_after >= 1,
+                "live:start Rejected({code}) must NOT lock out remote start for 8h"
+            );
+
+            // 2. withdraw Rejected(code) must NOT block card: alerts or set retry_after/last_error.
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let w_ref = PushRef {
+                channel: Channel::Apns,
+                version: ver,
+                digest: hash(&tok),
+                event: format!("withdraw:{}", Uuid::new_v4()),
+                expires_ms: exp,
+            };
+            tx.push_result(&w_ref, ProviderResult::Rejected(code))
+                .await
+                .unwrap();
+            assert!(
+                tx.push_address(&card_ref).await.unwrap().is_some(),
+                "withdraw Rejected({code}) must not block card: push_address"
+            );
+            assert!(
+                tx.push_alert_device(ver, &hash(&tok), &sess, now_ms())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "withdraw Rejected({code}) must not block push_alert_device"
+            );
+            assert_eq!(
+                tx.push_status(&sess, "example", now_ms()).await.unwrap(),
+                Some(false),
+                "withdraw Rejected({code}) must not touch retry_after/last_error"
+            );
+            assert!(
+                tx.push_address(&w_ref).await.unwrap().is_none(),
+                "withdraw Rejected({code}) must still back off withdraw itself"
+            );
+            tx.commit().await.unwrap();
+        }
+
+        // 3. Reverse direction: ordinary alert Rejected(503) sets retry_after,
+        // which must NOT block live:start or withdraw!
+        let ver_rev = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-rev", &client(), &reg, &cipher, ver_rev)
+            .await
+            .unwrap();
+        let alert_ref = PushRef {
+            channel: Channel::Apns,
+            version: ver_rev,
+            digest: hash(&tok),
+            event: "card:fail-503".into(),
+            expires_ms: exp,
+        };
+        tx.push_result(&alert_ref, ProviderResult::Rejected(503))
+            .await
+            .unwrap();
+        assert!(
+            tx.push_address(&alert_ref).await.unwrap().is_none(),
+            "ordinary alert itself is backed off after 503"
+        );
+        let start_ref = PushRef {
+            channel: Channel::Activity,
+            version: ver_rev,
+            digest: hash(&start_tok),
+            event: "live:start:0".into(),
+            expires_ms: exp,
+        };
+        let w_ref = PushRef {
+            channel: Channel::Apns,
+            version: ver_rev,
+            digest: hash(&tok),
+            event: format!("withdraw:{}", Uuid::new_v4()),
+            expires_ms: exp,
+        };
+        assert!(
+            tx.push_address(&start_ref).await.unwrap().is_some(),
+            "ordinary alert retry_after must NOT block live:start"
+        );
+        assert!(
+            tx.push_address(&w_ref).await.unwrap().is_some(),
+            "ordinary alert retry_after must NOT block withdraw"
+        );
+
+        // 4. Unknown on live:start STILL counts as sent and locks out for 8h when no token returns.
+        tx.push_result(&start_ref, ProviderResult::Unknown)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.apns_devices SET activity_had_active=false, activity_start_round=false WHERE wid=app.current_wid()",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+        let active_state = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+        tx.schedule_activity(
+            &dev,
+            &active_state,
+            now_ms() + LIVE_START_COOLDOWN_MS + 300_000,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let seq_after_unknown: i64 = sqlx::query_scalar(
+            "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            seq_after_unknown, 0,
+            "Unknown on live:start must still enforce 8h no-token lockout"
+        );
+    })
+    .await;
+}

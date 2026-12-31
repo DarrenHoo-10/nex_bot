@@ -13,9 +13,11 @@ ALTER TABLE app.apns_devices
   ADD COLUMN IF NOT EXISTS activity_waiting_sig text NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS activity_had_active boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS activity_start_at bigint NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS activity_start_retry_at bigint NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS activity_start_round boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS activity_dismissed_round boolean NOT NULL DEFAULT false,
-  ADD COLUMN IF NOT EXISTS withdraw_last_sent_at bigint NOT NULL DEFAULT 0;
+  ADD COLUMN IF NOT EXISTS withdraw_last_sent_at bigint NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS withdraw_retry_at bigint NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS apns_devices_start_hash
   ON app.apns_devices(wid, start_hash)

@@ -564,7 +564,7 @@ impl<M: Send> PgTx<M> {
                  WHERE wid=$1 AND binding=$2 AND start_hash=$3 AND session_id=$4
                    AND start_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
                    AND ($5::bigint IS NULL OR activity_seq=$5)
-                   AND retry_after <= $6
+                   AND activity_start_retry_at <= $6
                    AND (activity_hash IS NULL OR activity_token IS NULL
                         OR (CASE WHEN activity_token_at > 0 THEN activity_token_at ELSE updated_at END) + $7 <= $6)",
             )
