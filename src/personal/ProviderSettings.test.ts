@@ -44,8 +44,8 @@ describe("Model and long-term memory settings", () => {
     if (category === "library") return root.render(createElement(LibraryPreferences, { state, openMemories: vi.fn() }));
     root.render(createElement(ModelSettingsPanels, { state, category, sectionId: "settings", refresh }));
   });
-  beforeEach(() => {
-    let record = { enabled: 0, model: "", fallbackModel: "", version: 1, totalTokens: 123, incomplete: false };
+  function mockMemory(initial: Record<string, unknown> = {}) {
+    let record = { enabled: 0, model: "", fallbackModel: "", version: 1, totalTokens: 123, incomplete: false, ...initial };
     fixture.api.mockImplementation(async (route: string, change: Partial<typeof record>) => {
       if (route === "memory/settings") record = { ...record, ...change, enabled: Number(change.enabled), version: record.version + 1 };
       if (route === "memory/settings" || route === "memory/summary") return record;
@@ -54,7 +54,16 @@ describe("Model and long-term memory settings", () => {
       if (route === "memory/retrieval") return { embedding: { source: "disabled" }, rerank: { source: "disabled" } };
       return { selection: null, available: false, version: 0 };
     });
-  });
+  }
+  beforeEach(() => mockMemory());
+  async function selectMemory(label: string, name: string) {
+    await act(async () => button(label).click());
+    const option = [...container.querySelectorAll<HTMLElement>('.nb-select-list [role="option"]')]
+      .find(row => row.textContent === name);
+    expect(option).toBeDefined();
+    await act(async () => option!.click());
+  }
+  const memoryWrites = () => fixture.api.mock.calls.filter(([route]) => route === "memory/settings").map(([, body]) => body);
   it("chooses a workspace approval provider, saves replacement rules and restores the defaults", async () => {
     let config = { version: 0, enabled: false, selection: null, script: "", defaultScript: "默认规则", available: true };
     vi.stubGlobal("fetch", async (url: string, options: RequestInit) => {
@@ -121,6 +130,60 @@ describe("Model and long-term memory settings", () => {
     await act(async () => button("选择备用模型").click());
     await act(async () => button("不使用备用模型").click());
     expect(fixture.api).toHaveBeenCalledWith("memory/settings", { enabled: true, fallbackModel: "", fallbackConnectionId: null, version: 4 });
+  });
+  it("uses the existing model as the organizer's fallback without replacing the separate backup", async () => {
+    mockMemory({
+      enabled: 1, model: "memory-id", modelConnectionId: primary.id, fallbackModel: "backup", fallbackConnectionId: primary.id,
+      organizers: [{ id: "first", name: "示例助手 A" }, { id: "custom", name: "示例助手 B" }],
+      platformMemory: { available: true, label: "平台 A" },
+    });
+    await render("library");
+    expect(button("记忆处理").textContent).toBe("自定义模型");
+    await selectMemory("记忆处理", "外部助手 · 示例助手 B");
+    expect(button("选择兜底模型").textContent).toContain("合成记忆模型 · CPA");
+    await act(async () => button("高级").click());
+    expect(button("选择整理助手")).toBeUndefined();
+    expect(button("选择备用模型").textContent).toContain("backup · CPA");
+    await act(async () => button("选择兜底模型").click());
+    await pickOption("chat");
+    await selectMemory("兜底来源", "平台模型");
+    expect(button("记忆处理").textContent).toBe("外部助手 · 示例助手 B");
+    expect(container.textContent).toContain("平台 A");
+    expect(button("选择备用模型")).toBeUndefined();
+    await selectMemory("记忆处理", "自定义模型");
+    expect(button("兜底来源")).toBeUndefined();
+    expect(button("选择记忆模型").textContent).toContain("chat · CPA");
+    expect(button("选择备用模型").textContent).toContain("backup · CPA");
+    expect(memoryWrites()).toEqual([
+      { enabled: true, organizerBotId: "custom", version: 1 },
+      { enabled: true, model: "chat", modelConnectionId: primary.id, version: 2 },
+      { enabled: true, memoryModelSource: "platform", version: 3 },
+      { enabled: true, memoryModelSource: "custom", organizerBotId: null, version: 4 },
+    ]);
+  });
+  it("keeps a saved external assistant selected even when the fallback is a platform model", async () => {
+    mockMemory({
+      enabled: 1, organizerBotId: "a", organizers: [{ id: "a", name: "示例助手 A" }],
+      memoryModelSource: "platform", platformMemory: { available: true, label: "平台 A" },
+    });
+    await render("library");
+    expect(button("记忆处理").textContent).toBe("外部助手 · 示例助手 A");
+    expect(button("兜底来源").textContent).toBe("平台模型");
+    expect(memoryWrites()).toEqual([]);
+    await selectMemory("记忆处理", "平台模型");
+    expect(button("兜底来源")).toBeUndefined();
+    expect(memoryWrites()).toEqual([{ enabled: true, organizerBotId: null, memoryModelSource: "platform", version: 1 }]);
+  });
+  it("lets users leave an unavailable assistant without automatically picking a replacement", async () => {
+    mockMemory({ enabled: 1, organizerBotId: "removed", organizers: [], memoryModelSource: "platform" });
+    await render("library");
+    expect(button("记忆处理").textContent).toContain("外部助手不可用");
+    expect(container.textContent).toContain("平台模型暂不可用");
+    expect(memoryWrites()).toEqual([]);
+    await selectMemory("记忆处理", "自定义模型");
+    expect(button("选择记忆模型")).toBeDefined();
+    expect(button("记忆处理")).toBeUndefined();
+    expect(memoryWrites()).toEqual([{ enabled: true, organizerBotId: null, memoryModelSource: "custom", version: 1 }]);
   });
   it("asks before stopping automatic collection without changing reminder settings", async () => {
     await render("library");

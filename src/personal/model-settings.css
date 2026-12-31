@@ -446,6 +446,7 @@
 .library-preferences .ms-row::before { display: none; }
 .library-preferences .ms-row-left { flex-shrink: 1; }
 .library-preferences .ms-row-sub { white-space: normal; overflow-wrap: anywhere; }
+.library-preferences .memory-fallback-note { margin: -6px 14px 8px; }
 .library-preferences .ms-row > .ms-row-title { flex: none; }
 .library-preferences .ms-row > .ms-row-title-wrap { flex: 1; }
 .library-preferences .ms-row .nb-select-trigger {

@@ -105,5 +105,20 @@ final class ModelSelectionTests: XCTestCase {
         XCTAssertEqual(source["memoryModelSource"] as? String, "platform")
         XCTAssertNil(source["modelConnectionId"])
         XCTAssertNil(source["model"])
+        XCTAssertNil(source["organizerBotId"], "a fallback source change keeps the assistant")
+
+        _ = try await store.saveMemorySettings(enabled: true, organizerBotId: "external-1", version: 6)
+        let assistant = core.recorded("/api/memory/settings")[5].json
+        XCTAssertEqual(assistant["organizerBotId"] as? String, "external-1")
+        XCTAssertNil(assistant["memoryModelSource"])
+        XCTAssertNil(assistant["model"])
+        XCTAssertNil(assistant["fallbackModel"])
+
+        _ = try await store.saveMemorySettings(enabled: true, organizerBotId: "", memoryModelSource: "custom", version: 6)
+        let direct = core.recorded("/api/memory/settings")[6].json
+        XCTAssertEqual(direct["organizerBotId"] as? String, "", "clear the assistant in the same update")
+        XCTAssertEqual(direct["memoryModelSource"] as? String, "custom")
+        XCTAssertNil(direct["model"])
+        XCTAssertNil(direct["fallbackModel"])
     }
 }
