@@ -272,6 +272,7 @@ type Bridge = {
   installUpdate?(): Promise<void>;
   cancelUpdateWait?(): Promise<void>;
   recheckUpdate?(): Promise<void>;
+  verifyUpdateHistory?(): Promise<boolean>;
   onUpdateState?(callback: (state: ClientUpdateState) => void): (() => void) | void;
   copySensitive?(text: string): Promise<void>;
   showLinkContextMenu?(target: string): Promise<void>;

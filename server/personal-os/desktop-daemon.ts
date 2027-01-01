@@ -124,6 +124,7 @@ export {
 };
 
 export const DAEMON_REFRESH_LEAD_MS = 30 * 60_000;
+export { recoverRevokedHistory } from "./revoked-history.ts";
 const REFRESH_RETRY_BACKOFF_MS = 60_000;
 
 export interface SafeStorageLike {

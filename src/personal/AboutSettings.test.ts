@@ -44,6 +44,25 @@ it("keeps Windows blockers visible in About and exposes no raw diagnostic fields
   write.mockRestore();
 });
 
+it("keeps historical verification explicit, separate from recheck and limited to ready Windows scope issues", async () => {
+  const verifyUpdateHistory = vi.fn().mockResolvedValue(false);
+  const recheckUpdate = vi.fn();
+  Object.assign(f.desktop!, { platform: "win32", verifyUpdateHistory, recheckUpdate });
+  await render();
+  const button = () => Array.from(host.querySelectorAll("button")).find(b => b.textContent === "核验旧记录");
+  await act(async () => emit({ status: "ready", version: "0.9.124", issue: "cleanup" }));
+  expect(button()).toBeUndefined();
+  await act(async () => emit({ status: "ready", version: "0.9.124", issue: "scope" }));
+  expect(verifyUpdateHistory).not.toHaveBeenCalled();
+  await act(async () => button()!.click());
+  expect(verifyUpdateHistory).toHaveBeenCalledWith();
+  expect(host.textContent).toContain("旧记录已保留");
+  expect(recheckUpdate).not.toHaveBeenCalled();
+  expect(f.desktop!.installUpdate).not.toHaveBeenCalled();
+  await act(async () => emit({ status: "error", issue: "scope" }));
+  expect(button()).toBeUndefined();
+});
+
 it("collapses blockers at 5 seconds, pauses on focus, and announces a committed update once for 3 seconds", async () => {
   Object.assign(f.desktop!, { platform: "win32" });
   vi.useFakeTimers();
