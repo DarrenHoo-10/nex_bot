@@ -1962,11 +1962,29 @@ class Repository(
         core.send(botId = botId, text = text, clientId = UUID.randomUUID().toString())
     }
 
+    private fun savedConnectionForNotification(): StoredConnection? = synchronized(persistenceLock) {
+        val current = _state.value
+        if (current.phase != Phase.Starting || current.connection != null) return@synchronized null
+        val saved = store.load() ?: return@synchronized null
+        if (saved.origin.isBlank() || saved.token.isBlank() || clock() >= saved.expiresAt) return@synchronized null
+        val persistedEpoch = store.webStorageEpoch()
+        val persistedPending = store.loadPendingCleanupNamespaces()
+        val stale = saved.storageEpoch < persistedEpoch ||
+            workspaceCleanupNamespaces(saved).any { it in persistedPending }
+        if (stale) null else saved
+    }
+
     private fun verifiedClientForNotification(expectedAccountDigest: String): CoreClient {
-        if (!isSameAccountDigest(expectedAccountDigest)) {
+        if (isSameAccountDigest(expectedAccountDigest)) {
+            client?.let { return it }
+        }
+        val saved = savedConnectionForNotification()
+            ?: throw CoreException(401, "登录已失效", code = "unauthorized")
+        val savedDigest = notificationAccountDigest(saved.origin, saved.publicCoreId, saved.sessionId)
+        if (savedDigest != expectedAccountDigest) {
             throw CoreException(401, "登录已失效", code = "unauthorized")
         }
-        return client ?: throw CoreException(401, "登录已失效", code = "unauthorized")
+        return clientFactory(saved.origin).also { it.useToken(saved.token) }
     }
 
     fun areSystemNotificationsEnabled(): Boolean = notifier.isSystemEnabled()
@@ -1980,6 +1998,17 @@ class Repository(
 
     fun isSameAccountDigest(digest: String?): Boolean =
         !digest.isNullOrBlank() && digest == currentAccountDigest()
+
+    /**
+     * Checks account isolation for notification quick actions, falling back to the persisted
+     * connection when the Android process was cold-started solely for a BroadcastReceiver.
+     */
+    fun isSameAccountDigestForNotification(digest: String?): Boolean {
+        if (digest.isNullOrBlank()) return false
+        if (isSameAccountDigest(digest)) return true
+        val saved = savedConnectionForNotification() ?: return false
+        return digest == notificationAccountDigest(saved.origin, saved.publicCoreId, saved.sessionId)
+    }
 
     fun isCliSessionSuppressedInForeground(sessionKey: String): Boolean =
         foreground && (activeTarget as? NotificationTarget.CliSession)?.sessionKey == sessionKey

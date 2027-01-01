@@ -154,19 +154,29 @@ impl<M> PgTx<M> {
             return Ok(vec![]);
         }
         sqlx::query_as(
-            "SELECT session_key, digest_json
+            "SELECT t.session_key, t.digest_json
              FROM (
-               SELECT session_key, digest_json, outcome, started_at, legacy_seq,
-                      ROW_NUMBER() OVER (PARTITION BY session_key ORDER BY started_at DESC, legacy_seq DESC) AS rn,
-                      ROW_NUMBER() OVER (
-                        PARTITION BY session_key, CASE WHEN outcome = 'end' THEN 1 ELSE 0 END
-                        ORDER BY started_at DESC, legacy_seq DESC
-                      ) AS end_rn
-               FROM app.cli_agent_turns
-               WHERE wid=app.current_wid() AND session_key=ANY($1)
+               SELECT k.session_key, d.digest_json, d.started_at, d.legacy_seq
+               FROM UNNEST($1::text[]) AS k(session_key)
+               CROSS JOIN LATERAL (
+                 SELECT digest_json, started_at, legacy_seq
+                 FROM app.cli_agent_turns
+                 WHERE wid=app.current_wid() AND session_key=k.session_key
+                 ORDER BY started_at DESC, legacy_seq DESC
+                 LIMIT 1
+               ) d
+               UNION
+               SELECT k.session_key, d.digest_json, d.started_at, d.legacy_seq
+               FROM UNNEST($1::text[]) AS k(session_key)
+               CROSS JOIN LATERAL (
+                 SELECT digest_json, started_at, legacy_seq
+                 FROM app.cli_agent_turns
+                 WHERE wid=app.current_wid() AND session_key=k.session_key AND outcome='end'
+                 ORDER BY started_at DESC, legacy_seq DESC
+                 LIMIT 1
+               ) d
              ) t
-             WHERE rn = 1 OR (outcome = 'end' AND end_rn = 1)
-             ORDER BY session_key, started_at DESC, legacy_seq DESC",
+             ORDER BY t.session_key, t.started_at DESC, t.legacy_seq DESC",
         )
         .bind(keys)
         .fetch_all(self.connection())
@@ -232,7 +242,9 @@ impl<M> PgTx<M> {
                AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'
                AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions'
                AND (d.book_id IS NULL OR (k.owner_user_id=$1 AND k.scope='workspace' AND k.workspace_id='personal' AND k.status='active'))
-               AND {}",
+               AND {}
+             ORDER BY GREATEST(d.updated_at, p.updated_at) DESC
+             LIMIT 500",
             crate::domains::memory::DOCUMENT_VISIBLE
         );
         let rows: Vec<(
@@ -305,7 +317,7 @@ impl<M> PgTx<M> {
              WHERE wid=app.current_wid()
                AND repo_root IS NOT NULL
                AND repo_root <> ''
-             ORDER BY last_activity_at ASC
+             ORDER BY last_activity_at DESC
              LIMIT 5000",
         )
         .fetch_all(self.connection())

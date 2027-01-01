@@ -60,18 +60,30 @@ CREATE INDEX IF NOT EXISTS push_withdraw_batch
 SELECT control.protect('app.push_withdraw_queue'), control.guard('app.push_withdraw_queue');
 
 DO $$
-DECLARE runtime_role name;
+DECLARE p record;
 BEGIN
-  FOR runtime_role IN
-    SELECT p.login FROM control.principal p JOIN pg_roles r
-      ON r.oid=p.role_oid AND r.rolname=p.login WHERE p.purpose='runtime'
-    UNION
-    SELECT p.login FROM control.shared_principal p JOIN pg_roles r
-      ON r.oid=p.role_oid AND r.rolname=p.login WHERE p.purpose='runtime'
+  FOR p IN
+    SELECT DISTINCT r.rolname, a.purpose FROM (
+      SELECT login, role_oid, purpose FROM control.principal
+      UNION ALL SELECT login, role_oid, purpose FROM control.shared_principal
+    ) a JOIN pg_catalog.pg_roles r ON r.oid = a.role_oid AND r.rolname = a.login
+    WHERE a.purpose IN ('runtime', 'shadow', 'import')
   LOOP
     EXECUTE format(
-      'GRANT SELECT, INSERT, UPDATE, DELETE ON app.push_deliveries, app.push_withdraw_queue TO %I',
-      runtime_role
+      'GRANT SELECT ON app.push_deliveries, app.push_withdraw_queue TO %I',
+      p.rolname
     );
+    IF p.purpose IN ('runtime', 'import') THEN
+      EXECUTE format(
+        'GRANT INSERT, UPDATE, DELETE ON app.push_deliveries, app.push_withdraw_queue TO %I',
+        p.rolname
+      );
+    END IF;
   END LOOP;
+  IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'nex_controller') THEN
+    GRANT SELECT, MAINTAIN ON app.push_deliveries, app.push_withdraw_queue TO nex_controller;
+  END IF;
+  IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'nex_return_reader') THEN
+    GRANT SELECT ON app.push_deliveries, app.push_withdraw_queue TO nex_return_reader;
+  END IF;
 END $$;

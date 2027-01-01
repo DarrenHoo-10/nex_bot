@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 
 /**
  * Handles Approve / Deny / Reply actions tapped directly on Android notifications.
@@ -50,14 +51,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val repository = app.repository
         val notifier = app.notifier
 
-        // Account mismatch / logged-out guard: never execute actions from an old account's notification.
-        if (!repository.isSameAccountDigest(accountDigest)) {
-            if (kind == NotificationNotifier.TARGET_CLI) notifier.cancelCliSession(targetId)
-            else notifier.cancelBot(targetId)
-            return
-        }
-        val verifiedDigest = accountDigest ?: return
-
         if (action == ACTION_REPLY && replyText.isNullOrBlank()) return
         val requestMeta = if (requestId != null && requestKind != null) {
             NotificationRequestMeta(
@@ -77,26 +70,36 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val pending = goAsync()
         scope.launch {
             try {
-                when (action) {
-                    ACTION_ALLOW, ACTION_DENY -> {
-                        val allow = action == ACTION_ALLOW
-                        val id = requestId ?: return@launch
-                        if (kind == NotificationNotifier.TARGET_CLI) {
-                            repository.answerCliRequestFromNotification(id, allow, verifiedDigest)
-                            notifier.cancelCliSession(targetId)
-                        } else {
-                            repository.decideBotApprovalFromNotification(id, requestHash, allow, verifiedDigest)
-                            notifier.cancelBot(targetId)
+                // Account mismatch / logged-out guard (works even on cold start before Repository.start()).
+                val verifiedDigest = accountDigest?.takeIf { repository.isSameAccountDigestForNotification(it) }
+                if (verifiedDigest == null) {
+                    if (kind == NotificationNotifier.TARGET_CLI) notifier.cancelCliSession(targetId)
+                    else notifier.cancelBot(targetId)
+                    return@launch
+                }
+
+                withTimeout(ACTION_TIMEOUT_MS) {
+                    when (action) {
+                        ACTION_ALLOW, ACTION_DENY -> {
+                            val allow = action == ACTION_ALLOW
+                            val id = requestId ?: return@withTimeout
+                            if (kind == NotificationNotifier.TARGET_CLI) {
+                                repository.answerCliRequestFromNotification(id, allow, verifiedDigest)
+                                notifier.cancelCliSession(targetId)
+                            } else {
+                                repository.decideBotApprovalFromNotification(id, requestHash, allow, verifiedDigest)
+                                notifier.cancelBot(targetId)
+                            }
                         }
-                    }
-                    ACTION_REPLY -> {
-                        val text = replyText ?: return@launch
-                        if (kind == NotificationNotifier.TARGET_CLI) {
-                            repository.sendCliReplyFromNotification(targetId, text, verifiedDigest)
-                            notifier.cancelCliSession(targetId)
-                        } else {
-                            repository.sendBotReplyFromNotification(targetId, text, verifiedDigest)
-                            notifier.cancelBot(targetId)
+                        ACTION_REPLY -> {
+                            val text = replyText ?: return@withTimeout
+                            if (kind == NotificationNotifier.TARGET_CLI) {
+                                repository.sendCliReplyFromNotification(targetId, text, verifiedDigest)
+                                notifier.cancelCliSession(targetId)
+                            } else {
+                                repository.sendBotReplyFromNotification(targetId, text, verifiedDigest)
+                                notifier.cancelBot(targetId)
+                            }
                         }
                     }
                 }
@@ -112,7 +115,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
                     if (kind == NotificationNotifier.TARGET_CLI) notifier.cancelCliSession(targetId)
                     else notifier.cancelBot(targetId)
                 }
-                if (repository.isSameAccountDigest(verifiedDigest)) {
+                val verifiedDigest = accountDigest?.takeIf { repository.isSameAccountDigestForNotification(it) }
+                if (verifiedDigest != null) {
                     notifier.actionFeedback(
                         kind = kind,
                         targetId = targetId,
@@ -141,6 +145,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val EXTRA_REQUEST_HASH = "com.nexorai.nexbot.extra.REQUEST_HASH"
         const val EXTRA_TITLE = "com.nexorai.nexbot.extra.TITLE"
 
+        private const val ACTION_TIMEOUT_MS = 8_000L
         private val SUPPORTED_ACTIONS = setOf(ACTION_ALLOW, ACTION_DENY, ACTION_REPLY)
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }

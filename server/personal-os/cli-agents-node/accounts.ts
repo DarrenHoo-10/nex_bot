@@ -376,6 +376,7 @@ export class CliAccountManager {
   }
 
   async agyPoolRegistration(resolved: ResolvedAccount): Promise<AgyPoolRegistration | null> {
+    if (this.removing.has(resolved.row.id)) return null;
     if (resolved.row.engine !== "agy" || !resolved.row.pool) return null;
     const saved = await loadAgyPoolToken(this.poolTokenFile(resolved.row.id));
     if (saved && saved.gatewayUrl === resolved.row.pool.gatewayUrl) return saved;
@@ -390,6 +391,7 @@ export class CliAccountManager {
 
   /** What a Claude Code launch under this account must read as command-line settings, and where to keep them. */
   claudeLaunchSettings(resolved: ResolvedAccount): { env: Record<string, string>; dir: string } | null {
+    if (this.removing.has(resolved.row.id)) throw new AccountConfigError("not_found", "账号不存在");
     if (resolved.row.engine !== "claude" || !resolved.row.api) return null;
     const secret = this.apiSecret(resolved);
     if (!secret) throw new AccountConfigError("conflict", `「${resolved.row.name}」的密钥不在这台电脑上，请重新填写`);

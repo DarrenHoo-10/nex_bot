@@ -829,19 +829,33 @@ struct CliAccountManagerSheet: View {
 
     private func accountRow(_ acc: CliAccountView) -> some View {
         let poolAction = CliAgyPool.action(for: acc)
+        let hasPrimaryAction = accountRowHasPrimaryAction(acc, poolAction: poolAction)
         return VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
+            if hasPrimaryAction {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        accountRowIdentity(acc)
+                        Spacer(minLength: 6)
+                        accountRowPrimaryAction(acc, poolAction: poolAction)
+                        accountRowMenu(acc, poolAction: poolAction)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            accountRowIdentity(acc)
+                            Spacer(minLength: 6)
+                            accountRowMenu(acc, poolAction: poolAction)
+                        }
+                        HStack(spacing: 8) {
+                            accountRowPrimaryAction(acc, poolAction: poolAction)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            } else {
                 HStack(spacing: 6) {
                     accountRowIdentity(acc)
                     Spacer(minLength: 6)
-                    accountRowTrailing(acc, poolAction: poolAction)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    accountRowIdentity(acc)
-                    HStack(spacing: 8) {
-                        accountRowTrailing(acc, poolAction: poolAction)
-                        Spacer(minLength: 0)
-                    }
+                    accountRowMenu(acc, poolAction: poolAction)
                 }
             }
             if let api = acc.api {
@@ -900,15 +914,22 @@ struct CliAccountManagerSheet: View {
             }
             if let st = cliAccountStatusLabel(acc) {
                 Text(st.text).font(.caption2.weight(.semibold)).foregroundStyle(st.color)
+                    .lineLimit(1)
                     .padding(.horizontal, 6).padding(.vertical, 1.5)
                     .background(st.color.opacity(0.12), in: Capsule())
-                    .fixedSize()
             }
         }
     }
 
+    private func accountRowHasPrimaryAction(_ acc: CliAccountView, poolAction: CliAgyPoolNextAction) -> Bool {
+        if acc.agyPool != nil {
+            return poolAction == .loginLocal || poolAction == .reconnect
+        }
+        return acc.status != .ok && acc.api == nil
+    }
+
     @ViewBuilder
-    private func accountRowTrailing(_ acc: CliAccountView, poolAction: CliAgyPoolNextAction) -> some View {
+    private func accountRowPrimaryAction(_ acc: CliAccountView, poolAction: CliAgyPoolNextAction) -> some View {
         if acc.agyPool != nil {
             if poolAction == .loginLocal {
                 Button { openAuth(defaultAgyAccount()) } label: {
@@ -945,6 +966,10 @@ struct CliAccountManagerSheet: View {
             .buttonStyle(.plain)
             .fixedSize()
         }
+    }
+
+    @ViewBuilder
+    private func accountRowMenu(_ acc: CliAccountView, poolAction: CliAgyPoolNextAction) -> some View {
         Menu {
             if !acc.isDefault {
                 Button("设为默认") { Task { await setDefault(acc) } }

@@ -1196,9 +1196,6 @@ public enum CliSessionOverview {
                doing == nil || normalizeForCompare(candidate) != normalizeForCompare(doing!) {
                 remaining = candidate
             }
-        } else if activeWorkerBrief == nil, let rawBrief,
-                  doing == nil || normalizeForCompare(rawBrief) != normalizeForCompare(doing!) {
-            remaining = rawBrief
         }
 
         // 3. Top 5 subtasks & statuses (team workers first, then direct child sessions)
