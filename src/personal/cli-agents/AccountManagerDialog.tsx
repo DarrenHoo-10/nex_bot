@@ -36,7 +36,15 @@ import {
 import { CliStream } from "./stream";
 import { AGENT_LABEL } from "./session-model";
 import { HarnessMark } from "./tokendance/HarnessMark";
-import { AccountUsage, accountDefaultLabel, accountHost, accountStatusMeta } from "./AccountWeeklyQuota";
+import {
+  AccountUsage,
+  accountDefaultLabel,
+  accountHost,
+  accountStatusMeta,
+  agyPoolAccountAction,
+  defaultAgyAccountFallback,
+  resolveInitialAccountRoute,
+} from "./AccountWeeklyQuota";
 import { saveNewSessionAccount } from "./composer-additions";
 import { providerProblem, tidyEndpoint } from "../credential-shapes";
 import { Switch } from "../ui/Switch";
@@ -127,13 +135,7 @@ export function AccountManagerDialog({
   onClose,
 }: AccountManagerDialogProps) {
   const [accounts, setAccounts] = useState<CliAccountView[]>(() => [...(initialAccounts ?? [])]);
-  const [view, setView] = useState<View>(() => {
-    if (initialAuthAccountId && initialAccounts) {
-      const found = initialAccounts.find((a) => a.id === initialAuthAccountId);
-      if (found) return found.api ? { kind: "form", engine: found.engine, editing: found } : { kind: "auth", account: found };
-    }
-    return { kind: "list" };
-  });
+  const [view, setView] = useState<View>(() => resolveInitialAccountRoute(initialAuthAccountId, initialAccounts));
   const [probing, setProbing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -141,19 +143,19 @@ export function AccountManagerDialog({
   const [copied, setCopied] = useState(false);
 
   // Form state
-  const startsWith = view.kind === "form" ? view.editing : undefined;
+  const startsWith = view.kind === "form" || view.kind === "pool" ? view.editing : undefined;
   const [name, setName] = useState(startsWith?.name ?? "");
-  const [useApi, setUseApi] = useState(Boolean(startsWith?.api));
-  const [baseUrl, setBaseUrl] = useState(startsWith?.api?.baseUrl ?? "");
+  const [useApi, setUseApi] = useState(Boolean(view.kind === "form" && startsWith?.api));
+  const [baseUrl, setBaseUrl] = useState(view.kind === "form" ? (startsWith?.api?.baseUrl ?? "") : "");
   const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState(startsWith?.api?.model ?? "");
-  const [team, setTeam] = useState(startsWith?.team === true);
+  const [model, setModel] = useState(view.kind === "form" ? (startsWith?.api?.model ?? "") : "");
+  const [team, setTeam] = useState(view.kind === "pool" ? (startsWith ? startsWith.team === true : true) : startsWith?.team === true);
   const [support, setSupport] = useState({ api: false, shell: false, pool: false });
   const [shell, setShell] = useState<{ imports: CliShellImport[]; picked: ReadonlySet<string> } | null>(null);
   const [sharedHome, setSharedHome] = useState(true);
   const [configDir, setConfigDir] = useState("");
   const [mainDir, setMainDir] = useState("");
-  const [poolUrl, setPoolUrl] = useState("");
+  const [poolUrl, setPoolUrl] = useState(view.kind === "pool" ? (startsWith?.agyPool?.gatewayUrl ?? "") : "");
   const [poolCode, setPoolCode] = useState("");
   const [poolImport, setPoolImport] = useState<CliAgyPoolLocalImport | null>(null);
   const [poolProgress, setPoolProgress] = useState<PoolConnectState | null>(null);
@@ -166,7 +168,7 @@ export function AccountManagerDialog({
   const expectedFlowRef = useRef<{ deviceId: string; accountId: string; flowId: string } | null>(null);
   const poolRunRef = useRef(0);
   const poolPendingResumeRef = useRef<(() => void) | null>(null);
-  const poolNameEditedRef = useRef(false);
+  const poolNameEditedRef = useRef(view.kind === "pool" && Boolean(startsWith));
   const onAccountsChangeRef = useRef(onAccountsChange);
   onAccountsChangeRef.current = onAccountsChange;
 
@@ -780,6 +782,7 @@ export function AccountManagerDialog({
               ) : items.map((acc) => {
                 const defaultTag = accountDefaultLabel(acc);
                 const st = accountStatusMeta(acc);
+                const poolAction = agyPoolAccountAction(acc);
                 return (
                   <div key={acc.id} className="na-acc-card">
                     <div className="na-acc-card-main">
@@ -805,13 +808,13 @@ export function AccountManagerDialog({
                           设为默认
                         </button>
                       )}
-                      {acc.agyPool && acc.status === "unauth" && /本机 Antigravity/.test(acc.statusDetail ?? "") && (
+                      {poolAction === "loginLocal" && (
                         <button
                           type="button"
                           className="na-acc-btn is-primary"
                           disabled={busy}
                           onClick={() => {
-                            const builtInAgy = accounts.find((a) => a.id === defaultCliAccountId("agy")) ?? acc;
+                            const builtInAgy = accounts.find((a) => a.id === defaultCliAccountId("agy")) ?? defaultAgyAccountFallback();
                             openAuth(builtInAgy);
                           }}
                         >
@@ -819,7 +822,7 @@ export function AccountManagerDialog({
                           登录本机
                         </button>
                       )}
-                      {acc.agyPool && (acc.status === "conflict" || (acc.status === "unauth" && !/本机 Antigravity/.test(acc.statusDetail ?? ""))) && (
+                      {poolAction === "reconnect" && (
                         <button type="button" className="na-acc-btn is-primary" disabled={busy} onClick={() => openPool(acc)}>
                           <KeyRound size={13} />
                           重新接入
