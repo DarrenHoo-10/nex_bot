@@ -18,6 +18,27 @@ public struct CliSessionOutline: Identifiable, Equatable, Sendable {
         self.guides = guides
     }
 
+    /// Whether a session's child branch should be rendered collapsed.
+    /// - Searching always expands branches so hits and their paths stay visible.
+    /// - Explicit user expand/collapse choices (`manualFolded`) take precedence over defaults.
+    /// - Archived mode preserves its legacy default (expanded).
+    /// - Recent mode ("现在", project groups, "其他") defaults to collapsed, matching web `SessionList.tsx`.
+    /// - Directory mode preserves its legacy default (open for ordinary branches, folded for completed history runs unless in the active section).
+    public static func isBranchClosed(
+        manualFolded: Bool?,
+        recentMode: Bool,
+        archivedMode: Bool,
+        activeSection: Bool = false,
+        hasHistory: Bool = false,
+        isSearching: Bool = false
+    ) -> Bool {
+        guard !isSearching else { return false }
+        if let manualFolded { return manualFolded }
+        if archivedMode { return false }
+        if recentMode { return true }
+        return !activeSection && hasHistory
+    }
+
     /// A ranked hit needs an unbroken eligible path to a root. Invalid paths
     /// are discarded as a unit, even when the hit is selected or waiting.
     public static func rows(

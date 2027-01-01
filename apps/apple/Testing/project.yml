@@ -58,6 +58,7 @@ targetTemplates:
       - path: ../Shared/WorkspaceSurface.swift
       - path: ../Shared/AgentTimelineView.swift
       - path: ../Shared/AgentSessionsView.swift
+      - path: ../Shared/AgentSidebarOverview.swift
       - path: ../Shared/AgentAttentionViews.swift
       - path: ../Shared/AgentTaskBoardView.swift
       - path: ../Shared/AgentSessionPeek.swift
@@ -145,6 +146,7 @@ targets:
       - path: ../NexBotiOS/ParitySupport.swift
       - path: ../NexBotiOS/PhoneLoops.swift
       - path: ../NexBotiOS/PhoneTaskList.swift
+      - path: ../NexBotiOS/PhoneSessionLabel.swift
       - path: ../Shared/PlushTabIcon.swift
       - path: ../NexBotiOS/Support.swift
       - path: ../NexBotiOS/ComputerPreviewModel.swift

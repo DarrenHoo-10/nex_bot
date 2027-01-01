@@ -687,10 +687,16 @@ struct AgentSessionList: View {
     }
 
     // A single choice follows the branch across both directory sort orders.
-    // Keep ordinary branches open by default and start completed runs folded.
+    // Recent mode defaults to collapsed (matching web); directory and archived keep legacy defaults.
     private func isBranchClosed(_ key: CliSessionKey, active: Bool = false) -> Bool {
-        let defaultClosed = !active && !archivedMode && model.teamIndex.historyByLead[key] != nil
-        return query.isEmpty && (foldedBranches[key] ?? defaultClosed)
+        CliSessionOutline.isBranchClosed(
+            manualFolded: foldedBranches[key],
+            recentMode: byTime,
+            archivedMode: archivedMode,
+            activeSection: active,
+            hasHistory: model.teamIndex.historyByLead[key] != nil,
+            isSearching: !query.isEmpty
+        )
     }
 
     private func copySessionID(_ session: CliSession, communication: Bool = false) {
@@ -888,7 +894,8 @@ struct AgentSessionList: View {
         deviceID: String?,
         deviceOptions: [DeviceScopeOption],
         activeDeviceID: String?,
-        totalCount: Int
+        totalCount: Int,
+        containerWidth: CGFloat = 0
     ) -> some View {
         #if os(iOS)
         Group {
@@ -920,13 +927,14 @@ struct AgentSessionList: View {
             } else {
                 HStack(spacing: 6) {
                     if !archivedMode, let onBoard {
-                        taskShortcut(action: onBoard)
+                        taskShortcut(action: onBoard, containerWidth: containerWidth)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         Text(archivedMode ? "已归档" : byTime ? "最近会话" : "项目会话")
                             .font(.headline).foregroundStyle(Theme.ink)
                             .accessibilityAddTraits(.isHeader)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Spacer(minLength: 4)
                     if !archivedMode {
                         phoneModeSwitch
                     }
@@ -1082,32 +1090,71 @@ struct AgentSessionList: View {
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private func taskShortcut(action: @escaping () -> Void) -> some View {
+    @ViewBuilder
+    private func taskShortcutLabel(detailText: String?, waiting: Bool) -> some View {
+        HStack(spacing: 5) {
+            FeltTaskMark(size: 21)
+            Text("任务")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            if let detailText {
+                Text(detailText)
+                    .font(.footnote.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(waiting ? Theme.nexAgentWarn : Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Image(systemName: "chevron.right")
+                .font(.caption2.bold())
+                .foregroundStyle(Theme.muted)
+                .accessibilityHidden(true)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .lineLimit(1)
+        .font(Theme.font(13, weight: .medium))
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func taskShortcut(action: @escaping () -> Void, containerWidth: CGFloat) -> some View {
         // Match the Agent tab's attention count. Open tasks can include the same sessions.
         let waiting = model.attentionNeedsYou ?? model.publishedWaitingCount
         let open = waiting == 0 ? model.publishedOpenTaskCount : 0
         let count = waiting > 0 ? waiting : open
         let progress = AgentSessionLayout.isPhone ? "\(open) 项进行中" : "\(open) 进行中"
         let detail = waiting > 0 ? "\(waiting) 待处理" : progress
+        let shownDetail: String? = {
+            guard count > 0 else { return nil }
+            guard containerWidth > 0 else { return detail }
+            let footnoteSize = UIFont.preferredFont(forTextStyle: .footnote).pointSize
+            let modeSwitchWidth: CGFloat = archivedMode ? 0 : (
+                OverviewTrailingMetaMetrics.measureText("最近", size: footnoteSize, weight: .semibold)
+                + OverviewTrailingMetaMetrics.measureText("目录", size: footnoteSize, weight: .semibold)
+                + 46
+            )
+            let searchWidth: CGFloat = 44
+            let headerWidth = max(0, containerWidth - 2 * WorkspaceDirectory.inset)
+            let rightWidth = modeSwitchWidth + searchWidth + (archivedMode ? 6 : 12)
+            let budget = max(0, headerWidth - rightWidth)
+            let titleWidth = OverviewTrailingMetaMetrics.measureText("任务", size: 13, weight: .medium)
+            let detailWidth = OverviewTrailingMetaMetrics.measureText(
+                detail, size: footnoteSize, weight: .medium, monospacedDigits: true
+            )
+            let countWidth = OverviewTrailingMetaMetrics.measureText(
+                String(count), size: footnoteSize, weight: .medium, monospacedDigits: true
+            )
+            // FeltTaskMark (21) + chevron (~10) + 3 * 5 HStack spacing + 2 * 8 horizontal padding + 6 safety
+            let fixedChrome = 21 + titleWidth + 10 + 15 + 16 + 6
+            if fixedChrome + detailWidth <= budget { return detail }
+            if fixedChrome + countWidth <= budget { return String(count) }
+            return nil
+        }()
         return Button(action: action) {
-            HStack(spacing: 6) {
-                FeltTaskMark(size: 21)
-                Text("任务").lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                if count > 0 {
-                    ViewThatFits(in: .horizontal) {
-                        Text(detail).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        Text(String(count)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    }
-                    .font(.footnote.weight(.medium)).monospacedDigit()
-                    .foregroundStyle(waiting > 0 ? Theme.nexAgentWarn : Theme.muted)
-                }
-                Image(systemName: "chevron.right").font(.caption2.bold())
-                    .foregroundStyle(Theme.muted).accessibilityHidden(true)
-            }
-            .lineLimit(1)
-            .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.ink)
-            .padding(.horizontal, 11).padding(.vertical, 7)
-            .frame(minHeight: 44).contentShape(Rectangle())
+            taskShortcutLabel(detailText: shownDetail, waiting: waiting > 0)
         }
         .chatPress(.row)
         .accessibilityLabel(count > 0 ? "任务，\(detail)" : "任务")
@@ -1842,6 +1889,16 @@ struct AgentSessionList: View {
                         branchWaitingLine: branchWaitingLines[node.id]
                     )
                     .padding(.vertical, 1)
+                    if let pf = pendingFork, creatingChild, !isBranchClosed(node.id) {
+                        HStack(spacing: 7) {
+                            Color.clear.frame(width: 16, height: 14)
+                            ProgressView().controlSize(.mini)
+                            Text(pf.title).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.leading, CGFloat(min(node.depth + 1, 6) * 14) + 6)
+                        .padding(.vertical, 6)
+                    }
                     if let leads = footers[node.id] { historyFooters(leads) }
                     #else
                     let rowAnchor = PeekAnchor(key: session.key, section: "flat")
@@ -2471,7 +2528,7 @@ struct AgentSessionList: View {
                     // Directory title, appearance, sorting, projects, notifications and search.
                     let manageDeviceID = single ? groups.first?.device.id : list.activeDeviceID
                     if onBoard != nil || !model.devices.isEmpty || !groups.isEmpty || archivedMode || searchOpen {
-                        directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount)
+                        directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount, containerWidth: proxy.size.width)
                             .padding(.horizontal, WorkspaceDirectory.inset)
                             .padding(.bottom, byTime ? WorkspaceDirectory.gap : 0)
                     }

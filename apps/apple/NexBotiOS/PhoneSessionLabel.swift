@@ -418,8 +418,7 @@ extension AgentSessionList {
                         }
                         .foregroundStyle(hasChildWaiting ? Theme.approval : Theme.muted)
                         .padding(.horizontal, 4)
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
+                        .contentShape(OverviewBranchHitShape())
                     }
                     .buttonStyle(.plain)
                     .disabled(autoOpen)
@@ -548,13 +547,16 @@ extension AgentSessionList {
             let branchToggleA11yLabel = (folded ? "展开 \(childCount) 个子会话" : "收起 \(childCount) 个子会话")
                 + (hasChildWaiting ? "，有待处理" : "")
 
+            let iconTone: CliTone = (AgentSessionLayout.isPhone && progress.tone == .waiting && effectiveTone != .waiting)
+                ? .waiting
+                : effectiveTone
             HStack(alignment: .top, spacing: 9) {
                 AgentEngineIcon(
                     engine: session.engine,
-                    tone: effectiveTone,
+                    tone: iconTone,
                     size: iconSize,
                     failed: isError,
-                    showStatusDot: isError || effectiveTone == .running || effectiveTone == .waiting,
+                    showStatusDot: isError || iconTone == .running || iconTone == .waiting,
                     dotHalo: dotHalo
                 )
                 .padding(.top, variant == .compact && placeFooter.isEmpty ? 1 : 2)
@@ -618,8 +620,13 @@ extension AgentSessionList {
 
                         if !placeFooter.isEmpty {
                             if let displayBrief {
-                                OverviewBriefText(brief: displayBrief, fontSize: briefSize, lineLimit: briefLines)
-                                    .allowsHitTesting(false)
+                                OverviewBriefText(
+                                    brief: displayBrief,
+                                    fontSize: briefSize,
+                                    availableWidth: textColumnWidth,
+                                    lineLimit: briefLines
+                                )
+                                .allowsHitTesting(false)
                             }
                             footerRow(
                                 left: placeFooter,
@@ -646,8 +653,13 @@ extension AgentSessionList {
                                 trailingMeta(timeText: timeText, hasChildWaiting: hasChildWaiting)
                             }
                         } else if let displayBrief {
-                            OverviewBriefText(brief: displayBrief, fontSize: briefSize, lineLimit: briefLines)
-                                .allowsHitTesting(false)
+                            OverviewBriefText(
+                                brief: displayBrief,
+                                fontSize: briefSize,
+                                availableWidth: textColumnWidth,
+                                lineLimit: briefLines
+                            )
+                            .allowsHitTesting(false)
                         } else if hasTailMeta {
                             HStack {
                                 Spacer(minLength: 0)
@@ -677,6 +689,7 @@ extension AgentSessionList {
                                     brief: displayBrief,
                                     fontSize: briefSize,
                                     showUnreadDot: showUnreadDot,
+                                    availableWidth: textColumnWidth,
                                     lineLimit: briefLines
                                 )
                                 .allowsHitTesting(false)
@@ -731,6 +744,7 @@ extension AgentSessionList {
                                     brief: displayBrief,
                                     fontSize: briefSize,
                                     showUnreadDot: showUnreadDot,
+                                    availableWidth: textColumnWidth,
                                     lineLimit: briefLines
                                 )
                                 .allowsHitTesting(false)
@@ -925,6 +939,12 @@ extension AgentSessionList {
                     }
                 }
             }
+        }
+    }
+
+    private struct OverviewBranchHitShape: Shape {
+        func path(in rect: CGRect) -> Path {
+            Path(rect.insetBy(dx: -4, dy: -6))
         }
     }
 

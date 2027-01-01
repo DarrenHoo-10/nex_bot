@@ -128,4 +128,106 @@ final class CliSessionOutlineTests: XCTestCase {
         )
         XCTAssertEqual(rows.map(\.id), ["lead", "waitingOlder", "idleNewer"])
     }
+
+    func testBranchClosedDefaultsByModeAndOverrides() {
+        // Recent mode defaults to collapsed regardless of history or active flag.
+        XCTAssertTrue(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: true, archivedMode: false, activeSection: false, hasHistory: false, isSearching: false
+        ))
+        XCTAssertTrue(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: true, archivedMode: false, activeSection: true, hasHistory: false, isSearching: false
+        ))
+        XCTAssertTrue(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: true, archivedMode: false, activeSection: false, hasHistory: true, isSearching: false
+        ))
+
+        // Directory mode keeps legacy behavior: ordinary branches open, completed history runs folded unless active.
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: false, archivedMode: false, activeSection: false, hasHistory: false, isSearching: false
+        ))
+        XCTAssertTrue(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: false, archivedMode: false, activeSection: false, hasHistory: true, isSearching: false
+        ))
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: false, archivedMode: false, activeSection: true, hasHistory: true, isSearching: false
+        ))
+
+        // Archived mode keeps legacy behavior (expanded by default) even when recentMode is true.
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: true, archivedMode: true, activeSection: false, hasHistory: true, isSearching: false
+        ))
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: false, archivedMode: true, activeSection: false, hasHistory: true, isSearching: false
+        ))
+
+        // Manual user choices always take precedence when not searching.
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: false, recentMode: true, archivedMode: false, activeSection: false, hasHistory: true, isSearching: false
+        ))
+        XCTAssertTrue(CliSessionOutline.isBranchClosed(
+            manualFolded: true, recentMode: false, archivedMode: false, activeSection: true, hasHistory: false, isSearching: false
+        ))
+        XCTAssertTrue(CliSessionOutline.isBranchClosed(
+            manualFolded: true, recentMode: true, archivedMode: true, activeSection: false, hasHistory: false, isSearching: false
+        ))
+
+        // Search always expands branches, overriding both mode defaults and manual collapse.
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: nil, recentMode: true, archivedMode: false, activeSection: false, hasHistory: false, isSearching: true
+        ))
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: true, recentMode: true, archivedMode: false, activeSection: false, hasHistory: true, isSearching: true
+        ))
+        XCTAssertFalse(CliSessionOutline.isBranchClosed(
+            manualFolded: true, recentMode: false, archivedMode: false, activeSection: false, hasHistory: true, isSearching: true
+        ))
+    }
+
+    func testRecentOutlineHidesChildrenByDefaultAndExpandsOnManualOpenOrSearch() {
+        let parents = ["child-a": "root-1", "child-b": "root-1", "grandchild": "child-a"]
+        let allKeys: Set<String> = ["root-1", "child-a", "child-b", "grandchild", "root-2"]
+        let ranked = ["grandchild", "child-b", "root-1", "root-2"]
+
+        // Default Recent mode: only roots are visible; root keeps its direct child count.
+        let collapsed = CliSessionOutline.rows(
+            ranked: ranked,
+            eligible: allKeys,
+            parent: { parents[$0] },
+            closed: { _ in
+                CliSessionOutline.isBranchClosed(
+                    manualFolded: nil, recentMode: true, archivedMode: false, isSearching: false
+                )
+            }
+        )
+        XCTAssertEqual(collapsed.map(\.id), ["root-1", "root-2"])
+        XCTAssertEqual(collapsed.first?.childCount, 2)
+
+        // Manually expanding root-1 (e.g. clicking count pill or creating a fork) shows direct children only.
+        let manual: [String: Bool] = ["root-1": false]
+        let rootExpanded = CliSessionOutline.rows(
+            ranked: ranked,
+            eligible: allKeys,
+            parent: { parents[$0] },
+            closed: { key in
+                CliSessionOutline.isBranchClosed(
+                    manualFolded: manual[key], recentMode: true, archivedMode: false, isSearching: false
+                )
+            }
+        )
+        XCTAssertEqual(rootExpanded.map(\.id), ["root-1", "child-a", "child-b", "root-2"])
+        XCTAssertEqual(rootExpanded[1].childCount, 1)
+
+        // Searching expands the full matching path even if root-1 was manually collapsed.
+        let searching = CliSessionOutline.rows(
+            ranked: ["grandchild"],
+            eligible: allKeys,
+            parent: { parents[$0] },
+            closed: { key in
+                CliSessionOutline.isBranchClosed(
+                    manualFolded: key == "root-1" ? true : nil, recentMode: true, archivedMode: false, isSearching: true
+                )
+            }
+        )
+        XCTAssertEqual(searching.map(\.id), ["root-1", "child-a", "grandchild"])
+    }
 }

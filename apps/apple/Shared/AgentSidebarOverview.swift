@@ -427,26 +427,44 @@ enum OverviewTrailingMetaMetrics {
         return CGFloat(max(baseWidth, monoWidth))
     }
 
-    /// Exact width of the inline leading `"● "` prefix used on `.open` and unread `.done` briefs.
+    /// Standalone leading status dot diameter (6pt) and trailing gap (5pt), matching web `.na-d-open-dot`.
+    static let leadingDotSize: CGFloat = 6
+    static let leadingDotSpacing: CGFloat = 5
+    static let leadingDotPrefixWidth: CGFloat = leadingDotSize + leadingDotSpacing
+
+    /// Exact width of the standalone leading dot view + trailing gap used on `.open` and unread `.done` briefs.
     static func dotPrefixWidth(fontSize: CGFloat) -> CGFloat {
+        leadingDotPrefixWidth
+    }
+
+    /// Natural single-line typographic height of `AppFonts.platformFont` covering both CJK and Latin glyphs.
+    static func naturalLineHeight(fontSize: CGFloat, weight: Font.Weight = .regular) -> CGFloat {
         let clampedSize = max(fontSize, AppFonts.minimumSize)
-        let dotSize = max(6, fontSize * 0.52)
-        #if os(macOS)
-        let dotFont = NSFont.systemFont(ofSize: dotSize) as CTFont
-        #else
-        let dotFont = UIFont.systemFont(ofSize: dotSize) as CTFont
-        #endif
-        let spaceFont = AppFonts.platformFont(clampedSize, weight: .regular) as CTFont
-        let attr = NSMutableAttributedString(
-            string: "●",
-            attributes: [kCTFontAttributeName as NSAttributedString.Key: dotFont]
+        let font = AppFonts.platformFont(clampedSize, weight: weight) as CTFont
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let attr = NSAttributedString(
+            string: "中Ag",
+            attributes: [kCTFontAttributeName as NSAttributedString.Key: font]
         )
-        attr.append(NSAttributedString(
-            string: " ",
-            attributes: [kCTFontAttributeName as NSAttributedString.Key: spaceFont]
-        ))
         let line = CTLineCreateWithAttributedString(attr)
-        return ceil(CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))) + 1.5
+        _ = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+        return ceil(ascent + descent + leading)
+    }
+
+    /// Fixed line height for two-line overview briefs so lines with and without trailing child-count badges
+    /// share identical vertical rhythm (matching web desktop 17px@12px and mobile 18px@13px) while scaling
+    /// safely with Dynamic Type so large text is never clipped.
+    static func fixedBriefLineHeight(for fontSize: CGFloat) -> CGFloat {
+        let clampedSize = max(fontSize, AppFonts.minimumSize)
+        let natural = naturalLineHeight(fontSize: clampedSize)
+        #if os(macOS)
+        let target = ceil(clampedSize * (17.0 / 12.0))
+        #else
+        let target = ceil(clampedSize * (18.0 / 13.0))
+        #endif
+        return max(target, natural)
     }
 
     #if os(macOS)
@@ -605,6 +623,138 @@ final class OverviewTwoLineMeasureCache {
     }
 }
 
+private struct OverviewBriefRun {
+    let text: String
+    let color: Color
+}
+
+private func overviewBriefCanonicalText(_ brief: LayoutDBrief) -> String {
+    if let items = brief.items, !items.isEmpty {
+        return items.map(\.text).joined(separator: " · ")
+    }
+    return brief.text
+}
+
+private func overviewBriefBaseColor(_ brief: LayoutDBrief) -> Color {
+    switch brief.kind {
+    case .open: Theme.nexAgentInk
+    case .done: Theme.nexAgentMuted
+    case .error: Theme.danger
+    }
+}
+
+private func overviewBriefSliceChars(_ s: String, lo: Int, hi: Int) -> String {
+    guard hi > lo, lo >= 0 else { return "" }
+    let start = s.index(s.startIndex, offsetBy: min(lo, s.count))
+    let end = s.index(s.startIndex, offsetBy: min(hi, s.count))
+    return String(s[start..<end])
+}
+
+/// Slices a single line of `brief` into color-merged runs so plain briefs (and same-color worker briefs)
+/// render as a single `Text(verbatim:)` without SwiftUI `Text + Text` rich-text autospacing.
+private func overviewBriefLineRuns(
+    brief: LayoutDBrief,
+    from startOffset: Int,
+    to endOffset: Int,
+    appendEllipsis: Bool
+) -> [OverviewBriefRun] {
+    let baseColor = overviewBriefBaseColor(brief)
+    guard endOffset > startOffset else {
+        guard appendEllipsis else { return [] }
+        return [OverviewBriefRun(text: "…", color: brief.items != nil ? Theme.nexAgentMuted : baseColor)]
+    }
+    if let items = brief.items, !items.isEmpty {
+        var merged: [(text: String, waiting: Bool)] = []
+        func appendSegment(_ text: String, waiting: Bool) {
+            guard !text.isEmpty else { return }
+            if let last = merged.indices.last, merged[last].waiting == waiting {
+                merged[last].text += text
+            } else {
+                merged.append((text, waiting))
+            }
+        }
+        var cursor = 0
+        for (index, item) in items.enumerated() {
+            if index > 0 {
+                let sep = " · "
+                let sepLen = sep.count
+                let segStart = cursor
+                let segEnd = cursor + sepLen
+                if segEnd > startOffset && segStart < endOffset {
+                    let lo = max(segStart, startOffset) - segStart
+                    let hi = min(segEnd, endOffset) - segStart
+                    appendSegment(overviewBriefSliceChars(sep, lo: lo, hi: hi), waiting: false)
+                }
+                cursor = segEnd
+            }
+            let textLen = item.text.count
+            let segStart = cursor
+            let segEnd = cursor + textLen
+            if segEnd > startOffset && segStart < endOffset {
+                let lo = max(segStart, startOffset) - segStart
+                let hi = min(segEnd, endOffset) - segStart
+                appendSegment(overviewBriefSliceChars(item.text, lo: lo, hi: hi), waiting: item.waiting)
+            }
+            cursor = segEnd
+        }
+        if appendEllipsis {
+            if let last = merged.indices.last {
+                merged[last].text += "…"
+            } else {
+                merged.append(("…", false))
+            }
+        }
+        return merged.map {
+            OverviewBriefRun(text: $0.text, color: $0.waiting ? Theme.approval : Theme.nexAgentMuted)
+        }
+    }
+    let slice = overviewBriefSliceChars(brief.text, lo: startOffset, hi: endOffset)
+    return [OverviewBriefRun(text: appendEllipsis ? slice + "…" : slice, color: baseColor)]
+}
+
+/// Renders one pre-broken line of brief text without concatenating `Text`s with `+`, avoiding iOS's
+/// multi-run CJK/Latin autospacing mismatch against CoreText line-break measurements.
+private struct OverviewBriefSingleLineView: View {
+    let runs: [OverviewBriefRun]
+    let fontSize: CGFloat
+
+    var body: some View {
+        if runs.count <= 1 {
+            Text(verbatim: runs.first?.text ?? "")
+                .font(Theme.font(fontSize))
+                .foregroundStyle(runs.first?.color ?? Theme.nexAgentMuted)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        } else {
+            HStack(spacing: 0) {
+                ForEach(Array(runs.enumerated()), id: \.offset) { idx, run in
+                    Text(verbatim: run.text)
+                        .font(Theme.font(fontSize))
+                        .foregroundStyle(run.color)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: idx < runs.count - 1, vertical: false)
+                }
+            }
+        }
+    }
+}
+
+/// Standalone 6pt status dot placed beside line 1 text (matching web `.na-d-open-dot`).
+private struct OverviewBriefLeadingDot: View {
+    let color: Color
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(
+                width: OverviewTrailingMetaMetrics.leadingDotSize,
+                height: OverviewTrailingMetaMetrics.leadingDotSize
+            )
+            .accessibilityHidden(true)
+    }
+}
+
 /// Renders a two-line overview brief with trailing meta (child count + timestamp + optional device tag)
 /// placed at the right end of line 1 (when both fit) or line 2 (truncating line 2 with `"…"` only when
 /// overflowing so the row stays at most 2 lines high and matches the web Layout D desktop/phone screenshots).
@@ -623,119 +773,36 @@ struct OverviewBriefWithTrailingMeta<MetaView: View>: View {
     var forceStack: Bool = false
     @ViewBuilder let meta: () -> MetaView
 
-    private var hasDotPrefix: Bool {
-        brief.kind == .open || (showUnreadDot && brief.kind == .done)
-    }
-
-    private var dotPrefixWidth: CGFloat {
-        guard hasDotPrefix else { return 0 }
-        return OverviewTrailingMetaMetrics.dotPrefixWidth(fontSize: fontSize)
-    }
-
-    private var baseColor: Color {
-        switch brief.kind {
-        case .open: Theme.nexAgentInk
-        case .done: Theme.nexAgentMuted
-        case .error: Theme.danger
-        }
-    }
-
-    private var leadingDotText: Text? {
-        if showUnreadDot && brief.kind == .done {
-            return Text("●")
-                .font(.system(size: max(6, fontSize * 0.52)))
-                .foregroundStyle(Theme.attentionDone)
-                .baselineOffset(1.5)
-                + Text(" ")
-        }
-        if brief.kind == .open {
-            return Text("●")
-                .font(.system(size: max(6, fontSize * 0.52)))
-                .foregroundStyle(Theme.approval)
-                .baselineOffset(1.5)
-                + Text(" ")
-        }
+    private var leadingDotColor: Color? {
+        if showUnreadDot && brief.kind == .done { return Theme.attentionDone }
+        if brief.kind == .open { return Theme.approval }
         return nil
     }
 
-    /// Slices styled text (preserving active team worker waiting/working segment colors and ` · ` separators)
-    /// over a character offset range `[startOffset, endOffset)` inside `brief.text`.
-    private func styledSlice(
-        from startOffset: Int,
-        to endOffset: Int,
-        includeLeadingDot: Bool,
-        appendEllipsis: Bool
-    ) -> Text {
-        var result = Text("")
-        if includeLeadingDot, let dot = leadingDotText {
-            result = result + dot
-        }
-        guard endOffset > startOffset else {
-            if appendEllipsis {
-                result = result + Text("…").foregroundStyle(brief.items != nil ? Theme.nexAgentMuted : baseColor)
-            }
-            return result
-        }
-        if let items = brief.items, !items.isEmpty {
-            var cursor = 0
-            var lastSegmentColor = Theme.nexAgentMuted
-            for (index, item) in items.enumerated() {
-                if index > 0 {
-                    let sep = " · "
-                    let sepLen = sep.count
-                    let segStart = cursor
-                    let segEnd = cursor + sepLen
-                    if segEnd > startOffset && segStart < endOffset {
-                        let lo = max(segStart, startOffset) - segStart
-                        let hi = min(segEnd, endOffset) - segStart
-                        let slice = sliceChars(sep, lo: lo, hi: hi)
-                        if !slice.isEmpty {
-                            result = result + Text(verbatim: slice).foregroundStyle(Theme.nexAgentMuted)
-                            lastSegmentColor = Theme.nexAgentMuted
-                        }
-                    }
-                    cursor = segEnd
-                }
-                let textLen = item.text.count
-                let segStart = cursor
-                let segEnd = cursor + textLen
-                let segColor = item.waiting ? Theme.approval : Theme.nexAgentMuted
-                if segEnd > startOffset && segStart < endOffset {
-                    let lo = max(segStart, startOffset) - segStart
-                    let hi = min(segEnd, endOffset) - segStart
-                    let slice = sliceChars(item.text, lo: lo, hi: hi)
-                    if !slice.isEmpty {
-                        result = result + Text(verbatim: slice).foregroundStyle(segColor)
-                        lastSegmentColor = segColor
-                    }
-                }
-                cursor = segEnd
-            }
-            if appendEllipsis {
-                result = result + Text("…").foregroundStyle(lastSegmentColor)
-            }
-            return result
-        }
-        let slice = sliceChars(brief.text, lo: startOffset, hi: endOffset)
-        result = result + Text(verbatim: slice).foregroundStyle(baseColor)
-        if appendEllipsis {
-            result = result + Text("…").foregroundStyle(baseColor)
-        }
-        return result
-    }
-
-    private func sliceChars(_ s: String, lo: Int, hi: Int) -> String {
-        guard hi > lo, lo >= 0 else { return "" }
-        let start = s.index(s.startIndex, offsetBy: min(lo, s.count))
-        let end = s.index(s.startIndex, offsetBy: min(hi, s.count))
-        return String(s[start..<end])
+    private var dotPrefixWidth: CGFloat {
+        leadingDotColor != nil ? OverviewTrailingMetaMetrics.dotPrefixWidth(fontSize: fontSize) : 0
     }
 
     private var canonicalText: String {
-        if let items = brief.items, !items.isEmpty {
-            return items.map(\.text).joined(separator: " · ")
+        overviewBriefCanonicalText(brief)
+    }
+
+    @ViewBuilder
+    private func line1View(endOffset: Int, lineHeight: CGFloat) -> some View {
+        let runs = overviewBriefLineRuns(brief: brief, from: 0, to: endOffset, appendEllipsis: false)
+        if let dotColor = leadingDotColor {
+            HStack(alignment: .center, spacing: OverviewTrailingMetaMetrics.leadingDotSpacing) {
+                OverviewBriefLeadingDot(color: dotColor)
+                OverviewBriefSingleLineView(runs: runs, fontSize: fontSize)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, minHeight: lineHeight, alignment: .leading)
+            .allowsHitTesting(false)
+        } else {
+            OverviewBriefSingleLineView(runs: runs, fontSize: fontSize)
+                .frame(maxWidth: .infinity, minHeight: lineHeight, alignment: .leading)
+                .allowsHitTesting(false)
         }
-        return brief.text
     }
 
     var body: some View {
@@ -756,6 +823,7 @@ struct OverviewBriefWithTrailingMeta<MetaView: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if availableWidth > 0 {
             let text = canonicalText
+            let lineHeight = OverviewTrailingMetaMetrics.fixedBriefLineHeight(for: fontSize)
             let layout = OverviewTwoLineMeasureCache.shared.solve(
                 text: text,
                 fontSize: fontSize,
@@ -769,61 +837,37 @@ struct OverviewBriefWithTrailingMeta<MetaView: View>: View {
                 switch layout.metaPlacement {
                 case .inlineLine1:
                     HStack(alignment: .center, spacing: gap) {
-                        styledSlice(
-                            from: 0,
-                            to: layout.line1EndOffset,
-                            includeLeadingDot: true,
-                            appendEllipsis: false
-                        )
-                        .font(Theme.font(fontSize))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .allowsHitTesting(false)
+                        line1View(endOffset: layout.line1EndOffset, lineHeight: lineHeight)
                         meta()
                     }
+                    .frame(minHeight: lineHeight, alignment: .leading)
                 case .metaOnlyLine2:
-                    VStack(alignment: .leading, spacing: 2) {
-                        styledSlice(
-                            from: 0,
-                            to: layout.line1EndOffset,
-                            includeLeadingDot: true,
-                            appendEllipsis: false
-                        )
-                        .font(Theme.font(fontSize))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .allowsHitTesting(false)
+                    VStack(alignment: .leading, spacing: 0) {
+                        line1View(endOffset: layout.line1EndOffset, lineHeight: lineHeight)
                         HStack(spacing: 0) {
                             Spacer(minLength: 0)
                             meta()
                         }
+                        .frame(minHeight: lineHeight, alignment: .trailing)
                     }
                 case .inlineLine2:
-                    VStack(alignment: .leading, spacing: 1) {
-                        styledSlice(
-                            from: 0,
-                            to: layout.line1EndOffset,
-                            includeLeadingDot: true,
-                            appendEllipsis: false
-                        )
-                        .font(Theme.font(fontSize))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .allowsHitTesting(false)
+                    VStack(alignment: .leading, spacing: 0) {
+                        line1View(endOffset: layout.line1EndOffset, lineHeight: lineHeight)
                         HStack(alignment: .center, spacing: gap) {
-                            styledSlice(
-                                from: layout.line2StartOffset,
-                                to: layout.line2EndOffset,
-                                includeLeadingDot: false,
-                                appendEllipsis: layout.truncated
+                            OverviewBriefSingleLineView(
+                                runs: overviewBriefLineRuns(
+                                    brief: brief,
+                                    from: layout.line2StartOffset,
+                                    to: layout.line2EndOffset,
+                                    appendEllipsis: layout.truncated
+                                ),
+                                fontSize: fontSize
                             )
-                            .font(Theme.font(fontSize))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .allowsHitTesting(false)
                             meta()
                         }
+                        .frame(minHeight: lineHeight, alignment: .leading)
                     }
                 }
             }
@@ -1015,34 +1059,37 @@ struct OverviewTrailingFlowLayout: Layout {
 
 /// Renders a `LayoutDBrief` with semantic coloring:
 /// - active team worker items (`brief.items`): waiting items in `Theme.approval`, working items in `Theme.muted`, joined by ` · `.
-/// - `.open`: inline orange dot (`Theme.approval`) + `Theme.ink`.
-/// - `.done`: `Theme.muted`.
+/// - `.open`: standalone 6pt orange dot (`Theme.approval`) + `Theme.ink`.
+/// - `.done`: `Theme.muted` (with optional standalone 6pt blue dot when unread).
 /// - `.error`: `Theme.danger`.
 struct OverviewBriefText: View {
     let brief: LayoutDBrief
     let fontSize: CGFloat
     var showUnreadDot: Bool = false
+    var availableWidth: CGFloat = 0
     var lineLimit: Int = 2
 
-    private var baseColor: Color {
-        switch brief.kind {
-        case .open: Theme.nexAgentInk
-        case .done: Theme.nexAgentMuted
-        case .error: Theme.danger
-        }
+    private var leadingDotColor: Color? {
+        if showUnreadDot && brief.kind == .done { return Theme.attentionDone }
+        if brief.kind == .open { return Theme.approval }
+        return nil
     }
 
-    private var composedText: Text {
-        var result = Text("")
-        if showUnreadDot && brief.kind == .done {
-            result = result
-                + Text("●")
-                    .font(.system(size: max(6, fontSize * 0.52)))
-                    .foregroundStyle(Theme.attentionDone)
-                    .baselineOffset(1.5)
-                + Text(" ")
-        }
+    private var dotPrefixWidth: CGFloat {
+        leadingDotColor != nil ? OverviewTrailingMetaMetrics.dotPrefixWidth(fontSize: fontSize) : 0
+    }
+
+    private var baseColor: Color {
+        overviewBriefBaseColor(brief)
+    }
+
+    private var wrappedText: Text {
         if let items = brief.items, !items.isEmpty {
+            let hasMixedColors = items.contains(where: \.waiting)
+            if !hasMixedColors {
+                return Text(verbatim: overviewBriefCanonicalText(brief)).foregroundStyle(Theme.nexAgentMuted)
+            }
+            var result = Text("")
             for (index, item) in items.enumerated() {
                 if index > 0 {
                     result = result + Text(" · ").foregroundStyle(Theme.nexAgentMuted)
@@ -1052,23 +1099,75 @@ struct OverviewBriefText: View {
             }
             return result
         }
-        if brief.kind == .open {
-            result = result
-                + Text("●")
-                    .font(.system(size: max(6, fontSize * 0.52)))
-                    .foregroundStyle(Theme.approval)
-                    .baselineOffset(1.5)
-                + Text(" ")
+        return Text(verbatim: brief.text).foregroundStyle(baseColor)
+    }
+
+    @ViewBuilder
+    private func line1View(endOffset: Int, lineHeight: CGFloat) -> some View {
+        let runs = overviewBriefLineRuns(brief: brief, from: 0, to: endOffset, appendEllipsis: false)
+        if let dotColor = leadingDotColor {
+            HStack(alignment: .center, spacing: OverviewTrailingMetaMetrics.leadingDotSpacing) {
+                OverviewBriefLeadingDot(color: dotColor)
+                OverviewBriefSingleLineView(runs: runs, fontSize: fontSize)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, minHeight: lineHeight, alignment: .leading)
+        } else {
+            OverviewBriefSingleLineView(runs: runs, fontSize: fontSize)
+                .frame(maxWidth: .infinity, minHeight: lineHeight, alignment: .leading)
         }
-        return result + Text(verbatim: brief.text).foregroundStyle(baseColor)
     }
 
     var body: some View {
-        composedText
-            .font(Theme.font(fontSize))
-            .lineLimit(lineLimit)
-            .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: false, vertical: true)
+        let lineHeight = OverviewTrailingMetaMetrics.fixedBriefLineHeight(for: fontSize)
+        if availableWidth > 0 && lineLimit == 2 {
+            let text = overviewBriefCanonicalText(brief)
+            let layout = OverviewTwoLineMeasureCache.shared.solve(
+                text: text,
+                fontSize: fontSize,
+                fontWeight: .regular,
+                prefixWidth: dotPrefixWidth,
+                width: availableWidth,
+                trailingWidth: 0,
+                gap: 0
+            )
+            VStack(alignment: .leading, spacing: 0) {
+                line1View(endOffset: layout.line1EndOffset, lineHeight: lineHeight)
+                if layout.line2 != nil {
+                    OverviewBriefSingleLineView(
+                        runs: overviewBriefLineRuns(
+                            brief: brief,
+                            from: layout.line2StartOffset,
+                            to: layout.line2EndOffset,
+                            appendEllipsis: layout.truncated
+                        ),
+                        fontSize: fontSize
+                    )
+                    .frame(maxWidth: .infinity, minHeight: lineHeight, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let natural = OverviewTrailingMetaMetrics.naturalLineHeight(fontSize: fontSize)
+            let extraSpacing = max(0, lineHeight - natural)
+            let textBlock = wrappedText
+                .font(Theme.font(fontSize))
+                .lineSpacing(extraSpacing)
+                .lineLimit(lineLimit)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if let dotColor = leadingDotColor {
+                HStack(alignment: .top, spacing: OverviewTrailingMetaMetrics.leadingDotSpacing) {
+                    OverviewBriefLeadingDot(color: dotColor)
+                        .padding(.top, max(0, (natural - OverviewTrailingMetaMetrics.leadingDotSize) / 2))
+                    textBlock
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                textBlock
+            }
+        }
     }
 }
 
@@ -1565,8 +1664,14 @@ struct MacOverviewSessionRow<FocusTarget: Hashable, GlideID: Hashable, MenuConte
         MacControlHoverScope { countHovered in
             Button(action: onToggleBranch) {
                 Text("\(childCount)")
-                    .sidebarCount(attention: waiting, hovered: countHovered)
+                    .font(Theme.font(11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(waiting ? Theme.approval : countHovered ? Theme.ink : Theme.muted)
+                    .padding(.horizontal, 5)
                     .frame(minWidth: 22, minHeight: 17)
+                    .background(
+                        waiting ? Color.clear : countHovered ? Theme.sidebarAccent : Theme.wash,
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1850,8 +1955,13 @@ struct MacOverviewSessionRow<FocusTarget: Hashable, GlideID: Hashable, MenuConte
                         }
                         if !placeFooter.isEmpty {
                             if let displayBrief {
-                                OverviewBriefText(brief: displayBrief, fontSize: briefSize, lineLimit: 2)
-                                    .allowsHitTesting(false)
+                                OverviewBriefText(
+                                    brief: displayBrief,
+                                    fontSize: briefSize,
+                                    availableWidth: textColumnWidth,
+                                    lineLimit: 2
+                                )
+                                .allowsHitTesting(false)
                             }
                             HStack(alignment: .center, spacing: 6) {
                                 Text(verbatim: placeFooter)
@@ -1881,8 +1991,13 @@ struct MacOverviewSessionRow<FocusTarget: Hashable, GlideID: Hashable, MenuConte
                                 trailingMeta(timeText: timeText, hasChildWaiting: hasChildWaiting)
                             }
                         } else if let displayBrief {
-                            OverviewBriefText(brief: displayBrief, fontSize: briefSize, lineLimit: 2)
-                                .allowsHitTesting(false)
+                            OverviewBriefText(
+                                brief: displayBrief,
+                                fontSize: briefSize,
+                                availableWidth: textColumnWidth,
+                                lineLimit: 2
+                            )
+                            .allowsHitTesting(false)
                         } else if hasTailMeta {
                             HStack {
                                 Spacer(minLength: 0)
@@ -1904,6 +2019,7 @@ struct MacOverviewSessionRow<FocusTarget: Hashable, GlideID: Hashable, MenuConte
                                     brief: displayBrief,
                                     fontSize: briefSize,
                                     showUnreadDot: showUnreadDot,
+                                    availableWidth: textColumnWidth,
                                     lineLimit: 2
                                 )
                                 .allowsHitTesting(false)
@@ -1953,6 +2069,7 @@ struct MacOverviewSessionRow<FocusTarget: Hashable, GlideID: Hashable, MenuConte
                                     brief: displayBrief,
                                     fontSize: briefSize,
                                     showUnreadDot: showUnreadDot,
+                                    availableWidth: textColumnWidth,
                                     lineLimit: 2
                                 )
                                 .allowsHitTesting(false)
