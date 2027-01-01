@@ -21,6 +21,7 @@ struct AgentActivityObserver: View {
         let source: String
         let botId: String?
         var team: NexActivityAttributes.Item.Team?
+        var request: NexActivityAttributes.Item.Request?
     }
 
     private struct Input: Equatable {
@@ -49,7 +50,8 @@ struct AgentActivityObserver: View {
                         preview: item.phase == "working" ? "" : item.preview,
                         since: item.since,
                         source: item.source,
-                        botId: item.botId
+                        botId: item.botId,
+                        request: Self.activityRequest(from: item.request, phase: item.phase)
                     ))
                 }
             }
@@ -59,7 +61,12 @@ struct AgentActivityObserver: View {
             let agentSnapshot = cliEnabled ? agents.attention : nil
             if let snapshot = agentSnapshot {
                 for item in snapshot.byKey.values where item.dispatch == nil && agents.mobileRoot(item.key) != nil {
-                    guard [.error, .needsYou, .asked, .working, .done].contains(item.phase) else { continue }
+                    guard [.error, .needsYou, .decide, .asked, .working, .done].contains(item.phase) else { continue }
+                    let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                    let pendingMeta = Self.cliRequestMetadata(
+                        for: item,
+                        pending: agents.requests.pending(item.key, now: nowMs).first?.view
+                    )
                     candidates.append(.init(
                         key: item.key,
                         phase: item.phase.rawValue,
@@ -69,7 +76,8 @@ struct AgentActivityObserver: View {
                         since: item.since,
                         source: "agent",
                         botId: nil,
-                        team: item.mobileTeam.map { .init(total: $0.total, done: $0.done) }
+                        team: item.mobileTeam.map { .init(total: $0.total, done: $0.done) },
+                        request: Self.activityRequest(from: pendingMeta, phase: item.phase.rawValue)
                     ))
                 }
             }
@@ -103,7 +111,8 @@ struct AgentActivityObserver: View {
                             since: item.since,
                             source: item.source,
                             botId: item.botId,
-                            team: item.team
+                            team: item.team,
+                            request: item.request
                         ))
                     }
                     if summary.key.isEmpty {
@@ -119,6 +128,24 @@ struct AgentActivityObserver: View {
             }
         }
         return Input(scope: scope, foreground: phase == .active, state: state)
+    }
+
+    private static func cliRequestMetadata(for item: CliAttentionView, pending: CliRequest?) -> NotificationRequestMetadata? {
+        if let direct = item.request { return direct }
+        guard let req = pending else { return nil }
+        let kind: String = switch req.kind {
+        case .permission: "permission"
+        case .question: "question"
+        case .secretFill, .secretReveal: "secret"
+        }
+        return NotificationRequestMetadata(id: req.id, kind: kind, quick: req.quick, command: req.command)
+    }
+
+    private static func activityRequest(from meta: NotificationRequestMetadata?, phase: String) -> NexActivityAttributes.Item.Request? {
+        guard phase == "needs_you", let meta, !meta.id.isEmpty else { return nil }
+        // Safety gate: never infer quick=true; pass true only when Core explicitly set it on a permission.
+        let allowQuick: Bool? = NotificationActionPolicy.canQuickApprove(request: meta, stage: phase) ? true : nil
+        return .init(id: meta.id, kind: meta.kind, quick: allowQuick, command: meta.command, hash: meta.hash)
     }
 
     var body: some View {
@@ -138,8 +165,11 @@ final class AgentActivity {
     typealias State = NexActivityAttributes.ContentState
 
     private var card: Card?
+    private var activeScope: String?
     private var retiring = Set<String>()
     private var tokens: Task<Void, Never>?
+    private var startTokens: Task<Void, Never>?
+    private var incomingActivities: Task<Void, Never>?
     private var lifecycle: Task<Void, Never>?
     private var contents: Task<Void, Never>?
     private var update: Task<Void, Never>?
@@ -150,6 +180,10 @@ final class AgentActivity {
 
     func apply(scope: String?, foreground: Bool, state: State?) {
         guard let scope, ActivityAuthorizationInfo().areActivitiesEnabled else { stop(); return }
+        if activeScope != scope {
+            activeScope = scope
+            observeRemoteStart(scope: scope)
+        }
         if card?.attributes.scope != scope {
             detach()
             for existing in Card.activities where existing.activityState == .active || existing.activityState == .stale {
@@ -277,8 +311,158 @@ final class AgentActivity {
         retiring.remove(activity.id)
     }
 
+    private func observeRemoteStart(scope: String) {
+        startTokens?.cancel()
+        incomingActivities?.cancel()
+        if #available(iOS 17.2, *) {
+            if let current = Card.pushToStartToken {
+                RemoteNotifications.shared.setActivityStartToken(current)
+            }
+            startTokens = Task {
+                for await token in Card.pushToStartTokenUpdates {
+                    guard !Task.isCancelled, self.activeScope == scope else { return }
+                    RemoteNotifications.shared.setActivityStartToken(token)
+                }
+            }
+        }
+        incomingActivities = Task {
+            for await activity in Card.activityUpdates {
+                guard !Task.isCancelled, self.activeScope == scope else { return }
+                guard activity.activityState == .active || activity.activityState == .stale,
+                      !self.retiring.contains(activity.id) else { continue }
+                if activity.attributes.scope == scope {
+                    if self.card == nil {
+                        self.watch(activity)
+                    } else if self.card?.id != activity.id {
+                        Task { await self.endIfDetached(activity) }
+                    }
+                } else {
+                    Task { await self.endIfDetached(activity) }
+                }
+            }
+        }
+    }
+
+    struct OptimisticUpdate: Equatable, Sendable {
+        let original: State
+        let settled: State
+    }
+
+    /// Immediately updates the matching Live Activity item when a quick approve/deny starts,
+    /// removing its buttons, moving it from `needs_you` to `working`, and decrementing `waiting`.
+    /// Returns both states so a failed Core request can restore the original card cleanly.
+    func applyOptimisticDecisionSettled(
+        activity: Card,
+        key: String,
+        requestID: String,
+        nowMs: Int = Int(Date().timeIntervalSince1970 * 1000)
+    ) async -> OptimisticUpdate? {
+        let previous = activity.content.state
+        guard let next = Self.stateAfterSettlingDecision(
+            previous,
+            key: key,
+            requestID: requestID,
+            nowMs: nowMs
+        ) else {
+            return nil
+        }
+        await pushDirectUpdate(to: activity, state: next)
+        return OptimisticUpdate(original: previous, settled: next)
+    }
+
+    /// Restores a previously captured Live Activity state when an action fails, only if
+    /// the card has not already been superseded by a newer Core/local update.
+    func restoreStateIfUnchanged(
+        activity: Card,
+        update: OptimisticUpdate
+    ) async {
+        guard activity.activityState == .active || activity.activityState == .stale else { return }
+        guard activity.content.state == update.settled else { return }
+        await pushDirectUpdate(to: activity, state: update.original)
+    }
+
+    private func pushDirectUpdate(to activity: Card, state: State) async {
+        guard activity.activityState == .active || activity.activityState == .stale else { return }
+        if card?.id == activity.id {
+            update?.cancel()
+            update = nil
+            localState = state
+            cancelEnding()
+        }
+        nonisolated(unsafe) let target = activity
+        await target.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(1800)))
+        if card?.id == activity.id {
+            refreshEnding(for: activity)
+        }
+    }
+
+    static func stateAfterSettlingDecision(
+        _ state: State,
+        key: String,
+        requestID: String,
+        nowMs: Int
+    ) -> State? {
+        guard var items = state.items,
+              let index = items.firstIndex(where: { $0.key == key && $0.request?.id == requestID }) else {
+            return nil
+        }
+        let target = items[index]
+        guard target.phase == "needs_you" else { return nil }
+        let updated = NexActivityAttributes.Item(
+            key: target.key,
+            phase: "working",
+            title: target.title,
+            preview: "",
+            since: nowMs,
+            source: target.source,
+            botId: target.botId,
+            team: target.team,
+            request: nil
+        )
+        items[index] = updated
+        // Re-order visible items by priority rank so any remaining waiting item surfaces first.
+        items.sort { lhs, rhs in
+            let lr = Self.phasePriorityRank(lhs.phase)
+            let rr = Self.phasePriorityRank(rhs.phase)
+            if lr != rr { return lr < rr }
+            if lhs.since != rhs.since { return lhs.since > rhs.since }
+            return lhs.key < rhs.key
+        }
+        var next = state
+        next.waiting = max(0, state.waiting - 1)
+        next.working = state.working + 1
+        next.items = items
+        if let first = items.first {
+            next.key = first.key
+            next.phase = first.phase
+            next.source = first.source
+            next.botId = first.botId
+        } else {
+            next.phase = next.waiting > 0 ? "needs_you" : "working"
+        }
+        return next
+    }
+
+    private static func phasePriorityRank(_ phase: String) -> Int {
+        switch phase {
+        case "error": 0
+        case "needs_you": 10
+        case "decide": 11
+        case "asked": 15
+        case "done": 20
+        case "working": 30
+        default: 40
+        }
+    }
+
     func stop() {
         suppressed = false
+        activeScope = nil
+        startTokens?.cancel()
+        startTokens = nil
+        incomingActivities?.cancel()
+        incomingActivities = nil
+        RemoteNotifications.shared.setActivityStartToken(nil)
         let existing = Card.activities
         detach()
         for old in existing { Task { await endIfDetached(old) } }

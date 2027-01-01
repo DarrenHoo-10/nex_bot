@@ -99,6 +99,10 @@ public final class WorkspaceStore {
     @ObservationIgnored var onUserProfileUpdated: (@MainActor (UserProfile) -> Void)?
     /// Local OS notification hook for new approvals and unread replies on non-active bots.
     @ObservationIgnored public var onNotify: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind) -> Void)?
+    /// Rich local OS notification hook carrying Core-aligned metadata (`stage`, `request`, `durationMs`).
+    @ObservationIgnored public var onNotifyDetails: (@MainActor (_ title: String, _ body: String, _ botID: String, _ kind: BotNotificationKind, _ details: BotNotificationDetails) -> Void)?
+    /// Fired when Bot approvals resolve/expire or a Bot conversation becomes read, so delivered notifications are withdrawn.
+    @ObservationIgnored public var onWithdrawNotifications: (@MainActor (_ requestIDs: [String], _ botIDs: [String]) -> Void)?
     /// Parses the newest messages off the main thread before they are published, so opening a chat does not have to do
     /// it inside the push animation. Set by the phone app; answers at once for messages it has already seen.
     @ObservationIgnored public var prepareMessages: (@Sendable ([AgentMessage]) async -> Void)?
@@ -1833,8 +1837,17 @@ public final class WorkspaceStore {
             releaseAcceptedSends(request)
             scheduleBotsSave(published.bots)
             scheduleBotPrefetch(bots: published.bots, sync: published.sync)
-            if let previousState, let onNotify {
-                emitNotifications(previous: previousState, next: published, notify: onNotify)
+            if let previousState {
+                emitWithdrawals(previous: previousState, next: published)
+                if onNotifyDetails != nil || onNotify != nil {
+                    emitNotifications(previous: previousState, next: published) { title, body, botID, kind, details in
+                        if let onNotifyDetails {
+                            onNotifyDetails(title, body, botID, kind, details)
+                        } else {
+                            onNotify?(title, body, botID, kind)
+                        }
+                    }
+                }
             } else {
                 seedNotifications(published)
             }
@@ -1859,14 +1872,38 @@ public final class WorkspaceStore {
         }
     }
 
-    private func emitNotifications(previous: WorkspaceState, next: WorkspaceState, notify: @MainActor (String, String, String, BotNotificationKind) -> Void) {
+    private func emitWithdrawals(previous: WorkspaceState, next: WorkspaceState) {
+        guard let onWithdrawNotifications else { return }
+        let nextApprovalIDs = Set(next.approvals.map(\.id))
+        let withdrawnRequests = previous.approvals
+            .filter { !$0.isExternalGroup && !nextApprovalIDs.contains($0.id) }
+            .map(\.id)
+        let prevBots = Dictionary(previous.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let withdrawnBots = next.bots
+            .filter { bot in
+                guard bot.unreadCount == 0, let prior = prevBots[bot.id], prior.unreadCount > 0 else { return false }
+                return true
+            }
+            .map(\.id)
+        if !withdrawnRequests.isEmpty || !withdrawnBots.isEmpty {
+            onWithdrawNotifications(withdrawnRequests, withdrawnBots)
+        }
+    }
+
+    private func emitNotifications(
+        previous: WorkspaceState,
+        next: WorkspaceState,
+        notify: @MainActor (String, String, String, BotNotificationKind, BotNotificationDetails) -> Void
+    ) {
         let oldApprovals = Set(previous.approvals.map(\.id))
         for approval in next.approvals where !approval.isExternalGroup && !oldApprovals.contains(approval.id) {
             guard rememberApprovalID(approval.id) else { continue }
             let bot = next.bots.first(where: { $0.id == approval.botID })
             #if os(iOS)
             let action: String
-            if approval.isPlanProposal {
+            if let mobilePreview = approval.mobilePreview, !mobilePreview.isEmpty {
+                action = mobilePreview
+            } else if approval.isPlanProposal {
                 action = "方案已整理好，可以开始吗？"
             } else if approval.toolName == "memory.forget" {
                 action = "需要清理相关记忆，允许吗？"
@@ -1881,10 +1918,24 @@ public final class WorkspaceStore {
             } else {
                 action = "需要\(approval.title)，允许吗？"
             }
-            notify(bot?.notificationTitle ?? "助手", action, approval.botID, .approval)
+            // Safety gate: never infer quick=true; keep Core's explicit boolean only.
+            let requestMeta = NotificationRequestMetadata(
+                id: approval.id,
+                kind: "permission",
+                quick: approval.quick == true ? true : nil,
+                command: approval.command,
+                hash: approval.argumentHash.isEmpty ? nil : approval.argumentHash
+            )
+            notify(
+                bot?.notificationTitle ?? "助手",
+                action,
+                approval.botID,
+                .approval,
+                BotNotificationDetails(stage: "needs_you", request: requestMeta, durationMs: nil)
+            )
             #else
             let botName = bot?.name ?? "助手"
-            notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, .approval)
+            notify("需要你批准", "\(botName) · \(approval.title)", approval.botID, .approval, BotNotificationDetails())
             #endif
         }
         let oldBots = Dictionary(previous.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
@@ -1897,21 +1948,41 @@ public final class WorkspaceStore {
                 guard seq > (notifiedBotSeqs[bot.id] ?? 0) else { continue }
                 notifiedBotSeqs[bot.id] = seq
             }
-            if reply.kind == .knowledgeReminder {
-                notify(reply.title, "有新的主动提醒，打开 NexBot 查看", bot.id, .knowledgeReminder)
+            let inferredStage: String?
+            if let stage = reply.stage, !stage.isEmpty {
+                inferredStage = stage
             } else {
-                notify(reply.title, reply.body, bot.id, reply.kind)
+                switch reply.kind {
+                case .report: inferredStage = "done"
+                case .urgentReply: inferredStage = Self.inferredUrgentBotStage(preview: reply.body)
+                case .approval: inferredStage = "needs_you"
+                case .reply, .knowledgeReminder: inferredStage = nil
+                }
+            }
+            let details = BotNotificationDetails(stage: inferredStage, request: nil, durationMs: reply.durationMs)
+            if reply.kind == .knowledgeReminder {
+                notify(reply.title, "有新的主动提醒，打开 NexBot 查看", bot.id, .knowledgeReminder, details)
+            } else {
+                notify(reply.title, reply.body, bot.id, reply.kind, details)
             }
             #else
             guard let prior = oldBots[bot.id], bot.unreadCount > prior.unreadCount else { continue }
             if bot.lastMessageIsKnowledgeReminder {
-                notify(bot.notificationTitle, "有新的主动提醒，打开 NexBot 查看", bot.id, .knowledgeReminder)
+                notify(bot.notificationTitle, "有新的主动提醒，打开 NexBot 查看", bot.id, .knowledgeReminder, BotNotificationDetails())
             } else {
                 let preview = bot.lastMessage.map(AttachmentLink.preview).flatMap { $0.isEmpty ? nil : $0 } ?? "收到新消息"
-                notify(bot.name, preview, bot.id, .reply)
+                notify(bot.name, preview, bot.id, .reply, BotNotificationDetails())
             }
             #endif
         }
+    }
+
+    private static func inferredUrgentBotStage(preview: String) -> String {
+        let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("？") || trimmed.hasSuffix("?") { return "asked" }
+        let errorCues = ["错误：", "错误:", "受阻", "未完成", "未能", "出错", "失败", "异常", "中断", "超时", "不足", "无效", "拒绝", "断开", "过期", "受限", "无法"]
+        if errorCues.contains(where: { trimmed.contains($0) }) { return "error" }
+        return "decide"
     }
 
     private func cachedHistory(for bot: String) async -> Feed? {

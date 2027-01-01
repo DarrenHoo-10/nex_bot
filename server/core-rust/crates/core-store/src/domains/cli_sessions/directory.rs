@@ -134,6 +134,8 @@ impl PgWrite {
         &mut self,
         frame: PreparedDirectory,
         socket: Uuid,
+        workspace: &str,
+        owner: &str,
     ) -> Result<Vec<String>> {
         // Full replacements and explicit removals prune sessions and reconcile
         // orphans, so they serialize against concurrent `cli_connected` writers
@@ -143,7 +145,7 @@ impl PgWrite {
         let exclusive = frame.full || !frame.removes.is_empty();
         self.pin_directory_link(&frame.device, socket, exclusive)
             .await?;
-        self.apply_directory(frame).await
+        self.apply_directory(frame, workspace, owner).await
     }
 
     async fn pin_directory_link(
@@ -175,9 +177,14 @@ impl PgWrite {
     /// Offline initialization and fixtures have no live link to pin.
     pub async fn cli_directory(&mut self, device: &str, v: &Value) -> Result<Vec<String>> {
         let frame = PreparedDirectory::parse(device, v)?;
-        self.apply_directory(frame).await
+        self.apply_directory(frame, "", "").await
     }
-    async fn apply_directory(&mut self, frame: PreparedDirectory) -> Result<Vec<String>> {
+    async fn apply_directory(
+        &mut self,
+        frame: PreparedDirectory,
+        workspace: &str,
+        owner: &str,
+    ) -> Result<Vec<String>> {
         let PreparedDirectory {
             device,
             full,
@@ -186,6 +193,40 @@ impl PgWrite {
         } = frame;
         let device = device.as_str();
         let now = now_ms();
+        // Detect state transitions BEFORE upserting so we write `phase='working'`
+        // and consume old unread results ONLY on genuine non-running -> running
+        // edges, never on repeated running heartbeats.
+        let mut prev_states: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if !rows.is_empty() {
+            let incoming_keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+            let existing: Vec<(String, String)> = sqlx::query_as(
+                "SELECT key, state FROM app.cli_agent_sessions
+                 WHERE wid = app.current_wid() AND key = ANY($1)",
+            )
+            .bind(&incoming_keys)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            for (k, st) in existing {
+                prev_states.insert(k, st);
+            }
+        }
+        let mut entered_running: Vec<String> = Vec::new();
+        let mut activity_state_changed = false;
+        for r in &rows {
+            let prev = prev_states.get(&r.key).map(String::as_str);
+            if r.state == "running" && prev != Some("running") {
+                entered_running.push(r.key.clone());
+                activity_state_changed = true;
+            } else if r.state == "waiting" && prev != Some("waiting") {
+                activity_state_changed = true;
+            } else if matches!(prev, Some("running" | "waiting"))
+                && !matches!(r.state.as_str(), "running" | "waiting")
+            {
+                activity_state_changed = true;
+            }
+        }
         let keys: Vec<String> = if rows.is_empty() {
             vec![]
         } else {
@@ -330,11 +371,98 @@ SELECT key FROM incoming WHERE (SELECT count(*) FROM upserted) >= 0",
         if !keys.is_empty() {
             sqlx::query("INSERT INTO app.cli_agent_spans(wid,session_key,state,started_at) SELECT wid,key,state,$2 FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1) AND state IN ('running','waiting') AND NOT EXISTS(SELECT FROM app.cli_agent_spans WHERE wid=app.current_wid() AND session_key=key AND ended_at IS NULL) ON CONFLICT DO NOTHING")
      .bind(&keys).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            if !entered_running.is_empty() {
+                let accepted_set: std::collections::HashSet<&str> =
+                    keys.iter().map(String::as_str).collect();
+                let resumed: Vec<String> = entered_running
+                    .into_iter()
+                    .filter(|k| accepted_set.contains(k.as_str()))
+                    .collect();
+                if !resumed.is_empty() {
+                    let (resolved_ws, resolved_owner) = if workspace.is_empty() || owner.is_empty()
+                    {
+                        let dev_owner: Option<(String, String)> = sqlx::query_as(
+                            "SELECT workspace_id, owner_user_id FROM app.devices
+                             WHERE wid = app.current_wid() AND id = $1",
+                        )
+                        .bind(device)
+                        .fetch_optional(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                        let (d_ws, d_owner) = dev_owner.unwrap_or_default();
+                        (
+                            if workspace.is_empty() {
+                                d_ws
+                            } else {
+                                workspace.to_owned()
+                            },
+                            if owner.is_empty() {
+                                d_owner
+                            } else {
+                                owner.to_owned()
+                            },
+                        )
+                    } else {
+                        (workspace.to_owned(), owner.to_owned())
+                    };
+                    sqlx::query(
+                        "INSERT INTO app.cli_session_attention
+                           (wid, session_key, workspace_id, owner_user_id, phase, phase_since, turn_by_bot, seen_at)
+                         SELECT app.current_wid(), k, $3, $4, 'working', $2, 0, 0
+                         FROM unnest($1::text[]) AS k
+                         ON CONFLICT(wid, session_key) DO UPDATE SET
+                           workspace_id = CASE
+                             WHEN app.cli_session_attention.workspace_id = '' THEN EXCLUDED.workspace_id
+                             ELSE app.cli_session_attention.workspace_id
+                           END,
+                           owner_user_id = CASE
+                             WHEN app.cli_session_attention.owner_user_id = '' THEN EXCLUDED.owner_user_id
+                             ELSE app.cli_session_attention.owner_user_id
+                           END,
+                           phase = 'working',
+                           phase_since = $2,
+                           seen_at = GREATEST(
+                             app.cli_session_attention.seen_at,
+                             COALESCE(app.cli_session_attention.turn_ended_at, 0)
+                           )",
+                    )
+                    .bind(&resumed)
+                    .bind(now)
+                    .bind(&resolved_ws)
+                    .bind(&resolved_owner)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                    sqlx::query(
+                        "DELETE FROM app.cli_mobile_pending
+                         WHERE wid = app.current_wid() AND session_key = ANY($1)",
+                    )
+                    .bind(&resumed)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                }
+            }
+        }
+        if activity_state_changed {
+            self.notify_push_activity();
         }
         if !full && removes.is_empty() {
             return Ok(vec![]);
         }
-        sqlx::query_scalar("DELETE FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND device_id=$1 AND (($2 AND NOT key=ANY($3)) OR key=ANY($4)) RETURNING key")
- .bind(device).bind(full).bind(keys).bind(removes).fetch_all(self.connection()).await.map_err(db_error)
+        let deleted: Vec<String> = sqlx::query_scalar("DELETE FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND device_id=$1 AND (($2 AND NOT key=ANY($3)) OR key=ANY($4)) RETURNING key")
+ .bind(device).bind(full).bind(keys).bind(removes).fetch_all(self.connection()).await.map_err(db_error)?;
+        if !deleted.is_empty() {
+            sqlx::query(
+                "DELETE FROM app.cli_session_attention
+                 WHERE wid = app.current_wid() AND session_key = ANY($1)",
+            )
+            .bind(&deleted)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            self.notify_push_activity();
+        }
+        Ok(deleted)
     }
 }

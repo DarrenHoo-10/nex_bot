@@ -7,11 +7,18 @@ import { useAccount } from "./auth";
 import { api, desktop, str, type LocalDeviceState, type State } from "./api";
 import { isVisibleDevice, notifyDevicesChanged } from "./managed-devices";
 import {
+  anyAndroidRuleEnabled,
+  formatMinutesHHMM,
   isAndroidCliNotifyEnabled,
+  parseMinutesHHMM,
+  setAndroidNotificationRules,
   setAndroidNotificationsEnabled,
   supportsUnifiedAndroidNotifications,
+  type AndroidNotificationCompletion,
+  type AndroidNotificationRules,
   type AndroidNotificationState,
 } from "./cli-agents/notifications";
+import { SegmentedControl } from "./ui/motion";
 import { fetchAccounts } from "./cli-agents/api";
 import { DeviceManageDialog, formatNexBotUpgradePhase, type DeviceManageTab } from "./cli-agents/DeviceManageDialog";
 
@@ -256,6 +263,12 @@ function ConfirmBody({
   );
 }
 
+const COMPLETION_OPTIONS: ReadonlyArray<{ value: AndroidNotificationCompletion; label: string }> = [
+  { value: "always", label: "每次" },
+  { value: "long", label: "超过 5 分钟" },
+  { value: "off", label: "不提醒" },
+];
+
 export function Devices({
   state,
   run,
@@ -274,6 +287,7 @@ export function Devices({
   const [mainAlerts, setMainAlerts] = useState(isAndroidCliNotifyEnabled);
   const [permission, setPermission] = useState<boolean>();
   const [unifiedAlerts, setUnifiedAlerts] = useState(false);
+  const [notifyRules, setNotifyRules] = useState<AndroidNotificationRules>();
   const [notifyBusy, setNotifyBusy] = useState(false);
   const [notifyError, setNotifyError] = useState("");
   const notifySeqRef = useRef(0);
@@ -294,7 +308,31 @@ export function Devices({
     setUnifiedAlerts(supportsUnifiedAndroidNotifications(latest));
     setMainAlerts(latest.enabled);
     setPermission(latest.permission);
+    if (latest.rules) setNotifyRules(latest.rules);
   }, []);
+
+  const updateNotificationRules = useCallback(async (next: AndroidNotificationRules) => {
+    if (notifyBusy) return;
+    const seq = ++notifySeqRef.current;
+    setNotifyBusy(true);
+    setNotifyError("");
+    setNotifyRules(next);
+    try {
+      const latest = await setAndroidNotificationRules(next);
+      if (latest) {
+        applyNotificationState(latest, seq);
+      } else {
+        const refreshed = await desktop?.notificationState?.().catch(() => undefined);
+        if (refreshed) applyNotificationState(refreshed, seq);
+      }
+    } catch (e) {
+      setNotifyError(userErrorText(e, "通知设置更新失败，请重试"));
+      const refreshed = await desktop?.notificationState?.().catch(() => undefined);
+      if (refreshed) applyNotificationState(refreshed, seq);
+    } finally {
+      setNotifyBusy(false);
+    }
+  }, [applyNotificationState, notifyBusy]);
 
   const refreshNotificationState = useCallback(async () => {
     if (desktop?.platform !== "android" || !desktop.notificationState) return;
@@ -542,7 +580,119 @@ export function Devices({
         </div>
       </div>
 
-      {desktop?.platform === "android" && desktop.setCliNotifyPreference && (
+      {desktop?.platform === "android" && notifyRules && desktop.setNotificationRules ? (
+        <div className="nb-dev-notify-card">
+          <div className="nb-dev-notify-header">
+            <Bell size={18} aria-hidden="true" />
+            <strong>通知</strong>
+          </div>
+          {anyAndroidRuleEnabled(notifyRules) && permission === false && (
+            <div className="nb-dev-notify-banner" role="status">
+              <span>系统通知已关闭，请在系统设置中开启</span>
+              {desktop.openNotificationSettings && (
+                <button
+                  type="button"
+                  disabled={notifyBusy}
+                  onClick={async () => {
+                    setNotifyError("");
+                    try {
+                      await desktop!.openNotificationSettings!();
+                    } catch (e) {
+                      setNotifyError(userErrorText(e, "无法打开系统通知设置"));
+                    }
+                  }}
+                >
+                  前往设置
+                </button>
+              )}
+            </div>
+          )}
+          {notifyError && <small role="alert" className="nb-dev-notify-error">{notifyError}</small>}
+          <div className="nb-dev-notify-row">
+            <div>
+              <strong>等你处理</strong>
+              <small>批准、提问、出错</small>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="等你处理"
+              aria-checked={notifyRules.attention}
+              disabled={notifyBusy}
+              onClick={() => void updateNotificationRules({ ...notifyRules, attention: !notifyRules.attention })}
+            >
+              {notifyRules.attention ? "关闭" : "开启"}
+            </button>
+          </div>
+          <div className="nb-dev-notify-row nb-dev-notify-row-stack">
+            <strong>任务完成</strong>
+            <SegmentedControl<AndroidNotificationCompletion>
+              className="field-seg"
+              label="任务完成"
+              options={COMPLETION_OPTIONS}
+              value={notifyRules.completion}
+              disabled={notifyBusy}
+              onChange={(completion) => void updateNotificationRules({ ...notifyRules, completion })}
+            />
+          </div>
+          <div className="nb-dev-notify-row">
+            <div>
+              <strong>Bot 回复</strong>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="Bot 回复"
+              aria-checked={notifyRules.replies}
+              disabled={notifyBusy}
+              onClick={() => void updateNotificationRules({ ...notifyRules, replies: !notifyRules.replies })}
+            >
+              {notifyRules.replies ? "关闭" : "开启"}
+            </button>
+          </div>
+          <div className="nb-dev-notify-row">
+            <div>
+              <strong>安静时段</strong>
+              <small>完成不提醒，等你处理不响铃</small>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-label="安静时段"
+              aria-checked={notifyRules.quiet}
+              disabled={notifyBusy}
+              onClick={() => void updateNotificationRules({ ...notifyRules, quiet: !notifyRules.quiet })}
+            >
+              {notifyRules.quiet ? "关闭" : "开启"}
+            </button>
+          </div>
+          {notifyRules.quiet && (
+            <div className="nb-dev-notify-quiet-range">
+              <input
+                type="time"
+                aria-label="开始"
+                disabled={notifyBusy}
+                value={formatMinutesHHMM(notifyRules.quietStart)}
+                onChange={(event) => void updateNotificationRules({
+                  ...notifyRules,
+                  quietStart: parseMinutesHHMM(event.target.value, notifyRules.quietStart),
+                })}
+              />
+              <span>到</span>
+              <input
+                type="time"
+                aria-label="结束"
+                disabled={notifyBusy}
+                value={formatMinutesHHMM(notifyRules.quietEnd)}
+                onChange={(event) => void updateNotificationRules({
+                  ...notifyRules,
+                  quietEnd: parseMinutesHHMM(event.target.value, notifyRules.quietEnd),
+                })}
+              />
+            </div>
+          )}
+        </div>
+      ) : desktop?.platform === "android" && desktop.setCliNotifyPreference && (
         <div className="nb-dev-phone-access">
           <Bell size={18} aria-hidden="true" />
           <div>

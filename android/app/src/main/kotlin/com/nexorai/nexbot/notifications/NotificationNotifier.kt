@@ -21,6 +21,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -69,6 +70,8 @@ class NotificationNotifier(private val context: Context) : Notifier {
         eventId: String?,
         preview: String?,
         look: CompanionLook?,
+        request: NotificationRequestMeta?,
+        silent: Boolean,
     ) {
         if (botId.isBlank()) return
         post(
@@ -78,10 +81,13 @@ class NotificationNotifier(private val context: Context) : Notifier {
             targetId = botId,
             title = botName,
             text = preview,
-            status = NoticeStatus.Waiting,
+            status = NoticeStatus.Approval,
             look = look,
             accountDigest = accountDigest,
             eventId = eventId,
+            stage = "needs_you",
+            request = request,
+            silent = silent,
         )
     }
 
@@ -94,6 +100,8 @@ class NotificationNotifier(private val context: Context) : Notifier {
         urgent: Boolean,
         look: CompanionLook?,
         report: Boolean,
+        silent: Boolean,
+        stage: String?,
     ) {
         if (botId.isBlank()) return
         post(
@@ -103,10 +111,13 @@ class NotificationNotifier(private val context: Context) : Notifier {
             targetId = botId,
             title = botName,
             text = preview,
-            status = replyStatus(urgent, report, preview),
+            status = replyStatus(urgent, report, preview, stage),
             look = look,
             accountDigest = accountDigest,
             eventId = eventId,
+            stage = stage,
+            request = null,
+            silent = silent,
         )
     }
 
@@ -117,6 +128,9 @@ class NotificationNotifier(private val context: Context) : Notifier {
         accountDigest: String?,
         eventId: String?,
         passive: Boolean,
+        stage: String?,
+        request: NotificationRequestMeta?,
+        silent: Boolean,
     ) {
         if (sessionKey.isBlank()) return
         post(
@@ -126,19 +140,72 @@ class NotificationNotifier(private val context: Context) : Notifier {
             targetId = sessionKey,
             title = title,
             text = body,
-            status = cliStatus(sessionKey, eventId, passive),
+            status = cliStatus(sessionKey, eventId, passive, stage, request),
             look = CompanionLook.Green,
             accountDigest = accountDigest,
             eventId = eventId,
+            stage = stage,
+            request = request,
+            silent = silent,
         )
     }
 
+    @Synchronized
+    @SuppressLint("MissingPermission")
+    override fun actionFeedback(
+        kind: String,
+        targetId: String,
+        title: String,
+        body: String,
+        accountDigest: String?,
+        failedReplyText: String?,
+        stage: String?,
+    ) {
+        if (!allowed()) return
+        val channel = if (enabled(ACTION_CHANNEL)) ACTION_CHANNEL else if (enabled(QUIET_CHANNEL)) QUIET_CHANNEL else return
+        val subject = sanitizeNotificationLine(title, context.getString(R.string.app_name), MAX_TITLE_CHARS)
+        val message = sanitizeNotificationLine(body, "操作未成功，请打开应用查看", 150)
+        val preservedReply = failedReplyText?.trim()?.takeIf { it.isNotEmpty() }
+        val expandedMessage = if (preservedReply != null) {
+            formatReplyFailureExpandedText(message, preservedReply)
+        } else {
+            message
+        }
+        val canReplyAgain = preservedReply != null && !accountDigest.isNullOrBlank()
+        val pending = PendingIntent.getActivity(
+            context,
+            requestCodeFor("feedback:$kind", targetId),
+            buildNotificationIntent(context, kind, targetId, accountDigest),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(context, channel)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(subject)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expandedMessage))
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+        if (canReplyAgain) {
+            attachReplyAction(builder, kind, targetId, subject, stage, accountDigest!!, requestCodeSuffix = "feedback")
+        }
+        runCatching {
+            manager.notify(feedbackTag(kind, targetId), FEEDBACK_NOTIFICATION_ID, builder.build())
+        }
+    }
+
     override fun cancelBot(botId: String) {
-        if (botId.isNotBlank()) cancelChild(botTag(botId), BOT_NOTIFICATION_ID)
+        if (botId.isNotBlank()) {
+            cancelChild(botTag(botId), BOT_NOTIFICATION_ID)
+            cancelChild(feedbackTag(TARGET_BOT, botId), FEEDBACK_NOTIFICATION_ID)
+        }
     }
 
     override fun cancelCliSession(sessionKey: String) {
-        if (sessionKey.isNotBlank()) cancelChild(cliTag(sessionKey), CLI_NOTIFICATION_ID)
+        if (sessionKey.isNotBlank()) {
+            cancelChild(cliTag(sessionKey), CLI_NOTIFICATION_ID)
+            cancelChild(feedbackTag(TARGET_CLI, sessionKey), FEEDBACK_NOTIFICATION_ID)
+        }
     }
 
     @Synchronized
@@ -217,9 +284,13 @@ class NotificationNotifier(private val context: Context) : Notifier {
         look: CompanionLook?,
         accountDigest: String?,
         eventId: String?,
+        stage: String? = null,
+        request: NotificationRequestMeta? = null,
+        silent: Boolean = false,
     ) {
         if (!allowed()) return
-        if (!enabled(status.channel)) {
+        val channelId = if (silent && enabled(QUIET_CHANNEL)) QUIET_CHANNEL else status.channel
+        if (!enabled(channelId)) {
             cancelChild(tag, id)
             return
         }
@@ -248,25 +319,26 @@ class NotificationNotifier(private val context: Context) : Notifier {
         val night = mode == Configuration.UI_MODE_NIGHT_YES
         val color = notificationColor(agent, night)
         val timestamp = System.currentTimeMillis()
-        fun base() = NotificationCompat.Builder(context, status.channel)
+        fun base() = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(color)
             .setWhen(timestamp)
             .setShowWhen(true)
             .setCategory(status.category)
-            .setSubText(status.label)
+            .apply { status.label?.let(::setSubText) }
         val publicVersion = base().setContentTitle(context.getString(R.string.app_name)).build()
         val builder = base()
             .setContentTitle(subject)
             .setContentText(body)
             .setGroup(group)
-            .setSilent(!status.action || repeat)
+            .setSilent(!status.action || silent || repeat)
             .setOnlyAlertOnce(repeat)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicVersion)
             .setAutoCancel(true)
             .setDeleteIntent(delete)
             .setContentIntent(pending)
+        attachActions(builder, kind, targetId, subject, status, stage, request, accountDigest)
         val avatar = look?.let(::notificationAvatar)
         val shortcut = avatar?.let { conversation(tag, subject, it, buildNotificationIntent(context, kind, targetId, accountDigest)) }
         if (shortcut != null) {
@@ -281,7 +353,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
         }
         runCatching {
             manager.notify(tag, id, builder.build())
-            if (status.action && !repeat) lastSound[key] = now
+            if (status.action && !silent && !repeat) lastSound[key] = now
             val hasSibling = manager.activeNotifications.any {
                 it.notification.group == group && it.id != SUMMARY_ID && it.tag != tag
             }
@@ -298,6 +370,117 @@ class NotificationNotifier(private val context: Context) : Notifier {
                     .setPublicVersion(publicVersion)
                     .build()
                 manager.notify(group, SUMMARY_ID, summary)
+            }
+        }
+    }
+
+    private fun attachActions(
+        builder: NotificationCompat.Builder,
+        kind: String,
+        targetId: String,
+        title: String,
+        status: NoticeStatus,
+        stage: String?,
+        request: NotificationRequestMeta?,
+        accountDigest: String?,
+    ) {
+        if (accountDigest.isNullOrBlank()) return
+        if (request != null && request.canQuickApprove(stage)) {
+            // Approve requires device unlock (Android 12+); omit approve on lower Android versions.
+            if (request.canShowApproveButton(Build.VERSION.SDK_INT, stage)) {
+                val allowPending = PendingIntent.getBroadcast(
+                    context,
+                    requestCodeFor("allow:$kind:${request.id}", targetId),
+                    buildActionIntent(NotificationActionReceiver.ACTION_ALLOW, kind, targetId, title, accountDigest, stage, request),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val allowAction = NotificationCompat.Action.Builder(0, context.getString(R.string.approval_allow), allowPending)
+                    .setAuthenticationRequired(true)
+                    .setShowsUserInterface(false)
+                    .build()
+                builder.addAction(allowAction)
+            }
+            val denyPending = PendingIntent.getBroadcast(
+                context,
+                requestCodeFor("deny:$kind:${request.id}", targetId),
+                buildActionIntent(NotificationActionReceiver.ACTION_DENY, kind, targetId, title, accountDigest, stage, request),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val denyAction = NotificationCompat.Action.Builder(0, context.getString(R.string.approval_deny), denyPending)
+                .setAuthenticationRequired(false)
+                .setShowsUserInterface(false)
+                .build()
+            builder.addAction(denyAction)
+            return
+        }
+        if (canShowReplyButton(status, request)) {
+            attachReplyAction(builder, kind, targetId, title, stage, accountDigest)
+        }
+    }
+
+    private fun attachReplyAction(
+        builder: NotificationCompat.Builder,
+        kind: String,
+        targetId: String,
+        title: String,
+        stage: String?,
+        accountDigest: String,
+        requestCodeSuffix: String? = null,
+    ) {
+        val remoteInput = RemoteInput.Builder(NotificationActionReceiver.KEY_REPLY_TEXT)
+            .setLabel(context.getString(R.string.notification_reply))
+            .build()
+        val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val requestKind = if (requestCodeSuffix.isNullOrBlank()) "reply:$kind" else "reply:$requestCodeSuffix:$kind"
+        val replyPending = PendingIntent.getBroadcast(
+            context,
+            requestCodeFor(requestKind, targetId),
+            buildActionIntent(NotificationActionReceiver.ACTION_REPLY, kind, targetId, title, accountDigest, stage, null),
+            replyFlags,
+        )
+        val replyAction = NotificationCompat.Action.Builder(0, context.getString(R.string.notification_reply), replyPending)
+            .addRemoteInput(remoteInput)
+            .setAuthenticationRequired(true)
+            .setShowsUserInterface(false)
+            .setAllowGeneratedReplies(false)
+            .build()
+        builder.addAction(replyAction)
+    }
+
+    private fun buildActionIntent(
+        action: String,
+        kind: String,
+        targetId: String,
+        title: String,
+        accountDigest: String,
+        stage: String?,
+        request: NotificationRequestMeta?,
+    ): Intent = Intent(context, NotificationActionReceiver::class.java).apply {
+        this.action = action
+        data = Uri.Builder()
+            .scheme("nexbot-action")
+            .authority(kind)
+            .appendPath(targetId)
+            .apply { if (request != null) appendPath(request.id) }
+            .build()
+        putExtra(EXTRA_TARGET_KIND, kind)
+        if (kind == TARGET_CLI) putExtra(EXTRA_CLI_SESSION, targetId)
+        else putExtra(EXTRA_BOT, targetId)
+        putExtra(EXTRA_ACCOUNT_DIGEST, accountDigest)
+        putExtra(NotificationActionReceiver.EXTRA_TITLE, title)
+        if (!stage.isNullOrBlank()) {
+            putExtra(NotificationActionReceiver.EXTRA_STAGE, stage)
+        }
+        if (request != null) {
+            putExtra(NotificationActionReceiver.EXTRA_REQUEST_ID, request.id)
+            putExtra(NotificationActionReceiver.EXTRA_REQUEST_KIND, request.kind)
+            putExtra(NotificationActionReceiver.EXTRA_REQUEST_QUICK, request.quick == true)
+            if (!request.hash.isNullOrBlank()) {
+                putExtra(NotificationActionReceiver.EXTRA_REQUEST_HASH, request.hash)
             }
         }
     }
@@ -383,6 +566,7 @@ class NotificationNotifier(private val context: Context) : Notifier {
         const val TARGET_CLI = "cli"
         private const val BOT_NOTIFICATION_ID = 2101
         private const val CLI_NOTIFICATION_ID = 2102
+        private const val FEEDBACK_NOTIFICATION_ID = 2104
         private const val MAX_RECENT_EVENTS = 512
         private const val MAX_TITLE_CHARS = 60
         private const val PLUSH_ASSET_DIR = "workspace/companions/plush"
@@ -390,6 +574,8 @@ class NotificationNotifier(private val context: Context) : Notifier {
         internal fun botTag(botId: String): String = "${TAG_PREFIX}bot:$botId"
 
         internal fun cliTag(sessionKey: String): String = "${TAG_PREFIX}cli:$sessionKey"
+
+        internal fun feedbackTag(kind: String, targetId: String): String = "${TAG_PREFIX}feedback:$kind:$targetId"
 
         internal fun requestCodeFor(kind: String, targetId: String): Int =
             "$kind:$targetId".hashCode() and 0x7FFFFFFF
@@ -440,33 +626,84 @@ internal fun initialImportance(id: String, legacy: Int?): Int = when {
     else -> NotificationManager.IMPORTANCE_LOW
 }
 
-internal enum class NoticeStatus(val action: Boolean, val label: String, val category: String) {
+internal enum class NoticeStatus(val action: Boolean, val label: String?, val category: String) {
+    Approval(true, "等你批准", NotificationCompat.CATEGORY_REMINDER),
+    Question(true, "等你回答", NotificationCompat.CATEGORY_REMINDER),
+    Secret(true, "等你填密钥", NotificationCompat.CATEGORY_REMINDER),
+    Decide(true, "等你定", NotificationCompat.CATEGORY_REMINDER),
     Waiting(true, "等你处理", NotificationCompat.CATEGORY_REMINDER),
-    Error(true, "出错", NotificationCompat.CATEGORY_ERROR),
-    Done(false, "已完成", NotificationCompat.CATEGORY_STATUS),
-    Reply(false, "新回复", NotificationCompat.CATEGORY_MESSAGE);
+    Error(true, "出错了", NotificationCompat.CATEGORY_ERROR),
+    Done(false, "有结果了", NotificationCompat.CATEGORY_STATUS),
+    Reply(false, null, NotificationCompat.CATEGORY_MESSAGE);
 
     val channel get() = if (action) ACTION_CHANNEL else QUIET_CHANNEL
 }
 
-internal fun cliStatus(key: String, eventId: String?, passive: Boolean) = when {
-    passive -> NoticeStatus.Done
-    eventId?.startsWith("att:$key:error:") == true -> NoticeStatus.Error
-    else -> NoticeStatus.Waiting
+internal fun cliStatus(
+    key: String,
+    eventId: String?,
+    passive: Boolean,
+    stage: String? = null,
+    request: NotificationRequestMeta? = null,
+): NoticeStatus {
+    if (request != null) {
+        return when (request.kind) {
+            "permission" -> NoticeStatus.Approval
+            "question" -> NoticeStatus.Question
+            "secret", "secret-fill", "secret-reveal" -> NoticeStatus.Secret
+            else -> NoticeStatus.Waiting
+        }
+    }
+    if (!stage.isNullOrBlank()) {
+        return when (stage) {
+            "error" -> NoticeStatus.Error
+            "needs_you" -> NoticeStatus.Approval
+            "decide" -> NoticeStatus.Decide
+            "asked" -> NoticeStatus.Question
+            "done" -> NoticeStatus.Done
+            else -> if (passive) NoticeStatus.Done else NoticeStatus.Waiting
+        }
+    }
+    return when {
+        passive -> NoticeStatus.Done
+        eventId?.startsWith("att:$key:error:") == true -> NoticeStatus.Error
+        eventId?.startsWith("att:$key:asked:") == true -> NoticeStatus.Question
+        eventId?.startsWith("att:$key:decide:") == true -> NoticeStatus.Decide
+        else -> NoticeStatus.Waiting
+    }
 }
 
 private val ERROR_CUE = Regex("^错误[：:]|受阻|未完成|未能|出错|失败|异常|中断|超时|不足|无效|拒绝|断开|过期|受限|无法")
 
-internal fun replyStatus(urgent: Boolean, report: Boolean, preview: String?) = when {
-    !urgent -> if (report) NoticeStatus.Done else NoticeStatus.Reply
-    preview?.trimEnd()?.lastOrNull() in listOf('？', '?') -> NoticeStatus.Waiting
-    ERROR_CUE.containsMatchIn(preview.orEmpty()) -> NoticeStatus.Error
-    else -> NoticeStatus.Waiting
+internal fun replyStatus(
+    urgent: Boolean,
+    report: Boolean,
+    preview: String?,
+    stage: String? = null,
+): NoticeStatus {
+    if (!stage.isNullOrBlank()) {
+        return when (stage) {
+            "error" -> NoticeStatus.Error
+            "needs_you" -> NoticeStatus.Approval
+            "decide" -> NoticeStatus.Decide
+            "asked" -> NoticeStatus.Question
+            "done" -> NoticeStatus.Done
+            else -> NoticeStatus.Reply
+        }
+    }
+    return when {
+        !urgent -> if (report) NoticeStatus.Done else NoticeStatus.Reply
+        preview?.trimEnd()?.lastOrNull() in listOf('？', '?') -> NoticeStatus.Question
+        ERROR_CUE.containsMatchIn(preview.orEmpty()) -> NoticeStatus.Error
+        else -> NoticeStatus.Decide
+    }
 }
 
 internal fun notificationBody(text: String?, status: NoticeStatus): String {
     val fallback = when (status) {
-        NoticeStatus.Waiting -> "请确认下一步操作"
+        NoticeStatus.Approval, NoticeStatus.Decide, NoticeStatus.Waiting -> "请确认下一步操作"
+        NoticeStatus.Question -> "有个问题等你回答"
+        NoticeStatus.Secret -> "请填写密钥"
         NoticeStatus.Error -> "请查看出错原因"
         NoticeStatus.Done -> "查看任务结果"
         NoticeStatus.Reply -> "查看最新回复"

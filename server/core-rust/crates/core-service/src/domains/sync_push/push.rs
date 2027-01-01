@@ -64,7 +64,15 @@ pub(super) async fn register(
     if let Some(admitted) = admitted {
         let r = Registration::parse(&data, topic)?;
         let mut hashes = vec![hash(&r.token)];
-        hashes.extend(r.activity.as_deref().map(hash));
+        for extra in [r.activity.as_deref(), r.start_token.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let h = hash(extra);
+            if !hashes.contains(&h) {
+                hashes.push(h);
+            }
+        }
         let binding = Binding {
             target: ctx.wid(),
             version: Uuid::new_v4(),
@@ -111,6 +119,7 @@ enum Preflight {
 }
 async fn preflight(
     run: &jobs::Run,
+    sync: &Sync,
     push: &Push,
     p: &PushRef,
     call: &Call,
@@ -186,9 +195,12 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             .await?;
         if index == 0 {
             tx.retire_expired_pushes(now_ms()).await?;
+            if let Some(topic) = push.topic.as_deref() {
+                tx.schedule_due_withdraws(topic, now_ms()).await?;
+            }
         }
         let Some(attempt) = tx.claim_due("push", 1).await?.pop() else {
-            let delay = if full { 0 } else { tx.push_delay().await? };
+            let delay = if full { 0 } else { tx.push_delay(push.topic.as_deref()).await? };
             tx.commit().await?;
             return Ok(Some(Instant::now() + Duration::from_millis(delay)));
         };
@@ -202,7 +214,7 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             deadline: Instant::now() + Duration::from_secs(12),
             cancel: run.stop.child_token(),
         };
-        let checked = timeout_at(call.deadline, preflight(&run, push, &p, &call)).await;
+        let checked = timeout_at(call.deadline, preflight(&run, &sync, push, &p, &call)).await;
         let mut tx = store.write(&run.context, &run.fence).await?;
         let delivery = match checked {
             Ok(Ok(Preflight::Send(d)))

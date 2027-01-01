@@ -367,12 +367,11 @@ async fn child_sessions_never_report_unread_attention() {
                 .iter()
                 .find(|s| s["key"] == key)
                 .and_then(|s| s["phase"].as_str())
-                .unwrap()
         };
-        assert_eq!(phase_of("d:pi:root"), "done");
-        assert_eq!(phase_of("d:pi:fork"), "idle");
-        assert_eq!(phase_of("d:pi:worker"), "idle");
-        assert_eq!(phase_of("d:pi:derived"), "idle");
+        assert_eq!(phase_of("d:pi:root"), Some("done"));
+        assert_eq!(phase_of("d:pi:fork"), None);
+        assert_eq!(phase_of("d:pi:worker"), None);
+        assert_eq!(phase_of("d:pi:derived"), None);
         assert!(sessions.iter().all(|s| s.get("isChild").is_none()));
     }
     isolated(run).await

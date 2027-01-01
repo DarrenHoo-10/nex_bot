@@ -211,6 +211,7 @@ private struct ConnectedWorkspace: View {
         guard model.workspace === workspace,
               AgentNotifier.shared.connectedWorkspace === workspace, let session = model.credential?.sessionId else { return }
         AgentNotifier.shared.ready(session: session)
+        NotificationActionRunner.shared.restorePendingDrafts(for: workspace, sessionID: session)
         RemoteNotifications.shared.connect(
             workspace,
             sessionID: session,
@@ -246,6 +247,16 @@ private struct ConnectedWorkspace: View {
         agents.onSessionDeleted = { key in
             AgentSendStore.shared.removeSession(key)
             AgentDrafts.removeSession(key)
+            AgentNotifier.shared.withdrawDelivered(NotificationWithdrawPayload(sessions: [key]))
+        }
+        agents.onRequestResolved = { _, id in
+            AgentNotifier.shared.withdrawDelivered(NotificationWithdrawPayload(requests: [id]))
+        }
+        agents.onSessionSeen = { key in
+            AgentNotifier.shared.withdrawDelivered(NotificationWithdrawPayload(sessions: [key]))
+        }
+        workspace.onWithdrawNotifications = { requestIDs, botIDs in
+            AgentNotifier.shared.withdrawDelivered(NotificationWithdrawPayload(requests: requestIDs, bots: botIDs))
         }
         agents.onUnauthorized = { [weak agents, weak workspace] in
             Task {
@@ -298,6 +309,7 @@ private struct ConnectedWorkspace: View {
         }
         AgentNotifier.shared.onOpenBot = { botID in
             guard model.workspace === workspace else { return }
+            AgentNotifier.shared.withdrawDelivered(NotificationWithdrawPayload(bots: [botID]))
             nav.inbox.notification = nil
             nav.inbox.current = nil
             nav.inbox.boardOpen = nil
@@ -307,6 +319,7 @@ private struct ConnectedWorkspace: View {
         }
         AgentNotifier.shared.onOpenCliSession = { key in
             guard model.workspace === workspace else { return }
+            AgentNotifier.shared.withdrawDelivered(NotificationWithdrawPayload(sessions: [key]))
             nav.inbox.notification = nil
             nav.inbox.current = nil
             nav.inbox.boardOpen = nil
@@ -315,10 +328,10 @@ private struct ConnectedWorkspace: View {
             nav.selectTab(.agent, target: key)
             if agents.selectedKey == key { agents.refreshForNotification(key) }
         }
-        workspace.onNotify = { [weak model, weak workspace] title, body, botID, kind in
+        workspace.onNotifyDetails = { [weak model, weak workspace] title, body, botID, kind, details in
             guard let workspace, model?.workspace === workspace else { return }
             guard RemoteNotifications.shared.allowsLocalBotNotification(botID: botID, kind: kind) else { return }
-            AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind)
+            AgentNotifier.shared.notifyBot(title: title, body: body, botID: botID, kind: kind, details: details)
         }
         Task {
             #if DEBUG

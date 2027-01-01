@@ -11,6 +11,8 @@ enum NotificationLook: String {
     case grok = "external-grok", muse = "external-muse", dot = "external-dot"
 
     static let category = "nexbot.message"
+    static let approvalCategory = "nexbot.approval"
+    static let replyCategory = "nexbot.reply"
 
     /// Same eye placement as `shared/plush-art.ts`.
     private var eyes: (x: CGFloat, y: CGFloat, width: CGFloat, tilt: CGFloat)? {
@@ -25,22 +27,6 @@ enum NotificationLook: String {
         case .lagoon: (0.377, 0.584, 0.385, 5)
         case .berry: (0.521, 0.458, 0.41, -4.1)
         case .grok, .muse, .dot: nil
-        }
-    }
-
-    /// Pale enough for the dark slate plush to stand out in both appearances.
-    private var backdrop: UIColor {
-        switch self {
-        case .blue: UIColor(red: 0.85, green: 0.90, blue: 1, alpha: 1)
-        case .green: UIColor(red: 0.82, green: 0.95, blue: 0.90, alpha: 1)
-        case .apricot: UIColor(red: 1, green: 0.92, blue: 0.79, alpha: 1)
-        case .iris: UIColor(red: 0.91, green: 0.87, blue: 1, alpha: 1)
-        case .petal: UIColor(red: 1, green: 0.88, blue: 0.89, alpha: 1)
-        case .slate: UIColor(red: 0.86, green: 0.89, blue: 0.94, alpha: 1)
-        case .gold: UIColor(red: 1, green: 0.96, blue: 0.85, alpha: 1)
-        case .lagoon: UIColor(red: 0.88, green: 0.96, blue: 0.98, alpha: 1)
-        case .berry: UIColor(red: 0.98, green: 0.90, blue: 0.93, alpha: 1)
-        case .grok, .muse, .dot: .white
         }
     }
 
@@ -82,18 +68,29 @@ enum NotificationLook: String {
         }
     }
 
+    /// iOS crops the picture to a circle and lays the app icon over its lower right corner. The coat fills the whole
+    /// circle, and the eyes sit up and to the left so the icon never covers one.
     private func avatar() -> Data? {
         let side: CGFloat = 180
-        guard let portrait = portrait(side: side) else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
-        // iOS crops the picture to a circle, so a plush needs room for its ears.
-        let inset = eyes == nil ? 0 : side * 0.12
-        return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).pngData { context in
-            backdrop.setFill()
-            context.fill(CGRect(x: 0, y: 0, width: side, height: side))
-            portrait.draw(in: CGRect(x: inset, y: inset, width: side - inset * 2, height: side - inset * 2))
+        let canvas = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+        guard let eyes else {
+            guard let mark = portrait(side: side) else { return nil }
+            return canvas.pngData { context in
+                UIColor.white.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+                mark.draw(in: CGRect(x: 0, y: 0, width: side, height: side))
+            }
+        }
+        // These two carry their eyes low, so their chin would show inside the circle at the usual size.
+        let width = side * (self == .petal || self == .lagoon ? 1.5 : 1.3)
+        guard let coat = Self.layer(rawValue, pixels: side * 3), let face = portrait(side: width) else { return nil }
+        return canvas.pngData { _ in
+            let fill = side * 2.6
+            coat.draw(in: CGRect(x: (side - fill) / 2, y: side / 2 - fill * 0.6, width: fill, height: fill * coat.size.height / coat.size.width))
+            face.draw(in: CGRect(x: side * 0.45 - width * eyes.x, y: side * 0.43 - width * eyes.y, width: width, height: width))
         }
     }
 

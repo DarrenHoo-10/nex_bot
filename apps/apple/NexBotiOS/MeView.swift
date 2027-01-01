@@ -11,7 +11,6 @@ struct MeView: View {
     @Environment(Navigation.self) private var nav
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
-    @AppStorage("nexbot.liveActivity") private var liveActivity = true
     @State private var confirmLogout = false
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .system }
@@ -138,17 +137,10 @@ struct MeView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 12)
             Divider().overlay(Theme.hairline).padding(.leading, 58)
-            MessageNotificationsControl(showIcon: true)
-                .padding(.horizontal, 12).padding(.vertical, 8)
-            Divider().overlay(Theme.hairline).padding(.leading, 58)
-            Toggle(isOn: $liveActivity) {
-                HStack(spacing: 12) {
-                    rowIcon("waveform", danger: false)
-                    Text("实时活动").font(.body).foregroundStyle(Theme.foreground)
-                }
+            NotificationSettingsEntryRow(showIcon: true) {
+                nav.openSettings(.notifications, direct: true)
             }
-            .tint(Theme.brand)
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, 12).padding(.vertical, 12)
             Divider().overlay(Theme.hairline).padding(.horizontal, 12).padding(.vertical, 4)
             row(
                 icon: "rectangle.portrait.and.arrow.right",
@@ -208,99 +200,5 @@ struct MeView: View {
             .contentShape(Rectangle())
         }
         .iosTonePress(.row)
-    }
-}
-
-/// Unified message-notification switch shared by「我的」and「设置 → 通用」so both entries never conflict.
-struct MessageNotificationsControl: View {
-    var showIcon: Bool = true
-    @Environment(\.openURL) private var openURL
-    private var push: RemoteNotifications { RemoteNotifications.shared }
-
-    private var readiness: MobilePushReadiness { push.readiness }
-
-    private var subtitle: String {
-        if let status = readiness.statusText {
-            return status
-        }
-        if push.isLegacyCustomScope {
-            return push.customScopeSummary
-        }
-        if push.masterEnabled && push.mutedBotCount > 0 {
-            return "Bot 与 Agent 主会话，结束后通知 · 已静音 \(push.mutedBotCount) 个 Bot"
-        }
-        return "Bot 与 Agent 主会话，结束后通知"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle(isOn: Binding(
-                get: { push.isEffectivelyEnabled },
-                set: { next in
-                    Task { await push.setMasterEnabled(next) }
-                }
-            )) {
-                HStack(spacing: 12) {
-                    if showIcon {
-                        Image(systemName: "bell")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(Theme.foreground)
-                            .frame(width: 32, height: 32)
-                            .background(
-                                Theme.inset,
-                                in: RoundedRectangle(cornerRadius: IOSToneRadius.md, style: .continuous)
-                            )
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("消息通知")
-                            .font(.body)
-                            .foregroundStyle(Theme.foreground)
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(readiness.isWarning ? Theme.danger : Theme.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            .tint(Theme.brand)
-
-            if readiness.action != .none || push.isLegacyCustomScope {
-                HStack(spacing: 14) {
-                    if showIcon { Spacer().frame(width: 44) }
-                    switch readiness.action {
-                    case .openSettings:
-                        Button("前往系统设置") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                openURL(url)
-                            }
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.brand)
-                    case .requestPermission:
-                        Button("开启权限") {
-                            Task { await push.setMasterEnabled(true) }
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.brand)
-                    case .retry:
-                        Button("重试") {
-                            push.retryRegistration()
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.brand)
-                    case .none:
-                        EmptyView()
-                    }
-                    if push.isLegacyCustomScope && !push.showsPermissionDenied {
-                        Button("切换到全部通知") {
-                            Task { await push.switchToAllNotifications() }
-                        }
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Theme.brand)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-        }
     }
 }

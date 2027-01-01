@@ -111,10 +111,24 @@ class CliNotificationTrackerTest {
         repeat(2) { assertTrue(tracker.onRequests(main.key, cards).isEmpty()) }
         tracker.onRequestResolved(main.key, "resolved")
         val event = tracker.onListDelta(listOf(main), emptyList()).single()
-        assertEquals(CliNotificationEvent(main.key, "日程", "确认日期？", "card:new"), event)
+        assertEquals(
+            CliNotificationEvent(
+                main.key,
+                "日程",
+                "确认日期？",
+                "card:new",
+                stage = "needs_you",
+                request = NotificationRequestMeta(id = "new", kind = "question", quick = null, command = null),
+            ),
+            event,
+        )
         assertTrue(tracker.onRequests(main.key, listOf(old, card)).isEmpty())
         assertTrue(tracker.onListDelta(listOf(main), emptyList()).isEmpty())
         assertTrue(tracker.onAttention(listOf(CliAttentionSnapshot(main.key, "needs_you", 1L))).isEmpty())
+        tracker.onRequestResolved(main.key, "new")
+        assertTrue(tracker.drainWithdrawnSessions().isEmpty()) // `old` still pending
+        tracker.onRequestResolved(main.key, "seed")
+        assertEquals(listOf(main.key), tracker.drainWithdrawnSessions())
     }
 
     @Test

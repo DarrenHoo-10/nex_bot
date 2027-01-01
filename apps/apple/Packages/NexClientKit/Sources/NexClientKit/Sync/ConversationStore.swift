@@ -741,6 +741,7 @@ public final class ConversationStore {
             messages: messages,
             applyToState: applyToState
         )
+        workspace.onWithdrawNotifications?([], [botID])
         return PendingMarkRead(through: through, previousReadPosition: previous, generation: generation)
     }
 

@@ -187,6 +187,8 @@ data class BotRow(
     @SerialName("notification_urgent") val notificationUrgent: Boolean? = null,
     @SerialName("notification_report") val notificationReport: Boolean? = null,
     @SerialName("notification_report_title") val notificationReportTitle: String? = null,
+    @SerialName("notification_stage") val notificationStage: String? = null,
+    @SerialName("notification_duration_ms") val notificationDurationMs: Long? = null,
     @SerialName("appearance_json") val appearanceJson: String? = null,
     @SerialName("created_at") val createdAt: Long? = null,
 )
@@ -217,6 +219,9 @@ data class ApprovalRow(
     @SerialName("task_id") val taskId: String = "",
     @SerialName("call_id") val callId: String = "",
     @SerialName("external_group") val externalGroup: Int = 0,
+    val quick: Boolean? = null,
+    val command: Boolean? = null,
+    @SerialName("mobile_preview") val mobilePreview: String? = null,
 )
 
 @Serializable

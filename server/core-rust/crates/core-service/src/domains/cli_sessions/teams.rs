@@ -568,7 +568,7 @@ impl Hub {
                     return Err(err(CliErrorCode::Busy));
                 }
                 tx.cli_hold_request(k, request, false).await?;
-                let rows = tx.cli_requests(Some(k), c).await?;
+                let rows = self.requests_for_client(&mut tx, Some(k)).await?;
                 tx.cli_bind_team_effect(a, None, None, true).await?;
                 recheck()?;
                 tx.commit().await?;
