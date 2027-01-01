@@ -117,9 +117,29 @@ describe("CodexScanner rows", () => {
     } });
     const rows = await scan(scanner);
     expect(rows.find(row => row.nativeId === ID(3))?.title).toBe("我取的名字");
+    expect(rows.find(row => row.nativeId === ID(3))?.titleSource).toBe("native");
+    expect(rows.find(row => row.nativeId === ID(1))?.titleSource).toBe("prompt");
     expect(writes).toEqual([{ [ID(1)]: "修复侧栏排序", [ID(2)]: "核对下载链接", [ID(4)]: "NexAgent 新会话 · 00000004", [ID(5)]: "NexAgent 新会话 · 00000005" }]);
     await scan(scanner);
     expect(writes).toHaveLength(1);
+  });
+
+  it("marks polluted Codex thread_name as prompt rather than native, while real names stay native", async () => {
+    rollout(ID(10), [meta(ID(10), { originator: "nexbot" }), userMsg("<nexbot-memory-context>偏好</nexbot-memory-context>\n排查网关超时")]);
+    rollout(ID(11), [meta(ID(11), { originator: "nexbot" }), userMsg("<!-- nexagent-team:{\"kind\":\"task\",\"taskTitle\":\"侧边栏第二版\"} -->\n[NexAgent] The lead assigned you a task. Run `nex task` and follow it.")]);
+    rollout(ID(12), [meta(ID(12)), userMsg("随便问一句")]);
+    writeFileSync(
+      path.join(home, "session_index.jsonl"),
+      [
+        JSON.stringify({ id: ID(10), thread_name: "<nexbot-memory-context> 以下是 NexBot 的参考记忆" }),
+        JSON.stringify({ id: ID(11), thread_name: "[NexAgent] The lead assigned you a task. Run `nex task` and" }),
+        JSON.stringify({ id: ID(12), thread_name: "Respond to greeting" }),
+      ].join("\n") + "\n",
+    );
+    const rows = await scan(new CodexScanner(home, writerOf("no")));
+    expect(rows.find(r => r.nativeId === ID(10))?.titleSource).toBe("prompt");
+    expect(rows.find(r => r.nativeId === ID(11))?.titleSource).toBe("prompt");
+    expect(rows.find(r => r.nativeId === ID(12))).toMatchObject({ title: "Respond to greeting", titleSource: "native" });
   });
   it("strips recalled memory before clipping and only repairs the exact old NexAgent title", async () => {
     const context = `<nexbot-memory-context>\r\n${"参考信息".repeat(30)}\r\n</nexbot-memory-context>\r\n\r\n`;

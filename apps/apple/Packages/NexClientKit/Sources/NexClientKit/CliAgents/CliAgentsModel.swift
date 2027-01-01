@@ -164,9 +164,15 @@ public final class CliAgentsModel {
     public private(set) var attentionUnread = 0
     public private(set) var attentionCountedKeys: Set<CliSessionKey> = []
     public private(set) var attentionUnreadKeys: Set<CliSessionKey> = []
+    /// Non-idle attention phase per session key so the recent overview layout reacts to phase changes
+    /// without subscribing to full `attention` preview/timestamp updates.
+    public private(set) var attentionPhaseByKey: [CliSessionKey: CliAttentionPhase] = [:]
     public private(set) var publishedWaitingCount = 0
     public private(set) var publishedOpenTaskCount = 0
     public private(set) var publishedPendingCounts: [CliSessionKey: Int] = [:]
+    /// Per-session oldest active waiting request summary (line + creation order), published only on diff
+    /// so `directory()` can precompute branch waiting lines and refresh whenever request copy or order changes.
+    public private(set) var publishedWaitingSummaries: [CliSessionKey: CliSessionWaitingSummary] = [:]
     /// Latest `GET /api/cli-agents/board` snapshot; nil until loaded or after disconnect/reconnect/account switch.
     public private(set) var board: CliBoard?
     /// Error text from the latest `refreshBoard()` failure, if any.
@@ -428,6 +434,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var rawLaunches: [CliLaunch] = []
     @ObservationIgnored private var rawRequests = CliRequestStore()
     @ObservationIgnored private var rawPendingCounts: [CliSessionKey: Int] = [:]
+    @ObservationIgnored private var rawWaitingLinesByKey: [CliSessionKey: String] = [:]
     @ObservationIgnored private var rawCardsByKey: [CliSessionKey: [CliRequestRecord]] = [:]
     @ObservationIgnored private var rawShownCardsByKey: [CliSessionKey: [CliRequestRecord]] = [:]
     @ObservationIgnored private var rawCardStatesByKey: [CliSessionKey: [String: CliCardState]] = [:]
@@ -452,6 +459,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var shownCardsBoxes: [CliSessionKey: KeyedBox<[CliRequestRecord]>] = [:]
     @ObservationIgnored private var cardStatesBoxes: [CliSessionKey: KeyedBox<[String: CliCardState]>] = [:]
     @ObservationIgnored private var pendingCountBoxes: [CliSessionKey: KeyedBox<Int>] = [:]
+    @ObservationIgnored private var waitingLineBoxes: [CliSessionKey: KeyedBox<String?>] = [:]
     @ObservationIgnored private var paneTeamRunBoxes: [CliSessionKey: KeyedBox<[CliTeamRunView]>] = [:]
     @ObservationIgnored private var liveTeamRunBoxes: [CliSessionKey: KeyedBox<[CliTeamRunView]>] = [:]
     @ObservationIgnored private var workerBindingBoxes: [CliSessionKey: KeyedBox<CliTeamWorkerBinding?>] = [:]
@@ -546,6 +554,29 @@ public final class CliAgentsModel {
     /// Pending request count for `key`, observing only `key`.
     public func pendingCount(for key: CliSessionKey) -> Int {
         keyedBox(in: &pendingCountBoxes, key: key, initial: rawPendingCounts[key] ?? 0).value
+    }
+
+    /// Sanitized single-line waiting copy for `key` derived from `requests` via `WaitingItem.line`,
+    /// shared across Mac, iPad, and iPhone and observing only `key`.
+    public func waitingLine(for key: CliSessionKey) -> String? {
+        keyedBox(in: &waitingLineBoxes, key: key, initial: rawWaitingLinesByKey[key]).value
+    }
+
+    /// Non-observing snapshot of sanitized waiting copy for `key` (or its active descendant branch)
+    /// derived from `requests`, suitable for hover cards and previews.
+    public func resolvedWaitingLine(
+        for key: CliSessionKey,
+        sessionsByKey: [CliSessionKey: CliSession] = [:],
+        parentByKey: [CliSessionKey: CliSessionKey] = [:]
+    ) -> String? {
+        if let direct = rawWaitingLinesByKey[key] { return direct }
+        return CliSessionOverview.resolveSessionWaitingLine(
+            for: key,
+            sessionsByKey: sessionsByKey,
+            parentByKey: parentByKey,
+            requests: rawRequests,
+            now: rawNow
+        )
     }
 
     /// Workbench metadata for `key`, observing only `key`.
@@ -676,6 +707,29 @@ public final class CliAgentsModel {
             if box.value != next { box.value = next }
         }
 
+        var nextWaitingSummaries: [CliSessionKey: CliSessionWaitingSummary] = [:]
+        var nextWaitingLines: [CliSessionKey: String] = [:]
+        for key in rawRequests.records.keys {
+            if let summary = CliSessionOverview.pendingWaitingSummary(for: key, in: rawRequests, now: rawNow) {
+                nextWaitingSummaries[key] = summary
+                nextWaitingLines[key] = summary.line
+            }
+        }
+        for launch in rawLaunches {
+            if let target = launch.target, let summary = nextWaitingSummaries[target] {
+                nextWaitingSummaries[launch.key] = summary
+                nextWaitingLines[launch.key] = summary.line
+            }
+        }
+        if publishedWaitingSummaries != nextWaitingSummaries {
+            publishedWaitingSummaries = nextWaitingSummaries
+        }
+        rawWaitingLinesByKey = nextWaitingLines
+        for (key, box) in waitingLineBoxes {
+            let next = nextWaitingLines[key]
+            if box.value != next { box.value = next }
+        }
+
         rawCardsByKey = rawRequests.records
         for (key, box) in cardsBoxes {
             let next = rawCardsByKey[key] ?? []
@@ -766,6 +820,12 @@ public final class CliAgentsModel {
         if attentionCountedKeys != nextCounted { attentionCountedKeys = nextCounted }
         let nextUnreadKeys = Set(nextByKey.values.filter { $0.phase.isUnreadResult }.map(\.key))
         if attentionUnreadKeys != nextUnreadKeys { attentionUnreadKeys = nextUnreadKeys }
+        var nextPhases: [CliSessionKey: CliAttentionPhase] = [:]
+        nextPhases.reserveCapacity(nextByKey.count)
+        for (key, view) in nextByKey where view.phase != .idle {
+            nextPhases[key] = view.phase
+        }
+        if attentionPhaseByKey != nextPhases { attentionPhaseByKey = nextPhases }
         for (key, box) in attentionBoxes {
             let next = nextByKey[key]
             if box.value != next { box.value = next }
@@ -861,6 +921,7 @@ public final class CliAgentsModel {
         shownCardsBoxes.removeAll()
         cardStatesBoxes.removeAll()
         pendingCountBoxes.removeAll()
+        waitingLineBoxes.removeAll()
         paneTeamRunBoxes.removeAll()
         liveTeamRunBoxes.removeAll()
         workerBindingBoxes.removeAll()
@@ -973,23 +1034,27 @@ public final class CliAgentsModel {
     }
 
     public func displayTitle(for session: CliSession) -> String {
+        let rename = workbenchMeta(for: session.key)?.title
         let binding = workerBinding(for: session.key)
-        if let custom = workbenchMeta(for: session.key)?.title {
-            let trimmed = CliTranscript.summarizeUserMessage(custom).trimmingCharacters(in: .whitespacesAndNewlines)
-            // An automatically assigned workbench title can outlive its task.
-            // Preserve a user rename that doesn't match a previous task title.
-            if let binding, binding.isActiveRun,
-               teamPaneRuns(forLead: binding.run.leadKey).contains(where: { run in
-                   !run.status.isLive && run.workers.contains { $0.sessionKey == session.key && $0.title == custom }
-               }) {
-                return binding.worker.title
-            }
-            if !trimmed.isEmpty { return trimmed }
-        }
         if let workerTitle = binding?.worker.title, !workerTitle.isEmpty {
+            if let custom = rename {
+                let trimmed = CliTranscript.summarizeUserMessage(custom)
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // An automatically assigned workbench title can outlive its task.
+                // Preserve a user rename that doesn't match a previous task title.
+                if let binding, binding.isActiveRun,
+                   teamPaneRuns(forLead: binding.run.leadKey).contains(where: { run in
+                       !run.status.isLive && run.workers.contains { $0.sessionKey == session.key && $0.title == custom }
+                   }) {
+                    return workerTitle
+                }
+                if !trimmed.isEmpty { return trimmed }
+            }
             return workerTitle
         }
-        return CliSessions.title(session)
+        let activeTeamTitle = teamPaneRuns(forLead: session.key).first(where: { $0.status.isLive })?.title
+        return CliSessionOverview.resolveMainRowTitle(session: session, rename: rename, teamTitle: activeTeamTitle)
     }
     public func isDeleted(_ session: CliSession) -> Bool {
         isDeletedKeyIsolated(session.key)

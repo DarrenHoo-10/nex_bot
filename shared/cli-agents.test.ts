@@ -346,6 +346,9 @@ describe("parseCliSessionWire", () => {
     expect(parseCliSessionView(view({ effort: "xhigh" }))?.effort).toBe("xhigh");
     expect(parseCliSessionView(view({ effort: "ultra" }))).toEqual(view());
     expect(parseCliSessionWire(wire({ effort: 1 }))).toEqual(wire());
+    expect(parseCliSessionWire(wire({ titleSource: "native" }))?.titleSource).toBe("native");
+    expect(parseCliSessionView(view({ titleSource: "memory" }))?.titleSource).toBe("memory");
+    expect(parseCliSessionView(view({ titleSource: "bogus" }))).toEqual(view());
   });
 
   it("carries repoRoot and forkOf, and validates them", () => {
@@ -421,6 +424,65 @@ describe("parseCliSessionView", () => {
     expect(parseCliSessionView(view({ hidden: 0 }))).toBeNull();
     expect(parseCliSessionView(view({ online: "true" }))).toBeNull();
     expect(parseCliSessionView(wire())).toBeNull();
+  });
+  it("drops invalid or oversized lastSummary without discarding the session or list", () => {
+    const exact120 = "汉".repeat(118) + "🟢";
+    expect(exact120.length).toBe(120);
+    expect(parseCliSessionView(view({ lastSummary: exact120 }))?.lastSummary).toBe(exact120);
+
+    // 119 Han + 1 astral emoji = 120 code points but 121 UTF-16 code units.
+    const han119Emoji = "汉".repeat(119) + "🟢";
+    expect(Array.from(han119Emoji)).toHaveLength(120);
+    expect(han119Emoji.length).toBe(121);
+
+    for (const bad of [han119Emoji, "", null, 42, { text: "x" }]) {
+      const parsed = parseCliSessionView(view({ lastSummary: bad }));
+      expect(parsed).toEqual(view());
+      expect(parsed).not.toHaveProperty("lastSummary");
+      const parsedBrief = parseCliSessionView(view({ brief: bad }));
+      expect(parsedBrief).toEqual(view());
+      expect(parsedBrief).not.toHaveProperty("brief");
+    }
+    expect(parseCliSessionView(view({ brief: exact120 }))?.brief).toBe(exact120);
+
+    const listMsg = parseServerMessage({
+      type: "list",
+      devices: [],
+      sessions: [view({ lastSummary: han119Emoji })],
+    });
+    expect(listMsg).toEqual({ type: "list", devices: [], sessions: [view()] });
+
+    const baseTurn = {
+      turnId: "t1",
+      startedAt: 1000,
+      endedAt: 2000,
+      outcome: "end" as const,
+      prompt: "检查列表",
+      reply: "已完成修复。",
+      plan: { done: [], doing: null, completed: 0, total: 0 },
+      events: [],
+      tools: [],
+    };
+    const validTurns = parseDeviceCliMessage({
+      type: "cli.turns",
+      ref: `claude:${UUID}`,
+      deviceNow: 3000,
+      turns: [{ ...baseTurn, replyLead: exact120 }],
+    });
+    expect(validTurns).toMatchObject({ type: "cli.turns", turns: [{ turnId: "t1", replyLead: exact120 }] });
+
+    for (const bad of [han119Emoji, "", null, 99]) {
+      const parsedTurns = parseDeviceCliMessage({
+        type: "cli.turns",
+        ref: `claude:${UUID}`,
+        deviceNow: 3000,
+        turns: [{ ...baseTurn, replyLead: bad }],
+      });
+      expect(parsedTurns).toMatchObject({ type: "cli.turns", turns: [baseTurn] });
+      if (parsedTurns?.type === "cli.turns") {
+        expect(parsedTurns.turns[0]).not.toHaveProperty("replyLead");
+      }
+    }
   });
 });
 

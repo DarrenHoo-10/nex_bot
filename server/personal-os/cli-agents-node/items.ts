@@ -87,6 +87,7 @@ export function clipUnits(text: string, max: number): string {
 /** Session-row fields a record can update. Metadata records produce only this. */
 export interface RowUpdate {
   customTitle?: string;
+  aiTitle?: string;
   agentName?: string;
   mode?: string;
   prUrl?: string;
@@ -481,6 +482,10 @@ export function claudeRecordToItems(record: unknown, ctx: ItemContext): MappedRe
     case "custom-title": {
       const customTitle = nonEmpty(record.customTitle);
       return customTitle ? { items: [], row: { customTitle } } : none;
+    }
+    case "ai-title": {
+      const aiTitle = nonEmpty(record.aiTitle);
+      return aiTitle ? { items: [], row: { aiTitle } } : none;
     }
     case "agent-name": {
       const agentName = nonEmpty(record.agentName);

@@ -14,6 +14,7 @@ import type { CliLocalStore } from "./local-store.ts";
 import { defaultRunner, type CommandRunner } from "./liveness.ts";
 import { OVERLAY_SEQ_OFFSET, OVERLAY_SEQ_STRIDE } from "./session-ledger.ts";
 import { list, object, PiError, string, type PiObject } from "./pi-rpc.ts";
+import { firstUserPromptTitle } from "./user-title.ts";
 
 export { PiError };
 
@@ -117,7 +118,7 @@ export function parsePiHistory(raw: string, file: string, dir: string, mtime: nu
           if (withImages) images.set(id() + "\n" + locator, source);
         }
         const user = buildUserItem({ id: id(), ts, text, images: locators });
-        row.title ||= user.text.trim().split("\n", 1)[0];
+        row.title ||= firstUserPromptTitle(user.text);
         add(user);
         break;
       }
@@ -151,7 +152,10 @@ export function parsePiHistory(raw: string, file: string, dir: string, mtime: nu
           status: message.cancelled || message.exitCode ? "error" : "ok" }));
     }
   }
-  row.title = clipUnits(title || row.title || path.basename(cwd) || "Pi", CLI_LIMITS.title);
+  const resolvedTitle = clipUnits(title || row.title || "", CLI_LIMITS.title);
+  row.title = resolvedTitle;
+  if (title) row.titleSource = "native";
+  else if (resolvedTitle) row.titleSource = "prompt";
   const window = windows?.get(row.model ?? "");
   if (used) row.context = { used, ...(window ? { window } : {}), totalTokens: total, cacheHitRate: cached / inputs };
   return { header, entries, row, items, images, parent: string(header.parentSession) || undefined };

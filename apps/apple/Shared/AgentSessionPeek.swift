@@ -616,7 +616,7 @@ private struct AgentPeekExchange: View, Equatable {
 }
 #endif
 
-/// Compact read-only preview for iOS `contextMenu(menuItems:preview:)`: uses only cached data,
+/// Compact read-only preview for iOS directory-mode and subtask `contextMenu(menuItems:preview:)`: uses only cached data,
 /// never waits for network fetches, and hides the recent reply section if not yet cached.
 struct AgentSessionPeekPreview: View {
     let model: CliAgentsModel

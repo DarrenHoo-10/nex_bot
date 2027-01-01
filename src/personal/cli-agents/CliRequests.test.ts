@@ -193,8 +193,8 @@ describe("request cards in the workspace", () => {
       .toEqual([["先聊两句", "dark"], ["拒绝", "dark"], ["允许", "light"]]);
     expect(container.querySelector(".na-workspace-status")).toBeNull();
     expect(container.querySelector('.cli-pane-head [data-tone="waiting"]')).toBeNull();
-    expect(container.querySelector('.cli-list [aria-current="true"] .cli-waiting-tag')?.textContent).toBe("等你处理");
-    const otherRow = container.querySelector('.cli-list button[title="另一条会话"]')!;
+    expect(container.querySelector('.cli-list [aria-current="true"] .cli-waiting-tag')?.textContent).toBe("等你批准");
+    const otherRow = container.querySelector('.cli-list [data-session-key="dev1:claude:other"]')!;
     expect(otherRow.querySelector(".cli-waiting-tag")).toBeNull();
   });
 
@@ -203,7 +203,7 @@ describe("request cards in the workspace", () => {
     expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
     expect(container.querySelector(".cli-request")?.textContent).toContain("rm -rf build");
     expect(container.querySelector(".na-island-queue-badge")?.textContent).toBe("待审 1 / 2");
-    expect(container.querySelector(".cli-row .cli-waiting-tag")?.textContent).toBe("等你处理 2");
+    expect(container.querySelector(".cli-row .cli-waiting-tag")?.textContent).toBe("等你批准 2");
     expect(container.querySelector(".na-workspace-status")).toBeNull();
   });
 
@@ -235,7 +235,7 @@ describe("request cards in the workspace", () => {
     await advance(1_000);
     expect(container.querySelectorAll(".cli-request")).toHaveLength(1);
     expect(container.querySelector(".cli-request")?.textContent).toContain("pwd");
-    expect([...container.querySelectorAll(".cli-device .cli-row .cli-waiting-tag")].map((entry) => entry.textContent)).toEqual(["等你处理", "等你处理"]);
+    expect([...container.querySelectorAll(".cli-device .cli-row .cli-waiting-tag")].map((entry) => entry.textContent)).toEqual(["等你批准", "等你批准"]);
   });
 
   it("marks a request handled in the terminal and does not bring it back", async () => {

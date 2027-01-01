@@ -14,6 +14,7 @@ import { getEnvVar } from "./account-env.ts";
 import { agyWorkerSummaries } from "./agy-worker.ts";
 import { defaultRunner, type CommandRunner } from "./liveness.ts";
 import { systemProxyEnvironment } from "./system-proxy.ts";
+import { firstUserPromptTitle } from "./user-title.ts";
 
 const RECENT = MAX_SESSIONS;
 const TOOL_NAME_LIMIT = 120;
@@ -284,12 +285,16 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
     const working = !summary?.killed && (summary?.status === "CASCADE_RUN_STATUS_RUNNING" || Boolean(summary?.not_fully_idle));
     if (!transcript && !working && !lastActivityAt) return null;
     const archived = await isAgyArchived(dir, id);
+    const nativeTitle = agyString(summary?.title ?? fallback.Title).trim();
+    const derivedTitle = nativeTitle || (transcript ? await agyFirstUserTitle(transcript, transcriptInfo) : "");
+    const titleSource = nativeTitle ? ("native" as const) : derivedTitle ? ("prompt" as const) : undefined;
     return {
       working,
       row: {
         engine: "agy", nativeId: id, cwd: cwd ?? "", configDir: dir, transcript, state: "stopped",
         ...(workerSpace ? { workerSpace: true } : {}),
-        title: clipUnits(agyString(summary?.title ?? fallback.Title) || path.basename(cwd ?? "") || "Antigravity", CLI_LIMITS.title),
+        title: clipUnits(derivedTitle, CLI_LIMITS.title),
+        ...(titleSource ? { titleSource } : {}),
         ...(createdAt > 0 ? { createdAt } : {}),
         lastActivityAt,
         ...(archived && !working ? { archived: true } : {}),
@@ -297,6 +302,75 @@ export async function scanAgyHistory(dir: string, platform: NodeJS.Platform, des
     };
   }));
   return rows.filter((row): row is AgyNativeSession => row !== null);
+}
+
+const AGY_TITLE_HEAD_BYTES = 64 * 1024;
+const AGY_TITLE_HEAD_MAX_BYTES = 256 * 1024;
+const firstUserTitleCache = new Map<string, { mtimeMs: number; size: number; title: string }>();
+
+function extractFirstUserTitleFromChunk(raw: string): string | undefined {
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let parsed: AgyRecord;
+    try {
+      parsed = agyRecord(JSON.parse(trimmed));
+    } catch {
+      continue;
+    }
+    if (parsed.type !== "USER_INPUT") continue;
+    const text = agyUserText(agyString(parsed.content));
+    const title = firstUserPromptTitle(text);
+    if (title) return title;
+  }
+  return undefined;
+}
+
+/** Reads the head of an AGY transcript to derive a fallback title from the first user prompt.
+ * Cached by (mtimeMs, size) and bounded so discovery never loads full transcripts. */
+export async function agyFirstUserTitle(
+  transcript: string,
+  info?: { mtimeMs: number; size: number } | null,
+): Promise<string> {
+  if (!transcript) return "";
+  const statInfo = info ?? await lstat(transcript).catch(() => null);
+  if (!statInfo || statInfo.size <= 0) {
+    firstUserTitleCache.delete(transcript);
+    return "";
+  }
+  const cached = firstUserTitleCache.get(transcript);
+  if (cached && cached.mtimeMs === statInfo.mtimeMs && cached.size === statInfo.size) {
+    return cached.title;
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let title = "";
+  try {
+    handle = await open(transcript, "r");
+    for (const limit of [AGY_TITLE_HEAD_BYTES, AGY_TITLE_HEAD_MAX_BYTES]) {
+      const length = Math.min(statInfo.size, limit);
+      const buf = Buffer.alloc(length);
+      let read = 0;
+      while (read < length) {
+        const { bytesRead } = await handle.read(buf, read, length - read, read);
+        if (bytesRead === 0) break;
+        read += bytesRead;
+      }
+      const chunk = buf.toString("utf8", 0, read);
+      const found = extractFirstUserTitleFromChunk(chunk);
+      if (found) {
+        title = found;
+        break;
+      }
+      if (length >= statInfo.size) break;
+    }
+  } catch {
+    title = "";
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  if (firstUserTitleCache.size > 4000) firstUserTitleCache.clear();
+  firstUserTitleCache.set(transcript, { mtimeMs: statInfo.mtimeMs, size: statInfo.size, title });
+  return title;
 }
 
 const archivedCache = new Map<string, { mtimeMs: number; archived: boolean }>();

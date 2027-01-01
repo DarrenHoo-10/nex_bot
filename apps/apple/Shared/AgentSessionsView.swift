@@ -505,6 +505,7 @@ struct AgentSessionList: View {
 
     @Environment(WorkspaceStore.self) private var workspace: WorkspaceStore?
     @Environment(\.agentPinSession) private var pinSession
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("nexagent.activeFolded") private var activeFolded = true
     #if os(iOS)
     @AppStorage("nexagent.mobileTimeSort") private var byTime = true
@@ -512,6 +513,7 @@ struct AgentSessionList: View {
     @AppStorage("nexagent.timeSort") private var byTime = true
     #endif
     @AppStorage("nexagent.projectOrder") private var projectOrderJSON = "{}"
+    @AppStorage("nexagent.overviewExpanded") private var expandedOverviewJSON = "[]"
 
     @State private var searchOpen = false
     @State private var filter = ""
@@ -577,6 +579,31 @@ struct AgentSessionList: View {
     private func saveOrder(_ next: [String: [String]]) {
         guard let data = try? JSONEncoder().encode(next), let json = String(data: data, encoding: .utf8) else { return }
         projectOrderJSON = json
+    }
+
+    private var expandedOverviewGroups: Set<String> {
+        guard let data = expandedOverviewJSON.data(using: .utf8),
+              let list = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(list)
+    }
+
+    private func saveExpandedOverviewGroups(_ next: Set<String>) {
+        guard let data = try? JSONEncoder().encode(next.sorted()),
+              let json = String(data: data, encoding: .utf8) else { return }
+        expandedOverviewJSON = json
+    }
+
+    private func toggleOverviewGroup(_ key: String) {
+        let mutate = {
+            var next = expandedOverviewGroups
+            if next.contains(key) { next.remove(key) } else { next.insert(key) }
+            saveExpandedOverviewGroups(next)
+        }
+        if reduceMotion {
+            mutate()
+        } else {
+            withAnimation(.easeOut(duration: 0.18), mutate)
+        }
     }
 
     private func rememberVisibleProjects(_ groups: [CliDeviceGroup]) {
@@ -660,10 +687,16 @@ struct AgentSessionList: View {
     }
 
     // A single choice follows the branch across both directory sort orders.
-    // Keep ordinary branches open by default and start completed runs folded.
+    // Recent mode defaults to collapsed (matching web); directory and archived keep legacy defaults.
     private func isBranchClosed(_ key: CliSessionKey, active: Bool = false) -> Bool {
-        let defaultClosed = !active && !archivedMode && model.teamIndex.historyByLead[key] != nil
-        return query.isEmpty && (foldedBranches[key] ?? defaultClosed)
+        CliSessionOutline.isBranchClosed(
+            manualFolded: foldedBranches[key],
+            recentMode: byTime,
+            archivedMode: archivedMode,
+            activeSection: active,
+            hasHistory: model.teamIndex.historyByLead[key] != nil,
+            isSearching: !query.isEmpty
+        )
     }
 
     private func copySessionID(_ session: CliSession, communication: Bool = false) {
@@ -861,7 +894,8 @@ struct AgentSessionList: View {
         deviceID: String?,
         deviceOptions: [DeviceScopeOption],
         activeDeviceID: String?,
-        totalCount: Int
+        totalCount: Int,
+        containerWidth: CGFloat = 0
     ) -> some View {
         #if os(iOS)
         Group {
@@ -893,13 +927,14 @@ struct AgentSessionList: View {
             } else {
                 HStack(spacing: 6) {
                     if !archivedMode, let onBoard {
-                        taskShortcut(action: onBoard)
+                        taskShortcut(action: onBoard, containerWidth: containerWidth)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         Text(archivedMode ? "已归档" : byTime ? "最近会话" : "项目会话")
                             .font(.headline).foregroundStyle(Theme.ink)
                             .accessibilityAddTraits(.isHeader)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Spacer(minLength: 4)
                     if !archivedMode {
                         phoneModeSwitch
                     }
@@ -1055,32 +1090,71 @@ struct AgentSessionList: View {
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    private func taskShortcut(action: @escaping () -> Void) -> some View {
+    @ViewBuilder
+    private func taskShortcutLabel(detailText: String?, waiting: Bool) -> some View {
+        HStack(spacing: 5) {
+            FeltTaskMark(size: 21)
+            Text("任务")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            if let detailText {
+                Text(detailText)
+                    .font(.footnote.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(waiting ? Theme.nexAgentWarn : Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Image(systemName: "chevron.right")
+                .font(.caption2.bold())
+                .foregroundStyle(Theme.muted)
+                .accessibilityHidden(true)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .lineLimit(1)
+        .font(Theme.font(13, weight: .medium))
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    private func taskShortcut(action: @escaping () -> Void, containerWidth: CGFloat) -> some View {
         // Match the Agent tab's attention count. Open tasks can include the same sessions.
         let waiting = model.attentionNeedsYou ?? model.publishedWaitingCount
         let open = waiting == 0 ? model.publishedOpenTaskCount : 0
         let count = waiting > 0 ? waiting : open
         let progress = AgentSessionLayout.isPhone ? "\(open) 项进行中" : "\(open) 进行中"
         let detail = waiting > 0 ? "\(waiting) 待处理" : progress
+        let shownDetail: String? = {
+            guard count > 0 else { return nil }
+            guard containerWidth > 0 else { return detail }
+            let footnoteSize = UIFont.preferredFont(forTextStyle: .footnote).pointSize
+            let modeSwitchWidth: CGFloat = archivedMode ? 0 : (
+                OverviewTrailingMetaMetrics.measureText("最近", size: footnoteSize, weight: .semibold)
+                + OverviewTrailingMetaMetrics.measureText("目录", size: footnoteSize, weight: .semibold)
+                + 46
+            )
+            let searchWidth: CGFloat = 44
+            let headerWidth = max(0, containerWidth - 2 * WorkspaceDirectory.inset)
+            let rightWidth = modeSwitchWidth + searchWidth + (archivedMode ? 6 : 12)
+            let budget = max(0, headerWidth - rightWidth)
+            let titleWidth = OverviewTrailingMetaMetrics.measureText("任务", size: 13, weight: .medium)
+            let detailWidth = OverviewTrailingMetaMetrics.measureText(
+                detail, size: footnoteSize, weight: .medium, monospacedDigits: true
+            )
+            let countWidth = OverviewTrailingMetaMetrics.measureText(
+                String(count), size: footnoteSize, weight: .medium, monospacedDigits: true
+            )
+            // FeltTaskMark (21) + chevron (~10) + 3 * 5 HStack spacing + 2 * 8 horizontal padding + 6 safety
+            let fixedChrome = 21 + titleWidth + 10 + 15 + 16 + 6
+            if fixedChrome + detailWidth <= budget { return detail }
+            if fixedChrome + countWidth <= budget { return String(count) }
+            return nil
+        }()
         return Button(action: action) {
-            HStack(spacing: 6) {
-                FeltTaskMark(size: 21)
-                Text("任务").lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                if count > 0 {
-                    ViewThatFits(in: .horizontal) {
-                        Text(detail).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        Text(String(count)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    }
-                    .font(.footnote.weight(.medium)).monospacedDigit()
-                    .foregroundStyle(waiting > 0 ? Theme.nexAgentWarn : Theme.muted)
-                }
-                Image(systemName: "chevron.right").font(.caption2.bold())
-                    .foregroundStyle(Theme.muted).accessibilityHidden(true)
-            }
-            .lineLimit(1)
-            .font(Theme.font(13, weight: .medium)).foregroundStyle(Theme.ink)
-            .padding(.horizontal, 11).padding(.vertical, 7)
-            .frame(minHeight: 44).contentShape(Rectangle())
+            taskShortcutLabel(detailText: shownDetail, waiting: waiting > 0)
         }
         .chatPress(.row)
         .accessibilityLabel(count > 0 ? "任务，\(detail)" : "任务")
@@ -1149,86 +1223,6 @@ struct AgentSessionList: View {
     }
     #endif
 
-    /// Splits a recent-activity outline into live (`进行中`, waiting first then fixed order),
-    /// unread (`未读`, recency order), and read (`已读`, recency order) sections, preserving
-    /// live descendants of collapsed branches. Unread status belongs to roots only.
-    private func splitRecentOutline(
-        _ outline: [CliSessionOutline],
-        sessions: [CliSessionKey: CliSession],
-        pending: [CliSessionKey: Int],
-        countedKeys: Set<CliSessionKey>,
-        unreadKeys: Set<CliSessionKey>,
-        rootByKey: [CliSessionKey: CliSessionKey]
-    ) -> PhoneSplitOutline? {
-        func isWaiting(_ key: CliSessionKey) -> Bool {
-            guard let s = sessions[key] else { return false }
-            let asked = pending[key] ?? 0
-            if asked > 0 { return true }
-            let shown = CliSessions.asked(s, pending: asked)
-            if model.teamIndex.directoryTone(for: shown) == .waiting { return true }
-            if countedKeys.contains(key) { return true }
-            if let binding = model.teamIndex.workerBySession[key],
-               effectiveWorkerStatus(binding) == .waiting {
-                return true
-            }
-            if let run = model.teamIndex.activeRunByLead[key], run.status.isLive,
-               model.teamIndex.activeWorkingWorkers(for: key, sessionsByKey: sessions, pending: pending).waiting > 0 {
-                return true
-            }
-            return false
-        }
-        func isLive(_ key: CliSessionKey) -> Bool {
-            guard let s = sessions[key] else { return false }
-            let asked = pending[key] ?? 0
-            if asked > 0 { return true }
-            let shown = CliSessions.asked(s, pending: asked)
-            let tone = model.teamIndex.directoryTone(for: shown)
-            if tone == .running || tone == .waiting { return true }
-            if countedKeys.contains(key) { return true }
-            if let binding = model.teamIndex.workerBySession[key],
-               binding.isActiveRun && (binding.worker.pendingRequest != nil || binding.worker.status.isLive) {
-                return true
-            }
-            if let run = model.teamIndex.activeRunByLead[key], run.status.isLive {
-                let counts = model.teamIndex.activeWorkingWorkers(for: key, sessionsByKey: sessions, pending: pending)
-                if counts.working > 0 || counts.waiting > 0 { return true }
-            }
-            return false
-        }
-        // Folded branches still inherit live and waiting state from their descendants.
-        var liveRoots = Set<CliSessionKey>()
-        var waitingRoots = Set<CliSessionKey>()
-        for key in sessions.keys {
-            guard let root = rootByKey[key], isLive(key) else { continue }
-            liveRoots.insert(root)
-            if isWaiting(key) { waitingRoots.insert(root) }
-        }
-        guard let split = CliSessionOutline.splitLive(
-            outline,
-            isLive: { $0.first.map { liveRoots.contains($0.id) } ?? false },
-            isWaiting: { $0.first.map { waitingRoots.contains($0.id) } ?? false },
-            isUnread: { branch in
-                guard let root = branch.first?.id else { return false }
-                return unreadKeys.contains(root)
-            },
-            precedes: { a, b in
-                if let sa = sessions[a], let sb = sessions[b] {
-                    return CliSessions.fixedOrderPrecedes(sa, sb)
-                }
-                return a.utf16.lexicographicallyPrecedes(b.utf16)
-            }
-        ) else {
-            return nil
-        }
-        return PhoneSplitOutline(
-            pinned: split.pinned,
-            unread: split.unread,
-            rest: split.rest,
-            pinnedRoots: split.pinnedRoots,
-            unreadRoots: split.unreadRoots,
-            restRoots: split.restRoots
-        )
-    }
 
     /// Ancestors that have at least one descendant needing user attention or errored.
     private func childWaitingAncestors(
@@ -1355,35 +1349,43 @@ struct AgentSessionList: View {
     private func directorySessions(
         attentionResult: CliAttentionListResult,
         sessionsByKey: [CliSessionKey: CliSession],
+        titlesByKey: [CliSessionKey: String],
+        parentByKey: [CliSessionKey: CliSessionKey],
+        childWaiting: Set<CliSessionKey>,
+        branchWaitingLines: [CliSessionKey: String],
         pending: [CliSessionKey: Int],
         flat: [CliSession],
         outline: [CliSessionOutline],
-        phoneSplit: PhoneSplitOutline?,
+        visibleOverview: VisibleOverviewLayout?,
+        allowRepoFallback: Bool,
         renderedDevices: [RenderedDevice],
         single: Bool,
         activeDeviceID: String?,
-        archivedCount: Int,
-        parentOf: [CliSessionKey: CliSessionKey]
+        archivedCount: Int
     ) -> some View {
-        let childWaiting = childWaitingAncestors(sessions: sessionsByKey, pending: pending, parentOf: parentOf)
         let matchedActive = attentionResult.matchedActive
         let displayedActive = attentionResult.displayedActive
         let activeChips = attentionResult.chips
         let effectiveFilter = attentionResult.effectiveFilter
         let collapsesDirectory = attentionResult.collapsesDirectory
-            if !matchedActive.isEmpty {
-                pinned(
-                    displayedActive, outline: outline,
-                    matchedCount: matchedActive.count,
-                    chips: activeChips,
-                    effectiveFilter: effectiveFilter,
-                    sessionsByKey: sessionsByKey,
-                    pending: pending, childWaiting: childWaiting
-                )
-            }
+        let showDev = !single && activeDeviceID == nil
+        if !matchedActive.isEmpty {
+            pinned(
+                displayedActive, outline: outline,
+                matchedCount: matchedActive.count,
+                chips: activeChips,
+                effectiveFilter: effectiveFilter,
+                sessionsByKey: sessionsByKey,
+                pending: pending, childWaiting: childWaiting
+            )
+            #if os(iOS)
+            .padding(.horizontal, WorkspaceDirectory.inset)
+            #endif
+        }
 
-            if byTime {
-                if flat.isEmpty && model.loaded {
+        if byTime {
+            if flat.isEmpty && model.loaded {
+                Group {
                     if archivedMode || !query.isEmpty {
                         Text(archivedMode ? "没有已归档的会话" : "没有匹配的会话")
                             .font(.caption).foregroundStyle(Theme.nexAgentMuted)
@@ -1396,138 +1398,596 @@ struct AgentSessionList: View {
                             .frame(maxWidth: .infinity).padding(.top, 16)
                         #endif
                     }
-                } else {
-                    let showDev = !single && activeDeviceID == nil
-                    #if os(iOS)
-                    if let split = phoneSplit {
-                        if split.pinnedRoots > 0 {
-                            Text("进行中 · \(split.pinnedRoots)")
-                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
-                                .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
-                            phoneOutline(split.pinned, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
-                        }
-                        if split.unreadRoots > 0 {
-                            Text("未读 · \(split.unreadRoots)")
-                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
-                                .padding(.horizontal, 8).padding(.top, split.pinnedRoots > 0 ? 10 : 8).padding(.bottom, 2)
-                            phoneOutline(split.unread, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
-                        }
-                        if split.restRoots > 0 {
-                            Text("已读 · \(split.restRoots)")
-                                .font(.caption.weight(.semibold)).foregroundStyle(Theme.muted)
-                                .padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 2)
-                            phoneOutline(split.rest, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
-                        }
-                    } else {
-                        phoneOutline(outline, sessions: sessionsByKey, pending: pending, active: false, showDevice: showDev, childWaiting: childWaiting)
-                    }
-                    #else
-                    if let split = phoneSplit {
-                        if split.pinnedRoots > 0 {
-                            Text("进行中 · \(split.pinnedRoots)")
-                                .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
-                                .padding(.horizontal, 6).padding(.top, 2).padding(.bottom, 2)
-                            macOutline(split.pinned, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
-                        }
-                        if split.unreadRoots > 0 {
-                            Text("未读 · \(split.unreadRoots)")
-                                .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
-                                .padding(.horizontal, 6).padding(.top, split.pinnedRoots > 0 ? 8 : 2).padding(.bottom, 2)
-                            macOutline(split.unread, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
-                        }
-                        if split.restRoots > 0 {
-                            Text("已读 · \(split.restRoots)")
-                                .font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.nexAgentMuted.opacity(0.8))
-                                .padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 2)
-                            macOutline(split.rest, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
-                        }
-                    } else {
-                        macOutline(outline, sessions: sessionsByKey, pending: pending, showDevice: showDev, childWaiting: childWaiting)
-                    }
-                    #endif
                 }
-            } else if !collapsesDirectory {
-                ForEach(renderedDevices) { rendered in device(rendered, sessions: sessionsByKey, pending: pending, single: single, activeDeviceID: activeDeviceID, childWaiting: childWaiting) }
-                if query.isEmpty && !archivedMode, let targetID = single ? renderedDevices.first?.id : activeDeviceID {
-                    Button { managingDevice = targetID } label: {
-                        HStack(spacing: 4) {
-                            Text("管理项目")
-                            Image(systemName: "chevron.right").font(.caption2.bold())
-                        }
-                        #if os(iOS)
-                        .font(.footnote).foregroundStyle(Theme.muted)
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        #else
-                        .font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentMuted)
-                        .frame(maxWidth: .infinity, minHeight: 30)
-                        #endif
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                if archivedMode && archivedCount == 0 {
-                    Text("没有已归档的会话")
-                        .font(.caption).foregroundStyle(Theme.nexAgentMuted)
-                        .frame(maxWidth: .infinity).padding(.top, 16)
-                }
+                #if os(iOS)
+                .padding(.horizontal, WorkspaceDirectory.inset)
+                #endif
+            } else if let visibleOverview {
+                overviewSections(
+                    visibleOverview,
+                    sessions: sessionsByKey,
+                    titles: titlesByKey,
+                    parentByKey: parentByKey,
+                    childWaiting: childWaiting,
+                    branchWaitingLines: branchWaitingLines,
+                    pending: pending,
+                    showDevice: showDev,
+                    allowRepoFallback: allowRepoFallback
+                )
             }
-
-            if archivedMode {
-                Button { workerHistoryOpen = true } label: {
+        } else if !collapsesDirectory {
+            ForEach(renderedDevices) { rendered in
+                device(rendered, sessions: sessionsByKey, pending: pending, single: single, activeDeviceID: activeDeviceID, childWaiting: childWaiting)
                     #if os(iOS)
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.uturn.backward.circle")
-                        Text(CliWorkerHistoryLabels.forLocale(locale).entry)
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.footnote.bold())
-                    }
-                    .font(.subheadline).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 10).frame(minHeight: 48).contentShape(Rectangle())
-                    #else
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.uturn.backward.circle").font(.system(size: 12))
-                        Text(CliWorkerHistoryLabels.forLocale(locale).entry).font(Theme.font(12))
-                    }
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .padding(.horizontal, 6).padding(.vertical, 6)
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, WorkspaceDirectory.inset)
                     #endif
+            }
+            if query.isEmpty && !archivedMode, let targetID = single ? renderedDevices.first?.id : activeDeviceID {
+                Button { managingDevice = targetID } label: {
+                    HStack(spacing: 4) {
+                        Text("管理项目")
+                        Image(systemName: "chevron.right").font(.caption2.bold())
+                    }
+                    #if os(iOS)
+                    .font(.footnote).foregroundStyle(Theme.muted)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    #else
+                    .font(Theme.font(11.5)).foregroundStyle(Theme.nexAgentMuted)
+                    .frame(maxWidth: .infinity, minHeight: 30)
+                    #endif
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-            }
-
-            #if os(iOS)
-            let showArchive = archivedMode || archivedCount > 0
-            #else
-            let showArchive = true
-            #endif
-            if showArchive {
-                Button { archivedMode.toggle() } label: {
-                    #if os(iOS)
-                    HStack(spacing: 8) {
-                        Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox")
-                        Text(archivedMode ? "返回会话目录" : "已归档")
-                        if !archivedMode { Text("\(archivedCount)").monospacedDigit() }
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.footnote.bold())
-                    }
-                    .font(.subheadline).foregroundStyle(Theme.muted)
-                    .padding(.horizontal, 10).frame(minHeight: 48).contentShape(Rectangle())
-                    #else
-                    HStack(spacing: 6) {
-                        Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox").font(.system(size: 12))
-                        Text(archivedMode ? "返回会话目录" : archivedCount > 0 ? "已归档 (\(archivedCount))" : "已归档").font(Theme.font(12))
-                    }
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .padding(.horizontal, 6).padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                    #endif
-                }
-                .buttonStyle(.plain)
-                #if os(macOS)
-                .padding(.top, byTime ? (WorkspaceDirectory.gap - 2) : 0)
+                #if os(iOS)
+                .padding(.horizontal, WorkspaceDirectory.inset)
                 #endif
             }
+            if archivedMode && archivedCount == 0 {
+                Text("没有已归档的会话")
+                    .font(.caption).foregroundStyle(Theme.nexAgentMuted)
+                    .frame(maxWidth: .infinity).padding(.top, 16)
+                    #if os(iOS)
+                    .padding(.horizontal, WorkspaceDirectory.inset)
+                    #endif
+            }
+        }
+
+        if archivedMode {
+            Button { workerHistoryOpen = true } label: {
+                #if os(iOS)
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                    Text(CliWorkerHistoryLabels.forLocale(locale).entry)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote.bold())
+                }
+                .font(.subheadline).foregroundStyle(Theme.muted)
+                .padding(.horizontal, 10).frame(minHeight: 48).contentShape(Rectangle())
+                #else
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.uturn.backward.circle").font(.system(size: 12))
+                    Text(CliWorkerHistoryLabels.forLocale(locale).entry).font(Theme.font(12))
+                }
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.horizontal, 6).padding(.vertical, 6)
+                .contentShape(Rectangle())
+                #endif
+            }
+            .buttonStyle(.plain)
+            #if os(iOS)
+            .padding(.horizontal, WorkspaceDirectory.inset)
+            #endif
+        }
+
+        #if os(iOS)
+        let showArchive = archivedMode || archivedCount > 0
+        #else
+        let showArchive = true
+        #endif
+        if showArchive {
+            Button { archivedMode.toggle() } label: {
+                #if os(iOS)
+                HStack(spacing: 8) {
+                    Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox")
+                    Text(archivedMode ? "返回会话目录" : "已归档")
+                    if !archivedMode { Text("\(archivedCount)").monospacedDigit() }
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote.bold())
+                }
+                .font(.subheadline).foregroundStyle(Theme.muted)
+                .padding(.horizontal, 10).frame(minHeight: 48).contentShape(Rectangle())
+                #else
+                HStack(spacing: 6) {
+                    Image(systemName: archivedMode ? "arrow.uturn.backward" : "archivebox").font(.system(size: 12))
+                    Text(archivedMode ? "返回会话目录" : archivedCount > 0 ? "已归档 (\(archivedCount))" : "已归档").font(Theme.font(12))
+                }
+                .foregroundStyle(Theme.nexAgentMuted)
+                .padding(.horizontal, 6).padding(.vertical, 6)
+                .contentShape(Rectangle())
+                #endif
+            }
+            .buttonStyle(.plain)
+            #if os(iOS)
+            .padding(.horizontal, WorkspaceDirectory.inset)
+            .padding(.top, byTime ? 12 : 0)
+            #else
+            .padding(.top, byTime ? 12 : 0)
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private func overviewSections(
+        _ visibleOverview: VisibleOverviewLayout,
+        sessions: [CliSessionKey: CliSession],
+        titles: [CliSessionKey: String],
+        parentByKey: [CliSessionKey: CliSessionKey],
+        childWaiting: Set<CliSessionKey>,
+        branchWaitingLines: [CliSessionKey: String],
+        pending: [CliSessionKey: Int],
+        showDevice: Bool,
+        allowRepoFallback: Bool
+    ) -> some View {
+        let hasNow = !visibleOverview.nowBranches.isEmpty
+        if hasNow {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("现在")
+                    #if os(iOS)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 4)
+                    #else
+                    .font(Theme.font(12, weight: .semibold))
+                    .foregroundStyle(Theme.nexAgentMuted)
+                    .padding(.horizontal, 6).padding(.top, 2).padding(.bottom, 4)
+                    #endif
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(visibleOverview.nowBranches) { branch in
+                    overviewBranchRows(
+                        branch,
+                        variant: .now,
+                        muted: false,
+                        showProjectName: true,
+                        allowRepoFallback: allowRepoFallback,
+                        groupName: nil,
+                        sessions: sessions,
+                        titles: titles,
+                        parentByKey: parentByKey,
+                        childWaiting: childWaiting,
+                        branchWaitingLines: branchWaitingLines,
+                        pending: pending,
+                        showDevice: showDevice
+                    )
+                }
+            }
+            #if os(iOS)
+            .padding(.horizontal, 6).padding(.vertical, 8)
+            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, WorkspaceDirectory.inset)
+            .padding(.top, 4)
+            .overviewRowWidthInset(2 * WorkspaceDirectory.inset + 12)
+            #else
+            .padding(.horizontal, 4).padding(.vertical, 8)
+            .background(Theme.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overviewRowWidthInset(8)
+            #endif
+        }
+
+        ForEach(Array(visibleOverview.groups.enumerated()), id: \.element.id) { index, visibleGroup in
+            let topGap: CGFloat = (index == 0 && !hasNow) ? 8 : (index == 0 ? 18 : 22)
+            Color.clear.frame(height: topGap).accessibilityHidden(true)
+            Section {
+                ForEach(visibleGroup.primaryBranches) { branch in
+                    overviewBranchRows(
+                        branch,
+                        variant: .default,
+                        muted: false,
+                        showProjectName: false,
+                        allowRepoFallback: allowRepoFallback,
+                        groupName: visibleGroup.group.name,
+                        sessions: sessions,
+                        titles: titles,
+                        parentByKey: parentByKey,
+                        childWaiting: childWaiting,
+                        branchWaitingLines: branchWaitingLines,
+                        pending: pending,
+                        showDevice: showDevice
+                    )
+                    #if os(iOS)
+                    .padding(.horizontal, WorkspaceDirectory.inset)
+                    .overviewRowWidthInset(2 * WorkspaceDirectory.inset)
+                    #endif
+                }
+                if visibleGroup.showFoldToggle {
+                    overviewGroupFoldToggle(
+                        groupKey: visibleGroup.group.key,
+                        groupName: visibleGroup.group.name,
+                        expanded: visibleGroup.expanded,
+                        count: visibleGroup.expanded ? visibleGroup.expandedBranches.count : visibleGroup.foldedCount
+                    )
+                    #if os(iOS)
+                    .padding(.horizontal, WorkspaceDirectory.inset)
+                    #endif
+                }
+                ForEach(visibleGroup.expandedBranches) { branch in
+                    overviewBranchRows(
+                        branch,
+                        variant: branch.duplicateTitle ? .default : .compact,
+                        muted: true,
+                        showProjectName: false,
+                        allowRepoFallback: allowRepoFallback,
+                        groupName: visibleGroup.group.name,
+                        sessions: sessions,
+                        titles: titles,
+                        parentByKey: parentByKey,
+                        childWaiting: childWaiting,
+                        branchWaitingLines: branchWaitingLines,
+                        pending: pending,
+                        showDevice: showDevice
+                    )
+                    #if os(iOS)
+                    .padding(.horizontal, WorkspaceDirectory.inset)
+                    .overviewRowWidthInset(2 * WorkspaceDirectory.inset)
+                    #endif
+                }
+            } header: {
+                overviewGroupHeader(visibleGroup.group)
+            }
+        }
+
+        let other = visibleOverview.other
+        if !other.visibleBranches.isEmpty || other.showFoldToggle {
+            let hasAbove = hasNow || !visibleOverview.groups.isEmpty
+            if hasAbove {
+                Color.clear.frame(height: 20).accessibilityHidden(true)
+            }
+            ForEach(other.primaryBranches) { branch in
+                overviewBranchRows(
+                    branch,
+                    variant: .default,
+                    muted: false,
+                    showProjectName: true,
+                    allowRepoFallback: allowRepoFallback,
+                    groupName: nil,
+                    sessions: sessions,
+                    titles: titles,
+                    parentByKey: parentByKey,
+                    childWaiting: childWaiting,
+                    branchWaitingLines: branchWaitingLines,
+                    pending: pending,
+                    showDevice: showDevice
+                )
+                #if os(iOS)
+                .padding(.horizontal, WorkspaceDirectory.inset)
+                .overviewRowWidthInset(2 * WorkspaceDirectory.inset)
+                #endif
+            }
+            if other.showFoldToggle {
+                overviewOtherFoldToggle(
+                    expanded: other.expanded,
+                    count: other.expanded ? other.expandedBranches.count : other.foldedCount
+                )
+                #if os(iOS)
+                .padding(.horizontal, WorkspaceDirectory.inset)
+                #endif
+            }
+            ForEach(other.expandedBranches) { branch in
+                overviewBranchRows(
+                    branch,
+                    variant: branch.duplicateTitle ? .default : .compact,
+                    muted: true,
+                    showProjectName: true,
+                    allowRepoFallback: allowRepoFallback,
+                    groupName: nil,
+                    sessions: sessions,
+                    titles: titles,
+                    parentByKey: parentByKey,
+                    childWaiting: childWaiting,
+                    branchWaitingLines: branchWaitingLines,
+                    pending: pending,
+                    showDevice: showDevice
+                )
+                #if os(iOS)
+                .padding(.horizontal, WorkspaceDirectory.inset)
+                .overviewRowWidthInset(2 * WorkspaceDirectory.inset)
+                #endif
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func overviewGroupHeader(_ group: CliProjectOverviewGroup) -> some View {
+        #if os(iOS)
+        let isA11y = typeSize.isAccessibilitySize
+        let layout = isA11y
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+        layout {
+            Text(verbatim: group.name)
+                .font(Theme.font(16, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+                .lineLimit(isA11y ? 2 : 1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if group.openCount > 0 {
+                Text("\(group.openCount) 件没做完")
+                    .font(Theme.font(12.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.approval)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, WorkspaceDirectory.inset + 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AgentSessionLayout.isPhone ? Theme.nexAgentCanvas : Color.clear)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        #else
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(verbatim: group.name)
+                .font(Theme.font(15, weight: .semibold))
+                .foregroundStyle(Theme.nexAgentInk)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if group.openCount > 0 {
+                Text("\(group.openCount) 件没做完")
+                    .font(Theme.font(12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.approval)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        #endif
+    }
+
+    @ViewBuilder
+    private func overviewGroupFoldToggle(groupKey: String, groupName: String, expanded: Bool, count: Int) -> some View {
+        Button { toggleOverviewGroup(groupKey) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+                if expanded {
+                    Text("收起另外 \(count) 个")
+                } else {
+                    Text("另外 \(count) 个")
+                }
+                Spacer(minLength: 0)
+            }
+            #if os(iOS)
+            .font(Theme.font(13, weight: .medium))
+            .foregroundStyle(Theme.muted)
+            .padding(.leading, 38)
+            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            #else
+            .font(Theme.font(12.5, weight: .medium))
+            .foregroundStyle(Theme.nexAgentMuted)
+            .padding(.leading, 31)
+            .padding(.trailing, 6)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            #endif
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded ? "收起另外 \(count) 个，\(groupName)" : "另外 \(count) 个，\(groupName)")
+        .accessibilityValue(expanded ? Text("已展开") : Text("已收起"))
+    }
+
+    @ViewBuilder
+    private func overviewOtherFoldToggle(expanded: Bool, count: Int) -> some View {
+        Button { toggleOverviewGroup(CliSessionOverview.otherGroupKey) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+                Text("其他 · \(count) 个")
+                Spacer(minLength: 0)
+            }
+            #if os(iOS)
+            .font(Theme.font(13.5, weight: .medium))
+            .foregroundStyle(Theme.muted)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            #else
+            .font(Theme.font(13, weight: .medium))
+            .foregroundStyle(Theme.nexAgentMuted)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            #endif
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("其他，\(count) 个会话")
+        .accessibilityValue(expanded ? Text("已展开") : Text("已收起"))
+    }
+
+    @ViewBuilder
+    private func overviewBranchRows(
+        _ branch: CliProjectOverviewBranch,
+        variant: OverviewRowVariant,
+        muted: Bool,
+        showProjectName: Bool,
+        allowRepoFallback: Bool,
+        groupName: String?,
+        sessions: [CliSessionKey: CliSession],
+        titles: [CliSessionKey: String],
+        parentByKey: [CliSessionKey: CliSessionKey],
+        childWaiting: Set<CliSessionKey>,
+        branchWaitingLines: [CliSessionKey: String],
+        pending: [CliSessionKey: Int],
+        showDevice: Bool
+    ) -> some View {
+        let bots = workspace?.state?.bots ?? []
+        let footers = archivedMode ? [:] : model.teamIndex.historyFooters(in: branch.entries, closed: { isBranchClosed($0) })
+        ForEach(branch.entries) { node in
+            if let session = sessions[node.id] {
+                let isWorker = model.isTeamWorker(session)
+                let cachedTitle = titles[node.id] ?? model.displayTitle(for: session)
+                if node.depth == 0 && !isWorker {
+                    let creatingChild = pendingFork?.parentKey == node.id
+                    let effectiveChildCount = node.childCount + (creatingChild ? 1 : 0)
+                    let historyCount = archivedMode ? 0 : historyRuns(for: session.key).count
+                    let branchInfo = BranchDisclosure(
+                        children: effectiveChildCount,
+                        history: historyCount,
+                        folded: isBranchClosed(session.key),
+                        autoOpen: !query.isEmpty
+                    )
+                    #if os(iOS)
+                    let isSelected = !AgentSessionLayout.isPhone && selected == session.key
+                    let rowContent = PhoneOverviewRow(
+                        model: model,
+                        session: session,
+                        title: cachedTitle,
+                        groupName: groupName,
+                        variant: variant,
+                        muted: muted,
+                        showProjectName: showProjectName,
+                        allowRepoFallback: allowRepoFallback,
+                        showDevice: showDevice,
+                        asked: pending[node.id] ?? 0,
+                        hasChildren: branchInfo.count > 0,
+                        childCount: branchInfo.count,
+                        folded: branchInfo.folded,
+                        autoOpen: branchInfo.autoOpen,
+                        childWaiting: childWaiting.contains(node.id),
+                        branchWaitingLine: branchWaitingLines[node.id],
+                        selected: isSelected,
+                        snippet: query.isEmpty ? nil : contentHits[node.id],
+                        accountName: phoneAccount(session),
+                        sessionsByKey: sessions,
+                        pending: pending,
+                        onSelect: {
+                            draggingSession = nil
+                            sessionDropTarget = nil
+                            onSelect(session.key)
+                        },
+                        onToggleBranch: { foldedBranches[session.key] = !branchInfo.folded }
+                    )
+                    applyRowInteractions(
+                        rowContent,
+                        session: session,
+                        bots: bots,
+                        section: "flat",
+                        useOverviewPreview: true,
+                        isNowSection: variant == .now,
+                        allowRepoFallback: allowRepoFallback,
+                        sessionsByKey: sessions,
+                        titlesByKey: titles,
+                        parentByKey: parentByKey,
+                        pending: pending,
+                        showDevice: showDevice,
+                        childWaiting: childWaiting.contains(node.id),
+                        branchWaitingLine: branchWaitingLines[node.id]
+                    )
+                    .padding(.vertical, 1)
+                    if let pf = pendingFork, creatingChild, !isBranchClosed(node.id) {
+                        HStack(spacing: 7) {
+                            Color.clear.frame(width: 16, height: 14)
+                            ProgressView().controlSize(.mini)
+                            Text(pf.title).font(Theme.font(12.5)).foregroundStyle(Theme.nexAgentMuted).lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.leading, CGFloat(min(node.depth + 1, 6) * 14) + 6)
+                        .padding(.vertical, 6)
+                    }
+                    if let leads = footers[node.id] { historyFooters(leads) }
+                    #else
+                    let rowAnchor = PeekAnchor(key: session.key, section: "flat")
+                    let hoverSuppressed = peekAnchor != nil || fallbackPeek != nil || hasModalOpen
+                        || draggingSession != nil || draggingProject != nil
+                    VStack(alignment: .leading, spacing: 0) {
+                        let rowContent = MacOverviewSessionRow(
+                            model: model,
+                            session: session,
+                            title: cachedTitle,
+                            groupName: groupName,
+                            variant: variant,
+                            muted: muted,
+                            showProjectName: showProjectName,
+                            allowRepoFallback: allowRepoFallback,
+                            showDevice: showDevice,
+                            asked: pending[node.id] ?? 0,
+                            hasChildren: branchInfo.count > 0,
+                            childCount: branchInfo.count,
+                            folded: branchInfo.folded,
+                            autoOpen: branchInfo.autoOpen,
+                            childWaiting: childWaiting.contains(node.id),
+                            branchWaitingLine: branchWaitingLines[node.id],
+                            isSelected: selected == session.key,
+                            isArchived: model.isArchived(session),
+                            isLaunch: CliLaunches.isLaunchKey(session.key),
+                            snippet: query.isEmpty ? nil : contentHits[node.id],
+                            accountName: macAccountBadgeName(for: session),
+                            sessionsByKey: sessions,
+                            titlesByKey: titles,
+                            parentByKey: parentByKey,
+                            pending: pending,
+                            hoverSuppressed: hoverSuppressed,
+                            glideId: rowAnchor,
+                            focusValue: ListFocusTarget.row(rowAnchor),
+                            focusedTarget: $focusedListTarget,
+                            onToggleBranch: { foldedBranches[session.key] = !branchInfo.folded },
+                            onSelectRow: {
+                                draggingSession = nil
+                                sessionDropTarget = nil
+                                if !CliLaunches.isLaunchKey(session.key) {
+                                    focusedListTarget = .row(rowAnchor)
+                                }
+                                onSelect(session.key)
+                            },
+                            onRenameRow: { beginRename(session) },
+                            menuItems: { sessionMenuItems(for: session, section: "flat") }
+                        )
+                        applyRowInteractions(
+                            rowContent,
+                            session: session,
+                            bots: bots,
+                            section: "flat"
+                        )
+                        .padding(.vertical, 1)
+                        if let pf = pendingFork, pf.parentKey == node.id, !isBranchClosed(node.id) {
+                            let pfDepth = node.depth + 1
+                            let hasFollowing = node.childCount > 0
+                            let pfGuides = hasFollowing && pfDepth <= 4 ? node.guides + [pfDepth] : node.guides
+                            macPendingForkRow(title: pf.title, depth: pfDepth, guides: pfGuides, hasFollowing: hasFollowing, inFolderCard: false)
+                        }
+                        if let leads = footers[node.id] { historyFooters(leads) }
+                    }
+                    #endif
+                } else {
+                    let binding = model.teamIndex.workerBySession[node.id]
+                    let summary = teamActivity(node.id, sessions: sessions, pending: pending)
+                    let remoteDevice = sessions[node.rootKey]?.deviceId != session.deviceId ? remoteDeviceLabel(for: session) : nil
+                    let creatingChild = pendingFork?.parentKey == node.id
+                    let effectiveChildCount = node.childCount + (creatingChild ? 1 : 0)
+                    row(
+                        session,
+                        asked: pending[node.id] ?? 0,
+                        context: nil,
+                        remoteDeviceName: remoteDevice,
+                        snippet: query.isEmpty ? nil : contentHits[node.id],
+                        depth: node.depth,
+                        childCount: effectiveChildCount,
+                        guides: node.guides,
+                        historyStyle: node.depth > 0 && binding?.isActiveRun == false,
+                        teamSummary: summary,
+                        childWaiting: childWaiting.contains(node.id),
+                        section: "flat",
+                        cachedTitle: cachedTitle
+                    )
+                    if let leads = footers[node.id] { historyFooters(leads) }
+                }
+            }
+        }
     }
 
     // Compare source snapshots before asking the model for displaySessions, which itself
@@ -1550,9 +2010,11 @@ struct AgentSessionList: View {
     fileprivate struct DirectoryKey: Equatable {
         let source: GroupKey
         let attention: CliAttentionSnapshot?
+        let attentionPhases: [CliSessionKey: CliAttentionPhase]
         let countedKeys: Set<CliSessionKey>
-        let unreadKeys: Set<CliSessionKey>
+        let waitingSummaries: [CliSessionKey: CliSessionWaitingSummary]
         let selected: CliSessionKey?
+        let selectedHistoricalWorker: CliSessionKey?
         let selectionPin: CliAttentionPin?
         let attentionFilter: CliAttentionFilter?
         let activeFolded: Bool
@@ -1564,23 +2026,38 @@ struct AgentSessionList: View {
         let earlier: Set<String>
         let foldedBranches: [CliSessionKey: Bool]
         let projectOrder: String
+        let expandedOverviewGroups: Set<String>
+        let overviewNowHour: Int
+        let allowRepoFallback: Bool
         let forkParent: CliSessionKey?
         let forkTitle: String?
+
+        /// True when only `selected` (without toggling a historical worker's inclusion) or
+        /// `expandedOverviewGroups` changed in Recent mode, so `buildProjectOverviewLayout`
+        /// and cached titles can be reused without re-running regexes or sorting.
+        func matchesOverviewBase(of other: DirectoryKey) -> Bool {
+            byTime && other.byTime
+                && source == other.source
+                && attentionPhases == other.attentionPhases
+                && countedKeys == other.countedKeys
+                && waitingSummaries == other.waitingSummaries
+                && selectedHistoricalWorker == other.selectedHistoricalWorker
+                && selectedDeviceID == other.selectedDeviceID
+                && query == other.query
+                && contentHits == other.contentHits
+                && closed == other.closed
+                && foldedBranches == other.foldedBranches
+                && overviewNowHour == other.overviewNowHour
+                && allowRepoFallback == other.allowRepoFallback
+                && forkParent == other.forkParent
+                && forkTitle == other.forkTitle
+        }
     }
 
     fileprivate struct DeviceScopeOption: Identifiable, Equatable {
         let device: CliDevice
         let count: Int
         var id: String { device.id }
-    }
-
-    fileprivate struct PhoneSplitOutline: Equatable {
-        let pinned: [CliSessionOutline]
-        let unread: [CliSessionOutline]
-        let rest: [CliSessionOutline]
-        let pinnedRoots: Int
-        let unreadRoots: Int
-        let restRoots: Int
     }
 
     fileprivate struct Directory {
@@ -1590,14 +2067,19 @@ struct AgentSessionList: View {
         let activeDeviceID: String?
         let totalListedCount: Int
         let sessionsByKey: [CliSessionKey: CliSession]
+        let titlesByKey: [CliSessionKey: String]
+        let childWaiting: Set<CliSessionKey>
+        let branchWaitingLines: [CliSessionKey: String]
         let attention: CliAttentionListResult
         let nextPin: CliAttentionPin?
         let single: Bool
         let flat: [CliSession]
         var outline: [CliSessionOutline] = []
-        var phoneSplit: PhoneSplitOutline? = nil
+        var overviewLayout: CliProjectOverviewLayout? = nil
+        var visibleOverview: VisibleOverviewLayout? = nil
+        let allowRepoFallback: Bool
         let devices: [RenderedDevice]
-        let visibleOrder: [CliSessionKey]
+        var visibleOrder: [CliSessionKey]
         let archivedCount: Int
         let projectSignature: [String]
         #if os(macOS)
@@ -1610,6 +2092,48 @@ struct AgentSessionList: View {
         fileprivate var value: Directory?
         fileprivate var builtAt = 0
         fileprivate var oldestRecent: Int?
+    }
+
+    private func resolvedRowTitle(
+        for session: CliSession,
+        meta: [CliSessionKey: CliWorkbenchMeta],
+        teamIndex: CliTeamIndex
+    ) -> String {
+        let rename = meta[session.key]?.title
+        let binding = teamIndex.workerBySession[session.key]
+        if let workerTitle = binding?.worker.title, !workerTitle.isEmpty {
+            if let custom = rename {
+                let trimmed = CliTranscript.summarizeUserMessage(custom)
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let binding, binding.isActiveRun,
+                   (teamIndex.historyByLead[binding.run.leadKey] ?? []).contains(where: { run in
+                       run.workers.contains { $0.sessionKey == session.key && $0.title == custom }
+                   }) {
+                    return workerTitle
+                }
+                if !trimmed.isEmpty { return trimmed }
+            }
+            return workerTitle
+        }
+        let activeTeamTitle = teamIndex.activeRunByLead[session.key].flatMap { $0.status.isLive ? $0.title : nil }
+        return CliSessionOverview.resolveMainRowTitle(session: session, rename: rename, teamTitle: activeTeamTitle)
+    }
+
+    private func resolveOverviewVisibleAnchor(
+        _ target: CliSessionKey?,
+        outlineKeys: Set<CliSessionKey>,
+        parentByKey: [CliSessionKey: CliSessionKey]
+    ) -> CliSessionKey? {
+        guard let target, !target.isEmpty else { return nil }
+        if outlineKeys.contains(target) { return target }
+        var visited: Set<CliSessionKey> = [target]
+        var cursor = parentByKey[target]
+        while let parentKey = cursor, visited.insert(parentKey).inserted {
+            if outlineKeys.contains(parentKey) { return parentKey }
+            cursor = parentByKey[parentKey]
+        }
+        return target
     }
 
     private func directory(pending: [CliSessionKey: Int]) -> Directory {
@@ -1625,21 +2149,32 @@ struct AgentSessionList: View {
                               meta: model.workbenchMeta, teams: model.teams, deleted: model.deletedKeys, archived: archivedMode)
         let showActive = !byTime && !archivedMode
         let attention: CliAttentionSnapshot? = showActive ? model.attention : nil
+        let attentionPhases: [CliSessionKey: CliAttentionPhase] = byTime ? model.attentionPhaseByKey : [:]
         let hasHistory = !archivedMode && !model.teamIndex.historyByLead.isEmpty
         let countedKeys: Set<CliSessionKey> = (hasHistory || (byTime && !archivedMode && query.isEmpty)) ? model.attentionCountedKeys : []
+        let waitingSummaries: [CliSessionKey: CliSessionWaitingSummary] = byTime ? model.publishedWaitingSummaries : [:]
         let selectedHistory = hasHistory && selected.flatMap { model.teamIndex.workerBySession[$0] }?.isActiveRun == false
-        let unreadKeys: Set<CliSessionKey> = (byTime && !archivedMode && query.isEmpty) ? model.attentionUnreadKeys : []
-        // Omit fields that cannot change the computed directory in recent/archived modes so
-        // tapping a session or receiving attention updates does not re-sort the recent list.
+        let expandedOverview = byTime ? expandedOverviewGroups : []
+        // Round to whole hours so the 7-day cold-project boundary never invalidates on per-second/minute ticks.
+        let overviewNowHour = byTime ? (Int(Date().timeIntervalSince1970) / 3600) : 0
+        let allowRepoFallback = CliSessionOverview.usesLegacyRepoProjectFallback(for: sessions)
         let input = DirectoryKey(
-            source: source, attention: attention, countedKeys: countedKeys, unreadKeys: unreadKeys,
-            selected: showActive || selectedHistory ? selected : nil,
+            source: source,
+            attention: attention,
+            attentionPhases: attentionPhases,
+            countedKeys: countedKeys,
+            waitingSummaries: waitingSummaries,
+            selected: (showActive || byTime || selectedHistory) ? selected : nil,
+            selectedHistoricalWorker: selectedHistory ? selected : nil,
             selectionPin: showActive ? selectionPin : nil, attentionFilter: showActive ? attentionFilter : nil,
             activeFolded: showActive ? activeFolded : false, byTime: byTime, selectedDeviceID: selectedDeviceID,
             query: query, contentHits: contentHits, closed: closedNodes,
             earlier: showActive ? earlierOpen : [], foldedBranches: foldedBranches,
             projectOrder: byTime ? "" : projectOrderJSON,
-            forkParent: pendingFork?.parentKey, forkTitle: byTime ? nil : pendingFork?.title)
+            expandedOverviewGroups: expandedOverview,
+            overviewNowHour: overviewNowHour,
+            allowRepoFallback: allowRepoFallback,
+            forkParent: pendingFork?.parentKey, forkTitle: pendingFork?.title)
         let now = showActive ? model.now : 0
         let cutoff = now - Self.recentMs
         let cache = directoryCache
@@ -1648,6 +2183,45 @@ struct AgentSessionList: View {
         if let value = cache.value, cache.key == input,
            (!showActive || (now >= cache.builtAt && (cache.oldestRecent.map({ $0 >= cutoff }) ?? true))) {
             return value
+        }
+        // Fast path in Recent mode: when only `selected` or `expandedOverviewGroups` changed,
+        // reuse the cached overview layout and precomputed titles and only re-resolve visibility.
+        if byTime, let prevKey = cache.key, var reused = cache.value,
+           input.matchesOverviewBase(of: prevKey),
+           let overviewLayout = reused.overviewLayout {
+            let outlineKeySet = Set(reused.outline.map(\.id))
+            let selectedAnchor = resolveOverviewVisibleAnchor(selected, outlineKeys: outlineKeySet, parentByKey: reused.tree.parentByKey)
+            let showAll = !query.isEmpty || attentionFilter != nil || archivedMode
+            let visibleOverview = CliSessionOverview.resolveVisibleOverview(
+                overviewLayout,
+                expandedKeys: expandedOverview,
+                showAll: showAll,
+                selectedKey: selectedAnchor,
+                allowRepoFallback: allowRepoFallback
+            )
+            reused.visibleOverview = visibleOverview
+            var seen = Set<CliSessionKey>()
+            #if os(macOS)
+            var anchors: [PeekAnchor] = []
+            for branch in visibleOverview.visibleBranches {
+                for entry in branch.entries where seen.insert(entry.id).inserted {
+                    anchors.append(PeekAnchor(key: entry.id, section: "flat"))
+                }
+            }
+            reused.visibleAnchors = anchors
+            reused.visibleOrder = anchors.map(\.key)
+            #else
+            var keys: [CliSessionKey] = []
+            for branch in visibleOverview.visibleBranches {
+                for entry in branch.entries where seen.insert(entry.id).inserted {
+                    keys.append(entry.id)
+                }
+            }
+            reused.visibleOrder = keys
+            #endif
+            cache.key = input
+            cache.value = reused
+            return reused
         }
         let tree: CliSessionDirectory
         if let value = cache.value, cache.key?.source == source {
@@ -1682,6 +2256,21 @@ struct AgentSessionList: View {
             }
         }
         let sessionsByKey = Dictionary(uniqueKeysWithValues: allListed.map { ($0.key, $0) })
+        let meta = source.meta
+        let teamIndex = model.teamIndex
+        var titlesByKey: [CliSessionKey: String] = [:]
+        titlesByKey.reserveCapacity(allListed.count)
+        for session in allListed {
+            titlesByKey[session.key] = resolvedRowTitle(for: session, meta: meta, teamIndex: teamIndex)
+        }
+        let childWaiting = childWaitingAncestors(sessions: sessionsByKey, pending: pending, parentOf: tree.parentByKey)
+        let branchWaitingLines: [CliSessionKey: String] = byTime
+            ? CliSessionOverview.resolveBranchWaitingLines(
+                sessions: allListed,
+                parentByKey: tree.parentByKey,
+                directWaitingSummaries: waitingSummaries
+            )
+            : [:]
         func matchesInProject(_ session: CliSession) -> Bool {
             guard let key = tree.rootByKey[session.key], let root = sessionsByKey[key] else { return false }
             return matches(session, project: root)
@@ -1693,11 +2282,11 @@ struct AgentSessionList: View {
             let rawActive: [CliSession] = allListed.filter { s in
                 if CliAttention.needsAttention(s.key, in: attention) { return true }
                 let asked = pending[s.key] ?? 0
-                let tone = model.teamIndex.directoryTone(for: s)
+                let tone = teamIndex.directoryTone(for: s)
                 if asked > 0 || tone == .running || tone == .waiting { return true }
-                if effectiveWorkerStatus(model.teamIndex.workerBySession[s.key])?.isLive == true { return true }
-                if let activeRun = model.teamIndex.activeRunByLead[s.key], activeRun.status.isLive {
-                    let counts = model.teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
+                if effectiveWorkerStatus(teamIndex.workerBySession[s.key])?.isLive == true { return true }
+                if let activeRun = teamIndex.activeRunByLead[s.key], activeRun.status.isLive {
+                    let counts = teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
                     return counts.working > 0 || counts.waiting > 0
                 }
                 return false
@@ -1770,28 +2359,121 @@ struct AgentSessionList: View {
             closed: { key in effectiveFilter == nil && isBranchClosed(key, active: !byTime) },
             orderChildren: byTime ? orderKids : nil
         )
-        let phoneSplit: PhoneSplitOutline? = (byTime && query.isEmpty && !archivedMode)
-            ? splitRecentOutline(outline, sessions: sessionsByKey, pending: pending, countedKeys: countedKeys,
-                                 unreadKeys: unreadKeys, rootByKey: tree.rootByKey)
-            : nil
+
+        let overviewLayout: CliProjectOverviewLayout?
+        let visibleOverview: VisibleOverviewLayout?
+        if byTime {
+            var childrenByParent: [CliSessionKey: [CliSession]] = [:]
+            for session in allListed {
+                if let p = tree.parentByKey[session.key], p != session.key, sessionsByKey[p] != nil {
+                    childrenByParent[p, default: []].append(session)
+                }
+            }
+            func isWaitingSession(_ s: CliSession) -> Bool {
+                let asked = pending[s.key] ?? 0
+                let shown = CliSessions.asked(s, pending: asked)
+                let binding = teamIndex.workerBySession[s.key]
+                let phase = attentionPhases[s.key]
+                let leadWaiting: Bool = {
+                    guard let run = teamIndex.activeRunByLead[s.key], run.status.isLive else { return false }
+                    return teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending).waiting > 0
+                }()
+                return asked > 0
+                    || teamIndex.directoryTone(for: shown) == .waiting
+                    || effectiveWorkerStatus(binding) == .waiting
+                    || phase == .needsYou
+                    || phase == .decide
+                    || phase == .asked
+                    || leadWaiting
+            }
+            func isLiveSession(_ s: CliSession) -> Bool {
+                let phase = attentionPhases[s.key]
+                if phase == .working || phase == .dispatched { return true }
+                let asked = pending[s.key] ?? 0
+                if asked > 0 { return true }
+                let shown = CliSessions.asked(s, pending: asked)
+                let tone = teamIndex.directoryTone(for: shown)
+                if tone == .running || tone == .waiting { return true }
+                if let binding = teamIndex.workerBySession[s.key],
+                   binding.isActiveRun && (binding.worker.pendingRequest != nil || binding.worker.status.isLive) {
+                    return true
+                }
+                if let run = teamIndex.activeRunByLead[s.key], run.status.isLive {
+                    let counts = teamIndex.activeWorkingWorkers(for: s.key, sessionsByKey: sessionsByKey, pending: pending)
+                    if counts.working > 0 || counts.waiting > 0 { return true }
+                }
+                return false
+            }
+            func hasDescendant(_ rootKey: CliSessionKey, matching predicate: (CliSession) -> Bool) -> Bool {
+                var stack: [CliSessionKey] = [rootKey]
+                var seen: Set<CliSessionKey> = []
+                while let key = stack.popLast() {
+                    guard seen.insert(key).inserted else { continue }
+                    for kid in childrenByParent[key] ?? [] {
+                        if predicate(kid) { return true }
+                        stack.append(kid.key)
+                    }
+                }
+                return false
+            }
+            let builtLayout = CliSessionOverview.buildProjectOverviewLayout(
+                outline: outline,
+                sessionsByKey: sessionsByKey,
+                isWaiting: { root, entries in
+                    entries.contains { entry in sessionsByKey[entry.id].map(isWaitingSession) ?? false }
+                        || hasDescendant(root.key, matching: isWaitingSession)
+                },
+                isLive: { root, entries in
+                    entries.contains { entry in sessionsByKey[entry.id].map(isLiveSession) ?? false }
+                        || hasDescendant(root.key, matching: isLiveSession)
+                },
+                isUnread: { root in
+                    attentionPhases[root.key]?.isUnreadResult == true
+                        && teamIndex.workerBySession[root.key] == nil
+                        && tree.parentByKey[root.key] == nil
+                },
+                isError: { root in attentionPhases[root.key] == .error || root.briefKind == .error },
+                isOpen: { root in root.briefKind == .open },
+                titleOf: { root in titlesByKey[root.key] ?? "" },
+                allowRepoFallback: allowRepoFallback,
+                now: overviewNowHour * 3_600_000
+            )
+            let outlineKeySet = Set(outline.map(\.id))
+            let selectedAnchor = resolveOverviewVisibleAnchor(selected, outlineKeys: outlineKeySet, parentByKey: tree.parentByKey)
+            let showAll = !query.isEmpty || attentionFilter != nil || archivedMode
+            overviewLayout = builtLayout
+            visibleOverview = CliSessionOverview.resolveVisibleOverview(
+                builtLayout,
+                expandedKeys: expandedOverview,
+                showAll: showAll,
+                selectedKey: selectedAnchor,
+                allowRepoFallback: allowRepoFallback
+            )
+        } else {
+            overviewLayout = nil
+            visibleOverview = nil
+        }
+
         let visibleAnchors: [PeekAnchor] = {
             var anchors: [PeekAnchor] = []
             var seen = Set<CliSessionKey>()
             func add(_ key: CliSessionKey, section: String) {
                 if seen.insert(key).inserted { anchors.append(PeekAnchor(key: key, section: section)) }
             }
-            if let split = phoneSplit {
-                for item in split.pinned { add(item.id, section: "flat") }
-                for item in split.unread { add(item.id, section: "flat") }
-                for item in split.rest { add(item.id, section: "flat") }
+            if byTime {
+                if let visibleOverview {
+                    for branch in visibleOverview.visibleBranches {
+                        for entry in branch.entries { add(entry.id, section: "flat") }
+                    }
+                }
             } else {
-                for item in outline { add(item.id, section: byTime ? "flat" : "active") }
-            }
-            if !byTime && !collapsesDirectory {
-                for dev in renderedDevices {
-                    for f in dev.folders where !isClosed(f.nodeId) {
-                        for entry in f.rows {
-                            if case .session(let s, _, _, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
+                for item in outline { add(item.id, section: "active") }
+                if !collapsesDirectory {
+                    for dev in renderedDevices {
+                        for f in dev.folders where !isClosed(f.nodeId) {
+                            for entry in f.rows {
+                                if case .session(let s, _, _, _, _, _) = entry { add(s.key, section: "folder:\(f.nodeId)") }
+                            }
                         }
                     }
                 }
@@ -1801,11 +2483,15 @@ struct AgentSessionList: View {
         let visibleOrder = visibleAnchors.map(\.key)
         let signature = groups.map { "\($0.device.id):\($0.folders.map(\.id).joined(separator: ","))" }
         var result = Directory(tree: tree, deviceOptions: deviceOptions, activeDeviceID: activeDeviceID,
-                               totalListedCount: totalListedCount, sessionsByKey: sessionsByKey, attention: attentionResult,
-                               nextPin: nextSelectionPin, single: single, flat: flat, devices: renderedDevices,
+                               totalListedCount: totalListedCount, sessionsByKey: sessionsByKey,
+                               titlesByKey: titlesByKey, childWaiting: childWaiting,
+                               branchWaitingLines: branchWaitingLines,
+                               attention: attentionResult, nextPin: nextSelectionPin, single: single,
+                               flat: flat, allowRepoFallback: allowRepoFallback, devices: renderedDevices,
                                visibleOrder: visibleOrder, archivedCount: tree.archivedCount(for: activeDeviceID), projectSignature: signature)
         result.outline = outline
-        result.phoneSplit = phoneSplit
+        result.overviewLayout = overviewLayout
+        result.visibleOverview = visibleOverview
         #if os(macOS)
         result.visibleAnchors = visibleAnchors
         #endif
@@ -1828,55 +2514,94 @@ struct AgentSessionList: View {
         let stackSpacing: CGFloat = byTime ? 0 : WorkspaceDirectory.gap
         let sectionGapPad: CGFloat = byTime ? WorkspaceDirectory.gap : 0
         #else
-        let stackSpacing: CGFloat = WorkspaceDirectory.gap
+        let stackSpacing: CGFloat = byTime ? 0 : WorkspaceDirectory.gap
+        let pinnedViews: PinnedScrollableViews = (AgentSessionLayout.isPhone && byTime) ? [.sectionHeaders] : []
         #endif
         // Separate statements and the dialogs in their own function keep each piece small enough to type-check.
-        let scroll = ScrollView {
-            LazyVStack(alignment: .leading, spacing: stackSpacing) {
-                directoryActions
-
-                // Directory title, appearance, sorting, projects, notifications and search.
-                let manageDeviceID = single ? groups.first?.device.id : list.activeDeviceID
+        let scroll = GeometryReader { proxy in
+            ScrollView {
                 #if os(iOS)
-                if onBoard != nil || !model.devices.isEmpty || !groups.isEmpty || archivedMode || searchOpen {
-                    directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount)
+                LazyVStack(alignment: .leading, spacing: stackSpacing, pinnedViews: pinnedViews) {
+                    directoryActions
+                        .padding(.horizontal, WorkspaceDirectory.inset)
+
+                    // Directory title, appearance, sorting, projects, notifications and search.
+                    let manageDeviceID = single ? groups.first?.device.id : list.activeDeviceID
+                    if onBoard != nil || !model.devices.isEmpty || !groups.isEmpty || archivedMode || searchOpen {
+                        directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount, containerWidth: proxy.size.width)
+                            .padding(.horizontal, WorkspaceDirectory.inset)
+                            .padding(.bottom, byTime ? WorkspaceDirectory.gap : 0)
+                    }
+                    if !single && !list.deviceOptions.isEmpty && !archivedMode && model.loaded {
+                        deviceScopeBar(options: list.deviceOptions, activeID: list.activeDeviceID, total: list.totalListedCount)
+                            .padding(.horizontal, WorkspaceDirectory.inset)
+                            .padding(.bottom, byTime ? WorkspaceDirectory.gap : 0)
+                    }
+
+                    directoryNotices(groupsEmpty: groups.isEmpty)
+                        .padding(.horizontal, WorkspaceDirectory.inset)
+
+                    directorySessions(
+                        attentionResult: list.attention,
+                        sessionsByKey: list.sessionsByKey,
+                        titlesByKey: list.titlesByKey,
+                        parentByKey: list.tree.parentByKey,
+                        childWaiting: list.childWaiting,
+                        branchWaitingLines: list.branchWaitingLines,
+                        pending: pending,
+                        flat: list.flat, outline: list.outline,
+                        visibleOverview: list.visibleOverview,
+                        allowRepoFallback: list.allowRepoFallback,
+                        renderedDevices: list.devices,
+                        single: single,
+                        activeDeviceID: list.activeDeviceID,
+                        archivedCount: list.archivedCount
+                    )
                 }
-                if !single && !list.deviceOptions.isEmpty && !archivedMode && model.loaded {
-                    deviceScopeBar(options: list.deviceOptions, activeID: list.activeDeviceID, total: list.totalListedCount)
-                }
+                .padding(.bottom, AgentSessionLayout.isPhone ? 24 : 10)
+                .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
                 #else
-                directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount)
-                    .padding(.bottom, sectionGapPad)
-                if !single && !list.deviceOptions.isEmpty && !archivedMode && model.loaded {
-                    macDeviceScopeBar(options: list.deviceOptions, activeID: list.activeDeviceID, total: list.totalListedCount)
+                LazyVStack(alignment: .leading, spacing: stackSpacing) {
+                    directoryActions
+
+                    // Directory title, appearance, sorting, projects, notifications and search.
+                    let manageDeviceID = single ? groups.first?.device.id : list.activeDeviceID
+                    directoryHeader(single: single, deviceID: manageDeviceID, deviceOptions: list.deviceOptions, activeDeviceID: list.activeDeviceID, totalCount: list.totalListedCount)
                         .padding(.bottom, sectionGapPad)
+                    if !single && !list.deviceOptions.isEmpty && !archivedMode && model.loaded {
+                        macDeviceScopeBar(options: list.deviceOptions, activeID: list.activeDeviceID, total: list.totalListedCount)
+                            .padding(.bottom, sectionGapPad)
+                    }
+
+                    directoryNotices(groupsEmpty: groups.isEmpty)
+
+                    directorySessions(
+                        attentionResult: list.attention,
+                        sessionsByKey: list.sessionsByKey,
+                        titlesByKey: list.titlesByKey,
+                        parentByKey: list.tree.parentByKey,
+                        childWaiting: list.childWaiting,
+                        branchWaitingLines: list.branchWaitingLines,
+                        pending: pending,
+                        flat: list.flat, outline: list.outline,
+                        visibleOverview: list.visibleOverview,
+                        allowRepoFallback: list.allowRepoFallback,
+                        renderedDevices: list.devices,
+                        single: single,
+                        activeDeviceID: list.activeDeviceID,
+                        archivedCount: list.archivedCount
+                    )
                 }
+                .padding(.bottom, 10)
+                .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
                 #endif
-
-                directoryNotices(groupsEmpty: groups.isEmpty)
-
-                directorySessions(
-                    attentionResult: list.attention,
-                    sessionsByKey: list.sessionsByKey,
-                    pending: pending,
-                    flat: list.flat, outline: list.outline,
-                    phoneSplit: list.phoneSplit,
-                    renderedDevices: list.devices,
-                    single: single,
-                    activeDeviceID: list.activeDeviceID,
-                    archivedCount: list.archivedCount, parentOf: list.tree.parentByKey
-                )
             }
+            .scrollIndicators(.never)
             #if os(iOS)
-            .padding(.horizontal, WorkspaceDirectory.inset)
+            .refreshable { [model] in await model.refresh() }
             #endif
-            .padding(.bottom, 10)
-            .toneGlideContainer(fill: Theme.hoverLens, cornerRadius: ToneRadius.md, border: Theme.hoverLensEdge)
+            .environment(\.overviewRowWidth, proxy.size.width)
         }
-        .scrollIndicators(.never)
-        #if os(iOS)
-        .refreshable { [model] in await model.refresh() }
-        #endif
         let observed = scroll
         .onChange(of: list.projectSignature, initial: true) { _, _ in
             rememberVisibleProjects(groups)
@@ -3139,7 +3864,6 @@ struct AgentSessionList: View {
             }
         }
     }
-
     private func macPendingForkRow(
         title: String,
         depth: Int,
@@ -3210,7 +3934,8 @@ struct AgentSessionList: View {
         teamSummary: TeamActivity? = nil,
         childWaiting: Bool = false,
         inFolderCard: Bool = false,
-        section: String = "list"
+        section: String = "list",
+        cachedTitle: String? = nil
     ) -> some View {
         let bots = workspace?.state?.bots ?? []
         let binding = model.teamIndex.workerBySession[session.key]
@@ -3225,7 +3950,7 @@ struct AgentSessionList: View {
             : (baseTone == .running || (binding != nil && workerState == .starting && session.online)) ? .running
             : baseTone
         let waitingLabel = asked > 1 ? "等你处理 \(asked)" : "等你处理"
-        let title = model.displayTitle(for: session)
+        let title = cachedTitle ?? directoryCache.value?.titlesByKey[session.key] ?? model.displayTitle(for: session)
         let branch = BranchDisclosure(
             children: childCount, history: activeSection ? 0 : historyRuns(for: session.key).count,
             folded: !forceOpen && isBranchClosed(session.key, active: activeSection), autoOpen: forceOpen || !query.isEmpty
@@ -3748,7 +4473,17 @@ struct AgentSessionList: View {
         _ content: Content,
         session: CliSession,
         bots: [Bot],
-        section: String
+        section: String,
+        useOverviewPreview: Bool = false,
+        isNowSection: Bool = false,
+        allowRepoFallback: Bool? = nil,
+        sessionsByKey: [CliSessionKey: CliSession]? = nil,
+        titlesByKey: [CliSessionKey: String]? = nil,
+        parentByKey: [CliSessionKey: CliSessionKey]? = nil,
+        pending: [CliSessionKey: Int]? = nil,
+        showDevice: Bool? = nil,
+        childWaiting: Bool? = nil,
+        branchWaitingLine: String? = nil
     ) -> some View {
         if CliLaunches.isLaunchKey(session.key) {
             content
@@ -3757,7 +4492,51 @@ struct AgentSessionList: View {
             content.contextMenu {
                 sessionMenuItems(for: session, section: section)
             } preview: {
-                AgentSessionPeekPreview(model: model, bots: bots, key: session.key)
+                if useOverviewPreview {
+                    let cachedDir = directoryCache.value
+                    let resolvedSessions = sessionsByKey ?? cachedDir?.sessionsByKey ?? [:]
+                    let resolvedTitles = titlesByKey ?? cachedDir?.titlesByKey ?? [:]
+                    let resolvedParents = parentByKey ?? cachedDir?.tree.parentByKey ?? [:]
+                    let resolvedPending = pending ?? model.publishedPendingCounts
+                    let resolvedShowDevice = showDevice ?? (cachedDir.map { !$0.single && $0.activeDeviceID == nil } ?? false)
+                    let resolvedAllowRepoFallback = allowRepoFallback ?? cachedDir?.allowRepoFallback ?? false
+                    let resolvedChildWaiting = childWaiting ?? (cachedDir?.childWaiting.contains(session.key) ?? false)
+                    let resolvedBranchLine = branchWaitingLine ?? cachedDir?.branchWaitingLines[session.key]
+                    let waitingLine: String? = {
+                        if AgentSessionLayout.isPhone,
+                           let inboxLine = navigation?.inbox.line(for: "agent:" + session.key),
+                           let clean = CliSessionOverview.safeSidebarSummary(inboxLine) {
+                            return clean
+                        }
+                        if let direct = model.waitingLine(for: session.key) {
+                            return direct
+                        }
+                        if let ownSession = resolvedSessions[session.key],
+                           ownSession.state == .waiting,
+                           let ownWaitingFor = CliSessionOverview.safeSidebarSummary(ownSession.waitingFor) {
+                            return ownWaitingFor
+                        }
+                        return resolvedChildWaiting ? resolvedBranchLine : nil
+                    }()
+                    let card = AgentOverviewHelpers.buildHoverCard(
+                        model: model,
+                        session: session,
+                        title: resolvedTitles[session.key] ?? model.displayTitle(for: session),
+                        sessionsByKey: resolvedSessions,
+                        titlesByKey: resolvedTitles,
+                        parentByKey: resolvedParents,
+                        pending: resolvedPending,
+                        showDevice: resolvedShowDevice,
+                        isNowSection: isNowSection,
+                        allowRepoFallback: resolvedAllowRepoFallback,
+                        waitingLine: waitingLine,
+                        precomputedWaitingLine: true,
+                        childWaiting: resolvedChildWaiting
+                    )
+                    AgentSessionOverviewCard(model: card, isFloatingPanel: false)
+                } else {
+                    AgentSessionPeekPreview(model: model, bots: bots, key: session.key)
+                }
             }
             #else
             let anchor = PeekAnchor(key: session.key, section: section)

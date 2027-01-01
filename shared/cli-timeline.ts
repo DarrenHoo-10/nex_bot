@@ -11,6 +11,8 @@ export interface TurnDigest {
   outcome: "open" | "end" | "error" | "interrupted";
   prompt: string;
   reply: string;
+  /** First meaningful sentence of the full final reply (<= 120 chars), extracted before tail slicing. */
+  replyLead?: string;
   plan: { done: string[]; doing: string | null; completed: number; total: number };
   events: { ts: number; kind: "commit" | "push"; label: string }[];
   tools: [string, number][];

@@ -1,0 +1,2702 @@
+{
+  "now": 1700000000000,
+  "titles": [
+    {
+      "name": "polite_zh_strip",
+      "session": {
+        "engine": "claude",
+        "title": "你好，麻烦帮我看一下侧边栏布局"
+      },
+      "expectedCleaned": "侧边栏布局",
+      "expectedTitle": "侧边栏布局"
+    },
+    {
+      "name": "polite_en_strip",
+      "session": {
+        "engine": "codex",
+        "title": "Can you help me debug the login retry"
+      },
+      "expectedCleaned": "debug the login retry",
+      "expectedTitle": "debug the login retry"
+    },
+    {
+      "name": "too_short_preserve",
+      "session": {
+        "engine": "claude",
+        "title": "帮我看下"
+      },
+      "expectedCleaned": "帮我看下",
+      "expectedTitle": "帮我看下"
+    },
+    {
+      "name": "team_pointer_empty",
+      "session": {
+        "engine": "claude",
+        "title": "[NexAgent] The lead assigned you a task. Run `nex task` and follow it."
+      },
+      "expectedCleaned": "",
+      "expectedTitle": "Claude 会话"
+    },
+    {
+      "name": "rename_priority",
+      "session": {
+        "engine": "claude",
+        "title": "帮我修一下登录"
+      },
+      "rename": "帮我保留自定义标题",
+      "teamTitle": "登录协作",
+      "expectedCleaned": "修一下登录",
+      "expectedTitle": "帮我保留自定义标题"
+    },
+    {
+      "name": "team_title_priority",
+      "session": {
+        "engine": "claude",
+        "title": "帮我修一下登录"
+      },
+      "teamTitle": "帮我排查登录协作",
+      "expectedCleaned": "修一下登录",
+      "expectedTitle": "排查登录协作"
+    },
+    {
+      "name": "native_title_source",
+      "session": {
+        "engine": "claude",
+        "title": "帮我梳理架构",
+        "titleSource": "native"
+      },
+      "expectedCleaned": "梳理架构",
+      "expectedTitle": "帮我梳理架构"
+    },
+    {
+      "name": "memory_title_source",
+      "session": {
+        "engine": "codex",
+        "title": "帮我整理需求清单",
+        "titleSource": "memory"
+      },
+      "expectedCleaned": "整理需求清单",
+      "expectedTitle": "帮我整理需求清单"
+    },
+    {
+      "name": "agy_empty_fallback",
+      "session": {
+        "engine": "agy",
+        "title": "   "
+      },
+      "expectedCleaned": "",
+      "expectedTitle": "Antigravity 会话"
+    }
+  ],
+  "safeSummary": [
+    {
+      "name": "short_sentence_join_zh",
+      "raw": "好了。下一步要补齐单测。其余跳过。",
+      "expected": "好了。下一步要补齐单测。"
+    },
+    {
+      "name": "short_sentence_join_en",
+      "raw": "Done! Added unit tests for layout; Extra details.",
+      "expected": "Done! Added unit tests for layout;"
+    },
+    {
+      "name": "unsafe_secret_keyword",
+      "raw": "Authorization: Bearer example-placeholder",
+      "expected": null
+    },
+    {
+      "name": "unsafe_chinese_secret",
+      "raw": "已更新令牌配置",
+      "expected": null
+    },
+    {
+      "name": "unsafe_code_fence",
+      "raw": "```sh\necho ok\n```",
+      "expected": null
+    },
+    {
+      "name": "unsafe_long_opaque_ascii",
+      "raw": "id abcdefghijklmnopqrstuvwxyz123456",
+      "expected": null
+    },
+    {
+      "name": "safe_long_cjk_over_28",
+      "raw": "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥甲乙丙丁戊己庚辛",
+      "expected": "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥甲乙丙丁戊己庚辛"
+    },
+    {
+      "name": "exact_limit_120_zh",
+      "raw": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
+      "expected": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+    },
+    {
+      "name": "over_by_1_zh",
+      "raw": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
+      "expected": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中…"
+    },
+    {
+      "name": "exact_limit_120_en",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 wor",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 wor"
+    },
+    {
+      "name": "over_by_1_en",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 wo…"
+    },
+    {
+      "name": "over_limit_en_long",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 wo…"
+    },
+    {
+      "name": "zwj_family_straddling_limit",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word1👨‍👩‍👧‍👦",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word1…"
+    },
+    {
+      "name": "zwj_family_fits_with_ellipsis",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word1👨‍👩‍👧‍👦 x",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word1👨‍👩‍👧‍👦…"
+    },
+    {
+      "name": "combining_accent_straddling_limit",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 wéx",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 w…"
+    },
+    {
+      "name": "combining_accent_fits_with_ellipsis",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18xéxy",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18xé…"
+    },
+    {
+      "name": "flag_emoji_straddling_limit",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18x🇨🇳",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18x…"
+    },
+    {
+      "name": "flag_emoji_fits_with_ellipsis",
+      "raw": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word1🇨🇳xy",
+      "expected": "word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word1🇨🇳…"
+    },
+    {
+      "name": "surrogate_emoji_over_utf16_limit",
+      "raw": "😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀",
+      "expected": "😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀 😀…"
+    }
+  ],
+  "isColdGroup": [
+    {
+      "name": "exact_7d_not_cold",
+      "latestAt": 1699395200000,
+      "openCount": 0,
+      "hasNowBranch": false,
+      "branches": [
+        {}
+      ],
+      "expected": false
+    },
+    {
+      "name": "over_7d_by_1ms_is_cold",
+      "latestAt": 1699395199999,
+      "openCount": 0,
+      "hasNowBranch": false,
+      "branches": [
+        {}
+      ],
+      "expected": true
+    },
+    {
+      "name": "over_7d_with_now_branch_not_cold",
+      "latestAt": 1699136000000,
+      "openCount": 0,
+      "hasNowBranch": true,
+      "branches": [
+        {}
+      ],
+      "expected": false
+    },
+    {
+      "name": "over_7d_with_open_count_not_cold",
+      "latestAt": 1699136000000,
+      "openCount": 1,
+      "hasNowBranch": false,
+      "branches": [
+        {}
+      ],
+      "expected": false
+    },
+    {
+      "name": "over_7d_with_error_branch_not_cold",
+      "latestAt": 1699136000000,
+      "openCount": 0,
+      "hasNowBranch": false,
+      "branches": [
+        {
+          "isError": true
+        }
+      ],
+      "expected": false
+    },
+    {
+      "name": "over_7d_with_unread_branch_not_cold",
+      "latestAt": 1699136000000,
+      "openCount": 0,
+      "hasNowBranch": false,
+      "branches": [
+        {
+          "unread": true
+        }
+      ],
+      "expected": false
+    }
+  ],
+  "layout": [
+    {
+      "name": "now_waiting_first_group_top4_and_duplicate_titles",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:run",
+          "nativeId": "run",
+          "projectName": "Alpha",
+          "title": "运行任务",
+          "state": "running",
+          "lastActivityAt": 1699999990000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:wait",
+          "nativeId": "wait",
+          "projectName": "Beta",
+          "title": "等待批准",
+          "state": "waiting",
+          "lastActivityAt": 1699999980000,
+          "waiting": true
+        },
+        {
+          "key": "d1:claude:open",
+          "nativeId": "open",
+          "projectName": "Alpha",
+          "title": "未完成事项",
+          "briefKind": "open",
+          "brief": "还差：补测",
+          "lastActivityAt": 1699568000000,
+          "isOpen": true
+        },
+        {
+          "key": "d1:claude:err",
+          "nativeId": "err",
+          "projectName": "Alpha",
+          "title": "报错事项",
+          "briefKind": "error",
+          "brief": "出错了",
+          "lastActivityAt": 1699985600000,
+          "isError": true
+        },
+        {
+          "key": "d1:claude:unread",
+          "nativeId": "unread",
+          "projectName": "Alpha",
+          "title": "未读事项",
+          "briefKind": "done",
+          "brief": "检查完成。",
+          "lastActivityAt": 1699978400000,
+          "unread": true
+        },
+        {
+          "key": "d1:claude:done1",
+          "nativeId": "done1",
+          "projectName": "Alpha",
+          "title": "同名任务",
+          "briefKind": "done",
+          "brief": "结论一。",
+          "lastActivityAt": 1699997000000
+        },
+        {
+          "key": "d1:claude:done2",
+          "nativeId": "done2",
+          "projectName": "Alpha",
+          "title": "同名任务",
+          "briefKind": "done",
+          "brief": "结论二。",
+          "lastActivityAt": 1699971200000
+        },
+        {
+          "key": "d1:claude:done3",
+          "nativeId": "done3",
+          "projectName": "Alpha",
+          "title": "较早任务",
+          "briefKind": "done",
+          "brief": "旧结论。",
+          "lastActivityAt": 1699913600000
+        },
+        {
+          "key": "d1:claude:beta1",
+          "nativeId": "beta1",
+          "projectName": "Beta",
+          "title": "网络检查",
+          "briefKind": "done",
+          "brief": "正常。",
+          "lastActivityAt": 1699827200000
+        },
+        {
+          "key": "d1:claude:loose",
+          "nativeId": "loose",
+          "title": "随便聊聊",
+          "lastActivityAt": 1699740800000
+        }
+      ],
+      "expectedNow": [
+        {
+          "key": "d1:claude:wait",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:run",
+          "duplicateTitle": false
+        }
+      ],
+      "expectedGroups": [
+        {
+          "name": "Alpha",
+          "openCount": 1,
+          "branches": [
+            {
+              "key": "d1:claude:done1",
+              "duplicateTitle": true
+            },
+            {
+              "key": "d1:claude:err",
+              "duplicateTitle": false
+            },
+            {
+              "key": "d1:claude:unread",
+              "duplicateTitle": false
+            },
+            {
+              "key": "d1:claude:open",
+              "duplicateTitle": false
+            },
+            {
+              "key": "d1:claude:done2",
+              "duplicateTitle": true
+            },
+            {
+              "key": "d1:claude:done3",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "Beta",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:beta1",
+              "duplicateTitle": false
+            }
+          ]
+        }
+      ],
+      "expectedOther": [
+        {
+          "key": "d1:claude:loose",
+          "duplicateTitle": false
+        }
+      ]
+    },
+    {
+      "name": "cold_project_7d_boundary_and_exemptions",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:cold1",
+          "nativeId": "cold1",
+          "projectName": "ColdTool",
+          "title": "旧脚本",
+          "lastActivityAt": 1699308800000
+        },
+        {
+          "key": "d1:claude:cold2",
+          "nativeId": "cold2",
+          "projectName": "ColdTool",
+          "title": "更旧脚本",
+          "lastActivityAt": 1698963200000
+        },
+        {
+          "key": "d1:claude:exact7d",
+          "nativeId": "exact7d",
+          "projectName": "Exact7d",
+          "title": "刚好七天",
+          "lastActivityAt": 1699395200000
+        },
+        {
+          "key": "d1:claude:over7d1ms",
+          "nativeId": "over7d1ms",
+          "projectName": "Over7d",
+          "title": "超出七天一毫秒",
+          "lastActivityAt": 1699395199999
+        },
+        {
+          "key": "d1:claude:old-open",
+          "nativeId": "old-open",
+          "projectName": "OldOpen",
+          "title": "十天前未完",
+          "lastActivityAt": 1699136000000,
+          "isOpen": true
+        },
+        {
+          "key": "d1:claude:old-err",
+          "nativeId": "old-err",
+          "projectName": "OldErr",
+          "title": "十天前出错",
+          "lastActivityAt": 1699136000000,
+          "isError": true
+        },
+        {
+          "key": "d1:claude:old-unread",
+          "nativeId": "old-unread",
+          "projectName": "OldUnread",
+          "title": "十天前未读",
+          "lastActivityAt": 1699136000000,
+          "unread": true
+        },
+        {
+          "key": "d1:claude:now-live",
+          "nativeId": "now-live",
+          "projectName": "HasNow",
+          "title": "正在运行",
+          "state": "running",
+          "lastActivityAt": 1699999999000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:now-old",
+          "nativeId": "now-old",
+          "projectName": "HasNow",
+          "title": "十天前旧会话",
+          "lastActivityAt": 1699136000000
+        },
+        {
+          "key": "d1:claude:loose",
+          "nativeId": "loose",
+          "title": "无项目名",
+          "lastActivityAt": 1699222400000
+        }
+      ],
+      "expectedNow": [
+        {
+          "key": "d1:claude:now-live",
+          "duplicateTitle": false
+        }
+      ],
+      "expectedGroups": [
+        {
+          "name": "Exact7d",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:exact7d",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "HasNow",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:now-old",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "OldErr",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:old-err",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "OldOpen",
+          "openCount": 1,
+          "branches": [
+            {
+              "key": "d1:claude:old-open",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "OldUnread",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:old-unread",
+              "duplicateTitle": false
+            }
+          ]
+        }
+      ],
+      "expectedOther": [
+        {
+          "key": "d1:claude:over7d1ms",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:cold1",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:loose",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:cold2",
+          "duplicateTitle": false
+        }
+      ]
+    },
+    {
+      "name": "utf16_tie_breaking_for_keys_and_group_names",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:a",
+          "nativeId": "a",
+          "projectName": "alpha",
+          "title": "任务一",
+          "lastActivityAt": 1699996400000
+        },
+        {
+          "key": "d1:claude:B",
+          "nativeId": "B",
+          "projectName": "Beta",
+          "title": "任务二",
+          "lastActivityAt": 1699996400000
+        },
+        {
+          "key": "d1:claude:b-key",
+          "nativeId": "b-key",
+          "projectName": "Beta",
+          "title": "同名",
+          "lastActivityAt": 1699992800000
+        },
+        {
+          "key": "d1:claude:A-key",
+          "nativeId": "A-key",
+          "projectName": "Beta",
+          "title": "同名",
+          "lastActivityAt": 1699992800000
+        },
+        {
+          "key": "d1:claude:w-lower",
+          "nativeId": "w-lower",
+          "projectName": "Beta",
+          "title": "等待一",
+          "state": "waiting",
+          "lastActivityAt": 1699999995000,
+          "waiting": true
+        },
+        {
+          "key": "d1:claude:W-upper",
+          "nativeId": "W-upper",
+          "projectName": "Beta",
+          "title": "等待二",
+          "state": "waiting",
+          "lastActivityAt": 1699999995000,
+          "waiting": true
+        },
+        {
+          "key": "d1:claude:o-lower",
+          "nativeId": "o-lower",
+          "title": "其他一",
+          "lastActivityAt": 1699989200000
+        },
+        {
+          "key": "d1:claude:O-upper",
+          "nativeId": "O-upper",
+          "title": "其他二",
+          "lastActivityAt": 1699989200000
+        }
+      ],
+      "expectedNow": [
+        {
+          "key": "d1:claude:W-upper",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:w-lower",
+          "duplicateTitle": false
+        }
+      ],
+      "expectedGroups": [
+        {
+          "name": "Beta",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:B",
+              "duplicateTitle": false
+            },
+            {
+              "key": "d1:claude:A-key",
+              "duplicateTitle": true
+            },
+            {
+              "key": "d1:claude:b-key",
+              "duplicateTitle": true
+            }
+          ]
+        },
+        {
+          "name": "alpha",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:a",
+              "duplicateTitle": false
+            }
+          ]
+        }
+      ],
+      "expectedOther": [
+        {
+          "key": "d1:claude:O-upper",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:o-lower",
+          "duplicateTitle": false
+        }
+      ]
+    },
+    {
+      "name": "child_waiting_pulls_root_into_now",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:parent",
+          "nativeId": "parent",
+          "projectName": "Alpha",
+          "title": "主会话",
+          "lastActivityAt": 1699992800000,
+          "depth": 0,
+          "childCount": 1
+        },
+        {
+          "key": "d1:claude:child",
+          "nativeId": "child",
+          "projectName": "Alpha",
+          "title": "子会话",
+          "state": "waiting",
+          "lastActivityAt": 1699999999000,
+          "depth": 1,
+          "waiting": true
+        },
+        {
+          "key": "d1:claude:other",
+          "nativeId": "other",
+          "projectName": "Alpha",
+          "title": "常规会话",
+          "lastActivityAt": 1699996400000,
+          "depth": 0
+        }
+      ],
+      "expectedNow": [
+        {
+          "key": "d1:claude:parent",
+          "duplicateTitle": false
+        }
+      ],
+      "expectedGroups": [
+        {
+          "name": "Alpha",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:other",
+              "duplicateTitle": false
+            }
+          ]
+        }
+      ],
+      "expectedOther": []
+    },
+    {
+      "name": "legacy_core_repo_root_fallback_and_now_exemption",
+      "now": 1700000000000,
+      "allowRepoFallback": true,
+      "sessions": [
+        {
+          "key": "d1:claude:rep-now",
+          "nativeId": "rep-now",
+          "repoRoot": "/work/legacy-repo",
+          "title": "活跃仓库任务",
+          "state": "running",
+          "lastActivityAt": 1699999999000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:rep-old",
+          "nativeId": "rep-old",
+          "repoRoot": "/work/legacy-repo",
+          "title": "十天前仓库旧会话",
+          "lastActivityAt": 1699136000000
+        },
+        {
+          "key": "d1:claude:rep-win",
+          "nativeId": "rep-win",
+          "repoRoot": "\\\\?\\D:\\repos\\win-tool\\",
+          "title": "长路径仓库",
+          "lastActivityAt": 1699992800000
+        },
+        {
+          "key": "d1:claude:rep-override",
+          "nativeId": "rep-override",
+          "projectName": "CustomAlias",
+          "repoRoot": "/work/legacy-repo",
+          "title": "显式项目名优先",
+          "lastActivityAt": 1699996400000
+        },
+        {
+          "key": "d1:claude:loose-no-repo",
+          "nativeId": "loose-no-repo",
+          "title": "散落目录无仓库",
+          "lastActivityAt": 1699989200000
+        }
+      ],
+      "expectedNow": [
+        {
+          "key": "d1:claude:rep-now",
+          "duplicateTitle": false
+        }
+      ],
+      "expectedGroups": [
+        {
+          "name": "CustomAlias",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:rep-override",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "win-tool",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:rep-win",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "legacy-repo",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:rep-old",
+              "duplicateTitle": false
+            }
+          ]
+        }
+      ],
+      "expectedOther": [
+        {
+          "key": "d1:claude:loose-no-repo",
+          "duplicateTitle": false
+        }
+      ]
+    },
+    {
+      "name": "new_core_temp_dir_repo_root_goes_to_other",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:named-1",
+          "nativeId": "named-1",
+          "projectName": "DemoApp",
+          "repoRoot": "/work/demo-app",
+          "title": "常规项目任务",
+          "lastActivityAt": 1699999000000
+        },
+        {
+          "key": "d1:claude:tmp-work",
+          "nativeId": "tmp-work",
+          "repoRoot": "/var/folders/aa/bb/T/run-1/work",
+          "title": "临时工作目录任务",
+          "lastActivityAt": 1699998000000
+        },
+        {
+          "key": "d1:claude:tmp-priv",
+          "nativeId": "tmp-priv",
+          "repoRoot": "/private/var/folders/aa/bb/T/tmp.AbCdEf",
+          "title": "临时目录脚本",
+          "lastActivityAt": 1699997000000
+        },
+        {
+          "key": "d1:claude:loose-1",
+          "nativeId": "loose-1",
+          "title": "随手问一句",
+          "lastActivityAt": 1699996000000
+        }
+      ],
+      "expectedNow": [],
+      "expectedGroups": [
+        {
+          "name": "DemoApp",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:named-1",
+              "duplicateTitle": false
+            }
+          ]
+        }
+      ],
+      "expectedOther": [
+        {
+          "key": "d1:claude:tmp-work",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:tmp-priv",
+          "duplicateTitle": false
+        },
+        {
+          "key": "d1:claude:loose-1",
+          "duplicateTitle": false
+        }
+      ]
+    },
+    {
+      "name": "legacy_core_all_without_project_name_groups_by_repo_root",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:leg-now",
+          "nativeId": "leg-now",
+          "repoRoot": "/work/legacy-repo",
+          "title": "活跃仓库任务",
+          "state": "running",
+          "lastActivityAt": 1699999999000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:leg-old",
+          "nativeId": "leg-old",
+          "repoRoot": "/work/legacy-repo",
+          "title": "十天前仓库旧会话",
+          "lastActivityAt": 1699136000000
+        },
+        {
+          "key": "d1:claude:leg-tool",
+          "nativeId": "leg-tool",
+          "repoRoot": "/work/helper-tool",
+          "title": "工具仓库任务",
+          "lastActivityAt": 1699995000000
+        },
+        {
+          "key": "d1:claude:leg-loose",
+          "nativeId": "leg-loose",
+          "title": "无仓库散落会话",
+          "lastActivityAt": 1699994000000
+        }
+      ],
+      "expectedNow": [
+        {
+          "key": "d1:claude:leg-now",
+          "duplicateTitle": false
+        }
+      ],
+      "expectedGroups": [
+        {
+          "name": "helper-tool",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:leg-tool",
+              "duplicateTitle": false
+            }
+          ]
+        },
+        {
+          "name": "legacy-repo",
+          "openCount": 0,
+          "branches": [
+            {
+              "key": "d1:claude:leg-old",
+              "duplicateTitle": false
+            }
+          ]
+        }
+      ],
+      "expectedOther": [
+        {
+          "key": "d1:claude:leg-loose",
+          "duplicateTitle": false
+        }
+      ]
+    }
+  ],
+  "layoutDBrief": [
+    {
+      "name": "kind_open",
+      "session": {
+        "brief": "收信域名待确认",
+        "briefKind": "open"
+      },
+      "title": "邮件配置",
+      "expected": {
+        "text": "收信域名待确认",
+        "kind": "open"
+      }
+    },
+    {
+      "name": "kind_done",
+      "session": {
+        "brief": "已完成重构。",
+        "briefKind": "done"
+      },
+      "title": "模块重构",
+      "expected": {
+        "text": "已完成重构。",
+        "kind": "done"
+      }
+    },
+    {
+      "name": "kind_error",
+      "session": {
+        "brief": "出错了 · 403",
+        "briefKind": "error"
+      },
+      "title": "接口联调",
+      "expected": {
+        "text": "出错了 · 403",
+        "kind": "error"
+      }
+    },
+    {
+      "name": "kind_missing_defaults_to_done",
+      "session": {
+        "brief": "旧版返回的概览。"
+      },
+      "title": "列表优化",
+      "attentionPhase": "idle",
+      "expected": {
+        "text": "旧版返回的概览。",
+        "kind": "done"
+      }
+    },
+    {
+      "name": "kind_missing_with_error_phase",
+      "session": {
+        "brief": "构建被中断"
+      },
+      "title": "列表优化",
+      "attentionPhase": "error",
+      "expected": {
+        "text": "构建被中断",
+        "kind": "error"
+      }
+    },
+    {
+      "name": "dedup_against_title",
+      "session": {
+        "brief": "侧边栏排序。",
+        "briefKind": "done"
+      },
+      "title": "侧边栏排序",
+      "expected": null
+    },
+    {
+      "name": "dedup_against_progress_exact",
+      "session": {
+        "brief": "已完成限流修复。",
+        "briefKind": "done"
+      },
+      "title": "接口限流",
+      "progressText": "已完成限流修复",
+      "expected": null
+    },
+    {
+      "name": "dedup_against_progress_contains",
+      "session": {
+        "brief": "已完成限流修复",
+        "briefKind": "done"
+      },
+      "title": "接口限流",
+      "progressText": "刚刚：已完成限流修复并保存",
+      "expected": null
+    },
+    {
+      "name": "error_without_brief_model_failure",
+      "session": {},
+      "title": "编译排查",
+      "attentionPhase": "error",
+      "attentionError": "API Error: HTTP 504 gateway timeout",
+      "expected": {
+        "text": "模型服务响应超时",
+        "kind": "error"
+      }
+    },
+    {
+      "name": "error_without_brief_custom_safe_error",
+      "session": {},
+      "title": "编译排查",
+      "attentionPhase": "error",
+      "attentionError": "脚本退出码 2",
+      "expected": {
+        "text": "脚本退出码 2",
+        "kind": "error"
+      }
+    },
+    {
+      "name": "error_without_brief_or_error_text",
+      "session": {},
+      "title": "编译排查",
+      "attentionPhase": "error",
+      "expected": {
+        "text": "出错了",
+        "kind": "error"
+      }
+    },
+    {
+      "name": "error_without_brief_unsafe_error_fallback",
+      "session": {},
+      "title": "编译排查",
+      "attentionPhase": "error",
+      "attentionError": "Authorization: Bearer example-token",
+      "expected": {
+        "text": "出错了",
+        "kind": "error"
+      }
+    },
+    {
+      "name": "legacy_fallback_last_summary",
+      "session": {
+        "lastSummary": "旧版摘要已完成。"
+      },
+      "title": "历史任务",
+      "expected": {
+        "text": "旧版摘要已完成。",
+        "kind": "done"
+      }
+    },
+    {
+      "name": "team_workers_override_brief",
+      "session": {
+        "brief": "上一轮的旧结论。",
+        "briefKind": "open"
+      },
+      "title": "协作主会话",
+      "teamWorkers": [
+        {
+          "id": "w1",
+          "name": "agent-1",
+          "engine": "agy",
+          "role": "实现",
+          "title": "补齐单测",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        },
+        {
+          "id": "w2",
+          "name": "agent-2",
+          "engine": "codex",
+          "role": "实现",
+          "title": "确认方案",
+          "status": "waiting",
+          "createdAt": 500,
+          "updatedAt": 500
+        }
+      ],
+      "expected": {
+        "text": "确认方案 · 补齐单测",
+        "kind": "done",
+        "items": [
+          {
+            "text": "确认方案",
+            "waiting": true
+          },
+          {
+            "text": "补齐单测",
+            "waiting": false
+          }
+        ]
+      }
+    }
+  ],
+  "activeTeamWorkerBrief": [
+    {
+      "name": "waiting_first_review_dedup_and_promotion",
+      "workers": [
+        {
+          "id": "impl-a",
+          "name": "a1",
+          "engine": "agy",
+          "role": "实现",
+          "title": "同步状态机改造",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        },
+        {
+          "id": "rev-a",
+          "name": "r1",
+          "engine": "codex",
+          "role": "审查",
+          "title": "审查 · 同步状态机改造",
+          "status": "waiting",
+          "createdAt": 2000,
+          "updatedAt": 2000
+        },
+        {
+          "id": "impl-b",
+          "name": "a2",
+          "engine": "agy",
+          "role": "实现",
+          "title": "帮我补齐列表分组",
+          "status": "starting",
+          "createdAt": 3000,
+          "updatedAt": 3000
+        },
+        {
+          "id": "rev-b",
+          "name": "r2",
+          "engine": "codex",
+          "role": "评审",
+          "title": "审查 · 历史收尾项",
+          "status": "running",
+          "createdAt": 4000,
+          "updatedAt": 4000
+        },
+        {
+          "id": "done-1",
+          "name": "a3",
+          "engine": "claude",
+          "role": "实现",
+          "title": "已完成项",
+          "status": "reported",
+          "createdAt": 5000,
+          "updatedAt": 5000
+        },
+        {
+          "id": "fail-1",
+          "name": "a4",
+          "engine": "claude",
+          "role": "实现",
+          "title": "失败项",
+          "status": "failed",
+          "createdAt": 6000,
+          "updatedAt": 6000
+        },
+        {
+          "id": "unused-1",
+          "name": "a5",
+          "engine": "claude",
+          "role": "实现",
+          "title": "未使用项",
+          "status": "running",
+          "unused": true,
+          "createdAt": 7000,
+          "updatedAt": 7000
+        },
+        {
+          "id": "secret-1",
+          "name": "a6",
+          "engine": "claude",
+          "role": "实现",
+          "title": "刷新密钥缓存",
+          "status": "running",
+          "createdAt": 8000,
+          "updatedAt": 8000
+        }
+      ],
+      "expected": {
+        "text": "同步状态机改造 · 补齐列表分组 · 审查 · 历史收尾项",
+        "items": [
+          {
+            "text": "同步状态机改造",
+            "waiting": true
+          },
+          {
+            "text": "补齐列表分组",
+            "waiting": false
+          },
+          {
+            "text": "审查 · 历史收尾项",
+            "waiting": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "utf16_id_tie_breaker",
+      "workers": [
+        {
+          "id": "worker-a",
+          "name": "wa",
+          "engine": "agy",
+          "role": "实现",
+          "title": "子任务甲",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        },
+        {
+          "id": "Worker-B",
+          "name": "wb",
+          "engine": "agy",
+          "role": "实现",
+          "title": "子任务乙",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        }
+      ],
+      "expected": {
+        "text": "子任务乙 · 子任务甲",
+        "items": [
+          {
+            "text": "子任务乙",
+            "waiting": false
+          },
+          {
+            "text": "子任务甲",
+            "waiting": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "clip_long_chinese_two_items",
+      "workers": [
+        {
+          "id": "a",
+          "name": "a",
+          "engine": "agy",
+          "role": "实现",
+          "title": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲",
+          "status": "running",
+          "createdAt": 2000,
+          "updatedAt": 2000
+        },
+        {
+          "id": "b",
+          "name": "b",
+          "engine": "agy",
+          "role": "实现",
+          "title": "乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        }
+      ],
+      "expected": {
+        "text": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲 · 乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙…",
+        "items": [
+          {
+            "text": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲",
+            "waiting": false
+          },
+          {
+            "text": "乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙乙…",
+            "waiting": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "clip_emoji_no_orphan_separator",
+      "workers": [
+        {
+          "id": "a",
+          "name": "a",
+          "engine": "agy",
+          "role": "实现",
+          "title": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲",
+          "status": "running",
+          "createdAt": 2000,
+          "updatedAt": 2000
+        },
+        {
+          "id": "b",
+          "name": "b",
+          "engine": "agy",
+          "role": "实现",
+          "title": "👨‍👩‍👧‍👦后半段",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        }
+      ],
+      "expected": {
+        "text": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲…",
+        "items": [
+          {
+            "text": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲…",
+            "waiting": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "clip_exact_120_trailing_emoji_when_second_item_exists",
+      "workers": [
+        {
+          "id": "a",
+          "name": "a",
+          "engine": "agy",
+          "role": "实现",
+          "title": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲😀",
+          "status": "running",
+          "createdAt": 2000,
+          "updatedAt": 2000
+        },
+        {
+          "id": "b",
+          "name": "b",
+          "engine": "agy",
+          "role": "实现",
+          "title": "后续任务",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        }
+      ],
+      "expected": {
+        "text": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲…",
+        "items": [
+          {
+            "text": "甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲…",
+            "waiting": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "pending_request_promotes_waiting",
+      "workers": [
+        {
+          "id": "w-run",
+          "name": "r",
+          "engine": "agy",
+          "sessionKey": "d1:agy:run",
+          "role": "实现",
+          "title": "常规任务",
+          "status": "running",
+          "createdAt": 3000,
+          "updatedAt": 3000
+        },
+        {
+          "id": "w-pend",
+          "name": "p",
+          "engine": "agy",
+          "sessionKey": "d1:agy:pend",
+          "role": "实现",
+          "title": "待批准命令",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        }
+      ],
+      "pending": {
+        "d1:agy:pend": 1
+      },
+      "expected": {
+        "text": "待批准命令 · 常规任务",
+        "items": [
+          {
+            "text": "待批准命令",
+            "waiting": true
+          },
+          {
+            "text": "常规任务",
+            "waiting": false
+          }
+        ]
+      }
+    }
+  ],
+  "hoverCard": [
+    {
+      "name": "open_brief_and_top5_subtasks_with_overflow",
+      "session": {
+        "engine": "claude",
+        "brief": "还差：补齐边界测试",
+        "briefKind": "open",
+        "lastSummary": "已完成初版。",
+        "state": "running"
+      },
+      "title": "侧边栏概览改造",
+      "place": {
+        "project": "alpha-repo",
+        "full": "alpha-repo"
+      },
+      "timeText": "2 分钟前",
+      "progress": {
+        "statusLabel": "1 个 Agent 工作中",
+        "separator": "dot",
+        "text": "已完成 5/7"
+      },
+      "teamWorkers": [
+        {
+          "id": "w0",
+          "name": "agy-0",
+          "engine": "agy",
+          "sessionKey": "d1:agy:w0",
+          "title": "子任务 1",
+          "status": "reported",
+          "updatedAt": 2000
+        },
+        {
+          "id": "w1",
+          "name": "agy-1",
+          "engine": "agy",
+          "sessionKey": "d1:agy:w1",
+          "title": "子任务 2",
+          "status": "reported",
+          "updatedAt": 2001
+        },
+        {
+          "id": "w2",
+          "name": "agy-2",
+          "engine": "agy",
+          "sessionKey": "d1:agy:w2",
+          "title": "子任务 3",
+          "status": "reported",
+          "updatedAt": 2002
+        },
+        {
+          "id": "w3",
+          "name": "agy-3",
+          "engine": "agy",
+          "sessionKey": "d1:agy:w3",
+          "title": "子任务 4",
+          "status": "reported",
+          "updatedAt": 2003
+        },
+        {
+          "id": "w4",
+          "name": "agy-4",
+          "engine": "agy",
+          "sessionKey": "d1:agy:w4",
+          "title": "子任务 5",
+          "status": "reported",
+          "updatedAt": 2004
+        },
+        {
+          "id": "w5",
+          "name": "agy-5",
+          "engine": "agy",
+          "sessionKey": "d1:agy:w5",
+          "title": "子任务 6",
+          "status": "running",
+          "updatedAt": 2005
+        },
+        {
+          "id": "w6",
+          "name": "agy-6",
+          "engine": "agy",
+          "sessionKey": "d1:agy:w6",
+          "title": "子任务 7",
+          "status": "waiting",
+          "updatedAt": 2006
+        }
+      ],
+      "childSessions": [
+        {
+          "key": "d1:agy:w0",
+          "title": "重复的工人会话",
+          "state": "idle"
+        },
+        {
+          "key": "d1:claude:fork1",
+          "title": "分支子会话",
+          "state": "running"
+        }
+      ],
+      "expected": {
+        "title": "侧边栏概览改造",
+        "engine": "claude",
+        "project": "alpha-repo",
+        "timeText": "2 分钟前",
+        "doing": "1 个 Agent 工作中 · 已完成 5/7",
+        "remaining": "补齐边界测试",
+        "subtasks": [
+          {
+            "key": "d1:agy:w6",
+            "title": "子任务 7",
+            "statusLabel": "等你处理",
+            "tone": "waiting"
+          },
+          {
+            "key": "d1:agy:w5",
+            "title": "子任务 6",
+            "statusLabel": "工作中",
+            "tone": "running"
+          },
+          {
+            "key": "d1:agy:w4",
+            "title": "子任务 5",
+            "statusLabel": "已汇报",
+            "tone": "reported"
+          },
+          {
+            "key": "d1:agy:w3",
+            "title": "子任务 4",
+            "statusLabel": "已汇报",
+            "tone": "reported"
+          },
+          {
+            "key": "d1:agy:w2",
+            "title": "子任务 3",
+            "statusLabel": "已汇报",
+            "tone": "reported"
+          }
+        ],
+        "moreSubtasks": 3
+      }
+    },
+    {
+      "name": "active_worker_brief_suppresses_stale_remaining",
+      "session": {
+        "engine": "claude",
+        "brief": "还差：旧结论待核对",
+        "briefKind": "open",
+        "state": "running"
+      },
+      "title": "协作主会话",
+      "progress": {
+        "statusLabel": "2 个 Agent 工作中",
+        "separator": "dot",
+        "text": "已完成 1/3"
+      },
+      "useActiveWorkerBrief": true,
+      "teamWorkers": [
+        {
+          "id": "w1",
+          "name": "agy-1",
+          "engine": "agy",
+          "title": "同步分组规则",
+          "status": "running",
+          "createdAt": 1000,
+          "updatedAt": 1000
+        },
+        {
+          "id": "w2",
+          "name": "codex-1",
+          "engine": "codex",
+          "title": "核对边界测试",
+          "status": "waiting",
+          "createdAt": 2000,
+          "updatedAt": 2000
+        }
+      ],
+      "expected": {
+        "title": "协作主会话",
+        "engine": "claude",
+        "doing": "2 个 Agent 工作中 · 已完成 1/3",
+        "doingBrief": "核对边界测试 · 同步分组规则",
+        "doingBriefItems": [
+          {
+            "text": "核对边界测试",
+            "waiting": true
+          },
+          {
+            "text": "同步分组规则",
+            "waiting": false
+          }
+        ],
+        "subtasks": [
+          {
+            "key": "w2",
+            "title": "核对边界测试",
+            "statusLabel": "等你处理",
+            "tone": "waiting"
+          },
+          {
+            "key": "w1",
+            "title": "同步分组规则",
+            "statusLabel": "工作中",
+            "tone": "running"
+          }
+        ],
+        "moreSubtasks": 0
+      }
+    },
+    {
+      "name": "decide_question_and_legacy_last_summary_doing",
+      "session": {
+        "engine": "codex",
+        "lastSummary": "已生成两套备选方案。",
+        "state": "waiting"
+      },
+      "title": "架构评审",
+      "attention": {
+        "key": "d1:codex:s1",
+        "phase": "decide",
+        "dispatch": {
+          "id": "dp1",
+          "botId": "b1",
+          "title": "选型",
+          "status": "needs_user",
+          "question": "采用方案 A 还是 B？"
+        }
+      },
+      "childSessions": [
+        {
+          "key": "d1:codex:c1",
+          "title": "性能压测",
+          "state": "waiting"
+        },
+        {
+          "key": "d1:codex:c2",
+          "title": "兼容检查",
+          "state": "idle"
+        }
+      ],
+      "expected": {
+        "title": "架构评审",
+        "engine": "codex",
+        "doing": "已生成两套备选方案。",
+        "remaining": "采用方案 A 还是 B？",
+        "subtasks": [
+          {
+            "key": "d1:codex:c1",
+            "title": "性能压测",
+            "statusLabel": "等你处理",
+            "tone": "waiting"
+          },
+          {
+            "key": "d1:codex:c2",
+            "title": "兼容检查",
+            "statusLabel": "空闲",
+            "tone": "muted"
+          }
+        ],
+        "moreSubtasks": 0
+      }
+    },
+    {
+      "name": "waiting_line_becomes_remaining",
+      "session": {
+        "engine": "claude",
+        "brief": "旧概览",
+        "briefKind": "done",
+        "state": "waiting"
+      },
+      "title": "命令审批",
+      "progress": {
+        "statusLabel": "等你批准"
+      },
+      "waitingLine": "要运行 git status",
+      "expected": {
+        "title": "命令审批",
+        "engine": "claude",
+        "doing": "等你批准",
+        "remaining": "要运行 git status",
+        "subtasks": [],
+        "moreSubtasks": 0
+      }
+    },
+    {
+      "name": "waiting_line_matches_doing_suppresses_fallthrough",
+      "session": {
+        "engine": "claude",
+        "brief": "旧概览",
+        "briefKind": "done",
+        "state": "waiting"
+      },
+      "title": "命令审批",
+      "progress": {
+        "text": "要运行 git status"
+      },
+      "waitingLine": "要运行 git status",
+      "expected": {
+        "title": "命令审批",
+        "engine": "claude",
+        "doing": "要运行 git status",
+        "subtasks": [],
+        "moreSubtasks": 0
+      }
+    },
+    {
+      "name": "waiting_line_unsafe_falls_through_to_brief",
+      "session": {
+        "engine": "claude",
+        "brief": "等待确认发布清单",
+        "briefKind": "done",
+        "state": "waiting"
+      },
+      "title": "发布核对",
+      "progress": {
+        "statusLabel": "等你处理"
+      },
+      "waitingLine": "Authorization: Bearer example-placeholder",
+      "expected": {
+        "title": "发布核对",
+        "engine": "claude",
+        "doing": "等你处理",
+        "remaining": "等待确认发布清单",
+        "subtasks": [],
+        "moreSubtasks": 0
+      }
+    }
+  ],
+  "visibleOverview": [
+    {
+      "name": "only_other_direct_expose",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:o1",
+          "nativeId": "o1",
+          "title": "临时问一",
+          "lastActivityAt": 1699999000000
+        },
+        {
+          "key": "d1:claude:o2",
+          "nativeId": "o2",
+          "title": "临时问二",
+          "lastActivityAt": 1699998000000
+        }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": null,
+      "expected": {
+        "nowKeys": [],
+        "groups": [],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "foldedCount": 0,
+          "expanded": false,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "only_other_ignores_saved_expanded_key",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:o1",
+          "nativeId": "o1",
+          "title": "临时问一",
+          "lastActivityAt": 1699999000000
+        },
+        {
+          "key": "d1:claude:o2",
+          "nativeId": "o2",
+          "title": "临时问二",
+          "lastActivityAt": 1699998000000
+        }
+      ],
+      "expandedKeys": [
+        "\u0000other"
+      ],
+      "showAll": false,
+      "selectedKey": "d1:claude:o2",
+      "expected": {
+        "nowKeys": [],
+        "groups": [],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "foldedCount": 0,
+          "expanded": false,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "now_unnamed_without_groups_exposes_other",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:live1",
+          "nativeId": "live1",
+          "title": "正在运行",
+          "state": "running",
+          "lastActivityAt": 1699999500000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:o1",
+          "nativeId": "o1",
+          "title": "临时问一",
+          "lastActivityAt": 1699999000000
+        },
+        {
+          "key": "d1:claude:o2",
+          "nativeId": "o2",
+          "title": "临时问二",
+          "lastActivityAt": 1699998000000
+        }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": null,
+      "expected": {
+        "nowKeys": [
+          "d1:claude:live1"
+        ],
+        "groups": [],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "foldedCount": 0,
+          "expanded": false,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:live1",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:live1",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "now_named_without_groups_keeps_other_folded",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:live1",
+          "nativeId": "live1",
+          "projectName": "Alpha",
+          "title": "正在运行",
+          "state": "running",
+          "lastActivityAt": 1699999500000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:o1",
+          "nativeId": "o1",
+          "title": "临时问一",
+          "lastActivityAt": 1699999000000
+        },
+        {
+          "key": "d1:claude:o2",
+          "nativeId": "o2",
+          "title": "临时问二",
+          "lastActivityAt": 1699998000000
+        }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": null,
+      "expected": {
+        "nowKeys": [
+          "d1:claude:live1"
+        ],
+        "groups": [],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [],
+          "visibleKeys": [],
+          "foldedCount": 2,
+          "expanded": false,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:live1"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:live1"
+        ]
+      }
+    },
+    {
+      "name": "selected_in_group_top4",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:g2", "nativeId": "g2", "projectName": "Alpha", "title": "任务二", "lastActivityAt": 1699999500000 },
+        { "key": "d1:claude:g3", "nativeId": "g3", "projectName": "Alpha", "title": "任务三", "lastActivityAt": 1699999400000 },
+        { "key": "d1:claude:g4", "nativeId": "g4", "projectName": "Alpha", "title": "任务四", "lastActivityAt": 1699999300000 },
+        { "key": "d1:claude:g5", "nativeId": "g5", "projectName": "Alpha", "title": "任务五", "lastActivityAt": 1699999200000 },
+        { "key": "d1:claude:g6", "nativeId": "g6", "projectName": "Alpha", "title": "任务六", "lastActivityAt": 1699999100000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 },
+        { "key": "d1:claude:o2", "nativeId": "o2", "title": "其他二", "lastActivityAt": 1699998900000 }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": "d1:claude:g2",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4"
+            ],
+            "foldedCount": 2,
+            "expanded": false,
+            "showFoldToggle": true
+          }
+        ],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [],
+          "visibleKeys": [],
+          "foldedCount": 2,
+          "expanded": false,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4"
+        ]
+      }
+    },
+    {
+      "name": "selected_in_group_overflow_decrements_folded",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:g2", "nativeId": "g2", "projectName": "Alpha", "title": "任务二", "lastActivityAt": 1699999500000 },
+        { "key": "d1:claude:g3", "nativeId": "g3", "projectName": "Alpha", "title": "任务三", "lastActivityAt": 1699999400000 },
+        { "key": "d1:claude:g4", "nativeId": "g4", "projectName": "Alpha", "title": "任务四", "lastActivityAt": 1699999300000 },
+        { "key": "d1:claude:g5", "nativeId": "g5", "projectName": "Alpha", "title": "任务五", "lastActivityAt": 1699999200000 },
+        { "key": "d1:claude:g6", "nativeId": "g6", "projectName": "Alpha", "title": "任务六", "lastActivityAt": 1699999100000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": "d1:claude:g6",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g6"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g6"
+            ],
+            "foldedCount": 1,
+            "expanded": false,
+            "showFoldToggle": true
+          }
+        ],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [],
+          "visibleKeys": [],
+          "foldedCount": 1,
+          "expanded": false,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g6"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g6"
+        ]
+      }
+    },
+    {
+      "name": "selected_in_group_overflow_reduces_folded_to_zero",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:g2", "nativeId": "g2", "projectName": "Alpha", "title": "任务二", "lastActivityAt": 1699999500000 },
+        { "key": "d1:claude:g3", "nativeId": "g3", "projectName": "Alpha", "title": "任务三", "lastActivityAt": 1699999400000 },
+        { "key": "d1:claude:g4", "nativeId": "g4", "projectName": "Alpha", "title": "任务四", "lastActivityAt": 1699999300000 },
+        { "key": "d1:claude:g5", "nativeId": "g5", "projectName": "Alpha", "title": "任务五", "lastActivityAt": 1699999200000 }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": "d1:claude:g5",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g5"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g5"
+            ],
+            "foldedCount": 0,
+            "expanded": false,
+            "showFoldToggle": false
+          }
+        ],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [],
+          "visibleKeys": [],
+          "foldedCount": 0,
+          "expanded": false,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g5"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g5"
+        ]
+      }
+    },
+    {
+      "name": "selected_in_other_decrements_folded",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 },
+        { "key": "d1:claude:o2", "nativeId": "o2", "title": "其他二", "lastActivityAt": 1699998900000 }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": "d1:claude:o2",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1"
+            ],
+            "foldedCount": 0,
+            "expanded": false,
+            "showFoldToggle": false
+          }
+        ],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o2"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o2"
+          ],
+          "foldedCount": 1,
+          "expanded": false,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "selected_in_single_other_reduces_folded_to_zero",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": "d1:claude:o1",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1"
+            ],
+            "foldedCount": 0,
+            "expanded": false,
+            "showFoldToggle": false
+          }
+        ],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o1"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o1"
+          ],
+          "foldedCount": 0,
+          "expanded": false,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:o1"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:o1"
+        ]
+      }
+    },
+    {
+      "name": "selected_child_in_folded_group_branch",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:g2", "nativeId": "g2", "projectName": "Alpha", "title": "任务二", "lastActivityAt": 1699999500000 },
+        { "key": "d1:claude:g3", "nativeId": "g3", "projectName": "Alpha", "title": "任务三", "lastActivityAt": 1699999400000 },
+        { "key": "d1:claude:g4", "nativeId": "g4", "projectName": "Alpha", "title": "任务四", "lastActivityAt": 1699999300000 },
+        { "key": "d1:claude:g5", "nativeId": "g5", "projectName": "Alpha", "title": "任务五", "lastActivityAt": 1699999200000 },
+        { "key": "d1:claude:g6", "nativeId": "g6", "projectName": "Alpha", "title": "任务六", "lastActivityAt": 1699999100000, "depth": 0, "childCount": 1 },
+        { "key": "d1:claude:g6-child", "nativeId": "g6-child", "projectName": "Alpha", "title": "任务六子会话", "lastActivityAt": 1699999050000, "depth": 1 }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": "d1:claude:g6-child",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g6"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g6"
+            ],
+            "foldedCount": 1,
+            "expanded": false,
+            "showFoldToggle": true
+          }
+        ],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [],
+          "visibleKeys": [],
+          "foldedCount": 0,
+          "expanded": false,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g6"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g6",
+          "d1:claude:g6-child"
+        ]
+      }
+    },
+    {
+      "name": "selected_child_in_folded_other_branch",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 },
+        { "key": "d1:claude:o2", "nativeId": "o2", "title": "其他二", "lastActivityAt": 1699998900000, "depth": 0, "childCount": 1 },
+        { "key": "d1:claude:o2-child", "nativeId": "o2-child", "title": "其他二子会话", "lastActivityAt": 1699998850000, "depth": 1 }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": "d1:claude:o2-child",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1"
+            ],
+            "foldedCount": 0,
+            "expanded": false,
+            "showFoldToggle": false
+          }
+        ],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o2"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o2"
+          ],
+          "foldedCount": 1,
+          "expanded": false,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:o2",
+          "d1:claude:o2-child"
+        ]
+      }
+    },
+    {
+      "name": "expanded_group_and_other_with_selected_no_duplicate",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:g2", "nativeId": "g2", "projectName": "Alpha", "title": "任务二", "lastActivityAt": 1699999500000 },
+        { "key": "d1:claude:g3", "nativeId": "g3", "projectName": "Alpha", "title": "任务三", "lastActivityAt": 1699999400000 },
+        { "key": "d1:claude:g4", "nativeId": "g4", "projectName": "Alpha", "title": "任务四", "lastActivityAt": 1699999300000 },
+        { "key": "d1:claude:g5", "nativeId": "g5", "projectName": "Alpha", "title": "任务五", "lastActivityAt": 1699999200000 },
+        { "key": "d1:claude:g6", "nativeId": "g6", "projectName": "Alpha", "title": "任务六", "lastActivityAt": 1699999100000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 },
+        { "key": "d1:claude:o2", "nativeId": "o2", "title": "其他二", "lastActivityAt": 1699998900000 }
+      ],
+      "expandedKeys": [
+        "Alpha",
+        "\u0000other"
+      ],
+      "showAll": false,
+      "selectedKey": "d1:claude:g6",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4"
+            ],
+            "expandedKeys": [
+              "d1:claude:g5",
+              "d1:claude:g6"
+            ],
+            "visibleKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g5",
+              "d1:claude:g6"
+            ],
+            "foldedCount": 0,
+            "expanded": true,
+            "showFoldToggle": true
+          }
+        ],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "visibleKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "foldedCount": 0,
+          "expanded": true,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g5",
+          "d1:claude:g6",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g5",
+          "d1:claude:g6",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "expanded_other_with_selected_other_no_duplicate",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 },
+        { "key": "d1:claude:o2", "nativeId": "o2", "title": "其他二", "lastActivityAt": 1699998900000 }
+      ],
+      "expandedKeys": [
+        "\u0000other"
+      ],
+      "showAll": false,
+      "selectedKey": "d1:claude:o2",
+      "expected": {
+        "nowKeys": [],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1"
+            ],
+            "foldedCount": 0,
+            "expanded": false,
+            "showFoldToggle": false
+          }
+        ],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "visibleKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "foldedCount": 0,
+          "expanded": true,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:g1",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:g1",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "show_all_exposes_everything_without_fold_headers",
+      "now": 1700000000000,
+      "sessions": [
+        { "key": "d1:claude:live1", "nativeId": "live1", "projectName": "Alpha", "title": "运行中", "state": "running", "lastActivityAt": 1699999700000, "live": true },
+        { "key": "d1:claude:g1", "nativeId": "g1", "projectName": "Alpha", "title": "任务一", "lastActivityAt": 1699999600000 },
+        { "key": "d1:claude:g2", "nativeId": "g2", "projectName": "Alpha", "title": "任务二", "lastActivityAt": 1699999500000 },
+        { "key": "d1:claude:g3", "nativeId": "g3", "projectName": "Alpha", "title": "任务三", "lastActivityAt": 1699999400000 },
+        { "key": "d1:claude:g4", "nativeId": "g4", "projectName": "Alpha", "title": "任务四", "lastActivityAt": 1699999300000 },
+        { "key": "d1:claude:g5", "nativeId": "g5", "projectName": "Alpha", "title": "任务五", "lastActivityAt": 1699999200000 },
+        { "key": "d1:claude:g6", "nativeId": "g6", "projectName": "Alpha", "title": "任务六", "lastActivityAt": 1699999100000 },
+        { "key": "d1:claude:o1", "nativeId": "o1", "title": "其他一", "lastActivityAt": 1699999000000 },
+        { "key": "d1:claude:o2", "nativeId": "o2", "title": "其他二", "lastActivityAt": 1699998900000 }
+      ],
+      "expandedKeys": [],
+      "showAll": true,
+      "selectedKey": "d1:claude:g6",
+      "expected": {
+        "nowKeys": [
+          "d1:claude:live1"
+        ],
+        "groups": [
+          {
+            "key": "Alpha",
+            "primaryKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g5",
+              "d1:claude:g6"
+            ],
+            "expandedKeys": [],
+            "visibleKeys": [
+              "d1:claude:g1",
+              "d1:claude:g2",
+              "d1:claude:g3",
+              "d1:claude:g4",
+              "d1:claude:g5",
+              "d1:claude:g6"
+            ],
+            "foldedCount": 0,
+            "expanded": true,
+            "showFoldToggle": false
+          }
+        ],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "foldedCount": 0,
+          "expanded": true,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:live1",
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g5",
+          "d1:claude:g6",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:live1",
+          "d1:claude:g1",
+          "d1:claude:g2",
+          "d1:claude:g3",
+          "d1:claude:g4",
+          "d1:claude:g5",
+          "d1:claude:g6",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "new_core_now_without_project_name_with_repo_root_exposes_other",
+      "now": 1700000000000,
+      "allowRepoFallback": false,
+      "sessions": [
+        {
+          "key": "d1:claude:live-tmp",
+          "nativeId": "live-tmp",
+          "repoRoot": "/var/folders/aa/bb/T/run-1/work",
+          "title": "临时目录运行中",
+          "state": "running",
+          "lastActivityAt": 1699999500000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:o1",
+          "nativeId": "o1",
+          "repoRoot": "/private/var/folders/aa/bb/T/tmp.AbCdEf",
+          "title": "临时目录会话一",
+          "lastActivityAt": 1699999000000
+        },
+        {
+          "key": "d1:claude:o2",
+          "nativeId": "o2",
+          "title": "散落会话二",
+          "lastActivityAt": 1699998000000
+        }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": null,
+      "expected": {
+        "nowKeys": [
+          "d1:claude:live-tmp"
+        ],
+        "groups": [],
+        "other": {
+          "primaryKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "expandedKeys": [],
+          "visibleKeys": [
+            "d1:claude:o1",
+            "d1:claude:o2"
+          ],
+          "foldedCount": 0,
+          "expanded": false,
+          "showFoldToggle": false
+        },
+        "visibleKeys": [
+          "d1:claude:live-tmp",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:live-tmp",
+          "d1:claude:o1",
+          "d1:claude:o2"
+        ]
+      }
+    },
+    {
+      "name": "legacy_core_now_with_repo_root_keeps_other_folded",
+      "now": 1700000000000,
+      "sessions": [
+        {
+          "key": "d1:claude:live-repo",
+          "nativeId": "live-repo",
+          "repoRoot": "/work/legacy-repo",
+          "title": "仓库运行中",
+          "state": "running",
+          "lastActivityAt": 1699999500000,
+          "live": true
+        },
+        {
+          "key": "d1:claude:o1",
+          "nativeId": "o1",
+          "title": "散落会话一",
+          "lastActivityAt": 1699999000000
+        },
+        {
+          "key": "d1:claude:o2",
+          "nativeId": "o2",
+          "title": "散落会话二",
+          "lastActivityAt": 1699998000000
+        }
+      ],
+      "expandedKeys": [],
+      "showAll": false,
+      "selectedKey": null,
+      "expected": {
+        "nowKeys": [
+          "d1:claude:live-repo"
+        ],
+        "groups": [],
+        "other": {
+          "primaryKeys": [],
+          "expandedKeys": [],
+          "visibleKeys": [],
+          "foldedCount": 2,
+          "expanded": false,
+          "showFoldToggle": true
+        },
+        "visibleKeys": [
+          "d1:claude:live-repo"
+        ],
+        "visibleEntryKeys": [
+          "d1:claude:live-repo"
+        ]
+      }
+    }
+  ]
+}

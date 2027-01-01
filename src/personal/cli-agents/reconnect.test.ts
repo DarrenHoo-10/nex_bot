@@ -105,6 +105,8 @@ let stream: CliStream;
 
 const lastSocket = () => sockets[sockets.length - 1]!;
 const text = () => container.textContent ?? "";
+const paneText = () => container.querySelector<HTMLElement>(".cli-pane")?.textContent ?? "";
+const sidebarText = () => container.querySelector<HTMLElement>(".cli-list")?.textContent ?? "";
 // Pending approval controls stay hidden until this link's attention snapshot
 // and the matching session's request list have both arrived.
 function pushApproval(request: ReturnType<typeof permissionRequest>) {
@@ -285,16 +287,16 @@ describe("Core restart reconnect and catch-up", () => {
 
     await mountWorkspace(lead.key);
     await act(async () => lastSocket().open());
-    expect(text()).not.toContain("重启前审批");
+    expect(paneText()).not.toContain("重启前审批");
     await act(async () => pushApproval(oldReq));
     await advance(0);
 
     // Load an earlier page, scroll up from bottom to read history, and type an unsent draft.
     await click(button("加载更早的记录"));
     await advance(0);
-    expect(text()).toContain("更早的历史提问");
-    expect(text()).toContain("重启前的回复");
-    expect(text()).toContain("重启前审批");
+    expect(paneText()).toContain("更早的历史提问");
+    expect(paneText()).toContain("重启前的回复");
+    expect(paneText()).toContain("重启前审批");
     expect(queueTray()?.textContent).toContain("重连前排队的追问");
 
     const scroller = transcript();
@@ -305,14 +307,14 @@ describe("Core restart reconnect and catch-up", () => {
 
     const composer = container.querySelector<HTMLTextAreaElement>("[data-testid=cli-composer] textarea")!;
     await typeText(composer, "重连后必须保留的草稿");
-    expect(text()).not.toContain("已汇报");
+    expect(paneText()).not.toContain("已汇报");
 
     // Simulate Core restarting briefly: WS closes with 1001 and enters reconnecting.
     const firstSocket = lastSocket();
     await act(async () => firstSocket.drop(1001));
     expect(stream.status).toBe("reconnecting");
-    expect(text()).toContain("更早的历史提问");
-    expect(text()).toContain("重启前的回复");
+    expect(paneText()).toContain("更早的历史提问");
+    expect(paneText()).toContain("重启前的回复");
     expect(composer.value).toBe("重连后必须保留的草稿");
     expect(scroller.scrollTop).toBe(260);
     expect(fixture.answerRequest).not.toHaveBeenCalled();
@@ -339,17 +341,19 @@ describe("Core restart reconnect and catch-up", () => {
     await advance(1300);
 
     // Older page and missed turn are both present without duplicating u2.
-    expect(text()).toContain("更早的历史提问");
-    expect(text()).toContain("断线期间补齐的新回复");
-    expect(text().split("重启前的提问").length - 1).toBe(1);
+    expect(paneText()).toContain("更早的历史提问");
+    expect(paneText()).toContain("断线期间补齐的新回复");
+    expect(paneText().split("重启前的提问").length - 1).toBe(1);
     // Updated collaboration worker progress from cli.team is reflected.
-    expect(text()).toContain("已汇报");
+    expect(paneText()).toContain("已汇报");
     // Draft, scroll position, and session selection survived intact.
     expect(composer.value).toBe("重连后必须保留的草稿");
     expect(scroller.scrollTop).toBe(260);
     // Pending approval card reconciled to the live post-restart card; never auto-approved.
-    expect(text()).toContain("重启后待审批");
-    expect(text()).not.toContain("重启前审批");
+    expect(paneText()).toContain("重启后待审批");
+    expect(paneText()).not.toContain("重启前审批");
+    expect(sidebarText()).toContain("重启后待审批");
+    expect(sidebarText()).not.toContain("重启前审批");
     expect(fixture.answerRequest).not.toHaveBeenCalled();
     // Drained outbox caught up via the reconnect HTTP fallback.
     expect(fixture.fetchQueue).toHaveBeenCalledTimes(2);

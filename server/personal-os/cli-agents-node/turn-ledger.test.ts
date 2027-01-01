@@ -231,3 +231,24 @@ it("closes a Claude assistant API failure with or without a prompt, excluding re
   expect(add({ retryAttempt: 2, maxRetries: 2 })).toMatchObject([{ prompt: "修复", outcome: "error" }]);
   expect(state.open).toBeNull();
 });
+
+it("extracts replyLead from the full reply before tail-slicing reply to 400 chars", () => {
+  const state = emptyLedger();
+  const longReply = [
+    "好的，收到。",
+    "## 修复摘要",
+    "| 文件 | 说明 |",
+    "| --- | --- |",
+    "| a.ts | 调整 |",
+    "已完成侧边栏摘要首句提取并补齐单测。",
+    "补充细节：".repeat(120),
+    "然后完全退出并重新打开 NexBot。",
+  ].join("\n");
+  consumeRecord(state, "claude", { type: "user", timestamp: 1700000000001, uuid: "u1", message: { content: "优化侧边栏摘要" } }, 1);
+  consumeRecord(state, "claude", { type: "assistant", timestamp: 1700000000002, uuid: "a1", message: { content: longReply } }, 2);
+  const finished = consumeRecord(state, "claude", { type: "user", timestamp: 1700000000003, uuid: "u2", message: { content: "继续" } }, 3);
+  expect(finished).toHaveLength(1);
+  expect(finished[0].replyLead).toBe("已完成侧边栏摘要首句提取并补齐单测。");
+  expect(finished[0].reply).toContain("然后完全退出并重新打开 NexBot。");
+  expect(Array.from(finished[0].reply).length).toBeLessThanOrEqual(400);
+});

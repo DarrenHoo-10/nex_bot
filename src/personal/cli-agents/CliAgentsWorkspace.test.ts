@@ -251,7 +251,8 @@ describe("Agent attention snapshots", () => {
     );
     expect(container.querySelector(".na-active")).toBeNull();
     expect(text()).not.toContain("进行中");
-    const item = (title: string) => container.querySelector('.cli-device .cli-row-main[title="' + title + '"]')!;
+    const item = (title: string) => [...container.querySelectorAll<HTMLElement>('.cli-device [data-session-key]')]
+      .find((row) => row.querySelector('.cli-row-title')?.textContent === title)!;
     for (const [title, tone, label] of [
       ["故障", "failed", "出错"], ["待处理", "waiting", "等你处理"], ["决策", "waiting", "待你决定"],
       ["执行", "bot", "派活中"], ["续派", "bot", "续派 3 次"], ["旧单", "done", "已完成"],
@@ -473,7 +474,7 @@ describe("Agent attention snapshots", () => {
       await act(async () => socket.open());
       await push();
 
-      const sideRow = container.querySelector('.cli-device .cli-row-main[title="右侧固定会话"]')?.closest(".cli-row") ?? null;
+      const sideRow = container.querySelector(`[data-session-key="${side.key}"]`);
       expect(sideRow).toBeTruthy();
       await click(sideRow!.querySelector(".na-more"));
       const menu = document.querySelector('.na-menu[aria-label="会话操作"]')!;
@@ -762,7 +763,7 @@ describe("session list", () => {
       await click(container.querySelector(".na-child-count"));
       expect(levels()).toEqual(["0"]);
       expect(container.querySelector(".na-child-count")?.getAttribute("aria-label")).toContain("有待处理");
-      expect(container.querySelector(".na-row-sub")?.textContent).toContain("1 项待处理");
+      expect(container.querySelector(".na-row-bottom")?.textContent).toContain("1 项待处理");
       await click(container.querySelector(".na-child-count"));
       await click(container.querySelector(".cli-row[data-parent] .cli-row-main"));
       await flush();
@@ -902,7 +903,8 @@ describe("session list", () => {
     expect(button("待删除的操作")).toBeNull();
     await act(async () => { socket.push({ type: "list.delta", upserts: [first], removes: [] }); });
     expect(button("待删除的操作")).toBeNull();
-    const next = () => container.querySelector('.cli-row-main[title="保留会话"]');
+    const next = () => [...container.querySelectorAll<HTMLElement>('[data-session-key]')]
+      .find((entry) => entry.querySelector('.cli-row-title')?.textContent === "保留会话")?.querySelector('.cli-row-main') ?? null;
     await click(next());
     fixture.fetchSnapshot.mockResolvedValue({ devices: [capable], sessions: [other], teams: [] });
     await act(async () => { complete(); });
@@ -2546,9 +2548,10 @@ describe("session pane", () => {
 });
 
 it("opens attachable sessions directly in chat without subscribing to terminal output", async () => {
-  await mount({ devices: [device()], sessions: [session(), session({ nativeId: "s2", title: "写测试" })] }, session().key);
+  const attachable = session({ nativeId: "s2", title: "写测试" });
+  await mount({ devices: [device()], sessions: [session(), attachable] }, session().key);
   await act(async () => socket.open());
-  await click(container.querySelector('.cli-row-main[title="写测试"]'));
+  await click(container.querySelector(`[data-session-key="${attachable.key}"] .cli-row-main`));
   await flush();
   expect(container.querySelector(".cli-transcript")).not.toBeNull();
   expect(container.querySelector(".cli-composer textarea")).not.toBeNull();
@@ -2650,6 +2653,7 @@ describe("main session terminal", () => {
   it("uses the same view from Git, restores observe mode and releases on session change or leaving Agent", async () => {
     const first = session(), second = session({ nativeId: "s2", title: "写测试" });
     localStorage.setItem("nexagent.terminal.keyBar", "1");
+    localStorage.setItem("nexagent.mobileTimeSort", "0");
     const media = window.matchMedia.bind(window);
     vi.spyOn(window, "matchMedia").mockImplementation(query => media(query === "(max-width: 720px)" ? "(min-width: 0px)" : query));
     await mount({ devices: [device()], sessions: [first, second] }, first.key);
@@ -2674,10 +2678,10 @@ describe("main session terminal", () => {
     expect(container.querySelector(".cli-term-keybar")).toBeNull();
     expect(Number(viewport.style.getPropertyValue("--term-scale"))).toBeCloseTo(9 / 14);
     expect(container.querySelector(".cli-term-scroll-hint")?.textContent).toBe("左右滑动查看完整画面");
-    await click(container.querySelector('.cli-row-main[title="写测试"]'));
+    await click(container.querySelector(`[data-session-key="${second.key}"] .cli-row-main`));
     expect(closes()).toContainEqual({ type: "term.close", sid: 9 });
     expect(container.querySelector(".cli-term")).toBeNull();
-    await click(container.querySelector('.cli-row-main[title="修复登录"]'));
+    await click(container.querySelector(`[data-session-key="${first.key}"] .cli-row-main`));
     await waitForOpen(3);
     expect(opens().at(-1)).toMatchObject({ key: first.key, observe: true });
     await accept(10);
@@ -2700,11 +2704,12 @@ describe("main session terminal", () => {
   });
 
   it("abandons a pending open when switching sessions and closes a late acknowledgment", async () => {
-    await mount({ devices: [device()], sessions: [session(), session({ nativeId: "s2", title: "写测试" })] }, session().key);
+    const target = session({ nativeId: "s2", title: "写测试" });
+    await mount({ devices: [device()], sessions: [session(), target] }, session().key);
     await act(async () => socket.open());
     await click(segment("terminal"));
     await waitForOpen(1);
-    await click(container.querySelector('.cli-row-main[title="写测试"]'));
+    await click(container.querySelector(`[data-session-key="${target.key}"] .cli-row-main`));
     await accept(14, false);
     expect(closes()).toEqual([{ type: "term.close", sid: 14 }]);
     expect(container.querySelector(".cli-term")).toBeNull();
@@ -2791,7 +2796,8 @@ describe("new session", () => {
     fixture.startSession.mockResolvedValue({ key: "dev1:codex:kept" });
     await mount({ devices: [capable()], sessions: [alpha, beta] }, beta.key);
     const folder = () => container.querySelector('[data-testid=cli-new-session] button[aria-label="工作目录"]')?.getAttribute("title");
-    const row = (title: string) => container.querySelector(`.cli-device .cli-row-main[title="${title}"]`);
+    const row = (title: string) => [...container.querySelectorAll<HTMLElement>('.cli-device [data-session-key]')]
+      .find((entry) => entry.querySelector('.cli-row-title')?.textContent === title)?.querySelector('.cli-row-main') ?? null;
 
     let page = await openNew();
     expect(folder()).toBe("D:\\work\\beta");
@@ -3090,7 +3096,7 @@ describe("new session", () => {
     expect(localStorage.getItem("nexbot.cliSelected")).toBe(launched.key);
     expect(app.getAttribute("data-mobile")).toBe("list");
 
-    await click(container.querySelector('.cli-side button[title="手机新会话"]'));
+    await click(container.querySelector(`[data-session-key="${launched.key}"] .cli-row-main`));
     expect(app.getAttribute("data-mobile")).toBe("pane");
     expect(container.querySelector('[data-testid="cli-assistant"]')?.textContent).toContain("检查好了");
   });
