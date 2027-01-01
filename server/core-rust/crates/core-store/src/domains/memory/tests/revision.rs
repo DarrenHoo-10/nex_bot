@@ -161,6 +161,8 @@ async fn compact_catalog_preserves_composer_without_exposing_text() {
         let ctx = workspace(db.wid, 1).0;
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &fence, BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode)
+           VALUES(app.current_wid(),'b','personal','fixture','{}','ask')").await;
         let bridge = LibraryBridge {
             wid: db.wid,
             gate: Arc::new(Gate(false)),

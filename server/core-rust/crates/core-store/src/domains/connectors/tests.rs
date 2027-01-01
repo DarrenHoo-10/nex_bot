@@ -2041,22 +2041,16 @@ async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handle
         // 5) Insert an active app.tasks row for task-1 so PR #42 stays genuinely running.
         //    Enqueueing 3 more events for the same key with max_batch=2 must NOT touch running task-1,
         //    keeps max 1 running + 1 pending, and rolls overflow losslessly after task-1 finishes.
-        sqlx::query(
+        db.seed_queries(&store, &worker, &f, [sqlx::query(
             "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id,next_input_seq)
              VALUES($1,'c-agg','b','local-owner','open','personal',1)",
         )
-        .bind(db.wid)
-        .execute(&db.admin)
-        .await
-        .expect("conversation row");
-        sqlx::query(
+            .bind(db.wid)]).await;
+        db.seed_queries(&store, &worker, &f, [sqlx::query(
             "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
              VALUES($1,'task-1','b','local-owner','c-agg','running',100,999999999,'personal')",
         )
-        .bind(db.wid)
-        .execute(&db.admin)
-        .await
-        .expect("running task row");
+            .bind(db.wid)]).await;
 
         let pr42_key = format!("gh:b:{mid}:org/repo:pr:42");
         let overflow_policy = AggregationPolicy::KeyedWindow {
@@ -2090,14 +2084,11 @@ async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handle
         tx.commit().await.expect("commit overflow");
 
         // While task-1 is still running, connector_tick must NOT dispatch the queued PR #42 batch.
-        sqlx::query(
+        db.seed_queries(&store, &worker, &f, [sqlx::query(
             "UPDATE app.auto_event_batches SET due_at=0 WHERE wid=$1 AND status='pending' AND agg_key=$2",
         )
-        .bind(db.wid)
-        .bind(&pr42_key)
-        .execute(&db.admin)
-        .await
-        .expect("due");
+            .bind(db.wid)
+            .bind(&pr42_key)]).await;
         store
             .connector_tick(&worker, &f, &svc, &stop)
             .await
@@ -2106,13 +2097,10 @@ async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handle
 
         // Settle task-1 -> body is scrubbed immediately on terminal completion, and next tick dispatches
         // first 2 items while rolling the 3rd item losslessly into a new pending batch!
-        sqlx::query(
+        db.seed_queries(&store, &worker, &f, [sqlx::query(
             "UPDATE app.tasks SET status='succeeded', ended_at=200 WHERE wid=$1 AND id='task-1'",
         )
-        .bind(db.wid)
-        .execute(&db.admin)
-        .await
-        .expect("end task-1");
+            .bind(db.wid)]).await;
         let mut tx = store.write(&worker, &f).await.expect("settle tx");
         tx.settle_auto_event_batch("task-1").await.expect("settle");
         tx.commit().await.expect("commit settle");
@@ -2191,14 +2179,11 @@ async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handle
             assert!(matches!(out, EnqueueOutcome::Buffered { .. }));
         }
         tx.commit().await.expect("commit re-enqueue");
-        sqlx::query(
+        db.seed_queries(&store, &worker, &f, [sqlx::query(
             "UPDATE app.auto_event_batches SET due_at=0 WHERE wid=$1 AND status='pending' AND agg_key=$2",
         )
-        .bind(db.wid)
-        .bind(&pr42_key)
-        .execute(&db.admin)
-        .await
-        .expect("due");
+            .bind(db.wid)
+            .bind(&pr42_key)]).await;
         store
             .connector_tick(&worker, &f, &svc, &stop)
             .await
@@ -2379,21 +2364,15 @@ async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handle
             port: &BusyDeliver,
         };
         // Isolate `b:dedup:1` so `next_connector_tick` measures its `retry_not_before` deterministically.
-        sqlx::query(
+        db.seed_queries(&store, &worker, &f, [sqlx::query(
             "UPDATE app.auto_event_batches SET status='cancelled' WHERE wid=$1 AND agg_key='b:status:1'",
         )
-        .bind(db.wid)
-        .execute(&db.admin)
-        .await
-        .expect("isolate dedup");
+            .bind(db.wid)]).await;
         // Set dedup batch as due with flush_now=true, hit Busy -> must set retry_count=1 and retry_not_before > now.
-        sqlx::query(
+        db.seed_queries(&store, &worker, &f, [sqlx::query(
             "UPDATE app.auto_event_batches SET max_wait_at=0, due_at=0 WHERE wid=$1 AND agg_key='b:dedup:1'",
         )
-        .bind(db.wid)
-        .execute(&db.admin)
-        .await
-        .expect("mature dedup");
+            .bind(db.wid)]).await;
         let (_, delay_after_busy) = store
             .connector_tick(&worker, &f, &busy_svc, &stop)
             .await
