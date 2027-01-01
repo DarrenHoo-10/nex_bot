@@ -29,6 +29,7 @@ use tokio::time::Instant;
 
 mod dispatch;
 use dispatch::Model;
+pub(crate) use dispatch::shared as platform_jobs;
 const OWNER: &str = "local-owner";
 pub(super) const JOBS: &[Job] = &[Job {
     name: "knowledge.model",
@@ -162,11 +163,19 @@ pub(super) struct Dispatch {
 impl Dispatch {
     async fn refresh(&self, store: &PgStore, ctx: &WorkspaceContext) -> Result<bool> {
         let mut tx = store.read(ctx).await?;
-        let current = tx.selected_memory_organizer().await?;
+        let current = tx
+            .selected_memory_organizer()
+            .await?
+            .filter(|bot| !memory_admin::dedicated(ctx.wid(), bot));
         let settings = tx.memory_settings(OWNER).await?;
         let platform = memory_admin::window();
         let paused = settings["memoryModelSource"] == "platform" && platform.is_none();
         let window = dispatch::window(&mut tx, &settings, platform).await?;
+        let window = window.min(if settings["memoryModelSource"] == "platform" {
+            memory_admin::tuning().0 * 2
+        } else {
+            24_000
+        });
         self.window.store(window, Ordering::Release);
         *self.selected.write().map_err(|_| CoreError::Internal)? = current;
         Ok(!paused)
@@ -256,6 +265,7 @@ pub(super) async fn install(
     let model = Arc::new(Model::new(
         store,
         job,
+        state.service::<core_domain::domains::vault::VaultKey>()?,
         cipher.clone(),
         Network::Public {
             exceptions: ws.allowed_private_model_hosts.clone(),
@@ -278,12 +288,14 @@ pub(super) async fn install(
         chat: Some(ws.as_ref().clone()),
     };
     let (state, _) = memory::install(state, config);
-    Ok(state.with_service(workers).with_service(Dispatch {
+    let state = state.with_service(workers).with_service(Dispatch {
         model,
         window,
         sources,
         selected,
-    }))
+    });
+    platform_jobs::register(&state.service::<Dispatch>()?);
+    Ok(state)
 }
 
 // Must finish under the active lease before either the HTTP server or a
@@ -402,6 +414,166 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn durable_callback_accepts_one_answer_and_rechecks_consent() {
+        use core_store::domains::{
+            memory::attempts::Claim,
+            models::{Receipt, Reservation},
+        };
+        isolated(|db| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "
+              INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+              INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+              INSERT INTO app.workspace_memory_settings(wid,id,enabled,version,memory_model_source)
+               VALUES(app.current_wid(),1,1,1,'platform');",
+            )
+            .await;
+            let claim = || Claim {
+                id: "sample",
+                lane: "memory",
+                source: "batch",
+                version: 0,
+                bot: "bot",
+                config: 1,
+                fingerprint: "source",
+                executor: "muse",
+                profile: Some(1),
+                worker_key: Some("fixture"),
+                estimate: 100,
+                due: mem::now() + 60_000,
+            };
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            assert!(matches!(
+                tx.claim_knowledge(claim()).await,
+                Err(CoreError::Conflict)
+            ));
+            drop(tx);
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.workspace_memory_settings SET allow_platform_muse=true WHERE id=1",
+            )
+            .await;
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.claim_knowledge(claim()).await.unwrap();
+            assert!(
+                tx.reserve_memory_usage(
+                    Reservation {
+                        request: "sample",
+                        bot: "bot",
+                        task: None,
+                        conversation: None,
+                        purpose: "topic",
+                        model: "Muse",
+                        tokens: 100
+                    },
+                    Some(("fixture", 1))
+                )
+                .await
+                .unwrap()
+            );
+            tx.commit().await.unwrap();
+            // Restore may win the race with the independent usage sweeper.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.assistant_usage SET owner_boot=gen_random_uuid() WHERE id='sample'",
+            )
+            .await;
+            let receipt = || Receipt {
+                status: "succeeded",
+                input: None,
+                output: None,
+                read: None,
+                write: None,
+            };
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            assert!(
+                tx.receive_knowledge("sample", receipt(), "sealed", "same")
+                    .await
+                    .unwrap()
+            );
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            assert!(
+                !tx.receive_knowledge("sample", receipt(), "other ciphertext", "same")
+                    .await
+                    .unwrap()
+            );
+            assert!(matches!(
+                tx.receive_knowledge("sample", receipt(), "different", "changed")
+                    .await,
+                Err(CoreError::Conflict)
+            ));
+            drop(tx);
+            let mut read = store.read(&job).await.unwrap();
+            let active = read.next_knowledge_attempt().await.unwrap().unwrap();
+            assert_eq!(active["envelope"], "sealed");
+            let stats = read
+                .knowledge_backlog(Some(0), mem::now() + 1)
+                .await
+                .unwrap();
+            assert_eq!(stats["executors"][0]["total"], 1);
+            assert_eq!(stats["executors"][0]["callSucceeded"], 1);
+            assert_eq!(stats["executors"][0]["completed"], 0);
+            assert!(
+                read.muse_callback_state("sample", "other-worker")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let previous = read
+                .muse_callback_state("sample", "fixture")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(previous.get("envelope").is_none());
+            assert_eq!(previous["reply_digest"], "same");
+            drop(read);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            for _ in 0..8 {
+                tx.defer_knowledge_commit("sample").await.unwrap();
+            }
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            assert!(tx.next_knowledge_attempt().await.unwrap().is_none());
+            assert_eq!(tx.replan_knowledge(mem::now()).await.unwrap(), 1);
+            assert_eq!(
+                tx.next_knowledge_attempt().await.unwrap().unwrap()["envelope"],
+                "sealed"
+            );
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.save_memory_settings(
+                OWNER,
+                &json!({"version":1,"enabled":true,"allowPlatformMuse":false}),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            assert!(
+                store
+                    .read(&job)
+                    .await
+                    .unwrap()
+                    .next_knowledge_attempt()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        })
+        .await;
     }
 
     #[tokio::test]

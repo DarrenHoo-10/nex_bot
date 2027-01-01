@@ -1,6 +1,6 @@
 //! Only repositories inside this crate can see the SQLx transaction.
-pub(crate) mod capacity;
 mod boards;
+pub(crate) mod capacity;
 mod events;
 mod outbox;
 pub mod probe_todos;
@@ -92,6 +92,7 @@ pub struct Notice {
 
 #[derive(Clone)]
 pub struct PgStore {
+    catalog: Arc<crate::domains::memory::CatalogCache>,
     boards: Arc<boards::Cache>,
     pool: PgPool,
     permit: Permit,
@@ -109,7 +110,18 @@ pub struct PgStore {
     apns_topic: Arc<OnceLock<String>>,
 }
 
+/// Facts that are immutable for one read-only REPEATABLE READ snapshot.
+/// Never share these with another request, a write, or the next transaction.
+#[derive(Default)]
+pub(crate) struct ReadFacts {
+    pub(crate) session_scope: Option<(String, bool)>,
+    pub(crate) memory_enabled: Option<bool>,
+}
+
 pub struct PgTx<Mode> {
+    pub(crate) read_facts: Option<ReadFacts>,
+    pub(crate) catalog: Arc<crate::domains::memory::CatalogCache>,
+    pub(crate) write_started: Option<Instant>,
     boards: Arc<boards::Cache>,
     board_edits: boards::Edits,
     cut_id: Uuid,
@@ -301,6 +313,7 @@ impl PgStore {
         let views = Self::workspace_views(&pool).await?;
         Ok(Self {
             boards: Arc::default(),
+            catalog: Arc::default(),
             pool,
             views,
             edge: false,
@@ -340,6 +353,7 @@ impl PgStore {
         };
         Ok(Self {
             boards: Arc::default(),
+            catalog: Arc::default(),
             pool,
             views,
             edge,
@@ -430,6 +444,13 @@ impl PgStore {
     }
 
     /// In-memory retries have no transaction from which to emit a commit hint.
+    pub fn wake_knowledge_queue(&self) {
+        let _ = self.topic_notices.send(Notice {
+            wid: self.permit.wid,
+            topic: "knowledge.model",
+            cursor: None,
+        });
+    }
     pub fn wake_cli_queue(&self) {
         let _ = self.topic_notices.send(Notice {
             wid: self.permit.wid,
@@ -683,6 +704,9 @@ impl Store for PgStore {
         self.checked(result)?;
         Ok(PgTx {
             boards: self.boards.clone(),
+            catalog: self.catalog.clone(),
+            write_started: None,
+            read_facts: Some(ReadFacts::default()),
             board_edits,
             sql,
             context: ctx.clone(),
@@ -730,6 +754,9 @@ impl Store for PgStore {
         };
         Ok(PgTx {
             boards: self.boards.clone(),
+            catalog: self.catalog.clone(),
+            write_started: Some(started),
+            read_facts: None,
             board_edits: Default::default(),
             sql,
             context: ctx.clone(),

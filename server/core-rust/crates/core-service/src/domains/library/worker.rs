@@ -1101,13 +1101,14 @@ async fn organize(
         }
         let pages = if loose { &related } else { &all };
         let names = loose.then(|| project_names(fresh, svc));
+        let input_window = w.0.window(&c.bot);
         let Some(data) = prompts::model_input(
             &batch.turns,
             pages,
             &related,
             &*svc.memory,
             names,
-            w.0.window(&c.bot),
+            input_window,
         ) else {
             return Ok(Outcome::Idle);
         };
@@ -1143,6 +1144,7 @@ async fn organize(
             .collect::<HashMap<_, _>>();
         flight = Flight {
             external: !fallback && w.0.organized("matters"),
+            input_window: Some(input_window),
             started: at,
             end,
             source_hash: source_hash(&c.bot, &batch),

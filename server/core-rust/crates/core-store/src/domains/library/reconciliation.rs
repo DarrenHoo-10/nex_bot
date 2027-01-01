@@ -41,6 +41,11 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        // Downstream validation may reject an otherwise valid provider
+        // response. Keep the usage receipt and the measured counts intact.
+        sqlx::query("UPDATE app.knowledge_attempts SET status='failed',finished_at=$3
+            WHERE wid=app.current_wid() AND lane='library' AND source_id=$1 AND source_version=$2 AND status='completed'")
+            .bind(&f.key).bind(f.started).bind(at).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
 
@@ -146,6 +151,9 @@ impl PgWrite {
                           OR (m.inflight->>'started')::bigint <= $4))
                )
                AND q.status IN ('sending', 'unknown')
+               AND NOT EXISTS (SELECT FROM app.knowledge_attempts x WHERE x.wid=q.wid AND x.lane='library'
+                 AND x.source_id=q.request AND x.source_version=q.attempt
+                 AND (x.status IN ('running','received') OR x.executor='muse'))
                AND q.reply IS NULL
                AND NOT EXISTS (
                  SELECT FROM app.library_actions a

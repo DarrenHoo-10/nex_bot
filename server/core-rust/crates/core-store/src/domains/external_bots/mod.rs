@@ -109,6 +109,13 @@ impl<M: Send> PgTx<M> {
             FROM app.external_bots e JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id) WHERE e.wid=$1 AND e.bot_id=$2 AND b.owner_user_id='local-owner'")
             .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)
     }
+    pub async fn verify_muse_worker(&mut self, hash: &str, signal: bool) -> Result<()> {
+        let row = self.verify_external(hash, signal, false).await?;
+        if row["platform"] != "muse" || !row["linked_device_id"].is_null() {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
     async fn verify_external(&mut self, hash: &str, signal: bool, again: bool) -> Result<Value> {
         let bot = match self.context().principal() {
             Principal::ExternalBot(b) => b.clone(),
@@ -157,7 +164,7 @@ impl<M: Send> PgTx<M> {
     pub async fn external_reachable(&mut self, bot: &str) -> Result<bool> {
         trusted(self.context())?;
         let row:Option<(Value,i64)> = sqlx::query_as("SELECT jsonb_build_object(
-            'status',b.status,'wake_url',e.wake_url,'wake_status',e.wake_status,
+            'status',b.status,'platform',e.platform,'wake_url',e.wake_url,'wake_status',e.wake_status,
             'wake_failures',e.wake_failures,'last_wake_at',e.last_wake_at,
             'signal_key_hash',e.signal_key_hash IS NOT NULL,'checkin_every_minutes',e.checkin_every_minutes,
             'last_seen_at',e.last_seen_at,'signal_last_seen_at',e.signal_last_seen_at),
@@ -176,7 +183,16 @@ impl<M: Send> PgTx<M> {
                             .as_i64()
                             .unwrap_or_default()
                             .max(r["signal_last_seen_at"].as_i64().unwrap_or_default())
-                        < 600000)))
+                        < if r["platform"] == "muse"
+                            && r["checkin_every_minutes"]
+                                .as_i64()
+                                .is_some_and(|p| (1..=8).contains(&p))
+                        {
+                            (r["checkin_every_minutes"].as_i64().unwrap_or(1) * 180_000)
+                                .max(600_000)
+                        } else {
+                            600_000
+                        })))
     }
 }
 

@@ -827,6 +827,13 @@ async fn library_note_headers_and_single_input_recheck_current_access() {
         assert!(catalog.documents[0].page.content.is_empty());
         assert!(catalog.documents[0].page.source.get("raw").is_none());
         assert_eq!(catalog.documents[0].page.source["origin"],"manual");
+        let mut warmer=store.read(&ctx).await.unwrap();
+        let warm=bridge.catalog(&mut warmer).await.unwrap().source;
+        assert_eq!(warm.documents.len(),1);
+        assert_eq!(warm.documents[0].page.title,catalog.documents[0].page.title);
+        assert_eq!(warm.documents[0].page.source,catalog.documents[0].page.source);
+        assert!(warm.documents[0].page.content.is_empty());
+        drop(warmer);
         let input=bridge.note_index_input(&mut read,"sourced").await.unwrap().unwrap();
         assert_eq!((input.id.as_str(),input.version,input.title.as_str(),input.sensitivity.as_str()),("sourced",7,"标题","normal"));
         assert_eq!(input.first_line,"首行");
@@ -843,10 +850,14 @@ async fn library_note_headers_and_single_input_recheck_current_access() {
         sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE id='doc'").execute(tx.connection()).await.unwrap();
         tx.queue_forget(&JournalEntry{id:"note".into(),plan:ForgetPlan{workspace_memories:vec!["plain".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         for id in ["sourced","plain"]{assert!(bridge.note_index_input(&mut tx,id).await.unwrap().is_none());}
-        assert_eq!(bridge.catalog(&mut tx).await.unwrap().source.notes.len(),1);
+        let changed=bridge.catalog(&mut tx).await.unwrap().source;
+        assert_eq!(changed.notes.len(),1);
+        assert!(changed.documents.is_empty());
         tx.commit().await.unwrap();
         let mut read=store.read(&ctx).await.unwrap();
-        assert_eq!(bridge.catalog(&mut read).await.unwrap().source.notes.len(),1);
+        let after=bridge.catalog(&mut read).await.unwrap().source;
+        assert_eq!(after.notes.len(),1);
+        assert!(after.documents.is_empty());
         for id in ["sourced","plain"]{assert!(bridge.note_index_input(&mut read,id).await.unwrap().is_none());}
     }).await;
 }

@@ -68,9 +68,9 @@ impl<M: Send> PgTx<M> {
         self.check_owner(owner)?;
         let config: Option<Value> = opt!(
             self,
-            "SELECT jsonb_build_object('enabled',enabled,'memoryModelSource',memory_model_source,'model',model,'modelConnectionId',model_connection_id,'fallbackModel',fallback_model,'fallbackConnectionId',fallback_connection_id,'organizerBotId',organizer_bot_id,'version',version) FROM app.workspace_memory_settings WHERE id=1"
+            "SELECT jsonb_build_object('enabled',enabled,'memoryModelSource',memory_model_source,'allowPlatformMuse',allow_platform_muse,'model',model,'modelConnectionId',model_connection_id,'fallbackModel',fallback_model,'fallbackConnectionId',fallback_connection_id,'organizerBotId',organizer_bot_id,'version',version) FROM app.workspace_memory_settings WHERE id=1"
         );
-        Ok(config.unwrap_or_else(||json!({"enabled":0,"memoryModelSource":"custom","model":"","version":0,"fallbackModel":"","organizerBotId":null,"modelConnectionId":null,"fallbackConnectionId":null})))
+        Ok(config.unwrap_or_else(||json!({"enabled":0,"memoryModelSource":"custom","allowPlatformMuse":false,"model":"","version":0,"fallbackModel":"","organizerBotId":null,"modelConnectionId":null,"fallbackConnectionId":null})))
     }
     pub async fn memory_enabled(&mut self, owner: &str, bot: &str) -> Result<bool> {
         self.memory_bot(owner, bot).await?;
@@ -430,6 +430,12 @@ impl PgWrite {
         {
             return Err(error("请选择可用的外部整理助手"));
         }
+        let consent = enabled == 1
+            && model_source == "platform"
+            && v.get("allowPlatformMuse")
+                .unwrap_or(&old["allowPlatformMuse"])
+                .as_bool()
+                .unwrap_or(false);
         let cancel = get("organizerBotId") != old["organizerBotId"].as_str()
             || enabled == 0 && old["enabled"] == 1;
         if cancel
@@ -440,13 +446,13 @@ impl PgWrite {
         }
         let version = old["version"].as_i64().ok_or(CoreError::Internal)?;
         let sql = if version == 0 {
-            "INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version,memory_model_source)
-             VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1,$8) ON CONFLICT(wid,id) DO UPDATE
+            "INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version,memory_model_source,allow_platform_muse)
+             VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1,$8,$9) ON CONFLICT(wid,id) DO UPDATE
              SET enabled=$1,model=$2,model_connection_id=$3,fallback_model=$4,fallback_connection_id=$5,
-                 organizer_bot_id=$6,version=1,memory_model_source=$8 WHERE workspace_memory_settings.version=$7"
+                 organizer_bot_id=$6,version=1,memory_model_source=$8,allow_platform_muse=$9 WHERE workspace_memory_settings.version=$7"
         } else {
             "UPDATE app.workspace_memory_settings SET enabled=$1,model=$2,model_connection_id=$3,
-                fallback_model=$4,fallback_connection_id=$5,organizer_bot_id=$6,memory_model_source=$8,version=version+1
+                fallback_model=$4,fallback_connection_id=$5,organizer_bot_id=$6,memory_model_source=$8,allow_platform_muse=$9,version=version+1
              WHERE id=1 AND version=$7"
         };
         if exec!(
@@ -459,11 +465,31 @@ impl PgWrite {
             backup.1,
             get("organizerBotId"),
             version,
-            model_source
+            model_source,
+            consent
         ) != 1
         {
             return Err(error("记忆设置已变化，请刷新"));
         }
+        // A revision change withdraws every outstanding platform grant.
+        // Never preserve uncommitted material across an opt-out.
+        let released: Vec<(String,i64)> = sqlx::query_as("WITH stopped AS (
+          UPDATE app.knowledge_attempts SET status='cancelled',envelope=NULL,finished_at=$1
+          WHERE wid=app.current_wid() AND status IN ('running','received') AND settings_version=$2
+          RETURNING id,lane,source_id,source_version
+        ), release_memory AS (
+          DELETE FROM app.memory_work m USING stopped a WHERE m.wid=app.current_wid()
+            AND a.lane='memory' AND m.id=a.source_id AND m.organizer IS NULL
+        ), mark_usage AS (
+          UPDATE app.assistant_usage u SET status='unknown',finished_at=$1 FROM stopped a
+          WHERE u.wid=app.current_wid() AND u.id=a.id AND u.status='running'
+        ) UPDATE app.memory_model_results q SET status='dropped',reply=NULL FROM stopped a WHERE q.wid=app.current_wid()
+            AND a.lane='library' AND q.request=a.source_id AND q.attempt=a.source_version AND q.status='sending'
+          RETURNING q.request,q.attempt").bind(now()).bind(version).fetch_all(self.connection()).await.map_err(db_error)?;
+        for (key, attempt) in released {
+            self.library_reconciled_attempt(&key, attempt).await?;
+        }
+        self.notify_on_commit("knowledge.model");
         if cancel && let Some(queue) = queue {
             queue.cancel(self).await?;
         }

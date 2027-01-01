@@ -138,9 +138,9 @@ impl<M: Send> PgTx<M> {
 }
 mod approval;
 mod editor;
+mod platform;
 mod read;
 mod review;
-mod platform;
 mod stats;
 pub use stats::RetrievalUsage;
 mod tools;
@@ -162,12 +162,14 @@ pub use work::{MemoryPlan, MemoryProgress, Ports};
 mod agent;
 mod attachments;
 mod bridge;
+pub(crate) use bridge::catalog::CatalogCache;
 mod lifecycle;
 pub use attachments::{
     BotMemoryOwnership, MemoryAttachmentOwnership, MemoryAttachmentScope, memory_session_target,
     valid_attachment_id,
 };
 pub use lifecycle::MemoryCleanup;
+pub mod attempts;
 mod chat;
 mod cleanup;
 mod composition;

@@ -8,12 +8,13 @@ mod connectors;
 #[cfg(test)]
 mod legacy_approval_tests;
 mod multi;
-pub(crate) use multi::memory_admin;
 pub use channels::{ChannelKeys, Shared};
 #[cfg(feature = "compose-fixtures")]
 pub use multi::fixture_routers;
+pub(crate) use multi::memory_admin;
 pub mod admission;
 mod knowledge;
+pub(crate) use knowledge::platform_jobs;
 mod legacy;
 #[cfg(test)]
 mod regression;

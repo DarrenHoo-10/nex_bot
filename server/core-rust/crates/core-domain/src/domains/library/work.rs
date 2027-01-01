@@ -240,6 +240,10 @@ pub struct InputBinding {
 #[serde(default)]
 pub struct Flight {
     pub key: String,
+    // Reconstruct a previously issued request using the original input
+    // budget, even while the provider is paused or the operator is tuning it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_window: Option<usize>,
     pub external: bool,
     pub started: i64,
     pub end: (i64, String),

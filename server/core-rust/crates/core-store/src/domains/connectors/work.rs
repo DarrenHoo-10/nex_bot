@@ -111,9 +111,22 @@ impl PgWrite {
             session.map(|s| s.version as i64),
         );
         let material = svc.key.encrypt_json(w.args)?;
-        sqlx::query("INSERT INTO app.connector_work(wid,id,operation,provider,target,version,stamp,material,created_at,session_id,session_version,request_hash,revoke_account,monitor_id)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,lower($13),$14)")
- .bind(wid).bind(&ticket).bind(w.op).bind(w.provider).bind(w.target).bind(w.version).bind(w.stamp).bind(material).bind(now).bind(sid).bind(sv).bind(request_hash(w.args)).bind(if w.op=="revoke"{w.args["account"].as_str()}else{None}).bind(w.args["monitorId"].as_str()).execute(self.connection()).await.map_err(db_error)?;
+        let inserted=sqlx::query("INSERT INTO app.connector_work(wid,id,operation,provider,target,version,stamp,material,created_at,session_id,session_version,request_hash,revoke_account,monitor_id)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,lower($13),$14
+ WHERE $3 NOT IN ('scan','identify') OR EXISTS(
+   SELECT FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (m.wid,m.connector_id)=(c.wid,c.id)
+   WHERE c.wid=$1 AND m.enabled=1 AND c.provider='github' AND c.enabled=1
+     AND encode(sha256(convert_to(c.credential,'UTF8')),'hex')=$7
+     AND (($3='scan' AND m.id=$5 AND m.version=$6 AND c.id=$15 AND c.version=$16
+       AND c.scan_stamp IS NOT DISTINCT FROM $17 AND c.scan_refreshed IS NOT DISTINCT FROM $18)
+      OR ($3='identify' AND m.id=$14 AND c.id=$5 AND c.version=$6 AND m.secret_enc IS NOT NULL)))")
+ .bind(wid).bind(&ticket).bind(w.op).bind(w.provider).bind(w.target).bind(w.version).bind(w.stamp).bind(material).bind(now).bind(sid).bind(sv).bind(request_hash(w.args)).bind(if w.op=="revoke"{w.args["account"].as_str()}else{None}).bind(w.args["monitorId"].as_str())
+ .bind(w.args["connector"].as_str()).bind(w.args["version"].as_i64())
+ .bind(w.args["scanStamp"].as_str()).bind(w.args["scanRefreshed"].as_bool())
+ .execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        if inserted != 1 {
+            return Err(CoreError::Conflict);
+        }
         self.enqueue(Effect {
             wid,
             key,
@@ -285,6 +298,7 @@ where
                 return Ok(false);
             }
         }
+        let mut scan_snapshot = None;
         let (cid, version) = if op == "scan" {
             let active:Option<String>=sqlx::query_scalar("SELECT connector_id FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2 AND enabled=1 AND version=$3").bind(wid).bind(target).bind(num(r,"version")?).fetch_optional(self.connection()).await.map_err(db_error)?;
             let Some(cid) = active else { return Ok(false) };
@@ -293,12 +307,15 @@ where
             if data["connector"] != cid {
                 return Ok(false);
             }
+            if data.get("scanRefreshed").is_some() {
+                scan_snapshot = Some((data["scanStamp"].clone(), data["scanRefreshed"].clone()));
+            }
             (cid, num(&data, "version")?)
         } else {
             (target.to_owned(), num(r, "version")?)
         };
         let mut sql = String::from(
-            "SELECT jsonb_build_object('credential',credential) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$4 AND (enabled=1 OR $5 IN ('test','refresh'))
+            "SELECT jsonb_build_object('credential',credential,'scanStamp',scan_stamp,'scanRefreshed',scan_refreshed) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND version=$3 AND provider=$4 AND (enabled=1 OR $5 IN ('test','refresh'))
              AND c.kind NOT IN ('stock-finance','feishu','wecom')
              AND NOT EXISTS(SELECT FROM app.stock_finance_bindings f WHERE (f.wid,f.connector_id)=(c.wid,c.id))
              AND NOT EXISTS(SELECT FROM app.feishu_shared_apps h WHERE (h.wid,h.connector_id)=(c.wid,c.id))",
@@ -315,7 +332,12 @@ where
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?;
-        Ok(active.is_some_and(|v| stamp(&v) == r["stamp"]))
+        Ok(active.is_some_and(|v| {
+            stamp(&v) == r["stamp"]
+                && scan_snapshot
+                    .as_ref()
+                    .is_none_or(|(s, b)| &v["scanStamp"] == s && &v["scanRefreshed"] == b)
+        }))
     }
 }
 impl PgRead {
@@ -366,7 +388,9 @@ impl PgWrite {
             } else {
                 target
             };
-            let row = self.connector(id).await?;
+            // valid_work(..., true) already holds the version- and stamp-checked
+            // row FOR SHARE until commit. Do not upgrade concurrent readers.
+            let row = self.read_connector(id, false).await?;
             let Ok(credential) = secret(svc, &row, now) else {
                 self.end_work(a, &json!({"error":CHANGED}), Outcome::Failed)
                     .await?;

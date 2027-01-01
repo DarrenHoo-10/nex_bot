@@ -206,9 +206,15 @@ async fn read(
     };
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
-fn platform_memory_info() -> Value {
+fn platform_memory_info(_wid: uuid::Uuid) -> Value {
     #[cfg(feature = "site")]
     if let Some((label, model, _)) = crate::compose::memory_admin::availability() {
+        if let Some((m, _)) = crate::compose::memory_admin::active_muse() {
+            if !m.accepts(_wid) {
+                return json!({"available":false});
+            }
+            return json!({"available":true,"label":label,"model":model,"muse":true});
+        }
         return json!({"available":true,"label":label,"model":model});
     }
     json!({"available":false})
@@ -228,12 +234,19 @@ async fn summary(
         tx.memory_settings(OWNER).await?
     };
     if bot.is_none() {
-        v["platformMemory"] = platform_memory_info();
+        v["platformMemory"] = platform_memory_info(ctx.wid());
+        v["knowledgeQueue"] = tx.knowledge_backlog(None, now()).await?;
     }
     let usage = tx.memory_statistics(OWNER, bot, days, &config.zone).await?;
     v.as_object_mut()
         .ok_or(CoreError::Internal)?
         .extend(usage.as_object().ok_or(CoreError::Internal)?.clone());
+    #[cfg(feature = "site")]
+    if let Some(list) = v.get_mut("organizers").and_then(Value::as_array_mut) {
+        list.retain(|item| {
+            !crate::compose::memory_admin::dedicated(ctx.wid(), item["id"].as_str().unwrap_or(""))
+        });
+    }
     Ok(v)
 }
 async fn write(
@@ -322,10 +335,22 @@ async fn write(
                 "core" => tx.save_memory_core(OWNER, v).await?,
                 "settings" => {
                     if v["memoryModelSource"] == "platform"
-                        && platform_memory_info()["available"] != true
+                        && platform_memory_info(ctx.wid())["available"] != true
                         && tx.memory_settings(OWNER).await?["memoryModelSource"] != "platform"
                     {
                         return Err(error("平台记忆模型暂不可用").into());
+                    }
+                    if v["allowPlatformMuse"] == true
+                        && platform_memory_info(ctx.wid())["muse"] != true
+                    {
+                        return Err(error("平台整理助手暂不可用").into());
+                    }
+                    #[cfg(feature = "site")]
+                    if v["organizerBotId"]
+                        .as_str()
+                        .is_some_and(|id| crate::compose::memory_admin::dedicated(ctx.wid(), id))
+                    {
+                        return Err(error("平台专用助手不能用于个人整理").into());
                     }
                     tx.save_memory_settings_with_organizer(OWNER, v, config.ports.organizer())
                         .await?;

@@ -286,6 +286,7 @@ async fn clear_bot_background_and_aux(tx: &mut PgWrite, bot: &str) -> Result<()>
     // Stop and purge all background memory work, queues, cursors, and derived
     // per-bot caches first so no stale worker can rebuild after retirement.
     for stmt in [
+        "DELETE FROM app.knowledge_attempts WHERE wid=app.current_wid() AND bot_id=$1",
         "DELETE FROM app.memory_work WHERE wid=app.current_wid() AND (bot_id=$1 OR organizer=$1)",
         "DELETE FROM app.memory_model_results WHERE wid=app.current_wid() AND author=$1",
         "UPDATE app.workspace_memory_settings SET organizer_bot_id=NULL, version=version+1
@@ -962,6 +963,8 @@ impl Cleaner<PgWrite> for MemoryCleanup {
                     SELECT FROM app.assistant_topic_state WHERE wid=app.current_wid() AND bot_id=$1
                     UNION ALL
                     SELECT FROM app.memory_deletion_reviews WHERE wid=app.current_wid() AND bot_id=$1
+                    UNION ALL
+                    SELECT FROM app.knowledge_attempts WHERE wid=app.current_wid() AND bot_id=$1
                     UNION ALL
                     SELECT FROM app.memory_work WHERE wid=app.current_wid() AND (bot_id=$1 OR organizer=$1)
                     UNION ALL

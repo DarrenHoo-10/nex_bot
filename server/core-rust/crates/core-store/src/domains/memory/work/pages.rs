@@ -32,9 +32,88 @@ pub(super) struct EpisodePage {
     pub(super) request: String,
     pub(super) after: i64,
     pub(super) through: i64,
+    pub(super) offset: i64,
+    pub(super) part_seq: i64,
+    pub(super) part_hash: String,
     pub(super) scanned: i64,
     pub(super) stamp: Vec<Value>,
     pub(super) rows: Vec<Value>,
+}
+
+// Only a complete message advances scan_seq. Count escaped JSON, not
+// just visible text, and never split UTF-8 or resume within edited content.
+fn episode_batch(
+    rows: &mut Vec<Value>,
+    after: i64,
+    through: i64,
+    part_seq: i64,
+    offset: i64,
+    part_hash: &str,
+) -> Result<i64> {
+    const BUDGET: usize = 11_500;
+    let all = std::mem::take(rows);
+    let full = all.len() == 128;
+    let mut scanned = after;
+    let mut left = BUDGET;
+    for mut row in all {
+        let seq = row["seq"].as_i64().ok_or(CoreError::Internal)?;
+        if validate_outbound(&row).is_err() {
+            scanned = seq;
+            continue;
+        }
+        let cost = tokens(&canonical(&row)) + 2;
+        if cost <= left && !(seq == part_seq && offset > 0) {
+            rows.push(row);
+            left -= cost;
+            scanned = seq;
+            continue;
+        }
+        if !rows.is_empty() {
+            return Ok(scanned);
+        }
+        // Preserve leading/trailing whitespace and newlines. The normal
+        // display string helper trims them and would invalidate byte offsets.
+        let text = row["content"]
+            .as_str()
+            .ok_or(CoreError::Internal)?
+            .to_owned();
+        let digest = hash(&text);
+        let start = if seq == part_seq && part_hash == digest {
+            usize::try_from(offset).map_err(|_| CoreError::Conflict)?
+        } else {
+            0
+        };
+        let tail = text.get(start..).ok_or(CoreError::Conflict)?;
+        row["content"] = json!("");
+        row["fragmentStart"] = json!(start);
+        row["sourceHash"] = json!(digest);
+        row["nextOffset"] = json!(text.len());
+        let remaining = BUDGET.saturating_sub(tokens(&canonical(&row)) + 4);
+        let mut units = remaining * 6;
+        let mut length = 0;
+        for c in tail.chars() {
+            let weight = match c {
+                '"' | '\\' => 4,
+                c if c.is_ascii_control() => 12,
+                c if c.is_ascii() => 2,
+                _ => 9 * c.len_utf16(),
+            };
+            if weight > units {
+                break;
+            }
+            units -= weight;
+            length += c.len_utf8();
+        }
+        if length == 0 {
+            return Err(CoreError::TooLarge);
+        }
+        let end = start + length;
+        row["content"] = json!(&tail[..length]);
+        row["nextOffset"] = json!(if end < text.len() { end } else { 0 });
+        rows.push(row);
+        return Ok(if end < text.len() { scanned } else { seq });
+    }
+    Ok(if full { scanned } else { through })
 }
 
 impl EpisodePage {
@@ -52,8 +131,8 @@ impl<M: Send> PgTx<M> {
         owner: &str,
         bot: &str,
     ) -> Result<Option<EpisodePage>> {
-        let Some((conv,after,through,request)):Option<(String,i64,i64,String)>=sqlx::query_as(
-            "SELECT a.conversation_id,a.scan_seq,a.through_seq,a.request_id::text
+        let Some((conv,after,through,request,offset,part_seq,part_hash)):Option<(String,i64,i64,String,i64,i64,String)>=sqlx::query_as(
+            "SELECT a.conversation_id,a.scan_seq,a.through_seq,a.request_id::text,a.fragment_offset,a.fragment_seq,a.fragment_hash
              FROM app.memory_episode_requests a JOIN app.conversations c ON c.wid=a.wid AND c.id=a.conversation_id
              WHERE a.wid=app.current_wid() AND c.owner_user_id=$1 AND c.bot_id=$2 AND c.status='open'
                AND NOT app.chat_group_execution(c.id)
@@ -69,14 +148,12 @@ impl<M: Send> PgTx<M> {
             false
         );
         let stamp = stamps(&rows);
-        let scanned = if rows.len() == 128 {
-            rows[127]["seq"].as_i64().ok_or(CoreError::Internal)?
-        } else {
-            through
-        };
-        rows.retain(|v| validate_outbound(v).is_ok());
+        let scanned = episode_batch(&mut rows, after, through, part_seq, offset, &part_hash)?;
         Ok(Some(EpisodePage {
             conversation: conv,
+            offset,
+            part_seq,
+            part_hash,
             stamp,
             request,
             after,
@@ -95,8 +172,9 @@ impl<M: Send> PgTx<M> {
         if !val!(self,"SELECT EXISTS(SELECT FROM app.memory_episode_requests a JOIN app.conversations c
           ON c.wid=a.wid AND c.id=a.conversation_id WHERE a.wid=app.current_wid() AND c.owner_user_id=$1
           AND c.bot_id=$2 AND c.status='open' AND NOT app.chat_group_execution(c.id)
-          AND a.conversation_id=$3 AND a.request_id::text=$4 AND a.scan_seq=$5 AND a.through_seq=$6)",
-          owner,bot,&page.conversation,&page.request,page.after,page.through){return Ok(false)}
+          AND a.conversation_id=$3 AND a.request_id::text=$4 AND a.scan_seq=$5 AND a.through_seq=$6
+          AND a.fragment_offset=$7 AND a.fragment_seq=$8 AND a.fragment_hash=$9)",
+          owner,bot,&page.conversation,&page.request,page.after,page.through,page.offset,page.part_seq,&page.part_hash){return Ok(false)}
         let rows: Vec<Value> = vals!(
             self,
             &format!("{CHAT} {EPISODE}"),
@@ -199,5 +277,31 @@ impl<M: Send> PgTx<M> {
             skipped = None;
         }
         Ok((batch, skipped))
+    }
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::*;
+    #[test]
+    fn archive_resumes_at_complete_unicode_boundaries() {
+        let raw = "x\\\"\u{1F642}\n".repeat(12000);
+        let item = json!({"id":"m","seq":2,"content":raw});
+        let mut offset = 0;
+        let mut output = String::new();
+        for _ in 0..100 {
+            let mut rows = vec![item.clone()];
+            let scanned = episode_batch(&mut rows, 1, 2, 2, offset, &hash(&raw)).unwrap();
+            assert!(tokens(&canonical(&json!(rows))) <= 12_000);
+            output.push_str(rows[0]["content"].as_str().unwrap());
+            offset = rows[0]["nextOffset"].as_i64().unwrap();
+            if scanned == 2 {
+                assert_eq!(offset, 0);
+                break;
+            }
+            assert_eq!(scanned, 1);
+            assert!(offset > 0);
+        }
+        assert_eq!(raw, output);
     }
 }
