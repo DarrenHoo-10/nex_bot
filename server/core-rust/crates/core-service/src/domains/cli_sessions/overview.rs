@@ -1398,7 +1398,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection) VALUES
-                     (app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}'),
+                     (app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}'),
                      (app.current_wid(),'dev2','personal','local-owner','d2','linux','1','bound','[]',1,1,'{s2}');"
                 ),
             )
@@ -1446,7 +1446,7 @@ mod tests {
             let state1 = fetch_state(&app).await;
             assert_eq!(
                 state1["cliAgents"],
-                json!({"running":1,"waiting":1,"paused":false,"needsYou":0})
+                json!({"running":1,"waiting":1,"paused":false,"needsYou":1})
             );
             let rev1 = state1["sync"]["revision"].as_i64().unwrap();
             assert!(rev1 > before_rev, "binding Sync must catch up SSE revision");
@@ -1474,7 +1474,7 @@ mod tests {
             let state2 = fetch_state(&app).await;
             assert_eq!(
                 state2["cliAgents"],
-                json!({"running":1,"waiting":2,"paused":false,"needsYou":0})
+                json!({"running":1,"waiting":2,"paused":false,"needsYou":2})
             );
             let rev2 = state2["sync"]["revision"].as_i64().unwrap();
             assert!(rev2 > rev1);
@@ -1493,7 +1493,7 @@ mod tests {
             let state3 = fetch_state(&app).await;
             assert_eq!(
                 state3["cliAgents"],
-                json!({"running":0,"waiting":2,"paused":false,"needsYou":0})
+                json!({"running":0,"waiting":2,"paused":false,"needsYou":2})
             );
             let rev3 = state3["sync"]["revision"].as_i64().unwrap();
             assert!(rev3 > rev2);
@@ -1504,7 +1504,7 @@ mod tests {
             let state4 = fetch_state(&app).await;
             assert_eq!(
                 state4["cliAgents"],
-                json!({"running":0,"waiting":2,"paused":true,"needsYou":0})
+                json!({"running":0,"waiting":2,"paused":true,"needsYou":2})
             );
             let rev4 = state4["sync"]["revision"].as_i64().unwrap();
             assert!(rev4 > rev3);
@@ -1521,7 +1521,7 @@ mod tests {
             let state5 = fetch_state(&app).await;
             assert_eq!(
                 state5["cliAgents"],
-                json!({"running":0,"waiting":1,"paused":true,"needsYou":0})
+                json!({"running":0,"waiting":1,"paused":true,"needsYou":1})
             );
             let rev5 = state5["sync"]["revision"].as_i64().unwrap();
             assert!(rev5 > rev4);
@@ -1531,7 +1531,7 @@ mod tests {
             let state6 = fetch_state(&app).await;
             assert_eq!(
                 state6["cliAgents"],
-                json!({"running":0,"waiting":2,"paused":true,"needsYou":0})
+                json!({"running":0,"waiting":2,"paused":true,"needsYou":2})
             );
             assert!(state6["sync"]["revision"].as_i64().unwrap() > rev5);
 
@@ -1575,7 +1575,11 @@ mod tests {
                 &job,
                 &fence,
                 &format!(
-                    "INSERT INTO app.cli_session_attention
+                    "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1);
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                     VALUES(app.current_wid(),'dev1:pi:err','dev1','pi','err','','/a','err','idle',1,1,1);
+                     INSERT INTO app.cli_session_attention
                      (wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,seen_at)
                      VALUES(app.current_wid(),'dev1:pi:err','personal','local-owner','error',{ended_at},{ended_at},{ended_at},'error',0)"
                 ),
@@ -1652,7 +1656,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -1782,7 +1786,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -1803,7 +1807,7 @@ mod tests {
                 "dev1",
                 s1,
                 Some(json!({
-                    "type": "cli.directory",
+                    "type": "cli.sessions",
                     "full": true,
                     "seq": 1,
                     "upserts": [
@@ -1963,7 +1967,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -2002,7 +2006,7 @@ mod tests {
             let before = fetch_state(&app).await;
             assert_eq!(
                 before["cliAgents"],
-                json!({"running":0,"waiting":1,"paused":false,"needsYou":0})
+                json!({"running":0,"waiting":1,"paused":false,"needsYou":1})
             );
             let rev_before = before["sync"]["revision"].as_i64().unwrap();
             let mut ws_rx = hub.0.events.subscribe();
@@ -2077,7 +2081,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -2111,7 +2115,7 @@ mod tests {
             let before = fetch_state(&app).await;
             assert_eq!(
                 before["cliAgents"],
-                json!({"running":0,"waiting":1,"paused":false,"needsYou":0})
+                json!({"running":0,"waiting":1,"paused":false,"needsYou":1})
             );
             let rev_before = before["sync"]["revision"].as_i64().unwrap();
             let _ = drain_summaries(&mut ws_rx);
