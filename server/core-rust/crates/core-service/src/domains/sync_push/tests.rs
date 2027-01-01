@@ -2734,3 +2734,33 @@ async fn bot_device_approval_db_lookup_and_subtitle() {
     })
     .await;
 }
+
+#[test]
+fn push_v3_tables_are_registered_in_d27_erasure_inventory() {
+    use std::collections::BTreeMap;
+    let mut registry = BTreeMap::new();
+    for line in include_str!("../../../../../fixtures/D27/erasure.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.trim().is_empty())
+    {
+        let mut fields = line.split('\t');
+        let disposition = fields.next().expect("disposition");
+        assert!(matches!(disposition, "清理" | "保留" | "不适用"));
+        let why = fields.next().expect("why");
+        assert!(!why.is_empty());
+        for name in fields.next().expect("tables").split_whitespace() {
+            assert!(
+                registry.insert(name, (disposition, why)).is_none(),
+                "duplicate table in erasure.tsv: {name}"
+            );
+        }
+    }
+    let apns_disp = registry.get("apns_devices").expect("apns_devices").0;
+    for table in ["push_deliveries", "push_withdraw_queue"] {
+        let (disp, why) = registry
+            .get(table)
+            .unwrap_or_else(|| panic!("{table} must be registered in fixtures/D27/erasure.tsv"));
+        assert_eq!(*disp, apns_disp, "{table} should match apns_devices disposition");
+        assert!(!why.trim().is_empty(), "{table} must have a clear explanation");
+    }
+}
