@@ -311,7 +311,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     let mut spent = Duration::ZERO;
     let mut last = None;
     let mut full = false;
-    for bot in &bots {
+    for (bot, missing) in &bots {
         last = Some(bot);
         let mut retries = 0;
         // Each committed migration transition gets a new snapshot. A stale
@@ -326,6 +326,13 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                     eprintln!("memory.due: permission check deferred");
                     break;
                 }
+            }
+            if *missing && retries == 0 && allowed.last() != Some(bot) {
+                drop(read);
+                let mut tx = store.write(ctx, fence).await?;
+                tx.ensure_memory_progress(OWNER, bot).await?;
+                tx.commit().await?;
+                read = store.read(ctx).await?;
             }
             let started = Instant::now();
             let prepared = read.prepare_memory(OWNER, bot).await;

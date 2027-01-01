@@ -456,7 +456,6 @@ impl<M: Send> PgTx<M> {
                  JOIN app.bots b ON b.wid = s.wid AND b.id = s.bot_id
                  WHERE s.wid = app.current_wid()
                    AND b.owner_user_id = $1
-                   AND s.enabled = 1
                    AND b.status = 'active'
                  ORDER BY s.bot_id",
             )

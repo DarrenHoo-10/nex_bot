@@ -79,7 +79,19 @@ impl Organizer<PgWrite> for Queue {
         Box::pin(async move { Ok(tx.organizer_receipt(&source(id, version)).await?.map(state)) })
     }
     fn cancel<'a>(&'a self, tx: &'a mut PgWrite) -> Reply<'a, ()> {
-        Box::pin(async move { tx.organizer_cancel(None).await })
+        Box::pin(async move {
+            tx.organizer_cancel(None).await?;
+            // Release only the sources whose external request was withdrawn.
+            // A local queue entry or an ambiguous delivery must stay untouched.
+            exec!(
+                tx,
+                "DELETE FROM app.memory_work m USING app.organizer_requests r
+                WHERE m.wid=app.current_wid() AND r.wid=m.wid AND r.domain='memory'
+                  AND r.source_id=m.id AND r.version=m.config_version AND r.bot_id=m.organizer
+                  AND r.status='dropped' AND NOT m.uncertain"
+            );
+            Ok(())
+        })
     }
 }
 
@@ -104,7 +116,7 @@ async fn binding(
         JOIN app.bots b ON b.wid=w.wid AND b.id=w.bot_id
         LEFT JOIN app.assistant_memory_imports i ON i.wid=w.wid AND i.id=w.import_id AND i.bot_id=w.bot_id
         WHERE w.wid=app.current_wid() AND w.id=$1 AND w.config_version=$2 AND w.organizer=$3
-          AND s.version=w.config_version AND s.organizer_bot_id=w.organizer AND s.enabled=1 AND a.enabled=1
+          AND w.config_version>=s.accept_from AND s.organizer_bot_id=w.organizer AND s.enabled=1
           AND b.status='active' AND b.owner_user_id=$4 AND (w.import_id IS NULL OR i.id IS NOT NULL)
           AND NOT EXISTS(SELECT FROM app.memory_blocked WHERE kind='bots' AND id=w.bot_id) FOR UPDATE OF w",
         &item.id,item.version,target,OWNER);

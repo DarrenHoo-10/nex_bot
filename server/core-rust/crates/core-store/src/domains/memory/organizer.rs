@@ -154,14 +154,15 @@ impl PgWrite {
             job.organizer = None;
             if exec!(
                 self,
-                "UPDATE app.memory_work SET id=$2, organizer=NULL, uncertain=false, created_at=$3
+                "UPDATE app.memory_work SET id=$2, organizer=NULL, uncertain=false, created_at=$3,config_version=$7
                 WHERE id=$1 AND bot_id=$4 AND organizer=$5 AND config_version=$6",
                 key,
                 &job.id,
                 now(),
                 bot,
                 row["organizer"].as_str(),
-                row["config_version"].as_i64()
+                row["config_version"].as_i64(),
+                job.settings["version"].as_i64()
             ) != 1
             {
                 return Err(CoreError::Conflict);

@@ -178,7 +178,7 @@ impl Dispatch {
         });
         self.window.store(window, Ordering::Release);
         *self.selected.write().map_err(|_| CoreError::Internal)? = current;
-        Ok(!paused)
+        Ok(!paused && settings["enabled"] == 1)
     }
 }
 
@@ -491,6 +491,12 @@ mod tests {
                 "UPDATE app.assistant_usage SET owner_boot=gen_random_uuid() WHERE id='sample'",
             )
             .await;
+            // A settings save between dispatch and callback preserves this grant.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.save_memory_settings(OWNER, &json!({"version":1,"enabled":true}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
             let receipt = || Receipt {
                 status: "succeeded",
                 input: None,
@@ -557,10 +563,29 @@ mod tests {
             let mut tx = store.write(&job, &fence).await.unwrap();
             tx.save_memory_settings(
                 OWNER,
-                &json!({"version":1,"enabled":true,"allowPlatformMuse":false}),
+                &json!({"version":2,"enabled":true,"allowPlatformMuse":false}),
             )
             .await
             .unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.save_memory_settings(
+                OWNER,
+                &json!({"version":3,"enabled":true,"allowPlatformMuse":true}),
+            )
+            .await
+            .unwrap();
+            assert!(
+                tx.muse_callback_state("sample", "fixture")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                tx.next_knowledge_attempt().await.unwrap().unwrap()["revoked"],
+                true
+            );
+            tx.settle_revoked_knowledge("sample").await.unwrap();
             tx.commit().await.unwrap();
             assert!(
                 store
@@ -574,6 +599,45 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn memory_authorization_is_scoped_and_does_not_revive_on_reenable() {
+        use core_store::domains::{memory::attempts::Claim, models::Receipt};
+        isolated(|db| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            db.seed(&store,&job,&fence,"
+              INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+              INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+              INSERT INTO app.workspace_memory_settings(wid,id,enabled,version,memory_model_source,allow_platform_muse)
+              VALUES(app.current_wid(),1,1,1,'platform',true);").await;
+            let mut tx=store.write(&job,&fence).await.unwrap();
+            for (id,executor) in [("model","platform"),("desk","muse")] {
+                tx.claim_knowledge(Claim {
+                    id,lane:"library",source:id,version:1,bot:"bot",config:1,
+                    fingerprint:"source",executor,profile:Some(1),
+                    worker_key:(executor=="muse").then_some("worker"),
+                    estimate:100,due:mem::now()+60000,
+                }).await.unwrap();
+            }
+            tx.save_memory_settings(OWNER,&json!({"version":1,"enabled":true,"allowPlatformMuse":false})).await.unwrap();
+            let revoked=tx.next_knowledge_attempt().await.unwrap().unwrap();
+            assert_eq!(revoked["id"],"desk");
+            assert_eq!(revoked["revoked"],true);
+            tx.settle_revoked_knowledge("desk").await.unwrap();
+            assert!(tx.next_knowledge_attempt().await.unwrap().is_none());
+            for (version,enabled) in [(2,false),(3,true)] {
+                tx.save_memory_settings(OWNER,&json!({"version":version,"enabled":enabled})).await.unwrap();
+            }
+            let revoked=tx.next_knowledge_attempt().await.unwrap().unwrap();
+            assert_eq!(revoked["id"],"model");
+            assert_eq!(revoked["revoked"],true);
+            let reply=Receipt {status:"succeeded",input:None,output:None,read:None,write:None};
+            assert!(matches!(tx.receive_knowledge("model",reply,"sealed","hash").await,Err(CoreError::Conflict)));
+            tx.commit().await.unwrap();
+        }).await;
     }
 
     #[tokio::test]

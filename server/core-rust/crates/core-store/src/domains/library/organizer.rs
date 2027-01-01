@@ -107,7 +107,7 @@ impl<M: Send> PgTx<M> {
         } else {
             "SELECT a.kind,a.inflight,coalesce(a.keys,'[]'),a.inflight->'binding'->>'digest'
              FROM attempts a JOIN app.memory_model_results q ON q.wid=$1 AND q.request=$2 AND q.attempt=$3 AND q.author=$4
-             JOIN app.workspace_memory_settings s ON s.wid=q.wid AND s.id=1 AND s.enabled=1 AND s.version=q.config
+             JOIN app.workspace_memory_settings s ON s.wid=q.wid AND s.id=1 AND s.enabled=1 AND q.config>=s.accept_from
              WHERE q.status IN ('queued','sending') AND (a.inflight->>'started')::bigint=$3
                AND a.inflight->'binding'->>'author'=$4"
         };

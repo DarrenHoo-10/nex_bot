@@ -37,7 +37,6 @@ SELECT sha256(convert_to(json_build_array(
     (SELECT json_agg(ROW(u.topic_id,u.principal,u.role) ORDER BY u.topic_id,u.principal)
        FROM app.user_topic_access u JOIN duties t ON t.topic_id=u.topic_id WHERE u.wid=app.current_wid()),
     (SELECT json_agg(c ORDER BY scope) FROM core c),
-    (SELECT json_agg(ROW(a.enabled,a.version)) FROM app.assistant_memory_settings a WHERE a.bot_id=$1),
     (SELECT json_agg(ROW(w.enabled,w.version)) FROM app.workspace_memory_settings w),
     (SELECT json_agg(ROW(p.policy_json,p.version,p.workspace_id,p.owner_user_id)) FROM app.bot_policies p WHERE p.bot_id=$1),
     EXISTS(SELECT FROM app.external_bots WHERE bot_id=$1),

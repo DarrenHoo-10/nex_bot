@@ -28,8 +28,7 @@ const EPISODE_LIMIT: i64 = 32;
 /// Selects surviving active `owner='user'` topics still attributed to the
 /// retiring bot (`$2`) that have an effective active steward under the
 /// existing `TOPIC_CTES` ancestor-precedence rules (explicit principal over
-/// `'*'`, nearest ancestor up to 3 hops). Prefers memory-enabled active
-/// stewards, nearest grant depth, explicit steward over wildcard, then recent
+/// `'*'`, nearest ancestor up to 3 hops). Prefers the nearest grant depth, explicit steward over wildcard, then recent
 /// user activity and bot id.
 const USER_TOPIC_STEWARD_HANDOFF: &str = r#"
 WITH RECURSIVE active_topics AS (
@@ -71,10 +70,6 @@ CROSS JOIN LATERAL (
       AND b.id<>$2
       AND eff.role='steward'
     ORDER BY
-      EXISTS(
-        SELECT FROM app.assistant_memory_settings s
-        WHERE s.wid=b.wid AND s.bot_id=b.id AND s.enabled=1
-      ) DESC,
       eff.grant_depth ASC NULLS LAST,
       coalesce(eff.explicit_grant, false) DESC,
       (SELECT max(created_ms) FROM app.message WHERE wid=b.wid AND bot_id=b.id AND role='user') DESC NULLS LAST,
@@ -1099,10 +1094,10 @@ mod tests {
                    (app.current_wid(),'bot-b','local-owner','Bot B','active'),
                    (app.current_wid(),'bot-c','local-owner','Bot C','active');
                  INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-                 INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES
-                   (app.current_wid(),'bot-a',1,1),
-                   (app.current_wid(),'bot-b',1,1),
-                   (app.current_wid(),'bot-c',1,1);
+                 INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES
+                   (app.current_wid(),'bot-a',1),
+                   (app.current_wid(),'bot-b',1),
+                   (app.current_wid(),'bot-c',1);
                  INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES
                    (app.current_wid(),'bot-a','local-owner'),
                    (app.current_wid(),'bot-b','local-owner'),

@@ -7,8 +7,8 @@ INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
 INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
 INSERT INTO app.bots(wid,id,owner_user_id,status)
  SELECT app.current_wid(),'b'||lpad(i::text,2,'0'),'fixture','active' FROM generate_series(0,19) i;
-INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at)
- SELECT wid,id,1,1 FROM app.bots;
+INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at)
+ SELECT wid,id,1 FROM app.bots;
 INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
  SELECT wid,bot_id,'fixture',2 FROM app.assistant_memory_settings;
 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
@@ -92,7 +92,7 @@ async fn inbox_rollback_discards_reserved_inputs_effects_and_notices() {
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'external','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'external','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='external';
-            INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+            INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',1)").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let mut notices=store.subscribe();
         assert!(tx.memory_schedule("fixture","a",&Provider::Fallback).await.unwrap());
@@ -130,7 +130,7 @@ async fn pinned_settings_do_not_block_discovery_and_failed_retries_do_not_pin_pr
         let mut read = store.read(&ctx).await.unwrap();
         let due = read.memory_candidates("fixture").await.unwrap();
         assert_eq!(due.len(), 16);
-        assert_eq!(due[0], "b00");
+        assert_eq!(due[0], ("b00".into(), false));
         assert!(
             read.prepare_memory("fixture", "b00")
                 .await
@@ -223,12 +223,19 @@ async fn stale_read_pages_neither_dispatch_nor_advance_skipped_content() {
             UPDATE app.message SET content=' 原文  ' WHERE id IN ('b00','b03')").await;
         let mut read=store.read(&ctx).await.unwrap();
         let mut plans=Vec::new();
-        for bot in ["b00","b01","b02","b03","b03"]{
+        for bot in ["b00","b01","b02"]{
             plans.push(read.prepare_memory("fixture",bot).await.unwrap().unwrap());
         }
         drop(read);
         db.seed(&store,&ctx,&fence,"UPDATE app.message SET content='原文' WHERE id IN ('b00','b01');
             UPDATE app.assistant_memory_settings SET cursor_seq=1 WHERE bot_id='b02'").await;
+        // The edits above invalidate the workspace privacy snapshot. Prepare
+        // the unedited control and its duplicate against the new generation.
+        let mut read=store.read(&ctx).await.unwrap();
+        for _ in 0..2 {
+            plans.push(read.prepare_memory("fixture","b03").await.unwrap().unwrap());
+        }
+        drop(read);
         use MemoryProgress::{Moved,Retry};
         for (plan,expected) in plans.into_iter().zip([Retry,Retry,Retry,Moved,Retry]) {
             let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -253,8 +260,8 @@ async fn review_skips_denied_pages_and_keeps_all_authorized_ordinals() {
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         db.seed(&store,&ctx,&fence,r#"
-          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq)
-            VALUES(app.current_wid(),'a',1,1,3);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq)
+            VALUES(app.current_wid(),'a',1,3);
           INSERT INTO app.user_topic_access VALUES(app.current_wid(),'parent','*','none','a','x','text',1);
           INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
             SELECT wid,'denied-'||i,'a','fact','隐藏','隐藏',refs_json,1,1
