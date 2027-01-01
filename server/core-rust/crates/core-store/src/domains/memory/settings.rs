@@ -499,7 +499,8 @@ impl PgWrite {
             owner
         );
         exec!(self,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,cursor_seq,episode_cursor,updated_at)
-     SELECT b.wid,b.id,$1,coalesce((SELECT max(seq) FROM app.message WHERE bot_id=b.id),0),coalesce((SELECT max(created_at) FROM app.conversation_episodes WHERE bot_id=b.id),0),$2 FROM app.bots b WHERE b.owner_user_id=$3
+     SELECT b.wid,b.id,$1,coalesce((SELECT max(seq) FROM app.message WHERE bot_id=b.id),0),coalesce((SELECT max(created_at) FROM app.conversation_episodes WHERE bot_id=b.id),0),$2 FROM app.bots b
+     WHERE b.owner_user_id=$3 AND b.status NOT IN ('deleted','archived')
      ON CONFLICT(wid,bot_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at,version=assistant_memory_settings.version+1,last_error=NULL,next_attempt=0,
        cursor_seq=CASE WHEN $4 THEN excluded.cursor_seq ELSE assistant_memory_settings.cursor_seq END,
        cursor_offset=CASE WHEN $4 THEN 0 ELSE assistant_memory_settings.cursor_offset END,

@@ -456,3 +456,49 @@ async fn release_shared_book_preserves_visible_workspace_pages() {
         assert!(docs[0].bot_id.is_none());
     }).await;
 }
+#[tokio::test]
+async fn memory_settings_skip_retired_assistants() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.bots SET status='archived' WHERE id='b';
+             INSERT INTO app.bots(wid,id,owner_user_id,status)
+             VALUES(app.current_wid(),'gone','fixture','deleted');",
+        )
+        .await;
+
+        // The archived assistant already has settings. The deleted one has none.
+        for enabled in [false, true] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let prior = tx.memory_settings("fixture").await.unwrap();
+            tx.save_memory_settings(
+                "fixture",
+                &json!({"version":prior["version"],"enabled":enabled}),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            let mut tx = store.read(&ctx).await.unwrap();
+            let settings = tx.memory_settings("fixture").await.unwrap();
+            assert_eq!(settings["enabled"], i64::from(enabled));
+            let values: Vec<(String, i64, i64)> = sqlx::query_as(
+                "SELECT bot_id,enabled,updated_at FROM app.assistant_memory_settings ORDER BY bot_id",
+            )
+            .fetch_all(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(values.len(), 2);
+            assert_eq!(values[0].0, "a");
+            assert_eq!(values[0].1, i64::from(enabled));
+            assert_eq!(values[1], ("b".into(), 1, 0));
+        }
+    })
+    .await;
+}
