@@ -41,11 +41,16 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
-        // Downstream validation may reject an otherwise valid provider
-        // response. Keep the usage receipt and the measured counts intact.
-        sqlx::query("UPDATE app.knowledge_attempts SET status='failed',finished_at=$3
-            WHERE wid=app.current_wid() AND lane='library' AND source_id=$1 AND source_version=$2 AND status='completed'")
-            .bind(&f.key).bind(f.started).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        // D22 owns personal organizer receipts. A standalone library
+        // installation has no D27 queue, so it must not require that table.
+        if !f.external && sqlx::query_scalar::<_,bool>(
+            "SELECT to_regclass('app.knowledge_attempts') IS NOT NULL",
+        ).fetch_one(self.connection()).await.map_err(db_error)? {
+            // A business rejection never changes measured provider usage.
+            sqlx::query("UPDATE app.knowledge_attempts SET status='failed',finished_at=$3
+                WHERE wid=app.current_wid() AND lane='library' AND source_id=$1 AND source_version=$2 AND status='completed'")
+                .bind(&f.key).bind(f.started).bind(at).execute(self.connection()).await.map_err(db_error)?;
+        }
         Ok(())
     }
 

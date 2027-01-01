@@ -38,7 +38,7 @@ const modes = [
     name: "NexBot", title: "你的 AI 个人助理。",
     image: assistantDemo, alt: "行程示例：个人助理整理杭州行程。在出差群里点名出行助手和会议助手讨论，由个人助理汇总出发时间和会前安排。",
     features: [
-      { icon: MessagesSquare, title: "一句话理清行程", text: "连接 Gmail，把车票、会议邀请和酒店确认信整理成一份行程。" },
+      { icon: MessagesSquare, title: "一句话理清行程", text: "从 Gmail 整理车票和会议邀请。开启记忆后，助理还能记住你的出行偏好。" },
       { icon: UsersRound, title: "把助手拉进同一个群", text: "在群里 @ 助手，把决定和待办记在共享板上，下次接着讨论。" },
       { icon: FolderOpen, title: "出门也能找文件", text: "用手机让助理在电脑上找到最新版方案，提炼出会前要点。" },
     ],

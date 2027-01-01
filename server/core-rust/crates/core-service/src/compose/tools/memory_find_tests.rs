@@ -111,9 +111,9 @@ impl FindFixture {
                     (app.current_wid(),'b2','personal','local-owner','{{"inheritDefaults":true}}','ask',1);
                 INSERT INTO app.workspace_memory_settings(wid,id,enabled)
                     VALUES(app.current_wid(),1,1) ON CONFLICT DO NOTHING;
-                INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES
-                    (app.current_wid(),'b1',1,1),
-                    (app.current_wid(),'b2',1,1)
+                INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES
+                    (app.current_wid(),'b1',1),
+                    (app.current_wid(),'b2',1)
                 ON CONFLICT DO NOTHING;
                 "#
             ),

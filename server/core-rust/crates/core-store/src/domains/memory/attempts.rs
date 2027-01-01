@@ -21,34 +21,58 @@ pub struct Claim<'a> {
 impl<M: Send> PgTx<M> {
     pub async fn next_knowledge_attempt(&mut self) -> Result<Option<Value>> {
         self.check_manager("local-owner")?;
-        Ok(opt!(self, "SELECT to_jsonb(a)-'wid' FROM app.knowledge_attempts a
-         WHERE a.wid=app.current_wid() AND (a.status='received' AND a.due_at<=$1 OR a.status='running' AND (a.due_at<=$1 OR a.executor='muse'))
-         ORDER BY (status='received') DESC,due_at,id LIMIT 1",now()))
+        Ok(opt!(self, concat!("WITH active AS (
+            SELECT a.*, NOT coalesce(",attempt_grant!(),",false) AS revoked
+            FROM app.knowledge_attempts a LEFT JOIN app.workspace_memory_settings s ON s.wid=a.wid AND s.id=1
+            WHERE a.wid=app.current_wid() AND a.status IN ('running','received'))
+            SELECT to_jsonb(t)-'wid' FROM active t
+            WHERE revoked OR due_at<=$1 OR (status='running' AND executor='muse')
+            ORDER BY revoked DESC,(status='received') DESC,due_at,id LIMIT 1"),now()))
     }
 
     pub async fn muse_callback_state(&mut self, id: &str, worker: &str) -> Result<Option<Value>> {
         self.check_manager("local-owner")?;
-        Ok(opt!(self,"SELECT to_jsonb(a)-'wid'-'envelope' FROM app.knowledge_attempts a
-         JOIN app.workspace_memory_settings s ON s.wid=a.wid AND s.id=1 AND s.enabled=1 AND s.version=a.settings_version
+        Ok(opt!(self,concat!("SELECT to_jsonb(a)-'wid'-'envelope' FROM app.knowledge_attempts a
+         JOIN app.workspace_memory_settings s ON s.wid=a.wid AND s.id=1 AND ",attempt_grant!(),"
          JOIN app.sync_head h ON h.wid=a.wid AND h.privacy_epoch=a.privacy_epoch
          WHERE a.wid=app.current_wid() AND a.id=$1 AND a.worker_key=$2 AND a.executor='muse'
            AND s.allow_platform_muse AND s.memory_model_source='platform'
-           AND (a.status='running' AND a.due_at>$3 OR a.status IN ('received','completed','failed','correcting') AND reply_digest IS NOT NULL)",id,worker,now()))
+           AND (a.status='running' AND a.due_at>$3 OR a.status IN ('received','completed','failed','correcting') AND reply_digest IS NOT NULL)"),id,worker,now()))
     }
     pub async fn current_knowledge_attempt(&mut self, id: &str) -> Result<Option<Value>> {
         self.check_manager("local-owner")?;
-        Ok(opt!(self,"SELECT to_jsonb(a)-'wid' FROM app.knowledge_attempts a
-          JOIN app.workspace_memory_settings s ON s.wid=a.wid AND s.id=1 AND s.enabled=1 AND s.version=a.settings_version
+        Ok(opt!(self,concat!("SELECT to_jsonb(a)-'wid' FROM app.knowledge_attempts a
+          JOIN app.workspace_memory_settings s ON s.wid=a.wid AND s.id=1 AND ",attempt_grant!(),"
           JOIN app.sync_head h ON h.wid=a.wid AND h.privacy_epoch=a.privacy_epoch
           WHERE a.wid=app.current_wid() AND a.id=$1 AND a.status='running' AND a.due_at>$2
-          AND EXISTS(SELECT FROM app.assistant_memory_settings t WHERE t.wid=a.wid AND t.bot_id=a.bot_id AND t.enabled=1)
+          AND EXISTS(SELECT FROM app.bots b WHERE b.wid=a.wid AND b.id=a.bot_id AND b.status='active')
           AND (a.lane='memory' AND EXISTS(SELECT FROM app.memory_work w WHERE w.wid=a.wid AND w.id=a.source_id AND w.bot_id=a.bot_id AND w.uncertain AND w.organizer IS NULL)
             OR a.lane='library' AND EXISTS(SELECT FROM app.memory_model_results q WHERE q.wid=a.wid AND q.request=a.source_id AND q.attempt=a.source_version AND q.author=a.bot_id AND q.status='sending'))
-          AND (a.executor<>'muse' OR s.allow_platform_muse AND s.memory_model_source='platform')",id,now()))
+          "),id,now()))
     }
 }
 
 impl PgWrite {
+    // The scheduler settles only the revoked attempt and its reservation.
+    pub async fn settle_revoked_knowledge(&mut self, id: &str) -> Result<()> {
+        self.check_manager("local-owner")?;
+        if val!(
+            self,
+            concat!(
+                "SELECT EXISTS(SELECT FROM app.knowledge_attempts a
+            WHERE a.wid=app.current_wid() AND a.id=$1 AND a.status IN ('running','received')
+            AND NOT EXISTS(SELECT FROM app.workspace_memory_settings s WHERE s.wid=a.wid
+              AND s.id=1 AND ",
+                attempt_grant!(),
+                "))"
+            ),
+            id
+        ) {
+            self.cancel_forgotten_knowledge(id).await?;
+        }
+        Ok(())
+    }
+
     // Also used by a device performing an authorized forget page. No need
     // to open ciphertext or re-read the forgotten material.
     pub(super) async fn cancel_forgotten_knowledge(&mut self, id: &str) -> Result<()> {
@@ -109,10 +133,10 @@ impl PgWrite {
     ) -> Result<bool> {
         self.check_manager("local-owner")?;
         let at = now();
-        let n=exec!(self,"UPDATE app.knowledge_attempts SET status='received',envelope=$2,received_at=$3,due_at=$3,reply_digest=$4
+        let n=exec!(self,concat!("UPDATE app.knowledge_attempts a SET status='received',envelope=$2,received_at=$3,due_at=$3,reply_digest=$4
           WHERE wid=app.current_wid() AND id=$1 AND status='running' AND due_at>$3
             AND privacy_epoch=(SELECT privacy_epoch FROM app.sync_head WHERE wid=app.current_wid())
-            AND settings_version=(SELECT version FROM app.workspace_memory_settings WHERE wid=app.current_wid() AND id=1 AND enabled=1)",id,sealed,at,digest);
+            AND EXISTS(SELECT FROM app.workspace_memory_settings s WHERE s.wid=a.wid AND s.id=1 AND ",attempt_grant!(),")"),id,sealed,at,digest);
         if n == 0 {
             if val!(self,"SELECT EXISTS(SELECT FROM app.knowledge_attempts WHERE wid=app.current_wid()
               AND id=$1 AND reply_digest=$2 AND status IN ('received','completed','failed','unknown','correcting'))",id,digest) {return Ok(false)}
@@ -172,7 +196,7 @@ impl PgWrite {
 
 // The dashboard and write path use the exact same eligibility predicates.
 const RETRY_MEMORY:&str="WHERE w.wid=app.current_wid() AND w.uncertain AND w.organizer IS NULL
-              AND EXISTS(SELECT FROM app.assistant_memory_settings t WHERE t.wid=w.wid AND t.bot_id=w.bot_id AND t.enabled=1)
+              AND EXISTS(SELECT FROM app.bots b WHERE b.wid=w.wid AND b.id=w.bot_id AND b.status='active')
               AND w.kind IN ('topic','topic-correction','retain','migrate','classes-v1','dedupe-v1')
               AND w.created_at<$1::bigint-1800000
               AND EXISTS(SELECT FROM app.workspace_memory_settings s WHERE s.wid=w.wid AND s.enabled=1)
@@ -189,7 +213,7 @@ const RETRY_LIBRARY:&str="WHERE s.wid=app.current_wid() AND s.wid=q.wid AND q.re
                AND coalesce(s.inflight->>'external','false')='false'
                AND coalesce(s.inflight->>'prepared','false')='false'
                AND EXISTS(SELECT FROM app.workspace_memory_settings e WHERE e.wid=s.wid AND e.enabled=1)
-               AND EXISTS(SELECT FROM app.assistant_memory_settings e WHERE e.wid=s.wid AND e.bot_id=q.author AND e.enabled=1)
+               AND EXISTS(SELECT FROM app.bots b WHERE b.wid=s.wid AND b.id=q.author AND b.status='active')
                AND q.attempt<$1::bigint-1800000 AND s.next_at=9223372036854775807
                AND NOT EXISTS(SELECT FROM app.library_actions a WHERE a.wid=q.wid AND a.request_key=q.request AND a.started=q.attempt)
                AND NOT EXISTS(SELECT FROM app.library_closed c WHERE c.wid=q.wid AND c.request_key=q.request AND c.kind<>'index')
@@ -197,10 +221,14 @@ const RETRY_LIBRARY:&str="WHERE s.wid=app.current_wid() AND s.wid=q.wid AND q.re
                    AND r.source_id=q.request AND r.version=q.attempt)
                AND NOT EXISTS(SELECT FROM app.knowledge_attempts a WHERE a.wid=q.wid AND a.lane='library' AND a.source_id=q.request
                    AND a.source_version=q.attempt AND (a.status IN ('running','received') OR a.executor='muse'))";
-const RETRY_RECEIPT:&str="WHERE a.wid=app.current_wid() AND a.status='received'
+const RETRY_RECEIPT: &str = concat!(
+    "WHERE a.wid=app.current_wid() AND a.status='received'
     AND a.due_at=9223372036854775807 AND a.received_at<=$1
     AND EXISTS(SELECT FROM app.workspace_memory_settings s JOIN app.sync_head h USING(wid)
-        WHERE s.wid=a.wid AND s.id=1 AND s.enabled=1 AND s.version=a.settings_version AND a.privacy_epoch=h.privacy_epoch)";
+        WHERE s.wid=a.wid AND s.id=1 AND ",
+    attempt_grant!(),
+    " AND a.privacy_epoch=h.privacy_epoch)"
+);
 
 impl PgRead {
     /// Aggregates only. Do not expose source identifiers, chat content or results.
@@ -338,7 +366,7 @@ impl PgWrite {
             RETURNING w.wid,w.bot_id
         ), resumed AS (
           UPDATE app.assistant_memory_settings s SET next_attempt=$2,last_error=NULL
-          FROM closed c WHERE s.wid=c.wid AND s.bot_id=c.bot_id AND s.enabled=1 RETURNING 1
+          FROM closed c WHERE s.wid=c.wid AND s.bot_id=c.bot_id RETURNING 1
         ) SELECT ROW((SELECT count(*) FROM closed),(SELECT count(*) FROM resumed))"
             ),
             before,

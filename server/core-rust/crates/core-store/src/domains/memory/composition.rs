@@ -13,10 +13,9 @@ impl<M: Send> PgTx<M> {
     pub async fn memory_search_allowed(&mut self, bot: &str) -> Result<bool> {
         Ok(val!(self,"SELECT EXISTS(SELECT FROM app.bots b
           JOIN app.bot_policies p ON (p.wid,p.bot_id,p.workspace_id,p.owner_user_id)=(b.wid,b.id,b.workspace_id,b.owner_user_id)
-          JOIN app.assistant_memory_settings a ON (a.wid,a.bot_id)=(b.wid,b.id)
           JOIN app.workspace_memory_settings s ON s.wid=b.wid AND s.id=1
           WHERE b.wid=app.current_wid() AND b.id=$1 AND b.status='active' AND b.workspace_id='personal'
-            AND b.owner_user_id='local-owner' AND a.enabled=1 AND s.enabled=1
+            AND b.owner_user_id='local-owner' AND s.enabled=1
             AND NOT EXISTS(SELECT FROM app.external_bots x WHERE x.wid=b.wid AND x.bot_id=b.id)
             AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=b.id))",bot))
     }
@@ -196,9 +195,8 @@ impl PgWrite {
             return Err(CoreError::Forbidden);
         }
         let bot:Option<String>=opt!(self,"SELECT b.id FROM app.bots b JOIN app.bot_policies p ON p.wid=b.wid AND p.bot_id=b.id
-            JOIN app.assistant_memory_settings a ON a.wid=b.wid AND a.bot_id=b.id
             WHERE b.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status='active' AND b.workspace_id='personal'
-            AND a.enabled=1 AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=b.wid AND e.bot_id=b.id)
+            AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=b.wid AND e.bot_id=b.id)
             AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=b.id) ORDER BY b.created_at,b.id LIMIT 1");
         let Some(bot) = bot else { return Ok(vec![]) };
         if !self.memory_search_allowed(&bot).await? {
@@ -233,11 +231,11 @@ WHERE r.wid=app.current_wid() AND r.result_json::jsonb<>'{"forgotten":true}'::js
  AND EXISTS(SELECT FROM origins o WHERE c.target_id=o.routine_id OR (c.tool_name='routine.save' AND 'tool:'||c.id=o.routine_id))))"#;
 const JOB: &str = r#"SELECT r.call_id FROM app.job_tool_receipts r JOIN app.tool_calls c ON c.wid=r.wid AND c.id=r.call_id
 WHERE r.wid=app.current_wid() AND r.result_json::jsonb<>'{"forgotten":true}'::jsonb AND c.task_id=ANY($1)"#;
-const OLD_ANSWERS:&str="SELECT q.request||':'||q.attempt::text AS slot FROM app.memory_model_results q JOIN app.sync_head h USING(wid)
- WHERE q.wid=app.current_wid() AND q.reply IS NOT NULL AND (q.privacy<>h.privacy_epoch OR q.config IS DISTINCT FROM (SELECT version FROM app.workspace_memory_settings WHERE id=1))
+const OLD_ANSWERS:&str=concat!("SELECT q.request||':'||q.attempt::text AS slot FROM app.memory_model_results q JOIN app.sync_head h USING(wid)
+ WHERE q.wid=app.current_wid() AND q.reply IS NOT NULL AND (q.privacy<>h.privacy_epoch OR NOT EXISTS(SELECT FROM app.workspace_memory_settings s WHERE s.wid=q.wid AND s.id=1 AND s.enabled=1 AND q.config>=s.accept_from))
  UNION ALL SELECT '~attempt:'||a.id FROM app.knowledge_attempts a JOIN app.sync_head h USING(wid)
  WHERE a.wid=app.current_wid() AND a.status IN ('running','received')
- AND (a.privacy_epoch<>h.privacy_epoch OR a.settings_version IS DISTINCT FROM (SELECT version FROM app.workspace_memory_settings WHERE id=1))";
+ AND (a.privacy_epoch<>h.privacy_epoch OR NOT EXISTS(SELECT FROM app.workspace_memory_settings s WHERE s.wid=a.wid AND s.id=1 AND ",attempt_grant!(),"))");
 
 impl ForgetHooks<PgWrite> for WorkspaceMemory {
     fn redact_page<'a>(
@@ -396,7 +394,10 @@ impl PgWrite {
             return Err(CoreError::Forbidden);
         }
         let row:Option<(String,String,Option<String>,bool)>=sqlx::query_as(
-            "SELECT q.author,q.status,q.reply,coalesce(q.config=s.version AND q.privacy=h.privacy_epoch AND s.enabled=1,false)
+            "SELECT q.author,q.status,q.reply,coalesce(q.config>=s.accept_from AND q.privacy=h.privacy_epoch AND s.enabled=1
+              AND NOT EXISTS(SELECT FROM app.knowledge_attempts a WHERE a.wid=q.wid AND a.lane='library'
+                AND a.source_id=q.request AND a.source_version=q.attempt AND a.executor='muse'
+                AND a.status='completed' AND a.settings_version<s.muse_from),false)
             FROM app.memory_model_results q JOIN app.sync_head h USING(wid)
             LEFT JOIN app.workspace_memory_settings s ON s.wid=q.wid AND s.id=1
             WHERE q.wid=app.current_wid() AND q.request=$1 AND q.attempt=$2")
@@ -610,15 +611,14 @@ impl Registration for ModelReceipt<'_> {
         let staged: Option<bool> = if kind == "reflect" {
             None
         } else {
-            opt!(tx,"UPDATE app.knowledge_attempts a SET
+            opt!(tx,concat!("UPDATE app.knowledge_attempts a SET
                 status=CASE WHEN $5='succeeded' THEN 'completed' WHEN $5='unknown' THEN 'unknown' ELSE 'failed' END,
                 finished_at=$6,envelope=NULL
               WHERE a.wid=app.current_wid() AND a.id=$1 AND a.status='received'
                 AND a.lane=$2 AND a.source_id=$3 AND a.source_version=$4 AND a.bot_id=$7
               RETURNING EXISTS(SELECT FROM app.workspace_memory_settings s JOIN app.sync_head h ON h.wid=s.wid
-                WHERE s.wid=a.wid AND s.id=1 AND s.enabled=1 AND s.version=a.settings_version
-                  AND h.privacy_epoch=a.privacy_epoch
-                  AND (a.executor<>'muse' OR s.allow_platform_muse AND s.memory_model_source='platform'))",
+                WHERE s.wid=a.wid AND s.id=1 AND h.privacy_epoch=a.privacy_epoch
+                  AND ",attempt_grant!(),")"),
                 self.id,kind,key,version,u.status,now(),self.bot)
         };
         if staged == Some(false) {

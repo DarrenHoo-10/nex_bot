@@ -207,7 +207,11 @@ pub async fn isolated_with_memory_double<F: Future<Output = ()> + Send + 'static
 ) {
     // The later source-index and sweep migrations depend on D27 tables
     // and on message.archive_redaction from 0847. Full fixtures run them all.
-    isolated_sources(case, Some(|v| matches!(v, 830..=847 | 1035..=1039))).await
+    isolated_sources(
+        case,
+        Some(|v| matches!(v, 830..=847 | 1035..=1039 | 1054 | 1067 | 1068)),
+    )
+    .await
 }
 /// Provision the real fixture roles before installing the probe migration.
 #[cfg(test)]

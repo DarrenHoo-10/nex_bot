@@ -80,7 +80,7 @@ impl<M: Send> PgTx<M> {
              JOIN app.sync_head h ON h.wid=s.wid
              LEFT JOIN app.memory_work w ON w.wid=s.wid AND w.bot_id=s.bot_id
              WHERE s.wid=app.current_wid() AND s.bot_id=$1 AND b.owner_user_id=$2 AND b.status='active'
-              AND s.enabled=1 AND s.next_attempt<=$3 AND (w.id IS NULL OR w.organizer IS NOT NULL)
+              AND s.next_attempt<=$3 AND (w.id IS NULL OR w.organizer IS NOT NULL)
               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=s.bot_id)")
             .bind(bot).bind(owner).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some((cursor, offset, attempt, version, organizer, privacy)) = current else {
@@ -398,7 +398,7 @@ impl PgWrite {
                         }
                     } else {
                         exec!(self,"UPDATE app.assistant_memory_settings SET cursor_seq=$4,cursor_offset=0
-                          WHERE wid=app.current_wid() AND bot_id=$1 AND cursor_seq=$2 AND cursor_offset=$3 AND enabled=1
+                          WHERE wid=app.current_wid() AND bot_id=$1 AND cursor_seq=$2 AND cursor_offset=$3
                           AND next_attempt=$5 AND version=$6 AND NOT EXISTS(SELECT FROM app.memory_work WHERE wid=app.current_wid() AND bot_id=$1)",
                           bot,start,offset,skipped.ok_or(CoreError::Internal)?,state.attempt,state.version)
                     };
@@ -516,7 +516,7 @@ impl PgWrite {
             }
             Action::Idle => {
                 if exec!(self,"UPDATE app.assistant_memory_settings SET next_attempt=$2 WHERE wid=app.current_wid()
-                   AND bot_id=$1 AND enabled=1 AND cursor_seq=$3 AND cursor_offset=$4 AND next_attempt=$5 AND version=$6
+                   AND bot_id=$1 AND cursor_seq=$3 AND cursor_offset=$4 AND next_attempt=$5 AND version=$6
                    AND NOT EXISTS(SELECT FROM app.memory_work WHERE wid=app.current_wid() AND bot_id=$1)",
                    bot,now()+5000,state.cursor,state.offset,state.attempt,state.version)!=1{return Err(CoreError::Conflict)}
                 return Ok(Step::Done(Idle));
@@ -543,7 +543,7 @@ impl PgWrite {
             SELECT s.wid,$1,s.bot_id,$3,$4,$5,w.version,$7,$8,$9,$10,$17
             FROM app.assistant_memory_settings s JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
             JOIN app.workspace_memory_settings w ON w.wid=s.wid AND w.id=1 AND w.enabled=1 AND w.version=$6
-            WHERE s.wid=app.current_wid() AND s.bot_id=$2 AND s.enabled=1 AND b.status='active' AND b.owner_user_id=$11
+            WHERE s.wid=app.current_wid() AND s.bot_id=$2 AND b.status='active' AND b.owner_user_id=$11
               AND s.cursor_seq=$12 AND s.cursor_offset=$13 AND s.next_attempt=$14 AND s.version=$15
               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id IN ($2,$10))
               AND $16::jsonb IS NOT DISTINCT FROM (SELECT jsonb_build_array(i.id,i.from_seq,i.to_seq,i.\"offset\")

@@ -208,7 +208,7 @@ impl Offer {
         if settings["enabled"] != 1
             || settings["memoryModelSource"] != "platform"
             || settings["allowPlatformMuse"] != true
-            || settings["version"] != self.config
+            || (!self.read && settings["version"] != self.config)
             || !read.memory_search_allowed(&self.bot).await?
         {
             return Err(CoreError::Forbidden);

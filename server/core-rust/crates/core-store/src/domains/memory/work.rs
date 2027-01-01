@@ -49,28 +49,57 @@ fn episode_fields(output: &Value) -> Result<(String, String)> {
     Ok((items, detail))
 }
 
-const DUE_BOTS: &str = "SELECT s.bot_id FROM app.assistant_memory_settings s JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
-    LEFT JOIN app.memory_schedule_cursor c ON c.wid=s.wid
-    WHERE s.wid=app.current_wid() AND b.owner_user_id=$1 AND b.status='active' AND s.enabled=1 AND s.next_attempt<=$2
-    AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE enabled=1)
-    AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.wid=s.wid AND w.bot_id=s.bot_id AND w.organizer IS NULL)
-    AND s.bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
-    ORDER BY (s.bot_id COLLATE \"C\" <= coalesce(c.after_bot,'')),s.bot_id COLLATE \"C\"
+const DUE_BOTS: &str = "SELECT b.id,s.bot_id IS NULL FROM app.bots b
+    JOIN app.workspace_memory_settings g ON g.wid=b.wid AND g.id=1 AND g.enabled=1
+    LEFT JOIN app.assistant_memory_settings s ON s.wid=b.wid AND s.bot_id=b.id
+    LEFT JOIN app.memory_schedule_cursor c ON c.wid=b.wid
+    WHERE b.wid=app.current_wid() AND b.owner_user_id=$1 AND b.status='active'
+    AND coalesce(s.next_attempt,0)<=$2
+    AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=b.wid AND e.bot_id=b.id)
+    AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.wid=b.wid AND w.bot_id=b.id AND w.organizer IS NULL)
+    AND b.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
+    ORDER BY (b.id COLLATE \"C\" <= coalesce(c.after_bot,'')),b.id COLLATE \"C\"
     LIMIT 16";
 impl<M: Send> PgTx<M> {
-    pub async fn memory_candidates(&mut self, owner: &str) -> Result<Vec<String>> {
+    pub async fn memory_candidates(&mut self, owner: &str) -> Result<Vec<(String, bool)>> {
         self.check_manager(owner)?;
-        Ok(vals!(self, DUE_BOTS, owner, now()))
+        sqlx::query_as(DUE_BOTS)
+            .bind(owner)
+            .bind(now())
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
     }
 }
 
 impl PgWrite {
+    // Only the scheduler (or an explicit historical import) needs a cursor.
+    // Messages that arrived between enablement and this scan remain eligible.
+    pub async fn ensure_memory_progress(&mut self, owner: &str, bot: &str) -> Result<()> {
+        self.check_manager(owner)?;
+        exec!(self,"INSERT INTO app.assistant_memory_settings(wid,bot_id,cursor_seq,episode_cursor,updated_at)
+            SELECT b.wid,b.id,
+              coalesce((SELECT max(seq) FROM app.message m WHERE m.wid=b.wid AND m.bot_id=b.id AND m.created_ms<g.enabled_at),0),
+              coalesce((SELECT max(created_at) FROM app.conversation_episodes e WHERE e.wid=b.wid AND e.bot_id=b.id AND e.created_at<g.enabled_at),0),$3
+            FROM app.bots b JOIN app.workspace_memory_settings g ON g.wid=b.wid AND g.id=1 AND g.enabled=1
+            WHERE b.wid=app.current_wid() AND b.id=$1 AND b.owner_user_id=$2 AND b.status='active'
+              AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=b.wid AND e.bot_id=b.id)
+              AND NOT EXISTS(SELECT FROM app.assistant_memory_settings s WHERE s.wid=b.wid AND s.bot_id=b.id)
+            ON CONFLICT(wid,bot_id) DO NOTHING",bot,owner,now());
+        Ok(())
+    }
+
     #[cfg(test)]
     pub async fn memory_due(&mut self, owner: &str) -> Result<Vec<String>> {
         self.check_manager(owner)?;
         self.route_reviews(owner, None).await?;
         self.sweep_reviews(owner, None).await?;
-        self.memory_candidates(owner).await
+        Ok(self
+            .memory_candidates(owner)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
     }
     #[cfg(test)]
     pub async fn memory_schedule(&mut self, owner: &str, bot: &str, ports: &Ports) -> Result<bool> {
@@ -290,7 +319,7 @@ impl PgWrite {
             self.begin_item().await?;
             let inserted:Result<()>=async{
                 exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer)
-                  VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",&job.id,bot,&job.kind,&ids,string(&w,"source_hash"),w["config_version"].as_i64(),w["import_id"].as_str(),w["last_seq"].as_i64(),ts,&job.organizer);
+                  VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",&job.id,bot,&job.kind,&ids,string(&w,"source_hash"),job.settings["version"].as_i64(),w["import_id"].as_str(),w["last_seq"].as_i64(),ts,&job.organizer);
                 Ok(())
             }.await;
             let dispatched = match inserted {
@@ -312,11 +341,11 @@ impl PgWrite {
     pub(super) async fn current_work(&mut self, owner: &str, w: &Value) -> Result<Option<Work>> {
         let bot = required(w, "bot_id", 100)?;
         let settings = self.memory_settings(owner).await?;
-        if settings["enabled"] != 1 || settings["version"] != w["config_version"]
+        if settings["enabled"] != 1
             || w["organizer"].is_string() && settings["organizerBotId"] != w["organizer"]
             || !val!(self, "SELECT EXISTS(SELECT FROM app.assistant_memory_settings a
                 JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id
-                WHERE a.wid=app.current_wid() AND a.enabled=1 AND b.id=$1 AND b.status='active' AND b.owner_user_id=$2
+                WHERE a.wid=app.current_wid() AND b.id=$1 AND b.status='active' AND b.owner_user_id=$2
                 AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id IN ($1,$3)))",
                 bot,owner,w["organizer"].as_str())
         {

@@ -332,6 +332,8 @@ impl PgWrite {
     }
 
     async fn expand_forget(&mut self, key: &str) -> Result<u64> {
+        // Use set differences so a fresh, large erasure does not perform a
+        // per-message scan against stale pending-target statistics.
         // D07 may already have replaced the body. The identifier remains
         // necessary for dependent receipts and the frozen hook scope.
         let messages = exec!(
@@ -339,8 +341,9 @@ impl PgWrite {
             "INSERT INTO app.memory_pending_targets(wid,rule_id,kind,target_id)
           SELECT m.wid,$1,'messages',m.id FROM app.message m JOIN app.memory_pending_targets p
           ON p.wid=m.wid AND p.kind='tasks' AND p.target_id=m.task_id AND p.rule_id=$1
-          WHERE m.wid=app.current_wid() AND NOT EXISTS(SELECT FROM app.memory_pending_targets h
-           WHERE h.wid=m.wid AND h.rule_id=$1 AND h.kind='messages' AND h.target_id=m.id)
+          WHERE m.wid=app.current_wid()
+          EXCEPT SELECT h.wid,h.rule_id,h.kind,h.target_id FROM app.memory_pending_targets h
+            WHERE h.wid=app.current_wid() AND h.rule_id=$1 AND h.kind='messages'
           ON CONFLICT DO NOTHING",
             key
         );
@@ -349,8 +352,9 @@ impl PgWrite {
                 self,
                 "INSERT INTO app.memory_pending_targets(wid,rule_id,kind,target_id)
           SELECT s.wid,s.rule_id,s.kind,s.target_id FROM app.memory_erasure_scope s
-          WHERE s.rule_id=$1 AND NOT EXISTS(SELECT FROM app.memory_pending_targets p
-            WHERE p.wid=s.wid AND p.rule_id=$1 AND p.kind=s.kind AND p.target_id=s.target_id)
+          WHERE s.wid=app.current_wid() AND s.rule_id=$1
+          EXCEPT SELECT p.wid,p.rule_id,p.kind,p.target_id FROM app.memory_pending_targets p
+            WHERE p.wid=app.current_wid() AND p.rule_id=$1
           ON CONFLICT DO NOTHING",
                 key
             ))

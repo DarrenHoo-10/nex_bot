@@ -169,6 +169,15 @@ pub use attachments::{
     valid_attachment_id,
 };
 pub use lifecycle::MemoryCleanup;
+// a = durable attempt, s = current workspace preferences. Re-enabling
+// cannot resurrect a revoked callback, even one sealed before a restart.
+macro_rules! attempt_grant {
+    () => {
+        "(s.enabled=1 AND a.settings_version BETWEEN s.accept_from AND s.version
+          AND (a.executor<>'muse' OR (s.allow_platform_muse AND s.memory_model_source='platform'
+                AND a.settings_version>=s.muse_from)))"
+    };
+}
 pub mod attempts;
 mod chat;
 mod cleanup;

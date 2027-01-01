@@ -167,9 +167,11 @@ impl Model {
         Err(failure)
     }
     async fn valid(&self, tx: &mut PgWrite, req: &Request) -> Result<bool> {
-        if !tx.memory_search_allowed(&req.bot).await?
-            || tx.memory_settings(OWNER).await? != req.settings
-        {
+        // Retry the same queue entry if its selection changed during preparation.
+        if tx.memory_settings(OWNER).await? != req.settings {
+            return Err(CoreError::Conflict);
+        }
+        if !tx.memory_search_allowed(&req.bot).await? {
             return Ok(false);
         }
         match &req.target {
@@ -535,6 +537,13 @@ pub(super) async fn pump(r: Run) -> Result<Option<Instant>> {
         .await?;
     if let Some(row) = next {
         let id = mem::string(&row, "id");
+        if row["revoked"] == true {
+            let mut tx = store.write(&r.context, &r.fence).await?;
+            tx.settle_revoked_knowledge(id).await?;
+            tx.commit().await?;
+            shared::remove(wid, Some(id));
+            return Ok(Some(Instant::now()));
+        }
         if row["status"] == "received" {
             if let Err(error) = dispatch.model.commit_received(&r.fence, &row).await {
                 let mut tx = store.write(&r.context, &r.fence).await?;

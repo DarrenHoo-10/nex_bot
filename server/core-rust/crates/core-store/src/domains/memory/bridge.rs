@@ -53,7 +53,7 @@ impl Policy for LibraryBridge {
 impl LibraryBridge {
     async fn authorize<M: Send>(&self, tx: &mut PgTx<M>) -> Result<String> {
         let ctx = tx.context();
-        if self.wid != ctx.wid() {
+        if self.wid != ctx.wid() || matches!(ctx.principal(), Principal::ExternalBot(_)) {
             return Err(CoreError::Forbidden);
         }
         let grant = self.gate.verify(ctx)?;
@@ -71,9 +71,7 @@ impl LibraryBridge {
         }
         match &principal {
             Principal::User(user) if user == &grant.owner && session.is_some() => Ok(grant.owner),
-            Principal::Job(_) | Principal::Device(_) | Principal::ExternalBot(_)
-                if grant.owner == "local-owner" =>
-            {
+            Principal::Job(_) | Principal::Device(_) if grant.owner == "local-owner" => {
                 Ok(grant.owner)
             }
             _ => Err(CoreError::Forbidden),
@@ -106,10 +104,12 @@ impl LibraryBridge {
             return Err(CoreError::Forbidden);
         }
         tx.check_owner(&owner)?;
-        let device = matches!(
-            tx.context().principal(),
-            Principal::Device(_) | Principal::ExternalBot(_)
-        );
+        // A D22 resolver already rechecked the exact task and input keys.
+        // Only that scoped path can project a chapter for an external organizer.
+        if matches!(tx.context().principal(), Principal::ExternalBot(_)) && input.is_none() {
+            return Err(CoreError::Forbidden);
+        }
+        let device = matches!(tx.context().principal(), Principal::Device(_));
         let enabled = if let Some(enabled) = tx.read_facts.as_ref().and_then(|f| f.memory_enabled) {
             enabled
         } else {
@@ -241,11 +241,10 @@ impl LibraryBridge {
             }
             if result.enabled {
                 result.compose_bot=opt!(tx,"SELECT b.id FROM app.bots b
-                    JOIN app.assistant_memory_settings s ON s.wid=b.wid AND s.bot_id=b.id
                     WHERE b.wid=app.current_wid() AND b.owner_user_id=$1
                     AND EXISTS(SELECT FROM app.bot_policies p WHERE p.wid=b.wid AND p.bot_id=b.id)
                     AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=b.wid AND e.bot_id=b.id)
-                    AND b.workspace_id='personal' AND b.status='active' AND s.enabled=1
+                    AND b.workspace_id='personal' AND b.status='active'
                     AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=b.id)
                     ORDER BY b.created_at,b.id LIMIT 1",&owner);
             }

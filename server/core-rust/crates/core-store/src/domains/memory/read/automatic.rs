@@ -60,11 +60,10 @@ pub(in crate::domains::memory) fn owner_verified_refs() -> String {
 const BOT_FILTER: &str = r#"
  WHERE b.status<>'deleted' AND coalesce(((SELECT jsonb_object_agg(id,allowed) FROM
     (SELECT id,bool_and(readable) allowed FROM memory_rights WHERE wid=app.current_wid() GROUP BY id) r)->>m.id)::boolean,m.bot_id=$3)
- AND EXISTS(SELECT FROM app.assistant_memory_settings WHERE wid=app.current_wid() AND bot_id=$3 AND enabled=1)
+ AND EXISTS(SELECT FROM app.bots caller WHERE caller.wid=app.current_wid() AND caller.id=$3 AND caller.owner_user_id=$1 AND caller.status='active')
 "#;
 
 const AGENT_FILTER: &str = r#"
- JOIN app.assistant_memory_settings s ON s.wid=b.wid AND s.bot_id=b.id AND s.enabled=1
  WHERE b.status='active' AND m.sensitivity='normal' AND coalesce(t.sensitivity,'normal')='normal'
  AND t.role IS DISTINCT FROM 'container'
  AND NOT EXISTS(SELECT FROM denied d WHERE d.wid=m.wid AND d.id=m.id)

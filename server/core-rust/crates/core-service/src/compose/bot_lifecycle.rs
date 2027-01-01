@@ -1599,8 +1599,10 @@ mod tests {
                 &format!(
                     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
                      INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships(wid,workspace_id,user_id,status)
+                       VALUES(app.current_wid(),'personal','local-owner','active');
                      INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
-                       VALUES(app.current_wid(),'owner-sess','personal','local-owner','local',9007199254740991,1);
+                       VALUES(app.current_wid(),'owner-sess','personal','local-owner','native-v1',9007199254740991,1);
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,instructions,version) VALUES
                        (app.current_wid(),'b-del','personal','local-owner','active','待删记忆助手','指令1',1),
                        (app.current_wid(),'b-reset','personal','local-owner','active','重置记忆助手','指令2',1),
@@ -1619,10 +1621,10 @@ mod tests {
                        (app.current_wid(),'b-ext','local-owner',0,1);
                      INSERT INTO app.workspace_memory_settings(wid,id,enabled,organizer_bot_id)
                        VALUES(app.current_wid(),1,1,'b-ext');
-                     INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,model,daily_budget,cursor_seq,updated_at) VALUES
-                       (app.current_wid(),'b-del',1,'m-del',50000,42,1),
-                       (app.current_wid(),'b-reset',1,'m-reset',80000,99,1),
-                       (app.current_wid(),'b-keep',1,'m-keep',60000,10,1);
+                     INSERT INTO app.assistant_memory_settings(wid,bot_id,model,daily_budget,cursor_seq,updated_at) VALUES
+                       (app.current_wid(),'b-del','m-del',50000,42,1),
+                       (app.current_wid(),'b-reset','m-reset',80000,99,1),
+                       (app.current_wid(),'b-keep','m-keep',60000,10,1);
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
                        (app.current_wid(),'c-del','b-del','local-owner','open','待删对话'),
                        (app.current_wid(),'c-reset','b-reset','local-owner','open','重置对话'),
@@ -1912,7 +1914,7 @@ mod tests {
                 "version refs_json={}",
                 check.9
             );
-            assert!(check.10.is_none(), "deleted bot maintainer must be cleared");
+            assert_eq!(check.10.as_deref(), Some("b-keep"), "replacement steward must maintain the surviving topic");
             assert!(check.11, "b-keep must be elected replacement steward");
             assert!(check.12, "private-only memory attachment must be withdrawn");
             assert!(check.13, "workspace-referenced attachment must be retained");
@@ -1978,7 +1980,7 @@ mod tests {
             ) = sqlx::query_as(
                 "SELECT
                     EXISTS(SELECT FROM app.assistant_memory_settings WHERE wid=$1 AND bot_id=$2
-                        AND enabled=1 AND model='m-reset' AND daily_budget=80000 AND cursor_seq=0),
+                        AND model='m-reset' AND daily_budget=80000 AND cursor_seq=0),
                     EXISTS(SELECT FROM app.assistant_topics t JOIN app.assistant_memories m
                         ON (m.wid,m.id)=(t.wid,t.topic_id)
                         WHERE t.wid=$1 AND t.topic_id='topic-user-reset' AND t.owner='user'
