@@ -905,7 +905,7 @@ async fn unified_account_routes_state_profile_status_and_install_script() {
             req(
                 "/api/account/link/start",
                 primary_token,
-                Some(json!({"provider":"google","password":"secret"})),
+                Some(json!({"provider":"google"})),
             ),
             200,
         )
@@ -917,7 +917,7 @@ async fn unified_account_routes_state_profile_status_and_install_script() {
             req(
                 "/api/account/link/start",
                 other_token,
-                Some(json!({"provider":"google","password":"secret"})),
+                Some(json!({"provider":"google"})),
             ),
             200,
         )

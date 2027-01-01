@@ -573,21 +573,17 @@ it("omits the settings section on older Cores and exposes no actions for read-on
   expect(host.querySelector("button")).toBeNull();
 });
 
-it("shows Core's real 400 error on link/start and clears password only for password errors", async () => {
-  const start = vi.fn()
-    .mockRejectedValueOnce(failure("目前仅支持中国大陆手机号", 400))
-    .mockRejectedValueOnce(failure("当前账号密码不正确", 400));
+it("shows Core's real 400 error on link/start without asking for a password", async () => {
+  const start = vi.fn().mockRejectedValueOnce(failure("目前仅支持中国大陆手机号", 400));
   core({
     "account/methods": () => methods,
     "account/link/start": body => start(body),
   });
   await mountMethods(); await bind("手机号");
-  await type(input("password"), "synthetic-password"); await type(input("phone"), "13800000000"); await click(button("获取验证码"));
+  expect(input("password")).toBeNull();
+  await type(input("phone"), "13800000000"); await click(button("获取验证码"));
+  expect(start).toHaveBeenCalledWith({ provider: "phone", phone: "13800000000" });
   expect(host.querySelector(".method-error")?.textContent).toBe("目前仅支持中国大陆手机号");
-  expect(input("password").value).toBe("synthetic-password");
-  await click(button("获取验证码"));
-  expect(host.querySelector(".method-error")?.textContent).toBe("当前账号密码不正确");
-  expect(input("password").value).toBe("");
 });
 
 it("confirms a phone code on the same ticket after a typo and refreshes masked methods", async () => {
@@ -601,9 +597,9 @@ it("confirms a phone code on the same ticket after a typo and refreshes masked m
     },
   });
   await mountMethods(); await bind("手机号");
-  await type(input("password"), "synthetic-password"); await type(input("phone"), "13800000000"); await click(button("获取验证码"));
-  expect(fixture.api).toHaveBeenLastCalledWith("account/link/start", { provider: "phone", phone: "13800000000", password: "synthetic-password" });
   expect(input("password")).toBeNull();
+  await type(input("phone"), "13800000000"); await click(button("获取验证码"));
+  expect(fixture.api).toHaveBeenLastCalledWith("account/link/start", { provider: "phone", phone: "13800000000" });
   await type(input("code"), "111111"); await click(button("验证并绑定"));
   expect(host.querySelector(".method-error")?.textContent).toBe("验证码错误");
   expect(input("code").value).toBe("");
@@ -626,8 +622,8 @@ it("uses Android's browser bridge and asks before linking the selected Google id
   });
   await mountMethods();
   expect(host.textContent).not.toContain("Apple");
-  await bind("Google"); await type(input("password"), "synthetic-password"); await click(button("验证并继续"));
-  expect(fixture.api).toHaveBeenCalledWith("account/link/start", { provider: "google", password: "synthetic-password", appReturn: true });
+  await bind("Google");
+  expect(fixture.api).toHaveBeenCalledWith("account/link/start", { provider: "google", appReturn: true });
   expect(openExternal).toHaveBeenCalledWith(authorizeUrl);
   await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
   expect(poll).toHaveBeenCalledTimes(2);

@@ -33,7 +33,6 @@ public struct AccountLink: Sendable {
 
 private struct LinkStartBody: Encodable {
     let provider: AccountProvider
-    let password: String
     let phone: String?
     let appReturn: Bool?
 }
@@ -60,9 +59,9 @@ extension CoreClient {
         }
     }
 
-    public func startAccountLink(_ provider: AccountProvider, password: String, phone: String? = nil) async throws -> AccountLink {
+    public func startAccountLink(_ provider: AccountProvider, phone: String? = nil) async throws -> AccountLink {
         guard origin.allowsPasswordLogin else { throw CoreError(kind: .unsupported, message: "账号绑定需要 HTTPS 后端地址") }
-        let body = LinkStartBody(provider: provider, password: password, phone: provider == .phone ? phone : nil,
+        let body = LinkStartBody(provider: provider, phone: provider == .phone ? phone : nil,
                                  appReturn: provider == .phone ? nil : true)
         let start: LinkStart = try await post("/api/account/link/start", body: body)
         let url = start.authorizeUrl.flatMap { URL(string: $0) }

@@ -12,6 +12,11 @@ type Verification = Ticket & (
   | { step: "waiting"; url: string; opened: boolean }
   | { step: "ready"; label: string }
 );
+type BrowserStartResult = Verification | "expired" | "cancelled";
+interface LinkTarget {
+  provider: LinkProvider;
+  initial?: Promise<BrowserStartResult>;
+}
 const providers: LinkProvider[] = ["phone", "google", "apple"];
 const expired = "验证已过期，请重新绑定";
 
@@ -22,8 +27,11 @@ function serverErrorText(error: unknown, status: number | undefined, fallback: s
 
 export function AccountMethods() {
   const [methods, setMethods] = useState<Methods>();
-  const [provider, setProvider] = useState<LinkProvider>();
+  const [target, setTarget] = useState<LinkTarget>();
   const [revision, setRevision] = useState(0), [notice, setNotice] = useState("");
+  const tab = useRef<Window | null>(null), flowSeq = useRef(0);
+  function closeTab() { tab.current?.close(); tab.current = null; }
+  useEffect(() => () => { flowSeq.current += 1; closeTab(); }, []);
   useEffect(() => {
     let active = true;
     void api<Methods>("account/methods", {}).then((result) => {
@@ -34,6 +42,40 @@ export function AccountMethods() {
     });
     return () => { active = false; };
   }, [revision]);
+  function closeDialog() {
+    flowSeq.current += 1;
+    closeTab();
+    setTarget(undefined);
+  }
+  function beginBrowser(key: Exclude<LinkProvider, "phone">) {
+    const seq = ++flowSeq.current;
+    closeTab();
+    tab.current = reserveAuthTab();
+    const initial = api<Started>("account/link/start", {
+      provider: key,
+      ...(desktop?.platform === "android" ? { appReturn: true } : {}),
+    }).then(async (started): Promise<BrowserStartResult> => {
+      if (seq !== flowSeq.current) { closeTab(); return "cancelled"; }
+      const { ticket, expiresAt } = started;
+      if (!ticket || !(expiresAt > Date.now())) { closeTab(); return "expired"; }
+      const url = started.authorizeUrl ?? "";
+      const opened = await openAuthorization(tab.current, url);
+      if (seq !== flowSeq.current) { closeTab(); return "cancelled"; }
+      return { step: "waiting", ticket, expiresAt, url, opened };
+    });
+    void initial.catch(() => { if (seq === flowSeq.current) closeTab(); });
+    setTarget({ provider: key, initial });
+  }
+  function begin(key: LinkProvider) {
+    setNotice("");
+    if (key === "phone") {
+      flowSeq.current += 1;
+      closeTab();
+      setTarget({ provider: key });
+      return;
+    }
+    beginBrowser(key);
+  }
   if (!methods) return null;
   const visible = providers.filter(key => Boolean(methods[key]) || (methods.canBind && methods.available.includes(key)));
   if (!methods.email && !visible.length) return null;
@@ -45,28 +87,33 @@ export function AccountMethods() {
       {visible.map(key => <div key={key} className="method-row">
         {key === "phone" ? <Smartphone aria-hidden="true"/> : <ProviderMark provider={key}/>}
         <div><strong>{PROVIDER_NAMES[key]}</strong>{!methods[key] ? <small>未绑定</small> : key === "phone" && <small>{methods.phone}</small>}</div>
-        {methods[key] ? bound : methods.canBind && <button type="button" aria-label={`绑定${PROVIDER_NAMES[key]}`} onClick={() => { setNotice(""); setProvider(key); }}>绑定</button>}
+        {methods[key] ? bound : methods.canBind && <button type="button" aria-label={`绑定${PROVIDER_NAMES[key]}`} onClick={() => begin(key)}>绑定</button>}
       </div>)}
     </div>
     <p className="method-note" role="status"><ShieldCheck size={16} aria-hidden="true"/>{notice || "已绑定的登录方式都能进入当前工作区。"}</p>
-    {provider && <LinkDialog provider={provider} email={methods.email} close={() => setProvider(undefined)} linked={() => {
-      setProvider(undefined); setNotice(`${PROVIDER_NAMES[provider]}已绑定，下次可以直接登录`); setRevision(value => value + 1);
-    }}/>}
+    {target && <LinkDialog provider={target.provider} initial={target.initial} email={methods.email} closeTab={closeTab}
+      retryBrowser={target.provider === "phone" ? undefined : () => beginBrowser(target.provider as Exclude<LinkProvider, "phone">)}
+      close={closeDialog} linked={() => {
+        const linkedProvider = target.provider;
+        closeDialog(); setNotice(`${PROVIDER_NAMES[linkedProvider]}已绑定，下次可以直接登录`); setRevision(value => value + 1);
+      }}/>}
   </section>;
 }
 
-function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider; email: string; close(): void; linked(): void }) {
-  const modal = useRef<HTMLDialogElement>(null), tab = useRef<Window | null>(null), titleId = useId();
+function LinkDialog({ provider, initial, email, closeTab, retryBrowser, close, linked }: {
+  provider: LinkProvider; initial?: Promise<BrowserStartResult>; email: string;
+  closeTab(): void; retryBrowser?: () => void; close(): void; linked(): void;
+}) {
+  const modal = useRef<HTMLDialogElement>(null), titleId = useId();
   const [verification, setVerification] = useState<Verification>();
   const [phone, setPhone] = useState(""), [wait, setWait] = useState(0);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [conflict, setConflict] = useState(false);
+  const [busy, setBusy] = useState(Boolean(initial)), [error, setError] = useState(""), [conflict, setConflict] = useState(false);
   const sms = provider === "phone", name = PROVIDER_NAMES[provider];
   const step = verification?.step;
-  function closeTab() { tab.current?.close(); tab.current = null; }
   useEffect(() => {
     const dialog = modal.current!;
     dialog.showModal();
-    return () => { dialog.close(); closeTab(); };
+    return () => { dialog.close(); };
   }, []);
   useEffect(() => {
     const dialog = modal.current!;
@@ -85,6 +132,21 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
     setError(message);
     return message;
   }
+
+  useEffect(() => {
+    if (!initial) return;
+    let active = true;
+    setBusy(true); setConflict(false); setError(""); setVerification(undefined);
+    void initial.then((result) => {
+      if (!active || !modal.current || result === "cancelled") return;
+      if (result === "expired") { restart(expired); return; }
+      setVerification(result);
+    }, (e) => {
+      if (!active || !modal.current) return;
+      fail(e, "授权未完成，请重试");
+    }).finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [initial]);
 
   useEffect(() => {
     if (!verification || busy) return;
@@ -124,40 +186,23 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
     return () => { stopped = true; clearTimeout(timer); clearTimeout(timeout); };
   }, [verification, busy]);
 
-  async function start(event: FormEvent<HTMLFormElement>) {
+  async function startPhone(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
     const number = phone.replace(/[\s-]/g, "").replace(/^\+86/, "");
-    if (sms && !/^1[3-9]\d{9}$/.test(number)) { setError("请输入正确的手机号"); return; }
-    const password = event.currentTarget.elements.namedItem("password") as HTMLInputElement;
-    const secret = password.value;
+    if (!/^1[3-9]\d{9}$/.test(number)) { setError("请输入正确的手机号"); return; }
     setBusy(true); setError("");
-    if (!sms) tab.current = reserveAuthTab();
     try {
-      const started = await api<Started>("account/link/start", {
-        provider, password: secret,
-        ...(sms ? { phone: number } : desktop?.platform === "android" ? { appReturn: true } : {}),
-      });
-      password.value = "";
+      const started = await api<Started>("account/link/start", { provider: "phone", phone: number });
       if (!modal.current) return;
       const { ticket, expiresAt } = started;
       if (!ticket || !(expiresAt > Date.now())) { restart(expired); return; }
-      if (sms) {
-        setPhone(number);
-        const seconds = Math.max(0, started.resendAfterSeconds ?? 60);
-        setWait(seconds); setVerification({ step: "code", ticket, expiresAt, resendAt: Date.now() + seconds * 1000 });
-      } else {
-        const url = started.authorizeUrl ?? "";
-        const opened = await openAuthorization(tab.current, url);
-        setVerification({ step: "waiting", ticket, expiresAt, url, opened });
-      }
+      setPhone(number);
+      const seconds = Math.max(0, started.resendAfterSeconds ?? 60);
+      setWait(seconds); setVerification({ step: "code", ticket, expiresAt, resendAt: Date.now() + seconds * 1000 });
     } catch (e) {
-      closeTab();
-      const shown = fail(e, "当前账号密码不正确，请重新输入");
-      const { status, code } = e as { status?: number; code?: string };
-      if (status === 409 || status === 410 || code === "wrong_password" || /密码/.test(shown)) password.value = "";
-    }
-    finally { setBusy(false); }
+      fail(e, "请输入正确的手机号");
+    } finally { setBusy(false); }
   }
 
   async function confirm(event: FormEvent<HTMLFormElement>) {
@@ -177,20 +222,22 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
     } finally { setBusy(false); }
   }
 
-  const title = conflict ? `${name}已绑定其他账号` : step === "code" ? "输入验证码" : step === "waiting" ? `${name} 授权` : step === "ready" ? `确认绑定 ${name}？` : `绑定${name}`;
+  const title = conflict ? `${name}已绑定其他账号` : step === "code" ? "输入验证码" : (step === "waiting" || (!sms && !verification && busy)) ? `${name} 授权` : step === "ready" ? `确认绑定 ${name}？` : `绑定${name}`;
   return <dialog className="method-dialog" ref={modal} aria-labelledby={titleId} onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <div className="method-heading"><h2 id={titleId}>{sms ? <Smartphone aria-hidden="true"/> : <ProviderMark provider={provider}/>}{title}</h2>
       <button type="button" aria-label="关闭" disabled={busy} onClick={close}><X size={18}/></button>
     </div>
     {conflict ? <>
       <p role="alert">此登录方式已用于另一个 NexBot 账号。两个账号的数据不会合并。</p>
-      <button type="button" className="primary" onClick={() => { setPhone(""); restart(); }}>{sms ? "换个号码" : "换个账号"}</button>
-    </> : !verification ? <form key="start" onSubmit={start}>
-      <div className="method-detail"><small>NexBot 账号</small>{email}</div>
-      <label className="field">当前账号密码<input name="password" type="password" autoComplete="current-password" required maxLength={4096} disabled={busy}/></label>
-      {sms && <label className="field">手机号（+86）<input name="phone" type="tel" autoComplete="tel-national" maxLength={20} required value={phone} disabled={busy} onChange={event => setPhone(event.target.value)}/></label>}
-      <button className="primary" disabled={busy}>{busy ? "正在验证…" : sms ? "获取验证码" : "验证并继续"}</button>
-    </form> : verification.step === "waiting" ? <>
+      <button type="button" className="primary" onClick={() => { if (sms) { setPhone(""); restart(); } else retryBrowser?.(); }}>{sms ? "换个号码" : "换个账号"}</button>
+    </> : !verification ? sms ? <form key="start" onSubmit={startPhone}>
+      {email && <div className="method-detail"><small>NexBot 账号</small>{email}</div>}
+      <label className="field">手机号（+86）<input name="phone" type="tel" autoComplete="tel-national" maxLength={20} required value={phone} disabled={busy} onChange={event => setPhone(event.target.value)}/></label>
+      <button className="primary" disabled={busy}>{busy ? "正在发送…" : "获取验证码"}</button>
+    </form> : busy ? <p role="status">正在准备 {name} 授权…</p> : <>
+      {email && <div className="method-detail"><small>NexBot 账号</small>{email}</div>}
+      <button type="button" className="primary" onClick={() => retryBrowser?.()}>前往 {name} 授权</button>
+    </> : verification.step === "waiting" ? <>
       <p role="status">请在浏览器中完成 {name} 授权</p>
       <a href={verification.url} target="_blank" rel="noopener noreferrer" onClick={event => {
         if (!desktop?.openExternal) return;
@@ -205,7 +252,7 @@ function LinkDialog({ provider, email, close, linked }: { provider: LinkProvider
         <button type="button" disabled={busy} onClick={() => { setPhone(""); restart(); }}>更换号码</button>
       </div>
     </form> : <form onSubmit={confirm}>
-      <div className="method-detail"><small>NexBot 账号</small>{email}<small>{name}</small>{verification.label}</div>
+      <div className="method-detail">{email && <><small>NexBot 账号</small>{email}</>}<small>{name}</small>{verification.label}</div>
       <button className="primary" disabled={busy}>{busy ? "正在绑定…" : "确认绑定"}</button>
     </form>}
     {error && <p className="method-error" role="alert">{error}</p>}
