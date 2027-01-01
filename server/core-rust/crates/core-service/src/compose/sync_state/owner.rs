@@ -91,6 +91,7 @@ fn activity(r: &Value, masks: &Masks) -> Value {
                 state,
                 field("arguments_json"),
                 field("authorization_snapshot_json"),
+                r["device_name"].as_str(),
             );
             let mut req = json!({
                 "id": field("id"),

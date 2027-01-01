@@ -687,6 +687,8 @@ pub struct RequestAssessment {
     pub quick: bool,
     /// True when `preview` is a shell command line.
     pub command: bool,
+    /// Clean device display subtitle for `device.*` approvals (via `mobile_device_subtitle`).
+    pub device_subtitle: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1048,6 +1050,7 @@ pub fn assess_cli_request(
             preview,
             quick: false,
             command: false,
+            device_subtitle: None,
         };
     }
     let has_questions = kind == "question"
@@ -1072,6 +1075,7 @@ pub fn assess_cli_request(
             },
             quick: false,
             command: false,
+            device_subtitle: None,
         };
     }
 
@@ -1084,6 +1088,7 @@ pub fn assess_cli_request(
             preview: format_approval_line("plan.propose", &cleaned, false),
             quick: false,
             command: false,
+            device_subtitle: None,
         };
     }
 
@@ -1107,6 +1112,7 @@ pub fn assess_cli_request(
                             preview: "允许使用密钥吗？".to_owned(),
                             quick: false,
                             command: false,
+                            device_subtitle: None,
                         };
                     }
                     detail_obj = Some(map);
@@ -1204,6 +1210,7 @@ pub fn assess_cli_request(
                     preview: display,
                     quick,
                     command: true,
+                    device_subtitle: None,
                 };
             }
         }
@@ -1212,6 +1219,7 @@ pub fn assess_cli_request(
             preview: format_approval_line(tool, "", false),
             quick: false,
             command: false,
+            device_subtitle: None,
         };
     }
 
@@ -1293,6 +1301,7 @@ pub fn assess_cli_request(
         preview,
         quick,
         command: false,
+        device_subtitle: None,
     }
 }
 
@@ -1332,16 +1341,22 @@ pub fn assess_worker_request(
         preview,
         quick,
         command: false,
+        device_subtitle: None,
     }
 }
 
 /// Evaluates a Bot tool approval (`app.approvals` + `app.tool_calls`) into a
 /// sanitized mobile preview and `quick`/`command` flags using `allow_quick`.
+///
+/// For `device.*` approvals, `device_name` is cleaned via `mobile_device_subtitle`;
+/// if `deviceId` or a clean device display name is unavailable, `quick` is forced
+/// to `false` so the user never one-tap approves a command on an unknown machine.
 pub fn assess_bot_approval(
     masks: &Masks,
     tool_name: &str,
     arguments_json: &str,
     authorization_snapshot_json: &str,
+    device_name: Option<&str>,
 ) -> RequestAssessment {
     let snapshot: Value = serde_json::from_str(
         if authorization_snapshot_json.trim().is_empty() {
@@ -1354,12 +1369,30 @@ pub fn assess_bot_approval(
     let secret_mismatch = snapshot["secretOriginMismatch"] == true;
     let app_only = approvals::app_only(tool_name, arguments_json, secret_mismatch);
 
+    let parsed_args = serde_json::from_str::<Value>(arguments_json).ok();
+    let args_obj = parsed_args.as_ref().and_then(Value::as_object);
+
+    let is_device_tool = tool_name.to_ascii_lowercase().starts_with("device.");
+    let device_id = args_obj
+        .and_then(|m| m.get("deviceId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let device_subtitle = if is_device_tool {
+        device_id.and_then(|id| {
+            device_name.and_then(|name| mobile_device_subtitle(masks, name, Some(id)))
+        })
+    } else {
+        None
+    };
+    let missing_device_subtitle = is_device_tool && device_subtitle.is_none();
+
     if is_secret_tool(tool_name) || secret_mismatch {
         return RequestAssessment {
             kind: "secret",
             preview: format_approval_line(tool_name, "", false),
             quick: false,
             command: false,
+            device_subtitle,
         };
     }
     if is_question_tool(tool_name) {
@@ -1368,11 +1401,9 @@ pub fn assess_bot_approval(
             preview: "有个问题等你确认".to_owned(),
             quick: false,
             command: false,
+            device_subtitle,
         };
     }
-
-    let parsed_args = serde_json::from_str::<Value>(arguments_json).ok();
-    let args_obj = parsed_args.as_ref().and_then(Value::as_object);
 
     if is_plan_tool(tool_name) {
         let title = args_obj
@@ -1384,6 +1415,7 @@ pub fn assess_bot_approval(
             preview: format_approval_line("plan.propose", &title, false),
             quick: false,
             command: false,
+            device_subtitle,
         };
     }
 
@@ -1402,6 +1434,7 @@ pub fn assess_bot_approval(
                 preview: format_approval_line(tool_name, "", false),
                 quick: false,
                 command: false,
+                device_subtitle,
             };
         }
         let has_extra_shell_keys = args_obj.is_none_or(|m| {
@@ -1411,7 +1444,7 @@ pub fn assess_bot_approval(
                 }
                 match k.as_str() {
                     "action" => v.as_str() != Some(tool_name),
-                    "deviceId" => !tool_name.to_ascii_lowercase().starts_with("device."),
+                    "deviceId" => !is_device_tool,
                     "command" | "description" | "reason" | "timeout" | "run_in_background"
                     | "risk" | "riskReason" => false,
                     // Note: Bot approvals have no CLI session cwd, so non-empty cwd/env/etc. -> false.
@@ -1429,7 +1462,10 @@ pub fn assess_bot_approval(
                     tool: tool_name,
                     raw_operation: Some(&raw_cmd),
                     preview: &display,
-                    truncated: cleaned.truncated || has_extra_shell_keys || ambiguous_argv,
+                    truncated: cleaned.truncated
+                        || has_extra_shell_keys
+                        || ambiguous_argv
+                        || missing_device_subtitle,
                     masked: cleaned.masked,
                     extra_permissions,
                     has_secret: false,
@@ -1441,6 +1477,7 @@ pub fn assess_bot_approval(
                     preview: display,
                     quick,
                     command: true,
+                    device_subtitle,
                 };
             }
         }
@@ -1449,6 +1486,7 @@ pub fn assess_bot_approval(
             preview: format_approval_line(tool_name, "", false),
             quick: false,
             command: false,
+            device_subtitle,
         };
     }
 
@@ -1501,7 +1539,7 @@ pub fn assess_bot_approval(
             if k == "action" && v.as_str() == Some(tool_name) {
                 return false;
             }
-            if k == "deviceId" && tool_name.to_ascii_lowercase().starts_with("device.") {
+            if k == "deviceId" && is_device_tool {
                 return false;
             }
             if shown_key == Some(k.as_str()) {
@@ -1520,6 +1558,7 @@ pub fn assess_bot_approval(
                 || safe_op != r.trim()
         });
     let truncated = has_hidden_params
+        || missing_device_subtitle
         || raw_op.is_some_and(|r| r.trim().ends_with('…'))
         || preview.ends_with('…');
 
@@ -1540,6 +1579,7 @@ pub fn assess_bot_approval(
         preview,
         quick,
         command: false,
+        device_subtitle,
     }
 }
 
@@ -1849,12 +1889,14 @@ mod tests {
             "device.exec",
             r#"{"action":"device.exec","deviceId":"dev1","command":"cargo test --lib"}"#,
             "{}",
+            Some("开发机"),
         );
         assert_eq!(bot_ok.preview, "cargo test --lib");
+        assert_eq!(bot_ok.device_subtitle.as_deref(), Some("开发机"));
         assert!(bot_ok.quick);
         assert!(bot_ok.command);
 
-        let bot_empty = assess_bot_approval(&masks, "device.exec", "{}", "{}");
+        let bot_empty = assess_bot_approval(&masks, "device.exec", "{}", "{}", Some("开发机"));
         assert_eq!(bot_empty.preview, "需要执行终端命令，允许吗？");
         assert!(!bot_empty.quick);
         assert!(!bot_empty.command);
@@ -1862,8 +1904,9 @@ mod tests {
         let bot_secret_env = assess_bot_approval(
             &masks,
             "device.exec",
-            r#"{"action":"device.exec","command":"npm test","secretEnv":{"TOK":"sec_abcdefghijkl.token"}}"#,
+            r#"{"action":"device.exec","deviceId":"dev1","command":"npm test","secretEnv":{"TOK":"sec_abcdefghijkl.token"}}"#,
             "{}",
+            Some("开发机"),
         );
         assert_eq!(bot_secret_env.preview, "需要执行终端命令，允许吗？");
         assert!(!bot_secret_env.quick);
@@ -1872,8 +1915,9 @@ mod tests {
         let bot_multiline = assess_bot_approval(
             &masks,
             "device.exec",
-            r#"{"action":"device.exec","command":"echo 1\necho 2"}"#,
+            r#"{"action":"device.exec","deviceId":"dev1","command":"echo 1\necho 2"}"#,
             "{}",
+            Some("开发机"),
         );
         assert!(!bot_multiline.quick);
         assert!(bot_multiline.command);
@@ -1883,6 +1927,7 @@ mod tests {
             "plan.propose",
             r#"{"action":"plan.propose","title":"重构计划"}"#,
             "{}",
+            None,
         );
         assert!(!bot_plan.quick);
         assert!(!bot_plan.command);
@@ -1890,8 +1935,9 @@ mod tests {
         let bot_mismatch = assess_bot_approval(
             &masks,
             "device.exec",
-            r#"{"action":"device.exec","command":"npm test"}"#,
+            r#"{"action":"device.exec","deviceId":"dev1","command":"npm test"}"#,
             r#"{"secretOriginMismatch":true}"#,
+            Some("开发机"),
         );
         assert!(!bot_mismatch.quick);
         assert_eq!(bot_mismatch.kind, "secret");
@@ -2073,6 +2119,7 @@ mod tests {
             "device.exec",
             r#"{"action":"device.exec","deviceId":"dev1","command":"npm test","env":{"A":"1"}}"#,
             "{}",
+            Some("开发机"),
         );
         assert!(!bot_env.quick);
         let bot_cwd = assess_bot_approval(
@@ -2080,7 +2127,53 @@ mod tests {
             "device.exec",
             r#"{"action":"device.exec","deviceId":"dev1","command":"npm test","cwd":"/etc"}"#,
             "{}",
+            Some("开发机"),
         );
         assert!(!bot_cwd.quick);
+    }
+
+    #[test]
+    fn bot_device_approval_requires_clean_device_subtitle_for_quick() {
+        let masks = Masks::default();
+        // device.exec without deviceId cannot identify which machine -> MUST NOT be quick.
+        let no_dev_id = assess_bot_approval(
+            &masks,
+            "device.exec",
+            r#"{"action":"device.exec","command":"npm test"}"#,
+            "{}",
+            Some("开发机"),
+        );
+        assert!(
+            !no_dev_id.quick,
+            "device.* approval without deviceId must NOT be quick"
+        );
+        assert_eq!(no_dev_id.device_subtitle, None);
+
+        // Missing or unparseable/redacted device name -> quick=false, device_subtitle=None.
+        for bad_name in [None, Some(""), Some("10.0.1.5"), Some("dev-a1b2c3d4"), Some("host.internal.example")] {
+            let got = assess_bot_approval(
+                &masks,
+                "device.exec",
+                r#"{"action":"device.exec","deviceId":"dev1","command":"npm test"}"#,
+                "{}",
+                bad_name,
+            );
+            assert!(
+                !got.quick,
+                "device.exec with bad/missing device name {bad_name:?} must NOT be quick"
+            );
+            assert_eq!(got.device_subtitle, None);
+        }
+
+        // Valid device name (including .local stripped via mobile_device_subtitle) -> quick=true & subtitle set.
+        let clean = assess_bot_approval(
+            &masks,
+            "device.exec",
+            r#"{"action":"device.exec","deviceId":"dev1","command":"npm test"}"#,
+            "{}",
+            Some("Office MacBook.local"),
+        );
+        assert!(clean.quick);
+        assert_eq!(clean.device_subtitle.as_deref(), Some("Office MacBook"));
     }
 }

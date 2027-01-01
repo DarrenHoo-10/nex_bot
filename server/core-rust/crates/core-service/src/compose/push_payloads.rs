@@ -251,13 +251,14 @@ impl Authoritative {
             &row.tool_name,
             &row.arguments_json,
             &row.authorization_snapshot_json,
+            row.device_name.as_deref(),
         );
         let body = assessed.preview;
         let look = bot_look(tx, &row.bot_id).await?;
         Ok(Some(sounds.payload(
             Alert {
                 title: &title,
-                subtitle: None,
+                subtitle: assessed.device_subtitle.as_deref(),
                 body: &body,
                 look: look.as_deref(),
                 stage: Some("needs_you"),
@@ -774,6 +775,7 @@ impl Authoritative {
                 &row.tool_name,
                 &row.arguments_json,
                 &row.authorization_snapshot_json,
+                row.device_name.as_deref(),
             );
             let mut req = json!({
                 "id": row.id,

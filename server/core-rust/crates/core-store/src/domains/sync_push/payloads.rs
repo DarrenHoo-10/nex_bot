@@ -23,6 +23,7 @@ pub struct PushApprovalAlert {
     pub tool_name: String,
     pub arguments_json: String,
     pub authorization_snapshot_json: String,
+    pub device_name: Option<String>,
 }
 
 pub struct PushReplyAlert {
@@ -87,6 +88,7 @@ pub struct PushActivityApproval {
     pub job_id: Option<String>,
     pub job_title: Option<String>,
     pub routine_name: Option<String>,
+    pub device_name: Option<String>,
 }
 
 pub struct PushActivityJob {
@@ -177,11 +179,22 @@ impl<M: Send> PgTx<M> {
         let wid = self.context().wid();
         let row = sqlx::query(
             "SELECT a.id, a.argument_hash, b.id AS bot_id, b.name AS bot_name,
-                    t.tool_name, t.arguments_json, t.authorization_snapshot_json
+                    t.tool_name, t.arguments_json, t.authorization_snapshot_json,
+                    d.name AS device_name
              FROM app.approvals a
              JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
              JOIN app.tasks tk ON (tk.wid,tk.id)=(t.wid,t.task_id)
              JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+             LEFT JOIN app.devices d ON d.wid=t.wid
+               AND t.tool_name LIKE 'device.%'
+               AND d.status <> 'revoked'
+               AND d.id = CASE
+                 WHEN pg_input_is_valid(t.arguments_json, 'jsonb')
+                      AND jsonb_typeof(t.arguments_json::jsonb) = 'object'
+                      AND NULLIF(btrim(t.arguments_json::jsonb->>'deviceId'), '') IS NOT NULL
+                 THEN btrim(t.arguments_json::jsonb->>'deviceId')
+                 ELSE NULL
+               END
              WHERE a.wid=$1 AND a.id=$2 AND a.status='pending' AND a.expires_at>$3
                AND tk.ended_at IS NULL AND b.status='active'
                AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=t.conversation_id)
@@ -208,6 +221,7 @@ impl<M: Send> PgTx<M> {
                 .try_get::<Option<String>, _>("authorization_snapshot_json")
                 .map_err(db_error)?
                 .unwrap_or_default(),
+            device_name: row.try_get("device_name").map_err(db_error)?,
         }))
     }
 
@@ -617,13 +631,24 @@ impl<M: Send> PgTx<M> {
         let rows = sqlx::query(
             "SELECT a.id, a.argument_hash, a.created_at, t.bot_id, t.tool_name,
                     t.arguments_json, t.authorization_snapshot_json, b.name AS bot_name,
-                    j.id AS job_id, j.title AS job_title, o.name AS routine_name
+                    j.id AS job_id, j.title AS job_title, o.name AS routine_name,
+                    d.name AS device_name
              FROM app.approvals a
              JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
              JOIN app.tasks tk ON (tk.wid,tk.id)=(t.wid,t.task_id)
              JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
              LEFT JOIN app.agent_jobs j ON j.wid=t.wid AND j.conversation_id=t.conversation_id AND j.stopped_at IS NULL
              LEFT JOIN app.routine_occurrences o ON o.wid=t.wid AND o.task_id=t.task_id
+             LEFT JOIN app.devices d ON d.wid=t.wid
+               AND t.tool_name LIKE 'device.%'
+               AND d.status <> 'revoked'
+               AND d.id = CASE
+                 WHEN pg_input_is_valid(t.arguments_json, 'jsonb')
+                      AND jsonb_typeof(t.arguments_json::jsonb) = 'object'
+                      AND NULLIF(btrim(t.arguments_json::jsonb->>'deviceId'), '') IS NOT NULL
+                 THEN btrim(t.arguments_json::jsonb->>'deviceId')
+                 ELSE NULL
+               END
              WHERE a.wid=$1 AND a.status='pending' AND a.expires_at>$2 AND tk.ended_at IS NULL
                AND b.status='active'
                AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=t.conversation_id)
@@ -653,6 +678,7 @@ impl<M: Send> PgTx<M> {
                     job_id: row.try_get("job_id").map_err(db_error)?,
                     job_title: row.try_get("job_title").map_err(db_error)?,
                     routine_name: row.try_get("routine_name").map_err(db_error)?,
+                    device_name: row.try_get("device_name").map_err(db_error)?,
                 })
             })
             .collect()

@@ -3,10 +3,10 @@ use regex::Regex;
 use std::{collections::HashMap, sync::LazyLock};
 
 pub(super) async fn cards(tx: &mut PgRead, key: &VaultKey) -> Result<Value> {
-    let mut rows = tx.state_approval_cards(key).await?;
+    let entries = tx.state_approval_cards(key).await?;
     let masks = tx.vault_masks(key).await?;
     let mut labels = HashMap::new();
-    if rows.iter().any(|r| {
+    if entries.iter().any(|(r, _)| {
         r["arguments_json"]
             .as_str()
             .is_some_and(|s| s.contains("sec_"))
@@ -25,14 +25,19 @@ pub(super) async fn cards(tx: &mut PgRead, key: &VaultKey) -> Result<Value> {
             }
         }
     }
-    for row in &mut rows {
+    let mut rows = Vec::with_capacity(entries.len());
+    for (mut row, device_name) in entries {
         let raw_args = row["arguments_json"].as_str().ok_or(CoreError::Internal)?;
         let tool_name = row["tool_name"].as_str().ok_or(CoreError::Internal)?;
         let auth_snap = row["authorization_snapshot_json"]
             .as_str()
             .unwrap_or("{}");
         let assessed = core_domain::domains::sync_push::preview::assess_bot_approval(
-            &masks, tool_name, raw_args, auth_snap,
+            &masks,
+            tool_name,
+            raw_args,
+            auth_snap,
+            device_name.as_deref(),
         );
         let mut args: Value =
             serde_json::from_str(raw_args).map_err(|_| CoreError::Internal)?;
@@ -41,6 +46,7 @@ pub(super) async fn cards(tx: &mut PgRead, key: &VaultKey) -> Result<Value> {
         row["quick"] = json!(assessed.quick);
         row["command"] = json!(assessed.command);
         row["mobile_preview"] = json!(assessed.preview);
+        rows.push(row);
     }
     Ok(json!({"approvals":rows}))
 }

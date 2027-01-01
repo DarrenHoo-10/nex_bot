@@ -2589,3 +2589,148 @@ async fn card_resolved_in_flight_immediately_queues_withdraw_on_result() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn bot_device_approval_db_lookup_and_subtitle() {
+    use core_domain::domains::{sync_push::preview::assess_bot_approval, vault::Masks};
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let now = now_ms();
+        let exp = now + 600_000;
+        let h64 = "c".repeat(64);
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                   VALUES(app.current_wid(),'b1','personal','local-owner','active','运维助手',1);
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                   VALUES(app.current_wid(),'c1','b1','local-owner','open','对话');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+                   VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',{now},{exp});
+                 INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                   VALUES(app.current_wid(),'rs1','personal','local-owner','c1','b1','k','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                   VALUES(app.current_wid(),'run1','t1','personal','local-owner','c1','b1','rs1',1,'w','m',1,'m','active',1);
+                 INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,revoked_at,version,connection) VALUES
+                   (app.current_wid(),'dev-ok','personal','local-owner','开发机.local','macos','1','bound','[]',1,NULL,1,'11111111-1111-1111-1111-111111111111'),
+                   (app.current_wid(),'dev-ip','personal','local-owner','10.0.0.5','linux','1','bound','[]',1,NULL,1,'22222222-2222-2222-2222-222222222222'),
+                   (app.current_wid(),'dev-rev','personal','local-owner','旧电脑','macos','1','revoked','[]',1,{now},1,NULL);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at) VALUES
+                   (app.current_wid(),'tc-ok','t1','run1','personal','local-owner','c1','b1','rs1','e1','p1','device.exec','1','device','dev-ok','{{\"action\":\"device.exec\",\"deviceId\":\"dev-ok\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc-ip','t1','run1','personal','local-owner','c1','b1','rs1','e2','p2','device.exec','1','device','dev-ip','{{\"action\":\"device.exec\",\"deviceId\":\"dev-ip\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc-rev','t1','run1','personal','local-owner','c1','b1','rs1','e3','p3','device.exec','1','device','dev-rev','{{\"action\":\"device.exec\",\"deviceId\":\"dev-rev\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc-miss','t1','run1','personal','local-owner','c1','b1','rs1','e4','p4','device.exec','1','device','dev-none','{{\"action\":\"device.exec\",\"deviceId\":\"dev-none\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now});
+                 INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at,version) VALUES
+                   (app.current_wid(),'apr-ok','tc-ok','personal','local-owner','{h64}',1,'pending',{now},{exp},1),
+                   (app.current_wid(),'apr-ip','tc-ip','personal','local-owner','{h64}',1,'pending',{now},{exp},1),
+                   (app.current_wid(),'apr-rev','tc-rev','personal','local-owner','{h64}',1,'pending',{now},{exp},1),
+                   (app.current_wid(),'apr-miss','tc-miss','personal','local-owner','{h64}',1,'pending',{now},{exp},1);"
+            ),
+        )
+        .await;
+
+        let masks = Masks::default();
+        let sounds = apns::Sounds::default();
+        let mut read = store.read(&ctx).await.unwrap();
+
+        // 1. Known bound device -> subtitle "等你批准 · 开发机", quick=true, category=nexbot.approval.
+        let ok_row = read.push_approval_alert("apr-ok", now).await.unwrap().unwrap();
+        let ok_assessed = assess_bot_approval(
+            &masks,
+            &ok_row.tool_name,
+            &ok_row.arguments_json,
+            &ok_row.authorization_snapshot_json,
+            ok_row.device_name.as_deref(),
+        );
+        assert!(ok_assessed.quick);
+        assert_eq!(ok_assessed.device_subtitle.as_deref(), Some("开发机"));
+        let ok_payload = sounds
+            .payload(
+                apns::Alert {
+                    title: &ok_row.bot_name,
+                    subtitle: ok_assessed.device_subtitle.as_deref(),
+                    body: &ok_assessed.preview,
+                    look: None,
+                    stage: Some("needs_you"),
+                    request: Some(apns::AlertRequest {
+                        id: &ok_row.id,
+                        kind: ok_assessed.kind,
+                        quick: ok_assessed.quick,
+                        command: ok_assessed.command,
+                        hash: Some(&ok_row.argument_hash),
+                    }),
+                    quiet: false,
+                    target: apns::Target::Bot {
+                        id: &ok_row.bot_id,
+                        approval: true,
+                        urgent: false,
+                        reminder: false,
+                        report: false,
+                    },
+                },
+                "sess-1",
+                "approval:apr-ok",
+                now,
+            )
+            .unwrap();
+        let ok_json: Value = serde_json::from_str(&ok_payload.body).unwrap();
+        assert_eq!(ok_json["aps"]["alert"]["subtitle"], "等你批准 · 开发机");
+        assert_eq!(ok_json["aps"]["category"], "nexbot.approval");
+        assert_eq!(ok_json["request"]["quick"], true);
+
+        // 2. IP-only name, revoked device, and unknown deviceId -> subtitle "等你批准", quick=false, category=nexbot.message.
+        for apr_id in ["apr-ip", "apr-rev", "apr-miss"] {
+            let row = read.push_approval_alert(apr_id, now).await.unwrap().unwrap();
+            let assessed = assess_bot_approval(
+                &masks,
+                &row.tool_name,
+                &row.arguments_json,
+                &row.authorization_snapshot_json,
+                row.device_name.as_deref(),
+            );
+            assert!(!assessed.quick, "{apr_id} without clean device name must NOT be quick");
+            assert_eq!(assessed.device_subtitle, None, "{apr_id}");
+            let payload = sounds
+                .payload(
+                    apns::Alert {
+                        title: &row.bot_name,
+                        subtitle: assessed.device_subtitle.as_deref(),
+                        body: &assessed.preview,
+                        look: None,
+                        stage: Some("needs_you"),
+                        request: Some(apns::AlertRequest {
+                            id: &row.id,
+                            kind: assessed.kind,
+                            quick: assessed.quick,
+                            command: assessed.command,
+                            hash: Some(&row.argument_hash),
+                        }),
+                        quiet: false,
+                        target: apns::Target::Bot {
+                            id: &row.bot_id,
+                            approval: true,
+                            urgent: false,
+                            reminder: false,
+                            report: false,
+                        },
+                    },
+                    "sess-1",
+                    &format!("approval:{apr_id}"),
+                    now,
+                )
+                .unwrap();
+            let body: Value = serde_json::from_str(&payload.body).unwrap();
+            assert_eq!(body["aps"]["alert"]["subtitle"], "等你批准", "{apr_id}");
+            assert_eq!(body["aps"]["category"], "nexbot.message", "{apr_id}");
+            assert_eq!(body["request"]["quick"], false, "{apr_id}");
+        }
+    })
+    .await;
+}
