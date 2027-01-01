@@ -1,10 +1,13 @@
 import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLI_ACCOUNT_LIMITS, type CliSessionWire } from "../../../shared/cli-agents.ts";
+import { removeApiFiles } from "./account-api.ts";
 import { createAccountQuotaProbe } from "./account-quota.ts";
 import {
+  AccountConfigError,
   CLAUDE_STRIP_ENV_VARS,
   CliAccountManager,
   HOST_AUTH_STRIP_ENV_VARS,
@@ -928,5 +931,273 @@ describe("Antigravity CLI account isolation and probing", () => {
     expect(view.weekly).toBeUndefined();
     expect(execSpy).not.toHaveBeenCalled();
     manager.dispose();
+  });
+});
+
+describe("account removal ordering and busy-file retry", () => {
+  const fsError = (code: string, target: string): NodeJS.ErrnoException =>
+    Object.assign(new Error(`${code}: cannot unlink '${target}'`), { code });
+
+  const seedImportedPool = () => {
+    const dir = path.join(root, ".config", "agy-rotate-client");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(dir, "config.json"),
+      JSON.stringify({ server: "https://pool.example.test", machine_id: "m-test-1" }),
+    );
+    writeFileSync(path.join(dir, "machine.token"), "tok-synthetic-pool\n");
+  };
+
+  const makeManager = (extra: Partial<ConstructorParameters<typeof CliAccountManager>[0]> = {}) =>
+    new CliAccountManager({
+      store,
+      dataDir: path.join(root, "data"),
+      homedir: root,
+      env: {},
+      findCli: async () => null,
+      systemProxy: async () => ({}),
+      checkApi: async () => ({ ok: true, models: [] }),
+      removeRetryDelaysMs: [1, 1, 1],
+      ...extra,
+    });
+
+  it("retries transient EBUSY / EPERM locks and removes the account once deletion succeeds", async () => {
+    seedImportedPool();
+    let attempts = 0;
+    const onChanged = vi.fn();
+    const manager = makeManager({
+      onChanged,
+      removeFile: async (target) => {
+        attempts += 1;
+        if (attempts === 1) throw fsError("EBUSY", target);
+        if (attempts === 2) throw fsError("EPERM", target);
+        await rm(target, { force: true });
+      },
+    });
+    const view = await manager.upsert(
+      { engine: "agy", name: "Pool Transient", agyPool: { gatewayUrl: "https://pool.example.test", importLocal: true } },
+      { probe: false },
+    );
+    const poolFile = path.join(root, "data", "cli-accounts", "agy", view.id, "pool.json");
+    expect(existsSync(poolFile)).toBe(true);
+    onChanged.mockClear();
+
+    expect(await manager.remove(view.id)).toBe(true);
+    expect(attempts).toBe(3);
+    expect(existsSync(poolFile)).toBe(false);
+    expect(store.getAccount(view.id)).toBeNull();
+    expect(manager.listViews().some((acc) => acc.id === view.id)).toBe(false);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    manager.dispose();
+  });
+
+  it("keeps the account record on persistent EACCES lock with no path in the error, then removes cleanly on retry", async () => {
+    seedImportedPool();
+    let locked = true;
+    let attempts = 0;
+    const onChanged = vi.fn();
+    const manager = makeManager({
+      onChanged,
+      removeRetryDelaysMs: [1, 2, 3],
+      removeFile: async (target) => {
+        attempts += 1;
+        if (locked) throw fsError("EACCES", target);
+        await rm(target, { force: true });
+      },
+    });
+    const view = await manager.upsert(
+      { engine: "agy", name: "Pool Locked", agyPool: { gatewayUrl: "https://pool.example.test", importLocal: true } },
+      { probe: false },
+    );
+    const poolFile = path.join(root, "data", "cli-accounts", "agy", view.id, "pool.json");
+    expect(existsSync(poolFile)).toBe(true);
+    onChanged.mockClear();
+
+    let caught: unknown;
+    try {
+      await manager.remove(view.id);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AccountConfigError);
+    expect((caught as AccountConfigError).code).toBe("conflict");
+    expect((caught as AccountConfigError).message).toBe("凭证文件被占用，请重试");
+    expect((caught as AccountConfigError).message).not.toContain(root);
+    expect((caught as AccountConfigError).message).not.toContain("pool.json");
+    expect(attempts).toBe(4); // 1 initial attempt + 3 retries
+    expect(existsSync(poolFile)).toBe(true);
+    expect(store.getAccount(view.id)).not.toBeNull();
+    expect(manager.listViews().some((acc) => acc.id === view.id)).toBe(true);
+    expect(onChanged).not.toHaveBeenCalled();
+
+    locked = false;
+    expect(await manager.remove(view.id)).toBe(true);
+    expect(attempts).toBe(5);
+    expect(existsSync(poolFile)).toBe(false);
+    expect(store.getAccount(view.id)).toBeNull();
+    expect(manager.listViews().some((acc) => acc.id === view.id)).toBe(false);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    manager.dispose();
+  });
+
+  it("throws immediately without retrying on non-busy fs errors and keeps the account record", async () => {
+    seedImportedPool();
+    let attempts = 0;
+    const manager = makeManager({
+      removeFile: async (target) => {
+        attempts += 1;
+        throw fsError("EIO", target);
+      },
+    });
+    const view = await manager.upsert(
+      { engine: "agy", name: "Pool EIO", agyPool: { gatewayUrl: "https://pool.example.test", importLocal: true } },
+      { probe: false },
+    );
+    const poolFile = path.join(root, "data", "cli-accounts", "agy", view.id, "pool.json");
+
+    let caught: unknown;
+    try {
+      await manager.remove(view.id);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AccountConfigError);
+    expect((caught as AccountConfigError).message).not.toContain(root);
+    expect((caught as AccountConfigError).message).not.toContain("pool.json");
+    expect(attempts).toBe(1);
+    expect(existsSync(poolFile)).toBe(true);
+    expect(store.getAccount(view.id)).not.toBeNull();
+    manager.dispose();
+  });
+
+  it("checks onBeforeRemove and assertIdleBeforeCommit before touching any credential files", async () => {
+    seedImportedPool();
+    const order: string[] = [];
+    const removeFile = vi.fn(async (target: string) => {
+      order.push("removeFile");
+      await rm(target, { force: true });
+    });
+    const manager = makeManager({ removeFile });
+    const view = await manager.upsert(
+      { engine: "agy", name: "Pool Busy Session", agyPool: { gatewayUrl: "https://pool.example.test", importLocal: true } },
+      { probe: false },
+    );
+    const poolFile = path.join(root, "data", "cli-accounts", "agy", view.id, "pool.json");
+
+    await expect(
+      manager.remove(view.id, {
+        onBeforeRemove: async () => {
+          order.push("onBeforeRemove");
+        },
+        assertIdleBeforeCommit: () => {
+          order.push("assertIdleBeforeCommit");
+          throw new Error("active session");
+        },
+      }),
+    ).rejects.toThrow("active session");
+    expect(order).toEqual(["onBeforeRemove", "assertIdleBeforeCommit"]);
+    expect(removeFile).not.toHaveBeenCalled();
+    expect(existsSync(poolFile)).toBe(true);
+    expect(store.getAccount(view.id)).not.toBeNull();
+
+    // Passing idle checks executes hooks in order, then removes files, then deletes the DB row.
+    order.length = 0;
+    const removeAccountSpy = vi.spyOn(store, "removeAccount");
+    removeAccountSpy.mockImplementation((id) => {
+      order.push("store.removeAccount");
+      return CliLocalStore.prototype.removeAccount.call(store, id);
+    });
+    expect(
+      await manager.remove(view.id, {
+        onBeforeRemove: async () => {
+          order.push("onBeforeRemove");
+        },
+        assertIdleBeforeCommit: () => {
+          order.push("assertIdleBeforeCommit");
+        },
+      }),
+    ).toBe(true);
+    removeAccountSpy.mockRestore();
+    expect(order).toEqual(["onBeforeRemove", "assertIdleBeforeCommit", "removeFile", "store.removeAccount"]);
+    expect(existsSync(poolFile)).toBe(false);
+    manager.dispose();
+  });
+
+  it("preserves Codex API credentials when auth.json is locked, succeeds on retry, and still blocks built-in removal", async () => {
+    let lockAuth = true;
+    const manager = makeManager({
+      removeFile: async (target) => {
+        if (lockAuth && path.basename(target) === "auth.json") throw fsError("EBUSY", target);
+        await rm(target, { force: true });
+      },
+    });
+    await expect(manager.remove("default:agy")).rejects.toMatchObject({
+      code: "not_found",
+      message: "无法移除默认或不存在的账号",
+    });
+
+    const view = await manager.upsert(
+      { engine: "codex", name: "Codex Locked", api: { baseUrl: "https://api.example.test/v1", key: "sk-synthetic-0000000001234" } },
+      { probe: false },
+    );
+    const resolved = manager.resolveById(view.id, "codex")!;
+    const authFile = path.join(resolved.effectiveDir, "auth.json");
+    const apiFile = path.join(root, "data", "cli-accounts", "codex", view.id, "api.json");
+    expect(existsSync(authFile)).toBe(true);
+    expect(existsSync(apiFile)).toBe(true);
+
+    await expect(manager.remove(view.id)).rejects.toMatchObject({
+      code: "conflict",
+      message: "凭证文件被占用，请重试",
+    });
+    expect(existsSync(authFile)).toBe(true);
+    expect(existsSync(apiFile)).toBe(true);
+    expect(store.getAccount(view.id)).not.toBeNull();
+
+    lockAuth = false;
+    expect(await manager.remove(view.id)).toBe(true);
+    expect(existsSync(authFile)).toBe(false);
+    expect(existsSync(apiFile)).toBe(false);
+    expect(store.getAccount(view.id)).toBeNull();
+    manager.dispose();
+  });
+
+  it("removeApiFiles does not follow symlinks or descend into CLI subdirectories", async () => {
+    const dir = path.join(root, "api-dir");
+    const nested = path.join(dir, "home");
+    const outside = path.join(root, "outside");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(path.join(dir, "api.json"), '{"key":"k"}');
+    writeFileSync(path.join(nested, "keep.json"), '{"keep":true}');
+    writeFileSync(path.join(outside, "target.json"), '{"outside":true}');
+
+    let fileLinkCreated = false;
+    let dirLinkCreated = false;
+    try {
+      symlinkSync(path.join(outside, "target.json"), path.join(dir, "link.json"));
+      fileLinkCreated = true;
+    } catch {
+      // Skip where symlink creation is restricted.
+    }
+    const dirLink = path.join(root, "api-dir-link");
+    try {
+      symlinkSync(outside, dirLink, process.platform === "win32" ? "junction" : "dir");
+      dirLinkCreated = true;
+    } catch {
+      // Skip where symlink creation is restricted.
+    }
+
+    await removeApiFiles(dir);
+    expect(existsSync(path.join(dir, "api.json"))).toBe(false);
+    expect(existsSync(path.join(nested, "keep.json"))).toBe(true);
+    if (fileLinkCreated) {
+      expect(existsSync(path.join(dir, "link.json"))).toBe(true);
+      expect(existsSync(path.join(outside, "target.json"))).toBe(true);
+    }
+    if (dirLinkCreated) {
+      await removeApiFiles(dirLink);
+      expect(existsSync(path.join(outside, "target.json"))).toBe(true);
+    }
   });
 });

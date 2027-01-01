@@ -26,6 +26,7 @@ import {
   checkAccountApi,
   claudeApiSettings,
   codexApiArgs,
+  isBusyFsError,
   readApiSecret,
   removeApiFiles,
   removeClaudeLaunchFiles,
@@ -33,6 +34,7 @@ import {
   writeApiSecret,
   writeCodexApiKey,
   type AccountApiSecret,
+  type RemoveFileOptions,
 } from "./account-api.ts";
 import { checkAgyPoolRegistration, loadAgyPoolToken, readImportedAgyPool, registerAgyPool, saveAgyPoolToken, type AgyPoolRegistration, AgyPoolError } from "./agy-pool.ts";
 import {
@@ -255,6 +257,10 @@ export interface AccountManagerOptions {
   checkApi?: typeof checkAccountApi;
   /** Test seam for Antigravity `usage --json` probing. */
   probeAgyUsage?: (opts: ProbeAgyUsageOptions) => Promise<AgyUsageProbeResult>;
+  /** Test seam for removing credential files during account removal. */
+  removeFile?: RemoveFileOptions["removeFile"];
+  /** Test seam for overriding retry delays when credential files are busy. */
+  removeRetryDelaysMs?: RemoveFileOptions["retryDelaysMs"];
 }
 
 interface CachedRuntime {
@@ -335,6 +341,14 @@ export class CliAccountManager {
 
   private poolTokenFile(id: string): string {
     return this.pathApi.join(this.accountDir("agy", id), "pool.json");
+  }
+
+  private removeFileOptions(): RemoveFileOptions | undefined {
+    if (!this.options.removeFile && !this.options.removeRetryDelaysMs) return undefined;
+    return {
+      ...(this.options.removeFile ? { removeFile: this.options.removeFile } : {}),
+      ...(this.options.removeRetryDelaysMs ? { retryDelaysMs: this.options.removeRetryDelaysMs } : {}),
+    };
   }
 
   private poolRequestOptions(timeoutMs?: number): {
@@ -1096,7 +1110,7 @@ export class CliAccountManager {
         } else {
           await removeApiFiles(secretDir).catch(() => {});
           if (input.engine === "codex" && resolved.managed) {
-            try { removeCodexApiKey(resolved.effectiveDir); } catch { /* ignore */ }
+            await removeCodexApiKey(resolved.effectiveDir).catch(() => {});
           }
         }
       };
@@ -1171,13 +1185,25 @@ export class CliAccountManager {
       }
       await opts?.onBeforeRemove?.(id);
       opts?.assertIdleBeforeCommit?.(id);
+      const removeOpts = this.removeFileOptions();
+      try {
+        if (existing.api) {
+          const resolvedCodex = existing.engine === "codex" ? this.resolveRow(existing) : null;
+          if (resolvedCodex) await removeCodexApiKey(resolvedCodex.effectiveDir, removeOpts);
+          await removeApiFiles(this.accountDir(existing.engine as CliAccountEngine, id), removeOpts);
+        }
+        if (existing.pool) {
+          await removeApiFiles(this.accountDir("agy", id), removeOpts);
+        }
+      } catch (error) {
+        if (isBusyFsError(error)) {
+          throw new AccountConfigError("conflict", "凭证文件被占用，请重试");
+        }
+        if (error instanceof AccountConfigError) throw error;
+        throw new AccountConfigError("conflict", "无法移除凭证文件，请重试");
+      }
       const removed = this.options.store.removeAccount(id);
       if (!removed) throw new AccountConfigError("not_found", "无法移除默认或不存在的账号");
-      if (existing.api) {
-        await removeApiFiles(this.accountDir(existing.engine as CliAccountEngine, id));
-        if (existing.engine === "codex") removeCodexApiKey(this.resolveRow(existing).effectiveDir);
-      }
-      if (existing.pool) await removeApiFiles(this.accountDir("agy", id));
       this.runtime.delete(id);
       this.invalidateCache(id);
       this.emit();
