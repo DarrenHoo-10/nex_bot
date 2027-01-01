@@ -267,6 +267,7 @@ impl PgWrite {
         }
         Ok(())
     }
+
     pub async fn team_control(
         &mut self,
         cipher: &WorkspaceCipher,
@@ -303,6 +304,7 @@ impl PgWrite {
                 message: "找不到该协作".into(),
             });
         }
+        let mut handoff_worker: Option<String> = None;
         match action {
             "pause" | "resume" => {
                 let pause = action == "pause";
@@ -350,13 +352,19 @@ impl PgWrite {
                 }
                 self.team_apply_run(&r, now, false).await?;
                 let result = self
-                    .team_stop(cipher, run, name, "用户停止", true, now)
+                    .team_stop_with_facts(cipher, run, name, "用户停止", true, now, Some(facts))
                     .await?;
                 if result["ok"] != true {
                     return Err(conflict(s(&result, "error")));
                 }
             }
             "retry" => self.team_retry(cipher, facts, &r, name, input, now).await?,
+            "handoff" => {
+                let result = self
+                    .team_worker_handoff(cipher, facts, &r, name, input, None, now)
+                    .await?;
+                handoff_worker = result["data"]["worker"].as_str().map(str::to_owned);
+            }
             "cancel" => self.team_cancel(cipher, run, now).await?,
             _ => return Err(CoreError::NotFound),
         }
@@ -367,6 +375,8 @@ impl PgWrite {
         );
         let view = self.team_view(&r, cipher, facts, false).await?;
         self.team_changed(now).await?;
-        Ok(json!({"run":view}))
+        let mut result = json!({"run":view});
+        if let Some(worker) = handoff_worker { result["worker"] = worker.into(); }
+        Ok(result)
     }
 }

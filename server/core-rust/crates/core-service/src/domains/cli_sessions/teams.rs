@@ -257,7 +257,7 @@ impl Hub {
         let cmd = call.command.as_str();
         if !matches!(
             cmd,
-            "devices" | "wake" | "models" | "agents" | "start" | "decide"
+            "devices" | "wake" | "models" | "agents" | "start" | "decide" | "handoff"
         ) {
             return Ok(());
         }
@@ -267,7 +267,7 @@ impl Hub {
             .filter(|d| d["online"] == true)
             .filter_map(|d| d["id"].as_str().map(str::to_owned))
             .collect();
-        let need_accounts = matches!(cmd, "models" | "agents" | "start");
+        let need_accounts = matches!(cmd, "models" | "agents" | "start" | "handoff");
         let (bound_devices, wake_map, accounts_map) = {
             let mut read = self.0.store.read(ctx).await?;
             let bound = if let Ok(g) = self.gateway() {
@@ -702,7 +702,7 @@ impl Hub {
                             if a["withdrawTeamOutbox"] == true {
                                 tx.cli_withdraw_team_pending(k, c).await?;
                             }
-                            ("stop_session", json!({"ref":split(k)?.1,"force":false}))
+                            ("stop_session", json!({"ref":split(k)?.1,"force":a["force"]==true}))
                         }
                     };
                     if op == "start" {
@@ -845,6 +845,9 @@ fn format_team_accounts(rows: &[Value]) -> Vec<Value> {
             });
             if let Some(status) = row["status"].as_str() {
                 out["status"] = json!(status);
+            }
+            if let Some(weekly) = row.get("weekly").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                out["weekly"] = weekly.clone();
             }
             if let Some(api) = row.get("api").and_then(Value::as_object) {
                 if let Some(host) = api
@@ -1062,6 +1065,35 @@ fn model_fetch_targets(
                     d["online"] == true && d["syncing"] != true && d["needsUpgrade"] != true
                 }) {
                     push_target(d, &engine, None);
+                }
+            }
+        }
+        "handoff" => {
+            let need_model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if need_model
+                && let Some(engine) = args
+                    .get("to")
+                    .or_else(|| args.get("engine"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+            {
+                let acct = args
+                    .get("account")
+                    .or_else(|| args.get("accountId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                for d in facts.devices.iter().filter(|d| {
+                    d["online"] == true && d["syncing"] != true && d["needsUpgrade"] != true
+                }) {
+                    let acc = resolve_team_account_id(d, &engine, acct);
+                    if acct.is_empty() || acc.is_some() {
+                        push_target(d, &engine, acc);
+                    }
                 }
             }
         }

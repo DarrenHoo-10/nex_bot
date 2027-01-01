@@ -36,6 +36,9 @@ impl PgWrite {
               AND d.sent_at=d.pending_result_sent AND x.hidden=0 AND x.state<>'stopped'
               AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused')
                  AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id)))
+              AND NOT EXISTS(SELECT FROM app.cli_team_handoffs h JOIN app.cli_team_runs r ON (r.wid,r.id)=(h.wid,h.run_id)
+                 WHERE h.wid=d.wid AND r.lead_key=d.session_key AND h.status IN ('requested','stopping','launching')
+                   AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id)))
             ORDER BY d.pending_result_due,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED)
             UPDATE app.bot_cli_dispatches d SET pending_result_due=$1+30000::bigint
             FROM due WHERE (d.wid,d.id)=(due.wid,due.id)

@@ -22,7 +22,11 @@ pub(super) const ELIGIBLE:&str="SELECT EXISTS(SELECT FROM app.cli_agent_sessions
  AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w JOIN app.cli_agent_outbox q ON q.wid=w.wid AND q.workbench_id=w.id
     WHERE w.wid=s.wid AND w.session_key=s.key AND q.status IN ('pending','claimed','uncertain'))
  AND NOT EXISTS(SELECT FROM app.cli_agent_queue_state WHERE wid=s.wid AND session_key=s.key AND paused=1)
- AND NOT EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=s.wid AND session_key=s.key AND (archived=1 OR deleted_at IS NOT NULL OR pending_handoff_json IS NOT NULL)))";
+ AND NOT EXISTS(SELECT FROM app.cli_agent_workbench WHERE wid=s.wid AND session_key=s.key AND (archived=1 OR deleted_at IS NOT NULL OR pending_handoff_json IS NOT NULL))
+ AND NOT EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=s.wid AND w.session_key=s.key
+    AND (w.status='stopped' OR w.review_replaced_by IS NOT NULL
+      OR EXISTS(SELECT FROM app.cli_team_handoffs h WHERE h.wid=w.wid AND h.old_worker_id=w.id
+        AND h.status IN ('requested','stopping')))))";
 
 pub struct Task {
     pub attempt: i64,

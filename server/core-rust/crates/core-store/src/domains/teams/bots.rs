@@ -857,7 +857,10 @@ impl PgWrite {
                 result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),
                 delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0
              WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2
-               AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
+               AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id)))
+               AND NOT EXISTS(SELECT FROM app.cli_team_handoffs h JOIN app.cli_team_runs r ON (r.wid,r.id)=(h.wid,h.run_id)
+                 WHERE h.wid=d.wid AND r.lead_key=d.session_key AND h.status IN ('requested','stopping','launching')
+                   AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
             session,
             turn,
             sent,

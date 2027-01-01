@@ -81,6 +81,7 @@ describe("git info", () => {
     expect(info.branch).toBe("main");
     expect(info.head).toBeTruthy();
     expect(info.files).toEqual(["dirty.txt"]);
+    expect(info.fileStatuses).toEqual([{ status: "A", path: "dirty.txt" }]);
     expect(info.added).toBe(1);
     expect(info.removed).toBe(0);
   });

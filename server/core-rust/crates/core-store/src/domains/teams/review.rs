@@ -18,13 +18,20 @@ fn hint(name: &str, g: &V, reason: &str) -> String {
     } else {
         "实现尚未完成，".into()
     };
+    let lead = if !failed && reason.contains(" 停下：") {
+        format!("{reason}\n{name} {progress}审查没能进行，需裁决。")
+    } else {
+        format!(
+            "{name} {progress}{}，需裁决。原因：{reason}",
+            if failed {
+                "审查没通过"
+            } else {
+                "审查没能进行"
+            }
+        )
+    };
     format!(
-        "{name} {progress}{}，需裁决。原因：{reason}\n运行 nex decide {name} {} --assignment {}。\n{}{}",
-        if failed {
-            "审查没通过"
-        } else {
-            "审查没能进行"
-        },
+        "{lead}\n运行 nex decide {name} {} --assignment {}。\n{}{}",
         if limited {
             "accept|cancel"
         } else {
@@ -122,6 +129,11 @@ impl PgWrite {
             session
         );
         if let Some(w) = member.as_str() {
+            exec!(
+                self,
+                "UPDATE app.cli_team_workers SET stop_json=NULL WHERE wid=app.current_wid() AND id=$1 AND stop_json IS NOT NULL",
+                w
+            );
             exec!(
                 self,
                 "UPDATE app.cli_team_dispatches SET nudged_turn=NULL,nudge_due=NULL WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",
@@ -360,7 +372,28 @@ impl PgWrite {
         let owner = s(g, "implementer");
         let run = s(g, "run_id");
         let reviewer = s(g, "reviewer");
+        if self.team_has_stopping_handoff(run, owner, reviewer).await? {
+            if !g["stalled_at"].is_null() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET stalled_at=NULL WHERE wid=app.current_wid() AND implementer=$1",
+                    owner
+                );
+            }
+            return Ok(());
+        }
         let author = self.team_member(owner).await?;
+        let needs_decision = g["phase"] == "needs_decision";
+        if needs_decision && (g["action"].is_null() || author["status"] != "active") {
+            if !g["stalled_at"].is_null() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET stalled_at=NULL WHERE wid=app.current_wid() AND implementer=$1",
+                    owner
+                );
+            }
+            return Ok(());
+        }
         let critic = self.team_member(reviewer).await?;
         let session = facts
             .sessions
@@ -428,43 +461,81 @@ impl PgWrite {
             }
             return Ok(());
         }
-        let since = g["stalled_at"].as_i64().unwrap_or(now);
-        if now - since >= 600000 {
-            if reviewing {
-                self.team_retire(cipher, &critic, now).await?;
-                self.team_review_error(cipher, g, "审查流程停滞超时：投递未确认", now)
-                    .await?;
-            } else {
-                self.team_end_review(cipher, g, true, now).await?;
-                self.team_notice(cipher, run, "审查流程停滞超时：空闲且未收到有效汇报", now)
-                    .await?;
+        if needs_decision {
+            if !g["stalled_at"].is_null() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET stalled_at=NULL WHERE wid=app.current_wid() AND implementer=$1",
+                    owner
+                );
             }
-            return Ok(());
+        } else {
+            let since = g["stalled_at"].as_i64().unwrap_or(now);
+            if now - since >= 600000 {
+                if reviewing {
+                    self.team_retire(cipher, &critic, now).await?;
+                    self.team_review_error(cipher, g, "审查流程停滞超时：投递未确认", now)
+                        .await?;
+                } else {
+                    self.team_end_review(cipher, g, true, now).await?;
+                    self.team_notice(cipher, run, "审查流程停滞超时：空闲且未收到有效汇报", now)
+                        .await?;
+                }
+                return Ok(());
+            }
+            if g["stalled_at"].is_null() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET stalled_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    owner,
+                    now
+                );
+            }
+            if g["action"].is_null() {
+                if idle(active)
+                    && now - since >= 10000
+                    && matches!(s(&last, "status"), "delivered" | "read")
+                {
+                    let task = self.team_task(target).await?;
+                    let turn = active["turn"].as_i64().unwrap_or(0);
+                    if exec!(
+                        self,
+                        "UPDATE app.cli_team_dispatches SET nudged_turn=$2 WHERE wid=app.current_wid() AND id=$1 AND status='running' AND pending_end_turn IS NULL AND nudged_turn IS DISTINCT FROM $2",
+                        s(&task, "assignment_id"),
+                        turn
+                    ) > 0
+                    {
+                        self.team_mail(cipher,run,json!({"sender":"nex","recipient":format!("worker:{target}"),"type":"notice","subject":"等待汇报","body":"[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate."}),now).await?;
+                    }
+                }
+                return Ok(());
+            }
         }
-        if g["stalled_at"].is_null() {
-            exec!(
-                self,
-                "UPDATE app.cli_team_reviews SET stalled_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
-                owner,
-                now
-            );
-        }
-        if g["action"].is_null() {
-            if idle(active)
-                && now - since >= 10000
-                && matches!(s(&last, "status"), "delivered" | "read")
-            {
-                let task = self.team_task(target).await?;
-                let turn = active["turn"].as_i64().unwrap_or(0);
+        if !reviewing
+            && g["action"] == "fix"
+            && author["status"] == "starting"
+            && author["session_key"].is_null()
+        {
+            let device_ready = facts.devices.iter().any(|d| {
+                d["id"] == author["device_id"] && d["online"] == true && d["syncing"] != true
+            });
+            if !device_ready {
+                return Ok(());
+            }
+            let current = self.team_task(owner).await?;
+            if current["status"] == "ready" && current["assignment_id"].is_null() {
                 if exec!(
                     self,
-                    "UPDATE app.cli_team_dispatches SET nudged_turn=$2 WHERE wid=app.current_wid() AND id=$1 AND status='running' AND pending_end_turn IS NULL AND nudged_turn IS DISTINCT FROM $2",
-                    s(&task, "assignment_id"),
-                    turn
-                ) > 0
-                {
-                    self.team_mail(cipher,run,json!({"sender":"nex","recipient":format!("worker:{target}"),"type":"notice","subject":"等待汇报","body":"[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate."}),now).await?;
+                    "UPDATE app.cli_team_reviews current_gate SET action=NULL,stalled_at=NULL,updated_at=$2
+                     WHERE wid=app.current_wid() AND implementer=$1 AND (to_jsonb(current_gate)-'stalled_at')=($3::jsonb-'stalled_at')",
+                    owner,
+                    now,
+                    g
+                ) == 0 {
+                    return Ok(());
                 }
+                self.team_launch(cipher, facts, owner, s(&current, "id"), json!({}), now)
+                    .await?;
             }
             return Ok(());
         }
@@ -559,30 +630,35 @@ impl PgWrite {
             return Ok(());
         }
         if reviewing && critic["session_key"].is_null() {
-            let task = id();
-            let spec = compact(
-                json!({"engine":critic["engine"],"deviceId":author["device_id"],"inTarget":"here","cwd":author["cwd"],"permissions":"full","model":critic["model"],"effort":critic["effort"]}),
-            );
             exec!(
                 self,
-                "UPDATE app.cli_team_workers SET cwd=$2,base_ref=$3 WHERE wid=app.current_wid() AND id=$1",
+                "UPDATE app.cli_team_workers SET cwd=$2,base_ref=coalesce(base_ref,$3) WHERE wid=app.current_wid() AND id=$1",
                 reviewer,
                 s(&author, "cwd"),
                 author["base_ref"].as_str()
             );
-            exec!(
-                self,
-                "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,status,rounds,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'审查',$4,$5,$6,'ready',1,$7,$7)",
-                &task,
-                run,
-                reviewer,
-                s(&critic, "title"),
-                cipher.encrypt(&text)?,
-                spec.to_string(),
-                now
-            );
-            self.team_launch(cipher, facts, reviewer, &task, json!({}), now)
-                .await?;
+            if prior["status"] == "ready" && prior["assignment_id"].is_null() {
+                self.team_launch(cipher, facts, reviewer, s(&prior, "id"), json!({}), now)
+                    .await?;
+            } else {
+                let task = id();
+                let spec = compact(
+                    json!({"engine":critic["engine"],"deviceId":author["device_id"],"inTarget":"here","cwd":author["cwd"],"permissions":"full","model":critic["model"],"effort":critic["effort"],"reuse":"never"}),
+                );
+                exec!(
+                    self,
+                    "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,status,rounds,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'审查',$4,$5,$6,'ready',1,$7,$7)",
+                    &task,
+                    run,
+                    reviewer,
+                    s(&critic, "title"),
+                    cipher.encrypt(&text)?,
+                    spec.to_string(),
+                    now
+                );
+                self.team_launch(cipher, facts, reviewer, &task, json!({}), now)
+                    .await?;
+            }
         } else {
             let t = if reviewing { &prior } else { &current };
             self.team_follow_up(cipher, t, target, &text, now).await?;

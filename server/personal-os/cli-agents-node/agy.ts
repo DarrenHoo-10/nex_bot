@@ -21,7 +21,7 @@ import { workerAccountRoot } from "./agy-pi-worker-space.ts";
 import { agyWorkerDirectory, createAgyWorkerProfile, forgetAgyWorker, recordAgyWorker, removeAgyWorkerProfile } from "./agy-worker.ts";
 import { ElicitationAnswerError, elicitationContent, elicitationFields, elicitationQuestions } from "./agy-elicitation.ts";
 import {
-  agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
+  agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyTurnErrorSinceSync, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
   type AgyNativeSession, type AgyRecord, type AgyWriters,
 } from "./agy-native.ts";
 import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
@@ -186,6 +186,7 @@ interface Turn {
   cancelled?: boolean;
   completed: boolean;
   error?: string;
+  midTurnError?: string;
   version: number;
   items: CliItem[];
   calls: Map<string, Extract<CliItem, { kind: "tool" }>>;
@@ -204,15 +205,31 @@ interface Request {
   announced: boolean;
 }
 
-function safeError(error: unknown): string {
-  const message = error instanceof Error ? error.message : "";
+function extractAgyError(value: unknown): string {
+  if (typeof value === "string") return value;
+  const rec = agyRecord(value);
+  const base = agyString(rec.message) || agyString(rec.error) || agyString(rec.details);
+  const data = typeof rec.data === "string"
+    ? rec.data
+    : agyString(agyRecord(rec.data).message) || agyString(agyRecord(rec.data).details);
+  if (data && !base.includes(data)) return base ? `${base}: ${data}` : data;
+  return base;
+}
+
+export function safeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : extractAgyError(error);
   if (/账号池令牌已失效|账号池额度已用尽|账号池无法连接|账号池未接入/.test(message)) return message;
   if ((error instanceof AgyAcpError && error.rpcCode === -32000 && /auth/i.test(message)) || /sign.?in|authenticat|logged in|invalid_grant|oauth/i.test(message)) {
     return "请先在该电脑运行 agy 登录 Google";
   }
-  // Service errors sometimes embed URLs with sign-in or request tokens.
-  if (/https?:\/\/|token=|authorization:/i.test(message)) return "Antigravity CLI 请求失败";
-  return clipUnits(message.replace(/\s+/g, " ").trim(), CLI_LIMITS.turnError) || "Antigravity CLI 请求失败";
+  // Strip sign-in/request URLs and inline credentials without discarding quota/reset diagnostics.
+  const sanitized = message
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\b(?:access_token|refresh_token|id_token|token|key|secret)=[^\s&;]+/gi, "")
+    .replace(/\bauthorization:\s*\S+(?:\s+\S+)?/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clipUnits(sanitized, CLI_LIMITS.turnError) || "Antigravity CLI 请求失败";
 }
 
 function operationError(error: unknown): AgyError {
@@ -2547,12 +2564,24 @@ export class AgyRuntime {
     if (error) {
       const poolErr = session.acp?.poolProxy?.lastError?.();
       turn.error = poolErr ? poolErr.message : safeError(error);
+    } else if (response.error !== undefined) {
+      const msg = extractAgyError(response.error);
+      if (msg) turn.error = safeError(msg);
+    }
+    if (!turn.error && turn.midTurnError) {
+      turn.error = turn.midTurnError;
     }
     if (response.stopReason === "cancelled") {
       turn.stopping = true;
       turn.cancelled = true;
     }
-    if (turn.waiting <= 0) this.endTurn(session, turn);
+    if (turn.waiting <= 0) {
+      if (!turn.stopping && !turn.error && session.id) {
+        const found = agyTurnErrorSinceSync(session.dir, session.id, turn.baseUnit);
+        if (found) turn.error = safeError(found);
+      }
+      this.endTurn(session, turn);
+    }
   }
 
   private endTurn(session: Session, turn: Turn): void {
@@ -2656,6 +2685,9 @@ export class AgyRuntime {
         rawInput: update.rawInput,
         rawOutput: update.rawOutput,
       });
+    } else if (update.sessionUpdate === "error" || update.error !== undefined) {
+      const message = extractAgyError(update.error ?? update.content ?? update);
+      if (message) turn.midTurnError = safeError(message);
     } else return;
     turn.version++;
   }

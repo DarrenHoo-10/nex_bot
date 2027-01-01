@@ -932,10 +932,10 @@ export interface CliError {
  * `probe`: the executor looks for its CLIs again on request (`probe`), so one installed since it connected shows up.
  * `accountApi`: an account can be a custom endpoint and key, kept on that computer (`account_upsert.api`).
  * `accountShell`: the executor reads such configurations from the user's shell aliases (`account_shell_scan`), and `agyPool` enables the AGY account-pool form. */
-export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "workerHistoryV1" | "team" | "teamResumeV1" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell" | "agyPool";
+export type CliFeature = "search" | "launchOptions" | "attach" | "models" | "dirs" | "permissions" | "inboxSteer" | "permissionModes" | "skills" | "gitBranch" | "sessionManage" | "workerHistoryV1" | "team" | "teamHandoff" | "teamResumeV1" | "files" | "probe" | "conversation" | "compact" | "regenerate" | "dispatchChecks" | "forkAt" | "accounts" | "harnesses" | "terminalRecovery" | "harnessUpgrade5m" | "ossAttach" | "claudeSettings" | "harnessInstall" | "accountApi" | "accountShell" | "agyPool";
 /** `permissions`: the executor takes CliLaunchOptions.permissions and starts new sessions with full access unless told "ask".
  * `permissionModes`: it also takes each CLI's other permission modes (cliPermissionModes); without it only "full" and "ask". */
-export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "workerHistoryV1", "team", "teamResumeV1", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell", "agyPool"];
+export const CLI_FEATURES: readonly CliFeature[] = ["search", "launchOptions", "attach", "models", "dirs", "permissions", "inboxSteer", "permissionModes", "skills", "gitBranch", "sessionManage", "workerHistoryV1", "team", "teamHandoff", "teamResumeV1", "files", "probe", "conversation", "compact", "regenerate", "dispatchChecks", "forkAt", "accounts", "harnesses", "terminalRecovery", "harnessUpgrade5m", "ossAttach", "claudeSettings", "harnessInstall", "accountApi", "accountShell", "agyPool"];
 
 /** Where a branch ends: the reply it was made from (`itemId`) and that reply's turn (`turnId`, as items carry it).
  * Only sent to executors that list `forkAt`; without it a branch carries the whole session. */
@@ -1454,6 +1454,8 @@ export interface CliGitInfo {
   head?: string;
   /** changed files, porcelain names relative to the worktree */
   files?: string[];
+  /** changed files with git status codes (e.g. "M", "A", "D", "??") */
+  fileStatuses?: Array<{ status: string; path: string }>;
   added?: number;
   removed?: number;
   /** set when source is "failed": the short reason, no absolute paths */

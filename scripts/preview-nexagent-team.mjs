@@ -21,9 +21,23 @@ function teamCardText(meta, body = "") {
 const LEAD_1 = `${DEVICE_ID}:claude:lead-rate-limit`;
 const W_AGY_1 = `${DEVICE_ID}:agy:worker-agy-1`;
 const W_CODEX_1 = `${DEVICE_ID}:codex:worker-codex-1`;
+const W_CLAUDE_TAKEOVER = `${DEVICE_ID}:claude:worker-claude-2`;
+const W_AGY_AUTH = `${DEVICE_ID}:agy:worker-agy-auth`;
+const W_CODEX_SILENT = `${DEVICE_ID}:codex:worker-codex-silent`;
+const W_CLAUDE_BUSY = `${DEVICE_ID}:claude:worker-claude-busy`;
 const W_CLAUDE_TEST = `${DEVICE_ID}:claude:worker-claude-1`;
 const W_HIST_1 = `${DEVICE_ID}:codex:hist-research-1`;
 const W_HIST_2 = `${DEVICE_ID}:agy:hist-bench-1`;
+
+const QUOTA_RESET_AT = (() => {
+  const target = new Date(NOW);
+  target.setHours(3, 12, 0, 0);
+  if (target.getTime() <= NOW) target.setDate(target.getDate() + 1);
+  return target.getTime();
+})();
+
+export const PREVIEW_COLLAB_DISPATCH_ID = "collab-a2a-login";
+export const PREVIEW_COLLAB_LEAD_KEY = LEAD_1;
 
 const LEAD_2 = `${DEVICE_ID}:claude:lead-cache-compare`;
 const W_CMP_A = `${DEVICE_ID}:agy:cmp-agy-1`;
@@ -148,7 +162,7 @@ let sessions = [
     repoRoot: "D:\\ProgrammingProjects\\nex_bot",
     title: "实现登录限流中间件",
     gitBranch: "team/login-rate-limit/agy-1",
-    state: "running",
+    state: "idle",
     liveIn: "background",
     sendVia: "acp",
     model: "gemini-4-neon",
@@ -167,13 +181,85 @@ let sessions = [
     repoRoot: "D:\\ProgrammingProjects\\nex_bot",
     title: "审查登录限流",
     gitBranch: "team/login-rate-limit/agy-1",
-    state: "idle",
+    state: "stopped",
     liveIn: "nexbot",
     terminal: "pane-codex-1",
     sendVia: "terminal",
     model: "gpt-6.2-sol",
     context: { used: 31_500, window: 200_000 },
     lastActivityAt: min(2),
+    hidden: false,
+    online: true,
+  },
+  {
+    key: W_CLAUDE_TAKEOVER,
+    deviceId: DEVICE_ID,
+    engine: "claude",
+    nativeId: "worker-claude-2",
+    configDir: "~/.claude",
+    cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+    repoRoot: "D:\\ProgrammingProjects\\nex_bot",
+    title: "审查登录限流（接手）",
+    gitBranch: "team/login-rate-limit/agy-1",
+    state: "running",
+    liveIn: "nexbot",
+    terminal: "pane-claude-2",
+    sendVia: "terminal",
+    model: "opus",
+    context: { used: 18_400, window: 200_000 },
+    lastActivityAt: min(0.3),
+    hidden: false,
+    online: true,
+  },
+  {
+    key: W_AGY_AUTH,
+    deviceId: DEVICE_ID,
+    engine: "agy",
+    nativeId: "worker-agy-auth",
+    configDir: "~/.gemini",
+    cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+    repoRoot: "D:\\ProgrammingProjects\\nex_bot",
+    title: "验证异常登录响应头",
+    gitBranch: "team/login-rate-limit/agy-1",
+    state: "stopped",
+    liveIn: "background",
+    sendVia: "acp",
+    model: "gemini-4-neon",
+    lastActivityAt: min(3),
+    hidden: false,
+    online: true,
+  },
+  {
+    key: W_CODEX_SILENT,
+    deviceId: DEVICE_ID,
+    engine: "codex",
+    nativeId: "worker-codex-silent",
+    configDir: "~/.codex",
+    cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+    repoRoot: "D:\\ProgrammingProjects\\nex_bot",
+    title: "压测并发登录限流",
+    gitBranch: "team/login-rate-limit/agy-1",
+    state: "idle",
+    liveIn: "nexbot",
+    model: "gpt-6.2-sol",
+    lastActivityAt: min(4),
+    hidden: false,
+    online: true,
+  },
+  {
+    key: W_CLAUDE_BUSY,
+    deviceId: DEVICE_ID,
+    engine: "claude",
+    nativeId: "worker-claude-busy",
+    configDir: "~/.claude",
+    cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+    repoRoot: "D:\\ProgrammingProjects\\nex_bot",
+    title: "补写限流配置迁移",
+    gitBranch: "team/login-rate-limit/agy-1",
+    state: "idle",
+    liveIn: "nexbot",
+    model: "sonnet",
+    lastActivityAt: min(1.5),
     hidden: false,
     online: true,
   },
@@ -365,6 +451,10 @@ let workbench = [
   { id: "wb-lead-1", sessionKey: LEAD_1, deviceId: DEVICE_ID, engine: "claude", cwd: "D:\\ProgrammingProjects\\nex_bot", parentId: null, kind: "main", title: "登录接口限流方案", archived: false, deleted: false, version: 1, createdAt: hour(6), updatedAt: min(1) },
   { id: "wb-w-agy-1", sessionKey: W_AGY_1, deviceId: DEVICE_ID, engine: "agy", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1", parentId: "wb-lead-1", kind: "worker", title: "实现登录限流中间件", archived: false, deleted: false, version: 1, createdAt: min(15), updatedAt: min(0.5) },
   { id: "wb-w-codex-1", sessionKey: W_CODEX_1, deviceId: DEVICE_ID, engine: "codex", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1", parentId: "wb-lead-1", kind: "worker", title: "审查登录限流", archived: false, deleted: false, version: 1, createdAt: min(8), updatedAt: min(2) },
+  { id: "wb-w-claude-2", sessionKey: W_CLAUDE_TAKEOVER, deviceId: DEVICE_ID, engine: "claude", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1", parentId: "wb-lead-1", kind: "worker", title: "审查登录限流（接手）", archived: false, deleted: false, version: 1, createdAt: min(2), updatedAt: min(0.3) },
+  { id: "wb-w-agy-auth", sessionKey: W_AGY_AUTH, deviceId: DEVICE_ID, engine: "agy", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1", parentId: "wb-lead-1", kind: "worker", title: "验证异常登录响应头", archived: false, deleted: false, version: 1, createdAt: min(6), updatedAt: min(3) },
+  { id: "wb-w-codex-silent", sessionKey: W_CODEX_SILENT, deviceId: DEVICE_ID, engine: "codex", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1", parentId: "wb-lead-1", kind: "worker", title: "压测并发登录限流", archived: false, deleted: false, version: 1, createdAt: min(7), updatedAt: min(4) },
+  { id: "wb-w-claude-busy", sessionKey: W_CLAUDE_BUSY, deviceId: DEVICE_ID, engine: "claude", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1", parentId: "wb-lead-1", kind: "worker", title: "补写限流配置迁移", archived: false, deleted: false, version: 1, createdAt: min(5), updatedAt: min(1.5) },
   { id: "wb-w-claude-1", sessionKey: W_CLAUDE_TEST, deviceId: DEVICE_ID, engine: "claude", cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1", parentId: "wb-lead-1", kind: "worker", title: "补充 Redis 降级单测", archived: false, deleted: false, version: 1, createdAt: min(5), updatedAt: min(1.2) },
   { id: "wb-hist-1", sessionKey: W_HIST_1, deviceId: DEVICE_ID, engine: "codex", cwd: "D:\\ProgrammingProjects\\nex_bot", parentId: "wb-lead-1", kind: "worker", title: "调研滑动窗口与令牌桶", archived: false, deleted: false, version: 1, createdAt: hour(6), updatedAt: hour(5) },
   { id: "wb-hist-2", sessionKey: W_HIST_2, deviceId: DEVICE_ID, engine: "agy", cwd: "D:\\ProgrammingProjects\\nex_bot", parentId: "wb-lead-1", kind: "worker", title: "编写压测基线脚本", archived: false, deleted: false, version: 1, createdAt: hour(5.5), updatedAt: hour(4.5) },
@@ -400,7 +490,12 @@ let teamRuns = [
         title: "实现登录限流中间件",
         permissions: "full",
         model: "gemini-4-neon",
-        status: "running",
+        status: "stopped",
+        phase: "needs_decision",
+        reviewRound: 1,
+        reviewRounds: 3,
+        stop: { kind: "quota", text: "额度用完", resetsAt: QUOTA_RESET_AT },
+        canHandoff: true,
         context: { used: 42_000, window: 200_000 },
         createdAt: min(15),
         updatedAt: min(0.5),
@@ -416,11 +511,85 @@ let teamRuns = [
         title: "审查登录限流",
         permissions: "readonly",
         model: "gpt-6.2-sol",
-        status: "reported",
+        status: "stopped",
+        handedTo: "claude-2",
+        canHandoff: false,
         findingsCount: 2,
         context: { used: 31_500, window: 200_000 },
         createdAt: min(8),
         updatedAt: min(2),
+      },
+      {
+        id: "wk-claude-2",
+        runId: "team_run_login_2",
+        name: "claude-2",
+        engine: "claude",
+        sessionKey: W_CLAUDE_TAKEOVER,
+        cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+        role: "审查",
+        title: "审查登录限流（接手）",
+        permissions: "readonly",
+        model: "opus",
+        status: "running",
+        takenFrom: "codex-1",
+        canHandoff: true,
+        phase: "reviewing",
+        reviewRound: 2,
+        reviewRounds: 3,
+        context: { used: 18_400, window: 200_000 },
+        createdAt: min(2),
+        updatedAt: min(0.3),
+      },
+      {
+        id: "wk-agy-auth",
+        runId: "team_run_login_2",
+        name: "agy-auth",
+        engine: "agy",
+        sessionKey: W_AGY_AUTH,
+        cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+        role: "测试",
+        title: "验证异常登录响应头",
+        permissions: "ask",
+        model: "gemini-4-neon",
+        status: "stopped",
+        stop: { kind: "auth", text: "登录已失效，需重新登录或换人" },
+        canHandoff: true,
+        createdAt: min(6),
+        updatedAt: min(3),
+      },
+      {
+        id: "wk-codex-silent",
+        runId: "team_run_login_2",
+        name: "codex-silent",
+        engine: "codex",
+        sessionKey: W_CODEX_SILENT,
+        cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+        role: "压测",
+        title: "压测并发登录限流",
+        permissions: "full",
+        model: "gpt-6.2-sol",
+        status: "stopped",
+        stop: { kind: "no_report", text: "本轮正常结束但未汇报结果" },
+        canHandoff: true,
+        createdAt: min(7),
+        updatedAt: min(4),
+      },
+      {
+        id: "wk-claude-busy",
+        runId: "team_run_login_2",
+        name: "claude-busy",
+        engine: "claude",
+        sessionKey: W_CLAUDE_BUSY,
+        cwd: "D:\\ProgrammingProjects\\.nexbot-worktrees\\nex_bot\\team-login-agy-1",
+        role: "迁移",
+        title: "补写限流配置迁移",
+        permissions: "full",
+        model: "sonnet",
+        status: "stopped",
+        stop: { kind: "network", text: "网络连接中断" },
+        canHandoff: true,
+        createdAt: min(5),
+        updatedAt: min(1.5),
       },
       {
         id: "wk-claude-1",
@@ -434,6 +603,7 @@ let teamRuns = [
         permissions: "ask",
         model: "sonnet",
         status: "waiting",
+        canHandoff: true,
         context: { used: 24_800, window: 200_000 },
         createdAt: min(5),
         updatedAt: min(1.2),
@@ -830,6 +1000,70 @@ const transcripts = {
       }),
     },
   ],
+  [W_CLAUDE_TAKEOVER]: [
+    {
+      kind: "user",
+      id: "wtk-1",
+      ts: min(2),
+      text: teamCardText({
+        kind: "task",
+        heading: "主会话 → Claude · 接手审查",
+        subtitle: "接手 codex-1 审查登录限流",
+        actorEngine: "claude",
+        sourceSessionKey: LEAD_1,
+        role: "审查",
+      }, "已接手 `codex-1` 的第 2 轮审查，继续核对代理头校验与本地降级桶边界。"),
+    },
+    { kind: "tool", id: "wtk-t1", ts: min(0.5), name: "Read", input: "server/auth/rate-limit.ts", status: "running" },
+  ],
+  [W_AGY_AUTH]: [
+    {
+      kind: "user",
+      id: "wau-1",
+      ts: min(6),
+      text: teamCardText({
+        kind: "task",
+        heading: "主会话 · 任务派发",
+        subtitle: "验证异常登录响应头",
+        actorEngine: "claude",
+        sourceSessionKey: LEAD_1,
+        role: "测试",
+      }, "校验 429 响应的 Retry-After 和 X-RateLimit-Remaining 响应头。"),
+    },
+    { kind: "notice", id: "wau-n1", ts: min(3), level: "error", text: "登录已失效，需重新登录或换人" },
+  ],
+  [W_CODEX_SILENT]: [
+    {
+      kind: "user",
+      id: "wsi-1",
+      ts: min(7),
+      text: teamCardText({
+        kind: "task",
+        heading: "主会话 · 任务派发",
+        subtitle: "压测并发登录限流",
+        actorEngine: "claude",
+        sourceSessionKey: LEAD_1,
+        role: "压测",
+      }, "运行 50 并发压测并汇报 P99 耗时。"),
+    },
+    { kind: "assistant", id: "wsi-a1", ts: min(4), replyPhase: "final", text: "压测脚本跑完了，P99 在 16ms 左右。" },
+  ],
+  [W_CLAUDE_BUSY]: [
+    {
+      kind: "user",
+      id: "wbu-1",
+      ts: min(5),
+      text: teamCardText({
+        kind: "task",
+        heading: "主会话 · 任务派发",
+        subtitle: "补写限流配置迁移",
+        actorEngine: "claude",
+        sourceSessionKey: LEAD_1,
+        role: "迁移",
+      }, "补充 trustedProxies 配置项默认值与迁移脚本。"),
+    },
+    { kind: "tool", id: "wbu-t1", ts: min(1.5), name: "edit_file", input: "server/config/rate-limit.ts", status: "running" },
+  ],
   [W_CLAUDE_TEST]: [
     {
       kind: "user",
@@ -927,6 +1161,159 @@ const transcripts = {
     { kind: "user", id: "wf-2", ts: hour(1.5), text: teamCardText({ kind: "report", heading: "AGY · 汇报失败", actorEngine: "agy", outcome: "failed" }, "缺少 `PAY_SANDBOX_SECRET`，无法连接沙箱环境。") },
   ],
 };
+
+const PREVIEW_ENGINE_SHORT = { claude: "Claude", codex: "Codex", agy: "AGY", pi: "Pi", zcode: "ZCode" };
+let previewCollabBotId = "bot-1";
+const handoffReceiptByKey = new Map();
+let handoffCounter = 3;
+
+const previewCollaboration = {
+  id: PREVIEW_COLLAB_DISPATCH_ID,
+  botId: previewCollabBotId,
+  title: "登录接口限流方案",
+  status: "running",
+  lead: { type: "session", sessionKey: LEAD_1 },
+  members: [
+    {
+      name: "lead",
+      lead: true,
+      engine: "claude",
+      role: "把关",
+      sessionKey: LEAD_1,
+      status: "running",
+      activity: "盯着限流实现和复查",
+      round: 1,
+    },
+    {
+      name: "agy-1",
+      lead: false,
+      runId: "team_run_login_2",
+      engine: "agy",
+      role: "实现",
+      sessionKey: W_AGY_1,
+      status: "stopped",
+      phase: "needs_decision",
+      reviewRound: 1,
+      reviewRounds: 3,
+      stop: { kind: "quota", text: "额度用完", resetsAt: QUOTA_RESET_AT },
+      canHandoff: true,
+      activity: "修代理头校验与本地桶过期对齐",
+      round: 2,
+    },
+    {
+      name: "codex-1",
+      lead: false,
+      runId: "team_run_login_2",
+      engine: "codex",
+      role: "审查",
+      sessionKey: W_CODEX_1,
+      status: "stopped",
+      handedTo: "claude-2",
+      canHandoff: false,
+      activity: "提了 2 个问题",
+      round: 1,
+      findings: 2,
+    },
+    {
+      name: "claude-2",
+      lead: false,
+      runId: "team_run_login_2",
+      engine: "claude",
+      role: "审查",
+      sessionKey: W_CLAUDE_TAKEOVER,
+      status: "running",
+      takenFrom: "codex-1",
+      canHandoff: true,
+      phase: "reviewing",
+      reviewRound: 2,
+      reviewRounds: 3,
+      activity: "在核对降级切换边界",
+      round: 2,
+    },
+    {
+      name: "agy-auth",
+      lead: false,
+      runId: "team_run_login_2",
+      engine: "agy",
+      role: "测试",
+      sessionKey: W_AGY_AUTH,
+      status: "stopped",
+      stop: { kind: "auth", text: "登录已失效，需重新登录或换人" },
+      canHandoff: true,
+      activity: "验证异常登录响应头",
+      round: 1,
+    },
+    {
+      name: "codex-silent",
+      lead: false,
+      runId: "team_run_login_2",
+      engine: "codex",
+      role: "压测",
+      sessionKey: W_CODEX_SILENT,
+      status: "stopped",
+      stop: { kind: "no_report", text: "本轮正常结束但未汇报结果" },
+      canHandoff: true,
+      activity: "压测并发登录限流",
+      round: 1,
+    },
+    {
+      name: "claude-busy",
+      lead: false,
+      runId: "team_run_login_2",
+      engine: "claude",
+      role: "迁移",
+      sessionKey: W_CLAUDE_BUSY,
+      status: "stopped",
+      stop: { kind: "network", text: "网络连接中断" },
+      canHandoff: true,
+      activity: "补写限流配置迁移",
+      round: 1,
+    },
+  ],
+  requests: [],
+  question: null,
+  steps: [
+    { id: "st-1", member: "lead", engine: "claude", kind: "lead", state: "done", label: "拆方案", startedAt: min(16), endedAt: min(15) },
+    { id: "st-2", member: "agy-1", engine: "agy", kind: "work", state: "stopped", label: "额度用完", startedAt: min(15), endedAt: min(0.5) },
+    { id: "st-3", member: "codex-1", engine: "codex", kind: "review", state: "done", label: "提了 2 处", startedAt: min(8), endedAt: min(2) },
+    { id: "st-4", member: "claude-2", engine: "claude", kind: "review", state: "active", label: "Codex → Claude 接手", startedAt: min(2), endedAt: null },
+  ],
+  next: "修完后复查",
+  changes: { files: 3, additions: 186, deletions: 14 },
+  createdAt: min(18),
+  endedAt: null,
+};
+
+export function registerPreviewCollaborations(botId) {
+  previewCollabBotId = botId;
+  previewCollaboration.botId = botId;
+}
+
+function handoffSuggestionsFor(worker) {
+  const all = [
+    { engine: "codex", accountId: "acc_3", accountName: "默认" },
+    { engine: "claude", accountId: "acc_1", accountName: "默认" },
+    { engine: "claude", accountId: "acc_2", accountName: "GLM" },
+    { engine: "agy", accountId: "acc_4", accountName: "默认" },
+  ];
+  return all.sort((a, b) => Number(a.engine === worker.engine) - Number(b.engine === worker.engine));
+}
+
+function handoffBriefFor(worker) {
+  return [
+    `原任务：${worker.title}`,
+    `工作目录：${worker.cwd}`,
+    "主控补充：优先校验 trustedProxies 列表，降级本地桶按窗口截止时间对齐。",
+    "未解决审查意见：",
+    "1. [高] server/auth/rate-limit.ts:84 X-Forwarded-For 未校验可信代理列表。",
+    "2. [中] server/auth/rate-limit.ts:129 Redis 降级切换未重置本地桶过期计时器。",
+    "旧工人最后进展：已完成 Redis Lua 滑动窗口脚本与 14 条基础单测，正准备修改上述两处。",
+    "未提交文件清单（3 个）：",
+    "- server/auth/rate-limit.ts",
+    "- server/auth/login-route.ts",
+    "- server/auth/rate-limit.test.ts",
+  ].join("\n");
+}
 
 const clients = new Set();
 
@@ -1077,6 +1464,177 @@ async function handleApi(req, res) {
     broadcastSnapshot();
     json(res, 200, { run });
     return true;
+  }
+  const workerHandoff = /^\/api\/cli-agents\/teams\/([^/]+)\/workers\/([^/]+)\/handoff$/.exec(p);
+  if (workerHandoff) {
+    const [, rawId, rawName] = workerHandoff;
+    const runId = decodeURIComponent(rawId);
+    const workerName = decodeURIComponent(rawName);
+    const run = teamRuns.find((entry) => entry.id === runId);
+    const worker = run?.workers.find((entry) => entry.name === workerName);
+    if (!run || !worker) { json(res, 404, { error: "工人不存在" }); return true; }
+    if (req.method === "GET") {
+      json(res, 200, {
+        brief: handoffBriefFor(worker),
+        files: 3,
+        suggestions: handoffSuggestionsFor(worker),
+      });
+      return true;
+    }
+    if (req.method === "POST") {
+      const body = await readBody(req);
+      const reqId = typeof body.requestId === "string" ? body.requestId.trim() : "";
+      const receiptKey = reqId ? `${runId}:${workerName}:${reqId}` : "";
+      if (receiptKey && handoffReceiptByKey.has(receiptKey)) {
+        json(res, 200, handoffReceiptByKey.get(receiptKey));
+        return true;
+      }
+      if (workerName === "claude-busy") {
+        json(res, 409, { error: "旧会话还在写入，请稍等停稳后再换人接手" });
+        return true;
+      }
+      if (worker.handedTo) {
+        json(res, 409, { error: `已经交给 ${worker.handedTo}，不能重复换人` });
+        return true;
+      }
+      if (run.status !== "active" && run.status !== "paused") {
+        json(res, 409, { error: "协作已结束，无法换人接手" });
+        return true;
+      }
+      const engine = typeof body.engine === "string" ? body.engine : "";
+      if (!["claude", "codex", "agy", "pi"].includes(engine)) {
+        json(res, 400, { error: "所选引擎当前不可用" });
+        return true;
+      }
+      const newWorkerName = `${engine}-${handoffCounter++}`;
+      const newNativeId = `handoff-${newWorkerName}-${Date.now().toString(36)}`;
+      const newKey = `${DEVICE_ID}:${engine}:${newNativeId}`;
+      const note = typeof body.note === "string" ? body.note.trim() : "";
+      const nowMs = Date.now();
+      const oldEngine = worker.engine;
+
+      delete worker.stop;
+      worker.handedTo = newWorkerName;
+      worker.canHandoff = false;
+      worker.status = "stopped";
+      worker.updatedAt = nowMs;
+
+      const nextWorker = {
+        id: `wk-${newWorkerName}`,
+        runId: run.id,
+        name: newWorkerName,
+        engine,
+        sessionKey: newKey,
+        cwd: worker.cwd,
+        role: worker.role,
+        title: worker.title,
+        permissions: worker.permissions,
+        status: "running",
+        takenFrom: worker.name,
+        canHandoff: true,
+        ...(worker.phase ? { phase: worker.phase === "needs_decision" ? "fixing" : worker.phase } : {}),
+        ...(worker.reviewRound !== undefined ? { reviewRound: worker.reviewRound } : {}),
+        ...(worker.reviewRounds !== undefined ? { reviewRounds: worker.reviewRounds } : {}),
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      };
+      run.workers.push(nextWorker);
+      run.updatedAt = nowMs;
+
+      sessions = [
+        ...sessions,
+        {
+          key: newKey,
+          deviceId: DEVICE_ID,
+          engine,
+          nativeId: newNativeId,
+          configDir: `~/.${engine}`,
+          cwd: worker.cwd,
+          repoRoot: "D:\\ProgrammingProjects\\nex_bot",
+          title: worker.title,
+          gitBranch: "team/login-rate-limit/agy-1",
+          state: "running",
+          liveIn: "nexbot",
+          sendVia: engine === "agy" ? "acp" : "terminal",
+          lastActivityAt: nowMs,
+          hidden: false,
+          online: true,
+        },
+      ];
+      workbench = [
+        ...workbench,
+        {
+          id: `wb-${newWorkerName}`,
+          sessionKey: newKey,
+          deviceId: DEVICE_ID,
+          engine,
+          cwd: worker.cwd,
+          parentId: "wb-lead-1",
+          kind: "worker",
+          title: worker.title,
+          archived: false,
+          deleted: false,
+          version: 1,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        },
+      ];
+      transcripts[newKey] = [
+        {
+          kind: "user",
+          id: `ho-${nowMs}`,
+          ts: nowMs,
+          text: teamCardText({
+            kind: "task",
+            heading: `主会话 → ${PREVIEW_ENGINE_SHORT[engine]} · 接手`,
+            subtitle: `接手 ${worker.name}：${worker.title}`,
+            actorEngine: "claude",
+            sourceSessionKey: LEAD_1,
+            role: worker.role,
+          }, `${handoffBriefFor(worker)}${note ? `\n\n补充说明：${note}` : ""}`),
+        },
+        { kind: "assistant", id: `ho-a-${nowMs}`, ts: nowMs + 100, replyPhase: "final", text: `已接手 ${worker.name} 的工作区和未提交改动，正在继续处理。` },
+      ];
+
+      if (run.id === "team_run_login_2") {
+        const oldMember = previewCollaboration.members.find((entry) => entry.name === worker.name);
+        if (oldMember) {
+          delete oldMember.stop;
+          oldMember.handedTo = newWorkerName;
+          oldMember.canHandoff = false;
+          oldMember.status = "stopped";
+        }
+        previewCollaboration.members.push({
+          name: newWorkerName,
+          lead: false,
+          runId: run.id,
+          engine,
+          role: worker.role ?? "实现",
+          sessionKey: newKey,
+          status: "running",
+          takenFrom: worker.name,
+          canHandoff: true,
+          activity: note ? `接手继续：${note}` : "正在接手继续推进",
+          round: (oldMember?.round ?? 1) + 1,
+        });
+        previewCollaboration.steps.push({
+          id: `st-handoff-${nowMs}`,
+          member: newWorkerName,
+          engine,
+          kind: "work",
+          state: "active",
+          label: `${PREVIEW_ENGINE_SHORT[oldEngine]} → ${PREVIEW_ENGINE_SHORT[engine]} 接手`,
+          startedAt: nowMs,
+          endedAt: null,
+        });
+      }
+
+      const result = { worker: newWorkerName };
+      if (receiptKey) handoffReceiptByKey.set(receiptKey, result);
+      broadcastSnapshot();
+      json(res, 200, result);
+      return true;
+    }
   }
   const workerStop = /^\/api\/cli-agents\/teams\/([^/]+)\/workers\/([^/]+)\/stop$/.exec(p);
   if (workerStop && req.method === "POST") {
@@ -1236,6 +1794,18 @@ async function handleApi(req, res) {
     json(res, 200, { outcome: "interrupted" });
     return true;
   }
+  if (p === "/api/bots/collaborations" && req.method === "GET") {
+    const botId = url.searchParams.get("botId");
+    const list = !botId || botId === previewCollaboration.botId ? [previewCollaboration] : [];
+    json(res, 200, { collaborations: list });
+    return true;
+  }
+  if (p === "/api/bots/collaborations/stop" && req.method === "POST") {
+    previewCollaboration.status = "cancelled";
+    previewCollaboration.endedAt = Date.now();
+    json(res, 200, { stopped: true });
+    return true;
+  }
   if (p === "/api/agents/messages") { json(res, 200, { messages: [], streaming: [], sync: makeState().sync, hasMore: false }); return true; }
   if (p === "/api/cli-agents/auto-approval/history") { json(res, 200, []); return true; }
   if (p === "/api/cli-agents/auto-approval") {
@@ -1246,12 +1816,16 @@ async function handleApi(req, res) {
   return false;
 }
 
-// The combined design preview uses only the simulated Agent endpoints. Bot,
-// settings and identity stay on its disposable Core.
+// The combined design preview uses simulated Agent endpoints and the A2A collaboration card.
 export const agentPage = `/personal.html?page=cli&select=${encodeURIComponent(LEAD_1)}`;
 export async function handleAgentRequest(req, res) {
   const pathname = req.url.split("?")[0];
-  if (pathname !== "/api/cli-agents" && !pathname.startsWith("/api/cli-agents/")) return false;
+  if (
+    pathname !== "/api/cli-agents"
+    && !pathname.startsWith("/api/cli-agents/")
+    && pathname !== "/api/bots/collaborations"
+    && !pathname.startsWith("/api/bots/collaborations/")
+  ) return false;
   return handleApi(req, res);
 }
 

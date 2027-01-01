@@ -103,10 +103,13 @@ impl PgWrite {
                 key,id)==true);
         }
         // A finished run may still have a deferred retirement. Match the
-        // exact attempt and session, including retries after a busy refusal.
-        let worker = retirement::worker_stop(op).then(|| s(op, "workerId"));
+        // exact attempt and session, including retries after a busy refusal,
+        // explicit force stops, and handoff stops.
+        let worker = (retirement::worker_stop(op) || retirement::force_worker_stop(op))
+            .then(|| s(op, "workerId"));
         let late = retirement::late_start(op);
-        require(worker.is_some() || late.is_some())?;
+        let handoff = op["handoffId"].is_string().then_some(id);
+        require(worker.is_some() || late.is_some() || handoff.is_some())?;
         require(one!(self,"SELECT to_jsonb(true) FROM app.cli_team_workers w
             JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
             LEFT JOIN app.cli_team_worker_pool p ON (p.wid,p.session_key)=(w.wid,$1)
@@ -121,6 +124,11 @@ impl PgWrite {
                 AND EXISTS(SELECT FROM app.cli_agent_sessions x WHERE x.wid=w.wid AND x.key=$1
                   AND x.device_id=w.device_id AND x.engine=w.engine
                   AND ($6::jsonb IS NULL OR jsonb_build_array(x.first_seen_at,x.account_id)=$6)))
+                OR ($7::text IS NOT NULL AND w.id=$8 AND w.session_key=$1
+                  AND EXISTS(SELECT FROM app.cli_team_handoffs h
+                    WHERE (h.wid,h.run_id,h.old_worker_id)=(w.wid,w.run_id,w.id)
+                      AND h.status IN ('requested','stopping')
+                      AND 'handoff-stop:'||h.request_id||':'||h.stop_attempts=$7))
                 OR EXISTS(SELECT FROM app.cli_team_dispatches d
                   JOIN app.cli_op_receipts proof ON proof.wid=d.wid AND proof.source_key='team:start:'||d.start_op_id
                   JOIN app.cli_agent_ops o ON (o.wid,o.id)=(proof.wid,proof.op_id)
@@ -138,10 +146,11 @@ impl PgWrite {
                 OR (p.id=w.pool_worker_id AND p.lead_key=r.lead_key
                   AND (p.state='disabled' OR p.state='bound' AND p.reserved_worker_id=w.id
                     AND p.pending_assignment_id IS NULL AND r.status<>'finished')))",
-            key,s(op,"runId"),worker,late,op["retireAt"].as_i64(),op.get("retireSession"))==true)
+            key,s(op,"runId"),worker,late,op["retireAt"].as_i64(),op.get("retireSession"),
+            handoff,s(op,"workerId"))==true)
     }
 
-    async fn team_live(&mut self, live: &V, key: &str) -> Result<()> {
+    async fn team_live(&mut self, live: &V, key: &str, allow_stopped: bool) -> Result<()> {
         let (dev, r) = session_key(key).ok_or(CoreError::Forbidden)?;
         let (engine, native) = session_ref(r).ok_or(CoreError::Forbidden)?;
         let (d, socket) = device(live, dev)?;
@@ -156,7 +165,8 @@ impl PgWrite {
                 && l["online"] == true
                 && l["hidden"] != true
                 && l["archived"] != true
-                && matches!(s(l, "state"), "idle" | "running" | "waiting")
+                && (matches!(s(l, "state"), "idle" | "running" | "waiting")
+                    || allow_stopped && s(l, "state") == "stopped")
                 && (l["managed"] != true || Uuid::parse_str(s(l, "sessionGeneration")).is_ok()),
         )?;
         self.cli_connected(dev, socket).await?;
@@ -164,18 +174,20 @@ impl PgWrite {
           'pooled',EXISTS(SELECT FROM app.cli_team_worker_pool p WHERE (p.wid,p.session_key)=(x.wid,x.key)))
           FROM app.cli_agent_sessions x LEFT JOIN app.cli_turn_end e ON (e.wid,e.session_key)=(x.wid,x.key)
           WHERE x.wid=app.current_wid() AND x.key=$1 AND x.device_id=$2 AND x.engine=$3 AND x.native_id=$4
-            AND x.hidden=0 AND x.state<>'stopped' AND NOT EXISTS(
+            AND x.hidden=0 AND ($5 OR x.state<>'stopped') AND NOT EXISTS(
              SELECT FROM app.cli_agent_workbench b WHERE b.wid=x.wid
               AND (b.session_key=x.key OR EXISTS(SELECT FROM app.cli_agent_workbench_segments g
                   WHERE (g.wid,g.workbench_id,g.session_key)=(b.wid,b.id,x.key)))
               AND (b.deleted_at IS NOT NULL OR b.archived<>0 OR b.session_key IS DISTINCT FROM x.key
                 OR b.active_account_id IS NOT NULL AND b.active_account_id IS DISTINCT FROM x.account_id
                 OR EXISTS(SELECT FROM app.cli_board_changes c WHERE (c.wid,c.workbench_id)=(b.wid,b.id))))
-          FOR SHARE OF x",key,dev,engine,native);
+          FOR SHARE OF x",key,dev,engine,native,allow_stopped);
         require(
             !row.is_null()
                 && row["account"] == l["accountId"]
-                && (row["pooled"] != true || l["managed"] == true)
+                && (row["pooled"] != true
+                    || l["managed"] == true
+                    || (allow_stopped && l["state"] == "stopped"))
                 && l["turn"]
                     .as_i64()
                     .is_some_and(|t| t == row["turn"].as_i64().unwrap_or(0)),
@@ -199,7 +211,7 @@ impl PgWrite {
                 session_key(caller).is_some_and(|(d, _)| d == dev)
                     && live["sessions"][caller]["managed"] == true,
             )?;
-            self.team_live(live, caller).await?;
+            self.team_live(live, caller, false).await?;
             let receipt = &op["receipt"];
             let cached = self
                 .team_cache(caller, s(receipt, "command"), s(receipt, "request"))
@@ -299,7 +311,9 @@ impl PgWrite {
                      id,s(op,"outboxId"),req,key,kind,op["expectedVersion"].as_i64())==true);
         }
         if kind != "publish-requests" {
-            self.team_live(live, key).await?;
+            let allow_stopped = kind == "stop"
+                && (op["handoffId"].is_string() || retirement::force_worker_stop(op));
+            self.team_live(live, key, allow_stopped).await?;
         }
         let session = &live["sessions"][key];
         if matches!(kind, "send" | "approve" | "bot-send") && worker.is_empty() {
@@ -400,7 +414,11 @@ impl PgWrite {
             }
             "stop" => {
                 if !id.starts_with("bot-stop:") {
-                    require(session["managed"] == true)?;
+                    let force_or_handoff =
+                        op["handoffId"].is_string() || retirement::force_worker_stop(op);
+                    if !(force_or_handoff && session["state"] == "stopped") {
+                        require(session["managed"] == true)?;
+                    }
                 }
                 self.team_authorize_stop(op).await
             }

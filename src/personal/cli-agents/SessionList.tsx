@@ -7,7 +7,7 @@ import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripV
 import { FeltTaskMark } from "../components/FeltTaskMark";
 import { computeSessionSortUpdates, parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, isChildSession, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, indexSessionTree, projectGroups, projectOf, readHiddenProjects, rememberProjects, sessionStatusLabel, sessionTone, setHiddenProjects, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
-import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, teamSessionTitle, TEAM_WORKER_STATUS_LABEL, type TeamIndex, type TeamWorkerBinding } from "./team";
+import { activeWorkingWorkers, formatTeamStopReason, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, teamSessionTitle, TEAM_WORKER_STATUS_LABEL, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { TeamHistory } from "./TeamHistory";
 import { reorderSessions, searchSessions } from "./api";
 import { COPY_FEEDBACK_MS, copyText, type CopyResult } from "../../lib/copy-text";
@@ -304,7 +304,7 @@ const SessionRow = memo(function SessionRow({
     : attentionView
       ? <AttentionStatus view={attentionView} asked={asked}/>
       : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked > 1 ? `等你处理 ${asked}` : "等你处理"}</span>
-      : hasBinding && tone === "failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
+      : hasBinding && tone === "failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed" title={child ? childStatus || "失败" : undefined}>{child ? (childStatus || "失败") : "失败"}</span>
       : null;
   const attentionIsDoneDot = Boolean(attentionView) && effectiveAttentionPhase === "done";
   const accountBadge = accountName ? <span className="na-worker-role na-row-account" title={accountName}>{accountName}</span> : null;
@@ -860,10 +860,12 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       // Native rows kept for selection or search must not inherit historical requests or outcomes.
       const participant=binding?.isActiveRun ? binding.worker : undefined;
       const workerState=participant?.status;
+      const workerStopText = participant?.stop ? formatTeamStopReason(participant.stop) : null;
+      const workerHandedText = participant?.handedTo ? `已交给 ${participant.handedTo}` : null;
       const waiting=asked>0 || baseTone==="waiting" || workerState==="waiting" || Boolean(participant?.pendingRequest);
       const tone=waiting ? "waiting"
         : workerState && isWorkerWorking(workerState) ? "running"
-        : workerState==="failed" ? "failed"
+        : workerState==="failed" || (Boolean(workerStopText) && !workerHandedText) ? "failed"
         : workerState==="reported" ? "reported"
         : workerState==="stopped" ? "stopped"
         : baseTone;
@@ -887,7 +889,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       const isOpen = isChildBranchOpen(s.key);
       const childCount = options?.childCount ?? 0;
       const historyCount = historyByLead?.get(s.key)?.length ?? 0;
-      const childStatus = status || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
+      const childStatus = workerHandedText
+        || workerStopText
+        || (participant?.takenFrom && (workerState === "starting" || workerState === "running") ? "接手中" : "")
+        || status
+        || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
       const devAccounts = deviceById.get(s.deviceId)?.accounts;
       const accList = engineAccounts(devAccounts, s.engine);
       const acc = accList.length > 1 ? resolveAccount(accList, s.engine, workbench?.get(s.key)?.activeAccountId ?? s.accountId) : undefined;
@@ -899,6 +905,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
         ? (waitingLines?.get(s.key)
           ?? (hasChildWaiting ? branchWaitingLineByRoot.get(s.key) : undefined)
           ?? (view?.phase === "decide" && view.dispatch?.question ? view.dispatch.question : undefined)
+          ?? (workerRow && workerStopText && !workerHandedText ? workerStopText : undefined)
           ?? (view?.phase === "error" ? (detail ? `出错了：${detail}` : "出错了：上一轮执行出错") : undefined)
           ?? (waiting && detail ? detail : undefined))
         : undefined;

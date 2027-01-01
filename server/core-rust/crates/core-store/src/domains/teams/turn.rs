@@ -2,11 +2,66 @@
 //! Persist the ten-second grace period here. Only the normal sweep may emit
 //! a nudge, once the same worker is idle on a reconciled device.
 use super::*;
-use core_domain::domains::cli_sessions::supervision;
+use core_domain::domains::teams::stop;
 
 const NUDGE: &str = "[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate.";
 
 impl PgWrite {
+    async fn team_fail_with_stop(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        w: &V,
+        assignment: &str,
+        reason_json: &V,
+        now: i64,
+    ) -> Result<()> {
+        let run = s(w, "run_id");
+        let worker = s(w, "id");
+        let name = s(w, "name");
+        let gate = self.team_gate(worker).await?;
+        let display = stop::display(reason_json);
+        let lead_line = format!("{name} 停下：{display}。未提交的改动还在。");
+        exec!(
+            self,
+            "UPDATE app.cli_team_workers SET stop_json=$2,status='failed',updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+            worker,
+            reason_json,
+            now
+        );
+        exec!(
+            self,
+            "UPDATE app.cli_team_dispatches SET status='failed',nudge_due=NULL,settled_at=$2,updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status IN ('starting','running','unknown')",
+            assignment,
+            now
+        );
+        if !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "cancelled" | "failed") {
+            // Keep review gate open in needs_decision so lead/user can hand off
+            // without losing the round or retiring the peer.
+            self.team_review_error(cipher, &gate, &lead_line, now)
+                .await?;
+        } else {
+            exec!(
+                self,
+                "UPDATE app.cli_team_tasks SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running')",
+                worker,
+                now
+            );
+            self.team_close_scope(closure::Scope::Worker(run, worker), now)
+                .await?;
+            self.team_release_run(cipher, run, Some(worker), now)
+                .await?;
+            exec!(
+                self,
+                "UPDATE app.cli_team_mail SET status='read',read_at=coalesce(read_at,$3),hold_reason='cancelled' WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND status IN ('pending','queued','held')",
+                run,
+                format!("worker:{worker}"),
+                now
+            );
+            self.team_notice(cipher, run, &lead_line, now).await?;
+        }
+        Ok(())
+    }
+
     pub async fn team_turn(
         &mut self,
         cipher: &WorkspaceCipher,
@@ -35,7 +90,7 @@ impl PgWrite {
             JOIN LATERAL (SELECT * FROM app.cli_team_dispatches x WHERE (x.wid,x.worker_id)=(w.wid,w.id)
                 ORDER BY x.created_at DESC,x.legacy_seq DESC LIMIT 1) d ON true
             WHERE w.wid=app.current_wid() AND w.session_key=$1 AND e.turn=$2 AND e.ended_at=$3
-              AND r.status IN ('active','paused') AND w.status='active' AND NOT w.parked AND d.status='running'
+              AND r.status IN ('active','paused') AND w.status='active' AND NOT w.parked AND w.review_replaced_by IS NULL AND d.status='running'
               AND w.binding_id IS NOT DISTINCT FROM $5::text
               AND (w.binding_id IS NULL OR EXISTS(SELECT FROM app.cli_team_worker_pool p
                 WHERE (p.wid,p.reserved_worker_id)=(w.wid,w.id) AND p.checkpoint_at<e.ended_at))
@@ -47,33 +102,69 @@ impl PgWrite {
             return Ok(());
         };
         let run = s(w, "run_id");
-        if !self.team_seat_owns_key(run, s(w, "id"), key).await? {
+        let worker = s(w, "id");
+        let assignment = s(w, "assignment");
+        if !self.team_seat_owns_key(run, worker, key).await? {
             return Ok(());
         }
 
-        let error = s(event, "error");
-        if event["reason"] == "error" && supervision::backoff(error, 1).is_none() {
-            let gate = self.team_gate(s(w, "id")).await?;
-            let reason = if supervision::usage_limit(error) {
-                "当前 Agent 额度已用完"
-            } else {
-                "模型请求失败"
-            };
-            if !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "cancelled" | "failed")
-            {
-                self.team_review_error(cipher, &gate, reason, now).await?;
-            } else {
-                self.team_retire_as(cipher, w, now, true).await?;
-                self.team_notice(cipher, run, &format!("{}：{reason}", s(w, "name")), now)
-                    .await?;
+        // Inspect error on the event itself (including mid-turn quota errors even if reason=="end"),
+        // plus any matching attention turn_error recorded for this turn end.
+        let mut error = s(event, "error").to_owned();
+        if error.is_empty() {
+            let attn = one!(
+                self,
+                "SELECT to_jsonb(turn_error) FROM app.cli_session_attention
+                 WHERE wid=app.current_wid() AND session_key=$1 AND turn_device_ended_at=$2 AND turn_error IS NOT NULL",
+                key,
+                end
+            );
+            if let Some(msg) = attn.as_str() {
+                error = msg.to_owned();
             }
+        }
+        let is_error_reason = event["reason"] == "error";
+        let classified = stop::classify(&error, now, is_error_reason, false);
+
+        if let Some(reason_json) = &classified {
+            match s(reason_json, "kind") {
+                "quota" | "auth" => {
+                    // Quota and auth never nudge: immediately fail worker, put open gate
+                    // into needs_decision, and notify lead with reason as first sentence.
+                    self.team_fail_with_stop(cipher, w, assignment, reason_json, now)
+                        .await?;
+                    return self.team_changed(now).await;
+                }
+                "network" | "crashed" => {
+                    // Preserve network/crashed stop_json while letting existing backoff /
+                    // single-nudge recovery run; if recovery fails, this reason is retained
+                    // and never overwritten by no_report.
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_workers SET stop_json=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+                        worker,
+                        reason_json,
+                        now
+                    );
+                }
+                _ => {}
+            }
+        } else if w["stop_json"].is_object()
+            && matches!(s(&w["stop_json"], "kind"), "quota" | "auth")
+        {
+            // Mid-turn quota/auth previously observed in this assignment followed by normal end:
+            // preserve that quota/auth classification rather than treating as no_report.
+            let saved = w["stop_json"].clone();
+            self.team_fail_with_stop(cipher, w, assignment, &saved, now)
+                .await?;
             return self.team_changed(now).await;
         }
+
         if w["run_status"] == "active" {
             exec!(self,"UPDATE app.cli_team_dispatches d SET pending_end_turn=$2,pending_end_at=$3,nudge_due=$4
                 WHERE wid=app.current_wid() AND id=$1 AND NOT EXISTS(SELECT FROM app.cli_agent_requests q
                     WHERE q.wid=d.wid AND q.session_key=$5 AND q.status='pending')",
-                    s(w,"assignment"),turn,end,now+10_000,key);
+                    assignment,turn,end,now+10_000,key);
             exec!(
                 self,
                 "UPDATE app.cli_team_runs SET next_check=least(next_check,$2) WHERE wid=app.current_wid() AND id=$1",
@@ -147,14 +238,63 @@ impl PgWrite {
                 assignment,
                 now
             );
+            // Retain previously captured network/crashed stop_json rather than overwriting with no_report.
+            let stop_json = if w["stop_json"].is_object()
+                && !matches!(s(&w["stop_json"], "kind"), "" | "no_report")
+            {
+                w["stop_json"].clone()
+            } else {
+                stop::classify("", now, false, true).unwrap_or_else(|| json!({"kind":"no_report","text":"停下后没有汇报"}))
+            };
+            let display = stop::display(&stop_json);
             if !gate.is_null() {
-                self.team_review_error(cipher, &gate, "催促后仍未收到有效汇报", now)
-                    .await?;
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_workers SET stop_json=$2,status='failed',updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+                    worker,
+                    &stop_json,
+                    now
+                );
+                let reason = if s(&stop_json, "kind") == "no_report" {
+                    "催促后仍未收到有效汇报".to_owned()
+                } else {
+                    format!("{} 停下：{display}。未提交的改动还在。", s(w, "name"))
+                };
+                self.team_review_error(cipher, &gate, &reason, now).await?;
             } else {
                 let name = s(w, "name");
-                self.team_mail(cipher,run,json!({"sender":"nex","recipient":"lead","type":"escalation",
-                    "subject":format!("{name} 停下了但没有汇报"),"body":format!("工人 {name} 经过催促后仍未汇报。请运行 nex read {name} 查看详情。"),
-                    "payload":{"cardKind":"escalation","workerName":name,"sourceSessionKey":key}}),now).await?;
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_workers SET stop_json=$2,status='failed',updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+                    worker,
+                    &stop_json,
+                    now
+                );
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_dispatches SET status='failed',settled_at=$2,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                    assignment,
+                    now
+                );
+                let body = if s(&stop_json, "kind") == "no_report" {
+                    format!("工人 {name} 经过催促后仍未汇报。请运行 nex read {name} 查看详情。")
+                } else {
+                    format!("{name} 停下：{display}。未提交的改动还在。")
+                };
+                self.team_mail(
+                    cipher,
+                    run,
+                    json!({
+                        "sender": "nex",
+                        "recipient": "lead",
+                        "type": "escalation",
+                        "subject": format!("{name} 停下：{display}"),
+                        "body": body,
+                        "payload": {"cardKind": "escalation", "workerName": name, "sourceSessionKey": key}
+                    }),
+                    now,
+                )
+                .await?;
             }
         } else {
             exec!(
@@ -169,8 +309,20 @@ impl PgWrite {
             } else {
                 format!("{NUDGE} Include --assignment {assignment} in your review report.")
             };
-            self.team_mail(cipher,run,json!({"sender":"nex","recipient":format!("worker:{worker}"),"type":"notice",
-                "subject":"请汇报任务结果","body":body,"payload":{"cardKind":"nudge","workerName":w["name"],"assignmentId":assignment}}),now).await?;
+            self.team_mail(
+                cipher,
+                run,
+                json!({
+                    "sender": "nex",
+                    "recipient": format!("worker:{worker}"),
+                    "type": "notice",
+                    "subject": "请汇报任务结果",
+                    "body": body,
+                    "payload": {"cardKind": "nudge", "workerName": w["name"], "assignmentId": assignment}
+                }),
+                now,
+            )
+            .await?;
         }
         Ok(true)
     }

@@ -184,7 +184,7 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.cli_team_workers SET updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+            "UPDATE app.cli_team_workers SET stop_json=NULL,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
             worker,
             c.now
         );

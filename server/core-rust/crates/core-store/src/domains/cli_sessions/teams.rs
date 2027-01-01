@@ -77,7 +77,7 @@ fn matches_target(saved: &Value, a: &Value) -> bool {
         }
         "stop" => {
             saved["sessionKey"] == a["key"]
-                && a["force"] == false
+                && a["force"] == (saved["force"] == true)
                 && a["withdrawTeamOutbox"] == saved["withdrawTeamOutbox"]
         }
         "withdraw" | "approve" | "publish-requests" | "settle-steer" => {

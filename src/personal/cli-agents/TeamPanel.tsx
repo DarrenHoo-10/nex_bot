@@ -1,6 +1,6 @@
 // Floating collaboration ("协作") panel anchored to the lead session header.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Eye, PanelRight, Pause, Play, Square, XCircle } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Eye, MoreHorizontal, PanelRight, Pause, Play, Square, XCircle } from "lucide-react";
 import { cliPermissionLabel, hasCliFeature, type CliAnswerDecision, type CliDeviceView, type CliEngine, type CliRequestView, type CliSessionKey } from "../../../shared/cli-agents";
 import { formatWorkerStats } from "../../../shared/cli-team";
 import { userErrorText } from "../../lib/http-errors";
@@ -12,12 +12,14 @@ import { TeamHistory } from "./TeamHistory";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { Select } from "../ui/Select";
 import { ReviewIssues } from "../components/ReviewIssues";
+import { WorkerHandoffDialog, type WorkerHandoffTarget } from "../components/WorkerHandoffDialog";
 import { reviewState } from "../review-phase";
 import { useCliSessionActions } from "./session-actions";
 import { usePhoneWidth } from "./use-phone-width";
 import { permissionRequestResult } from "./waiting-queue";
 import { MESSAGE_CONFIRM_TOOL } from "./requests";
 import {
+  formatTeamStopReason,
   isRunLive,
   isWorkerLive,
   isWorkerWorking,
@@ -44,11 +46,23 @@ export interface TeamPanelProps {
   onCancel(runId: string): Promise<void>;
   onStopWorker(runId: string, workerName: string): Promise<void>;
   onRetryWorker?(runId: string, workerName: string, options?: CliTeamRetryOptions): Promise<void>;
+  onHandoffDone?(): void | Promise<void>;
   onAnswer?(key: CliSessionKey, id: string, decision: CliAnswerDecision): Promise<void>;
   device?: CliDeviceView;
   devices?: readonly CliDeviceView[];
   onPeek?(key: CliSessionKey, anchor: HTMLElement): void;
   onPin?(key: CliSessionKey): void;
+}
+
+/** True when Core supplies A2A handoff fields on this run (newer Core). Older Cores omit all of them. */
+function runSupportsHandoff(run: CliTeamRunView): boolean {
+  return run.workers.some(
+    (worker) =>
+      worker.canHandoff !== undefined
+      || worker.stop !== undefined
+      || worker.handedTo !== undefined
+      || worker.takenFrom !== undefined,
+  );
 }
 
 /** Keep failed workers visible in the panel so users can see why they failed; hide unused cancelled placeholders. */
@@ -154,6 +168,11 @@ function WorkerRow({
   worker,
   runId,
   selectedKey,
+  allowStop,
+  allowHandoff,
+  menuOpen,
+  onToggleMenu,
+  onHandoff,
   busyKey,
   remoteDeviceName,
   onOpen,
@@ -169,6 +188,11 @@ function WorkerRow({
   worker: CliTeamWorkerView;
   runId: string;
   selectedKey: CliSessionKey;
+  allowStop: boolean;
+  allowHandoff?: boolean;
+  menuOpen?: boolean;
+  onToggleMenu?(workerId: string | null): void;
+  onHandoff?(worker: CliTeamWorkerView): void;
   busyKey: string | null;
   remoteDeviceName?: string;
   onOpen(key: CliSessionKey): void;
@@ -182,14 +206,31 @@ function WorkerRow({
   onPin?(key: CliSessionKey): void;
 }) {
   const phone = usePhoneWidth();
-  const tone = workerTone(worker.status);
+  const stopText = formatTeamStopReason(worker.stop);
+  const handed = Boolean(worker.handedTo);
+  const tone = handed
+    ? "stopped"
+    : stopText
+      ? (worker.phase === "needs_decision" ? "waiting" : "failed")
+      : workerTone(worker.status);
   const ctx = contextPercent(worker);
   const stats = formatWorkerStats(worker.stats);
   const completed = worker.status === "reported" && (!worker.phase || worker.phase === "accepted");
-  const canStop = isWorkerLive(worker.status) || completed;
+  const canStop = allowStop && !handed && (isWorkerLive(worker.status) || completed);
   const stopping = busyKey === `stop:${runId}:${worker.name}`;
   const permLabel = cliPermissionLabel(worker.engine, worker.permissions);
-  const reason = worker.status === "failed" ? failedReason(worker) : null;
+  const reason = !handed ? (stopText ?? (worker.status === "failed" ? failedReason(worker) : null)) : null;
+  const canHandOffNow = Boolean(allowHandoff && !handed && worker.canHandoff === true && onHandoff);
+  const showPrimaryHandoff = canHandOffNow && Boolean(stopText || worker.status === "failed" || worker.status === "stopped");
+  const showMoreHandoff = canHandOffNow && !showPrimaryHandoff;
+  const statusLabel = handed
+    ? `已交给 ${worker.handedTo}`
+    : stopText
+      ? (worker.phase === "needs_decision" ? "待裁决" : worker.status === "failed" ? TEAM_WORKER_STATUS_LABEL.failed : "已停下")
+      : (worker.takenFrom && worker.status === "starting" ? "接手中" : undefined)
+        ?? (isWorkerWorking(worker.status) || worker.status === "reported" ? reviewState(worker)?.label : undefined)
+        ?? (worker.takenFrom && isWorkerWorking(worker.status) ? "接手中" : undefined)
+        ?? TEAM_WORKER_STATUS_LABEL[worker.status];
   const { pendingRequest, sessionKey } = worker;
   const liveRequest = sessionKey && pendingRequest ? requestFor?.(sessionKey, pendingRequest.id) : undefined;
   const detail = sessionKey && pendingRequest?.kind === "permission" ? (liveRequest?.detail?.trim() || permissionDetail?.(sessionKey, pendingRequest.id)) : undefined;
@@ -210,6 +251,7 @@ function WorkerRow({
       className="na-team-worker-item"
       data-active={worker.sessionKey === selectedKey ? "1" : undefined}
       data-tone={tone}
+      data-handed={handed ? "1" : undefined}
     >
       <button
         type="button"
@@ -225,13 +267,14 @@ function WorkerRow({
         <span className="na-team-worker-body">
           <span className="na-team-worker-top">
             <strong title={worker.title}>{worker.title}</strong>
-            <span className="na-team-status" data-tone={tone}>{(isWorkerWorking(worker.status) || worker.status === "reported" ? reviewState(worker)?.label : undefined) ?? TEAM_WORKER_STATUS_LABEL[worker.status]}</span>
+            <span className="na-team-status" data-tone={tone}>{statusLabel}</span>
           </span>
           <span className="na-team-worker-meta">
             {worker.role ? <><span>{worker.role}</span><span className="na-team-meta-sep" aria-hidden="true">·</span></> : null}
             <span className={worker.permissions === "readonly" ? "na-team-perm-readonly" : undefined}>{permLabel}</span>
             <span className="na-team-meta-sep" aria-hidden="true">·</span>
             <code>{worker.name}</code>
+            {worker.takenFrom ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>接手自 {worker.takenFrom}</span></> : null}
             {remoteDeviceName ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span className="na-team-worker-device" title={remoteDeviceName}>{remoteDeviceName}</span></> : null}
             {worker.findingsCount && !worker.phase ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{worker.findingsCount} 个问题</span></> : null}
             {ctx ? <><span className="na-team-meta-sep" aria-hidden="true">·</span><span>{ctx}</span></> : null}
@@ -265,6 +308,35 @@ function WorkerRow({
             <PanelRight size={13} aria-hidden="true" />
           </button>
         ) : null}
+        {showMoreHandoff ? (
+          <div className="na-team-more-wrap">
+            <button
+              type="button"
+              className="na-team-worker-action"
+              aria-label={`${worker.name} 更多操作`}
+              title="更多操作"
+              aria-haspopup="menu"
+              aria-expanded={Boolean(menuOpen)}
+              onClick={() => onToggleMenu?.(menuOpen ? null : worker.id)}
+            >
+              <MoreHorizontal size={14} aria-hidden="true" />
+            </button>
+            {menuOpen ? (
+              <div className="na-team-row-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onToggleMenu?.(null);
+                    onHandoff!(worker);
+                  }}
+                >
+                  换人接手
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         {canStop ? (
           <button
             type="button"
@@ -276,10 +348,22 @@ function WorkerRow({
           >
             <Square size={11} fill="currentColor" aria-hidden="true" />
           </button>
-        ) : worker.sessionKey ? (
+        ) : worker.sessionKey && !showMoreHandoff ? (
           <ChevronRight size={14} className="na-team-worker-chevron" aria-hidden="true" />
         ) : null}
       </div>
+      {showPrimaryHandoff ? (
+        <div className="na-team-worker-handoff">
+          <button
+            type="button"
+            className="na-team-handoff-btn"
+            disabled={!!busyKey}
+            onClick={() => onHandoff!(worker)}
+          >
+            换人接手
+          </button>
+        </div>
+      ) : null}
       <ReviewIssues member={worker}/>
       {pendingRequest && sessionKey ? (
         <div className="na-team-approval">
@@ -325,6 +409,7 @@ export function TeamPanel({
   onCancel,
   onStopWorker,
   onRetryWorker,
+  onHandoffDone,
   onAnswer,
   permissionDetail,
   requestFor,
@@ -347,9 +432,31 @@ export function TeamPanel({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [picker, setPicker] = useState<{ workerId: string; deviceId: string; enabledEngines: CliEngine[] } | null>(null);
+  const [handoffTarget, setHandoffTarget] = useState<WorkerHandoffTarget | null>(null);
+  const [menuWorkerId, setMenuWorkerId] = useState<string | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    if (!menuWorkerId) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (panelRef.current && !panelRef.current.contains(event.target as Node)) {
+        setMenuWorkerId(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuWorkerId(null);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuWorkerId]);
+
   const activeRun = runs.find((run) => isRunLive(run.status));
+  const activeSupportsHandoff = activeRun ? runSupportsHandoff(activeRun) : false;
   const liveStateRef = useRef({ activeRun, deviceById });
   liveStateRef.current = { activeRun, deviceById };
   const activeWorkers = activeRun ? panelWorkers(activeRun.workers) : [];
@@ -370,7 +477,8 @@ export function TeamPanel({
   }
 
   function retryControls(worker: CliTeamWorkerView) {
-    if (!onRetryWorker || worker.status !== "failed" || activeRun?.status !== "active") return null;
+    // New Core merges retry / switch-engine retry into "换人接手"; keep legacy controls only for older Cores.
+    if (activeSupportsHandoff || !onRetryWorker || worker.status !== "failed" || activeRun?.status !== "active") return null;
     const retry = (options?: CliTeamRetryOptions) => void runAction(`retry:${worker.id}`, async () => {
       if (options) {
         const live = resolveWorkerRetryOptions(worker, deviceById, picker?.enabledEngines ?? []);
@@ -425,7 +533,7 @@ export function TeamPanel({
   }
 
   return (
-    <aside className="na-info" aria-label="协作概览">
+    <aside className="na-info" aria-label="协作概览" ref={panelRef}>
       <section className="na-team-panel">
         {activeRun ? (
           <>
@@ -461,6 +569,20 @@ export function TeamPanel({
                   worker={worker}
                   runId={activeRun.id}
                   selectedKey={selectedKey}
+                  allowStop
+                  allowHandoff={isRunLive(activeRun.status)}
+                  menuOpen={menuWorkerId === worker.id}
+                  onToggleMenu={setMenuWorkerId}
+                  onHandoff={(target) => {
+                    setMenuWorkerId(null);
+                    setHandoffTarget({
+                      runId: target.runId,
+                      workerName: target.name,
+                      engine: target.engine,
+                      title: target.title,
+                      stop: target.stop,
+                    });
+                  }}
                   busyKey={busyKey}
                   remoteDeviceName={remoteWorkerDeviceLabel(worker, activeRun.leadKey, deviceById, device?.id)}
                   onOpen={onOpenSession}
@@ -547,6 +669,15 @@ export function TeamPanel({
           ) : history
         ) : null}
       </section>
+      {handoffTarget ? (
+        <WorkerHandoffDialog
+          target={handoffTarget}
+          onClose={() => setHandoffTarget(null)}
+          onSuccess={async () => {
+            await onHandoffDone?.();
+          }}
+        />
+      ) : null}
     </aside>
   );
 }

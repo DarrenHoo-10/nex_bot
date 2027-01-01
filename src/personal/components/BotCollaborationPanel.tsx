@@ -2,13 +2,14 @@
 // Writing here speaks to that session directly without closing the panel or losing other members' drafts.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
-import { ArrowDown, ArrowUp, ArrowUpRight, ChevronDown, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpRight, ChevronDown, MoreHorizontal, X } from "lucide-react";
 import type { BotCollaboration } from "../../../shared/bot-collaboration";
 import type { CliErrorCode, CliItem, CliSessionKey } from "../../../shared/cli-agents";
+import { formatTeamStopReason } from "../cli-agents/team";
 import { userErrorText } from "../../lib/http-errors";
 import { RichText } from "../AgentDesktop";
 import { addBackStep } from "../android-back";
-import { collaborationOpen, memberLabel, memberState, panelEntries, type PanelEntry } from "../bot-collaborations";
+import { collaborationOpen, handoffStartingText, memberCanHandoff, memberLabel, memberState, panelEntries, useCollaborations, type PanelEntry } from "../bot-collaborations";
 import { CliApiError, fetchItems, sendMessage } from "../cli-agents/api";
 import { useSheetSwipeDown } from "../cli-agents/RequestCard";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
@@ -17,6 +18,7 @@ import { useModalFocus } from "../ui/modal-layer";
 import { approvalButton } from "../ui/overlay";
 import { CollaborationRequest } from "./BotCollaborationCard";
 import { ReviewIssues } from "./ReviewIssues";
+import { WorkerHandoffDialog, type WorkerHandoffTarget } from "./WorkerHandoffDialog";
 
 /** Refusals that only mean "not in the middle of this round". */
 const QUEUE_INSTEAD: ReadonlySet<CliErrorCode> = new Set<CliErrorCode>(["busy", "turn_changed", "conflict"]);
@@ -59,6 +61,7 @@ export function BotCollaborationPanel({
   opener?: HTMLElement | null;
 }) {
   const phone = usePhoneWidth();
+  const store = useCollaborations();
   const member = item.members.find((entry) => entry.name === selected) ?? item.members[0];
   const key = member?.sessionKey ?? null;
   const live = collaborationOpen(item);
@@ -72,8 +75,42 @@ export function BotCollaborationPanel({
   // One unsent draft per member: switching tabs must never lose typed words.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sent, setSent] = useState<Array<{ key: string; id: string; text: string; after: number; error?: string; queued?: boolean }>>([]);
+  const [handoffTarget, setHandoffTarget] = useState<WorkerHandoffTarget | null>(null);
+  const [pendingSelect, setPendingSelect] = useState<string | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setMoreOpen(false);
+  }, [member?.name, item.id]);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(event.target as Node)) setMoreOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreOpen]);
+
+  useEffect(() => {
+    if (!pendingSelect) return;
+    if (item.members.some((entry) => entry.name === pendingSelect)) {
+      select(pendingSelect);
+      setPendingSelect(null);
+    }
+  }, [pendingSelect, item.members, select]);
 
   const body = useRef<HTMLDivElement>(null);
+  const tabList = useRef<HTMLDivElement>(null);
+  const selectedTab = useRef<HTMLButtonElement>(null);
   const sheetRef = useRef<HTMLElement>(null);
   const following = useRef(true);
   const imeEndedAt = useRef(0);
@@ -163,6 +200,32 @@ export function BotCollaborationPanel({
     };
   }, [key, live, nonce]);
 
+  useLayoutEffect(() => {
+    if (alone) return;
+    const list = tabList.current;
+    const tab = selectedTab.current;
+    if (!list || !tab) return;
+    const visibleLeft = list.scrollLeft;
+    const visibleRight = visibleLeft + list.clientWidth;
+    const listRect = list.getBoundingClientRect();
+    const tabRect = tab.getBoundingClientRect();
+    const tabLeft = list.scrollLeft + tabRect.left - listRect.left;
+    const tabRight = tabLeft + tabRect.width;
+    const nextLeft = tabLeft < visibleLeft
+      ? tabLeft
+      : tabRight > visibleRight
+        ? tabRight - list.clientWidth
+        : visibleLeft;
+    if (nextLeft === visibleLeft) return;
+    const reducedMotion = typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof list.scrollTo === "function") {
+      list.scrollTo({ left: nextLeft, behavior: reducedMotion ? "auto" : "smooth" });
+    } else {
+      list.scrollLeft = nextLeft;
+    }
+  }, [alone, item.id, member?.name, phone]);
+
   const items = loaded?.key === key ? loaded?.items : undefined;
   const entries = useMemo(() => (items ? panelEntries(items) : undefined), [items]);
   const engineCounts = useMemo(() => {
@@ -242,6 +305,22 @@ export function BotCollaborationPanel({
   };
 
   const name = memberLabel(member.engine);
+  const stopText = formatTeamStopReason(member.stop);
+  const canHandOffNow = live && memberCanHandoff(member);
+  const showPrimaryHandoff = canHandOffNow && Boolean(stopText || member.status === "failed" || member.status === "stopped");
+  const showMoreHandoff = canHandOffNow && !showPrimaryHandoff;
+  const openHandoff = () => {
+    if (!member.runId) return;
+    setMoreOpen(false);
+    setHandoffTarget({
+      runId: member.runId,
+      workerName: member.name,
+      engine: member.engine,
+      title: member.role || member.name,
+      stop: member.stop,
+    });
+  };
+  const handedTargetExists = Boolean(member.handedTo && item.members.some((entry) => entry.name === member.handedTo));
 
   const tabsNode = (
     <div className="collab-panel-tabs">
@@ -254,6 +333,7 @@ export function BotCollaborationPanel({
         <div
           role="tablist"
           aria-label="协作成员"
+          ref={tabList}
           onKeyDown={(event) => {
             if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
             const at = item.members.indexOf(member);
@@ -269,8 +349,11 @@ export function BotCollaborationPanel({
                 type="button"
                 role="tab"
                 key={entry.name}
+                ref={entry === member ? selectedTab : undefined}
                 data-member={entry.name}
                 data-wait={item.requests.some((request) => request.key === entry.sessionKey) || undefined}
+                data-stop={entry.stop && !entry.handedTo ? "1" : undefined}
+                data-handed={entry.handedTo ? "1" : undefined}
                 tabIndex={entry === member ? 0 : -1}
                 aria-selected={entry === member}
                 onClick={() => select(entry.name)}
@@ -283,6 +366,28 @@ export function BotCollaborationPanel({
           })}
         </div>
       )}
+      {showMoreHandoff ? (
+        <div className="collab-more-wrap" ref={moreRef}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="更多操作"
+            title="更多操作"
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            onClick={() => setMoreOpen((open) => !open)}
+          >
+            <MoreHorizontal size={16} />
+          </button>
+          {moreOpen ? (
+            <div className="collab-row-menu" role="menu">
+              <button type="button" role="menuitem" onClick={openHandoff}>
+                换人接手
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {key ? (
         <button type="button" className="icon-button" aria-label="在 Agent 区打开" title="在 Agent 区打开" onClick={() => openSession(key)}>
           <ArrowUpRight size={16} />
@@ -294,14 +399,60 @@ export function BotCollaborationPanel({
     </div>
   );
 
+  const memberStatusStrip = stopText ? (
+    <div className="collab-panel-notice" data-tone="fail" role="alert">
+      <span className="collab-panel-notice-text">{stopText}</span>
+      {showPrimaryHandoff ? (
+        <button type="button" className="collab-handoff-btn" onClick={openHandoff}>
+          换人接手
+        </button>
+      ) : null}
+    </div>
+  ) : member.handedTo ? (
+    <div className="collab-panel-notice" data-tone="handed" role="status">
+      <span className="collab-panel-notice-text">已交给 {member.handedTo}</span>
+      {handedTargetExists ? (
+        <button type="button" className="collab-panel-jump" onClick={() => select(member.handedTo!)}>
+          查看 {member.handedTo}
+        </button>
+      ) : null}
+    </div>
+  ) : member.takenFrom ? (
+    <div className="collab-panel-notice" data-tone="taken" role="status">
+      <span className="collab-panel-notice-text">
+        {member.status === "starting"
+          ? handoffStartingText(member, item.members, item.title)
+          : member.status === "running"
+            ? `接手中 · 接手自 ${member.takenFrom}`
+            : `接手自 ${member.takenFrom}`}
+      </span>
+    </div>
+  ) : showPrimaryHandoff ? (
+    <div className="collab-panel-notice" data-tone="fail" role="status">
+      <span className="collab-panel-notice-text">{state.label}</span>
+      <button type="button" className="collab-handoff-btn" onClick={openHandoff}>
+        换人接手
+      </button>
+    </div>
+  ) : null;
+
   const showStatusLine =
     (state.tone === "run" && (Boolean(entries) || Boolean(error)))
     || (state.tone === "wait" && waiting.length === 0)
     || state.tone === "fail"
     || member.status === "stopped";
 
+  const liveStatusText = stopText
+    ?? (member.handedTo ? `已交给 ${member.handedTo}` : null)
+    ?? (state.tone === "run"
+      ? (member.activity || state.label)
+      : member.activity && member.activity !== state.label
+        ? `${state.label} · ${member.activity}`
+        : state.label);
+
   const panelBody = (
     <>
+      {memberStatusStrip}
       <div className="collab-panel-stage">
         <div
           className="collab-panel-body"
@@ -359,7 +510,7 @@ export function BotCollaborationPanel({
           {showStatusLine ? (
             <div className="collab-live" data-tone={state.tone} role={state.tone === "fail" ? "alert" : "status"}>
               {state.tone === "run" ? <span className="processing-dots" aria-hidden="true"><span /><span /><span /></span> : null}
-              <span>{state.tone === "run" ? (member.activity || state.label) : member.activity && member.activity !== state.label ? `${state.label} · ${member.activity}` : state.label}</span>
+              <span>{liveStatusText}</span>
             </div>
           ) : null}
         </div>
@@ -391,6 +542,16 @@ export function BotCollaborationPanel({
             <ArrowUp size={17} />
           </button>
         </form>
+      ) : null}
+      {handoffTarget ? (
+        <WorkerHandoffDialog
+          target={handoffTarget}
+          onClose={() => setHandoffTarget(null)}
+          onSuccess={(result) => {
+            store?.reload?.();
+            setPendingSelect(result.worker);
+          }}
+        />
       ) : null}
     </>
   );

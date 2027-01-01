@@ -16,6 +16,19 @@ impl PgWrite {
         now: i64,
         failed: bool,
     ) -> Result<()> {
+        self.team_retire_as_with_facts(cipher, w, now, failed, false, None)
+            .await
+    }
+
+    pub(super) async fn team_retire_as_with_facts(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        w: &V,
+        now: i64,
+        failed: bool,
+        force: bool,
+        facts: Option<&Snapshot>,
+    ) -> Result<()> {
         let worker = s(w, "id");
         let run = s(w, "run_id");
         self.team_pool_disable(worker, now).await?;
@@ -32,7 +45,9 @@ impl PgWrite {
         ) == 0
         {
             // A seat can already be released while its device is still busy.
-            return self.team_stop_process(cipher, w, now).await;
+            return self
+                .team_stop_process_with_force(cipher, w, now, force, facts)
+                .await;
         }
         exec!(
             self,
@@ -61,7 +76,8 @@ impl PgWrite {
             run,
             now
         );
-        self.team_stop_process(cipher, w, now).await
+        self.team_stop_process_with_force(cipher, w, now, force, facts)
+            .await
     }
     pub(super) async fn team_end_review(
         &mut self,
@@ -70,13 +86,26 @@ impl PgWrite {
         failed: bool,
         now: i64,
     ) -> Result<()> {
+        self.team_end_review_with_force(cipher, gate, failed, false, now, None)
+            .await
+    }
+    pub(super) async fn team_end_review_with_force(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        gate: &V,
+        failed: bool,
+        force: bool,
+        now: i64,
+        facts: Option<&Snapshot>,
+    ) -> Result<()> {
         self.team_close_decision(gate, now, false).await?;
         exec!(self,"UPDATE app.cli_team_reviews SET phase=$2,action=NULL,pending_phase=NULL,stalled_at=NULL,updated_at=$3
             WHERE wid=app.current_wid() AND implementer=$1 AND phase NOT IN ('accepted','cancelled','failed')",
             s(gate,"implementer"),if failed {"failed"} else {"cancelled"},now);
         for member in ["implementer", "reviewer"] {
             let worker = self.team_member(s(gate, member)).await?;
-            self.team_retire_as(cipher, &worker, now, failed).await?;
+            self.team_retire_as_with_facts(cipher, &worker, now, failed, force, facts)
+                .await?;
         }
         Ok(())
     }
@@ -88,6 +117,20 @@ impl PgWrite {
         reason: &str,
         by_user: bool,
         now: i64,
+    ) -> Result<V> {
+        self.team_stop_with_facts(cipher, run, name, reason, by_user, now, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn team_stop_with_facts(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        run: &str,
+        name: &str,
+        reason: &str,
+        by_user: bool,
+        now: i64,
+        facts: Option<&Snapshot>,
     ) -> Result<V> {
         if run.is_empty() {
             return Ok(fail("当前没有进行中的协作"));
@@ -107,11 +150,16 @@ impl PgWrite {
         let task = self.team_task(worker).await?;
         let open =
             !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "failed" | "cancelled");
-        let released = !open && w["status"] == "active" && task["status"] == "succeeded";
+        let released = !open
+            && ((w["status"] == "active" && task["status"] == "succeeded")
+                || w["parked"] == true);
+        let force = !released;
         if open && (by_user || gate["implementer"] == worker) {
-            self.team_end_review(cipher, &gate, false, now).await?;
+            self.team_end_review_with_force(cipher, &gate, false, true, now, facts)
+                .await?;
         } else {
-            self.team_retire(cipher, &w, now).await?;
+            self.team_retire_as_with_facts(cipher, &w, now, false, force, facts)
+                .await?;
             if open {
                 self.team_review_error(cipher, &gate, reason, now).await?
             }
@@ -146,6 +194,14 @@ impl PgWrite {
             return Ok(fail(format!(
                 "还有未决审查（{p}），请等待验收或用 nex decide 裁决。"
             )));
+        }
+        if one!(
+            self,
+            "SELECT to_jsonb(true) FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('requested','stopping','launching') LIMIT 1",
+            run
+        ) == true
+        {
+            return Ok(fail("还有进行中的换人接手，请等接手完成或失败后再结束协作。"));
         }
         // An unknown start still owns its seat until stopped or confirmed.
         let pending = rows!(

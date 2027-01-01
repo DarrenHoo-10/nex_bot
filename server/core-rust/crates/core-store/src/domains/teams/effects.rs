@@ -274,6 +274,7 @@ impl PgWrite {
             .await?;
         if let Some(work) = &job
             && !work.lookup()
+            && work.operation["force"] != true
             && (retirement::worker_stop(&work.operation)
                 || retirement::late_start(&work.operation).is_some())
             && let Some(attempt) = &work.attempt
@@ -942,6 +943,12 @@ impl PgWrite {
         {
             evidence["ok"] = false.into();
         }
+        if op["op"] == "stop"
+            && (evidence.get("stopped").is_some_and(|v| v != true)
+                || evidence["result"].get("stopped").is_some_and(|v| v != true))
+        {
+            evidence["ok"] = false.into();
+        }
         if lookup && evidence["retryable"] == true {
             evidence["retryable"] = false.into();
         }
@@ -1014,6 +1021,10 @@ impl PgWrite {
                 _ => V::Null,
             };
             if first != true {
+                if op["op"] == "stop" {
+                    self.team_worker_stop_settled(op, reply, ok, uncertain, false, now)
+                        .await?;
+                }
                 return Ok(());
             }
         } else {
@@ -1030,15 +1041,17 @@ impl PgWrite {
             )
             .await?;
         }
-        if !ok
+        let stop_retried = if !ok
             && !uncertain
             && op["op"] == "stop"
             && reply["code"] == "busy"
             && reply["status"] == "failed"
             && receipt_matches(op, reply)
         {
-            self.team_retry_worker_stop(cipher, op, now).await?;
-        }
+            self.team_retry_worker_stop(cipher, op, now).await?
+        } else {
+            false
+        };
         let run = s(op, "runId");
         if op["op"] == "approve" && !uncertain {
             if !ok {
@@ -1204,6 +1217,13 @@ impl PgWrite {
                     reply.clone()
                 }
             }
+            "stop" => {
+                self.team_handoff_stop_settled(op, reply, ok, uncertain, now)
+                    .await?;
+                self.team_worker_stop_settled(op, reply, ok, uncertain, stop_retried, now)
+                    .await?;
+                reply.clone()
+            }
             _ => reply.clone(),
         };
         if !result.is_null()
@@ -1346,12 +1366,18 @@ impl PgWrite {
             let wb_ref = wb_id.as_deref().or_else(|| reply["workbenchId"].as_str());
             exec!(
                 self,
-                "UPDATE app.cli_team_workers SET status='active',session_key=$2,cwd=$3,base_ref=$4,workbench_id=$5,updated_at=$6 WHERE wid=app.current_wid() AND id=$1",
+                "UPDATE app.cli_team_workers SET status='active',session_key=$2,cwd=$3,base_ref=coalesce(base_ref,$4),workbench_id=$5,updated_at=$6 WHERE wid=app.current_wid() AND id=$1",
                 worker,
                 key,
                 cwd,
                 reply["baseRef"].as_str(),
                 wb_ref,
+                now
+            );
+            exec!(
+                self,
+                "UPDATE app.cli_team_handoffs SET status='done',updated_at=$2 WHERE wid=app.current_wid() AND new_worker_id=$1 AND status='launching'",
+                worker,
                 now
             );
             exec!(
@@ -1434,28 +1460,36 @@ impl PgWrite {
                     now
                 );
             }
-            if !uncertain {
-                // Release the reserved reviewer when no worker was launched.
-                let gate = self.team_gate(worker).await?;
-                if gate["reviewer"] == worker {
-                    self.team_review_error(cipher, &gate, "审查者启动失败", now)
-                        .await?
-                }
-                if gate["implementer"] == worker {
-                    self.team_end_review(cipher, &gate, true, now).await?;
-                }
-            }
             let reason = if uncertain {
                 "启动结果未确认，请核对设备"
             } else {
                 reply["error"].as_str().unwrap_or("启动失败")
             };
-            let notice = if uncertain {
-                format!("工人 {name} 启动结果未确认，请核对设备或停止该工人")
-            } else {
-                format!("工人 {name} 启动失败：{reason}")
-            };
-            self.team_notice(cipher, run, &notice, now).await?;
+            let mut rolled_back_handoff = false;
+            if !uncertain {
+                rolled_back_handoff = self
+                    .team_handoff_fail_for_new_worker(cipher, worker, reason, now)
+                    .await?;
+                if !rolled_back_handoff {
+                    // Release the reserved reviewer when no worker was launched.
+                    let gate = self.team_gate(worker).await?;
+                    if gate["reviewer"] == worker {
+                        self.team_review_error(cipher, &gate, "审查者启动失败", now)
+                            .await?
+                    }
+                    if gate["implementer"] == worker {
+                        self.team_end_review(cipher, &gate, true, now).await?;
+                    }
+                }
+            }
+            if !rolled_back_handoff {
+                let notice = if uncertain {
+                    format!("工人 {name} 启动结果未确认，请核对设备或停止该工人")
+                } else {
+                    format!("工人 {name} 启动失败：{reason}")
+                };
+                self.team_notice(cipher, run, &notice, now).await?;
+            }
         }
         Ok(reply.clone())
     }

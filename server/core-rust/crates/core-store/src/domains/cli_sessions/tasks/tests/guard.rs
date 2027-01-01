@@ -827,3 +827,239 @@ async fn mobile_errors_strip_sensitive_fields_before_truncation_and_keep_supervi
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn supervision_skips_stopped_and_handoff_workers_but_keeps_failed_worker() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[30; 32], None).unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let socket = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_set("supervision", &json!({"settings": {"usageLimit": true}}))
+            .await
+            .unwrap();
+
+        // Seed a team run and a failed (quota-exhausted) worker bound to KEY, NOT handed off.
+        sqlx::query(
+            "INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,cwd,title,limits_json,status,created_at,updated_at)
+             VALUES(app.current_wid(),'run-sup','d:pi:lead','d','/demo','sup','{}','active',1,1)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,permissions,status,session_key,created_at,updated_at)
+             VALUES(app.current_wid(),'w-sup','run-sup','pi-1','pi','d','/demo','full','failed',$1,1,1)",
+        )
+        .bind(KEY)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,launch_json,status,created_at,updated_at)
+             VALUES(app.current_wid(),'t-sup','run-sup','w-sup','task','spec','{}','failed',1,1)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,status,created_at,updated_at,settled_at)
+             VALUES(app.current_wid(),'d-sup','t-sup','w-sup','failed',1,1,1)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        // 1) Failed (quota exhausted) & NOT handed off -> supervision MUST still plan and run!
+        plan(&mut tx, &c, 1, "usage limit reached, resets in 1 hour").await;
+        let (aid1, st1, _) = latest(&mut tx).await;
+        assert_eq!(st1, "pending", "failed non-handed-off worker must still schedule supervision");
+        assert!(tx.cli_eligible(KEY, 1).await.unwrap(), "failed non-handed-off worker must stay eligible");
+        reserve(&mut tx, &c, socket, &aid1).await.unwrap();
+        assert_eq!(latest(&mut tx).await.1, "sent");
+
+        // Mark op finished so session isn't busy, then schedule another pending action.
+        sqlx::query("UPDATE app.cli_agent_ops SET status='succeeded' WHERE session_key=$1")
+            .bind(KEY)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        plan(&mut tx, &c, 2, "overloaded").await;
+        let (aid2, st2, _) = latest(&mut tx).await;
+        assert_eq!(st2, "pending");
+
+        // 2) Explicitly stopping the worker must cancel pending supervision, make it ineligible,
+        //    and prevent plan_supervision from creating new actions.
+        tx.commit().await.unwrap();
+        let owner_ctx = crate::domains::teams::tests::test_context(
+            db.wid,
+            core_domain::access::Principal::User("local-owner".into()),
+        )
+        .await;
+        let mut stop_tx = store.write(&owner_ctx, &fence).await.unwrap();
+        stop_tx
+            .team_control(
+                &c,
+                &core_domain::domains::teams::Snapshot::default(),
+                "run-sup",
+                "pi-1",
+                "stop",
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        stop_tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let st2_after: String = sqlx::query_scalar(
+            "SELECT status FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&aid2)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(st2_after, "cancelled", "stopping worker must cancel pending supervision");
+        assert!(!tx.cli_eligible(KEY, 2).await.unwrap(), "stopped worker must be ineligible");
+        assert!(matches!(
+            reserve(&mut tx, &c, socket, &aid2).await,
+            Err(CoreError::Conflict)
+        ));
+        let before_cnt: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND session_key=$1",
+        )
+        .bind(KEY)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        plan(&mut tx, &c, 3, "overloaded").await;
+        let after_cnt: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND session_key=$1",
+        )
+        .bind(KEY)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(before_cnt, after_cnt, "stopped worker must not plan new supervision");
+
+        // 3) Reset worker to failed + schedule pending supervision, then mark in-progress handoff
+        //    (requested/stopping) and review_replaced_by -> ineligible & no new plan.
+        sqlx::query(
+            "UPDATE app.cli_team_workers SET status='failed',review_replaced_by=NULL WHERE wid=app.current_wid() AND id='w-sup'",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,permissions,status,created_at,updated_at)
+             VALUES(app.current_wid(),'w-new','run-sup','pi-2','pi','d','/demo','full','starting',2,2)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        plan(&mut tx, &c, 4, "overloaded").await;
+        let (aid4, st4, _) = latest(&mut tx).await;
+        assert_eq!(st4, "pending");
+
+        // In-flight handoff (status='stopping') without even setting status='stopped' or review_replaced_by yet:
+        sqlx::query(
+            "INSERT INTO app.cli_team_handoffs(wid,request_id,run_id,old_worker_id,new_worker_id,status,engine,created_at,updated_at)
+             VALUES(app.current_wid(),'ho-sup','run-sup','w-sup','w-new','stopping','pi',2,2)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        assert!(!tx.cli_eligible(KEY, 4).await.unwrap(), "stopping handoff must be ineligible");
+        assert!(matches!(
+            reserve(&mut tx, &c, socket, &aid4).await,
+            Err(CoreError::Conflict)
+        ));
+        let before_ho: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND session_key=$1",
+        )
+        .bind(KEY)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        plan(&mut tx, &c, 5, "overloaded").await;
+        let after_ho: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND session_key=$1",
+        )
+        .bind(KEY)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(before_ho, after_ho, "stopping handoff must not plan new supervision");
+
+        // Handed-off worker (handoff='done', review_replaced_by='w-new'):
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET status='done' WHERE wid=app.current_wid() AND request_id='ho-sup'",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE app.cli_team_workers SET review_replaced_by='w-new' WHERE wid=app.current_wid() AND id='w-sup'",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        assert!(!tx.cli_eligible(KEY, 5).await.unwrap(), "handed-off worker must be ineligible");
+
+        // 4) Initiating a real handoff via team_control cancels pending supervision immediately.
+        sqlx::query(
+            "DELETE FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='ho-sup'",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE app.cli_team_workers SET status='failed',review_replaced_by=NULL WHERE wid=app.current_wid() AND id='w-sup'",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        plan(&mut tx, &c, 6, "overloaded").await;
+        let (aid6, st6, _) = latest(&mut tx).await;
+        assert_eq!(st6, "pending");
+        tx.commit().await.unwrap();
+
+        let mut ho_tx = store.write(&owner_ctx, &fence).await.unwrap();
+        let ho_facts = core_domain::domains::teams::Snapshot {
+            device: "d".into(),
+            key: "d:pi:lead".into(),
+            cwd: "/demo".into(),
+            synced: true,
+            devices: vec![json!({"id": "d", "online": true, "syncing": false, "engines": ["pi", "codex"]})],
+            ..Default::default()
+        };
+        ho_tx
+            .team_control(
+                &c,
+                &ho_facts,
+                "run-sup",
+                "pi-1",
+                "handoff",
+                &json!({"requestId": "ho-cancel-sup", "engine": "codex"}),
+            )
+            .await
+            .unwrap();
+        ho_tx.commit().await.unwrap();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let st6_after: String = sqlx::query_scalar(
+            "SELECT status FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&aid6)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(st6_after, "cancelled", "starting handoff must cancel pending supervision");
+        assert!(!tx.cli_eligible(KEY, 6).await.unwrap());
+
+        tx.commit().await.unwrap();
+    })
+    .await
+}

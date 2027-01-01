@@ -540,14 +540,21 @@ impl PgWrite {
     }
 
     pub(super) async fn team_pool_disable(&mut self, worker: &str, now: i64) -> Result<()> {
-        // An explicit stop after park revokes the old candidate, but must
+        // An explicit stop after park or a worker handoff revokes the old
+        // candidate (including its native session_key if pooled), but must
         // neither cancel nor steal a newer worker's outstanding operation.
         exec!(
             self,
             "UPDATE app.cli_team_worker_pool SET removed=true,updated_at=$2,
               state=CASE WHEN state='reserved' THEN state ELSE 'disabled' END
             WHERE wid=app.current_wid() AND state<>'disabled'
-              AND (state='available' AND source_worker_id=$1 OR reserved_worker_id=$1)",
+              AND (state='available' AND source_worker_id=$1 OR reserved_worker_id=$1
+                   OR EXISTS(SELECT FROM app.cli_team_workers w
+                             WHERE (w.wid,w.id)=(app.current_wid(),$1)
+                               AND w.pool_worker_id=cli_team_worker_pool.id
+                               AND w.session_key=cli_team_worker_pool.session_key
+                               AND (cli_team_worker_pool.reserved_worker_id IS NULL
+                                    OR cli_team_worker_pool.reserved_worker_id=$1)))",
             worker,
             now
         );

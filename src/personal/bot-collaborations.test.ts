@@ -14,6 +14,7 @@ import {
   decisionConflictMessage,
   elapsed,
   formatCollaborationDuration,
+  handoffStartingText,
   memberState,
   requestChoices,
   requestDetail,
@@ -249,5 +250,23 @@ describe("duration and status line helpers", () => {
     expect(decisionConflictMessage(Object.assign(new Error("这段对话已经结束，请直接在对话里回复"), { status: 409 }))).toBe("这段对话已经结束，请直接在对话里回复");
     expect(decisionConflictMessage(Object.assign(new Error("请求失败，请稍后重试"), { status: 409 }))).toBe("已经答过了");
     expect(decisionConflictMessage(Object.assign(new Error(""), { status: 409 }))).toBe("已经答过了");
+  });
+
+  it("formats handoff starting text from activity or falls back to previous engine / launching", () => {
+    const prevAgy = member({ name: "agy-1", lead: false, engine: "agy", status: "stopped", handedTo: "codex-2" });
+    const taking = (overrides: Partial<BotCollaborationMember>) =>
+      member({ name: "codex-2", lead: false, engine: "codex", status: "starting", takenFrom: "agy-1", ...overrides });
+
+    // Core provided concrete activity
+    expect(handoffStartingText(taking({ activity: "正在启动" }), [prevAgy], "登录接口限流")).toBe("正在启动");
+    expect(handoffStartingText(taking({ activity: "等 AGY 停下后开始" }), [prevAgy], "登录接口限流")).toBe("等 AGY 停下后开始");
+
+    // Placeholder / empty / title-duplicate activity falls back to previous member's engine
+    expect(handoffStartingText(taking({ activity: "接手中" }), [prevAgy], "登录接口限流")).toBe("等 AGY 停下后开始");
+    expect(handoffStartingText(taking({ activity: "" }), [prevAgy], "登录接口限流")).toBe("等 AGY 停下后开始");
+    expect(handoffStartingText(taking({ activity: "登录接口限流" }), [prevAgy], "登录接口限流")).toBe("等 AGY 停下后开始");
+
+    // Previous worker not found in members falls back to launching
+    expect(handoffStartingText(taking({ activity: "接手中" }), [], "登录接口限流")).toBe("正在启动");
   });
 });

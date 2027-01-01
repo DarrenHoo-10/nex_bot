@@ -110,6 +110,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_approve",
   "nex_read",
   "nex_stop",
+  "nex_handoff",
   "nex_decide",
   "nex_done",
   "nex_guide",
@@ -613,9 +614,9 @@ import { StringDecoder } from "node:string_decoder";
 ${MESSAGE_SUPPORT_SOURCE}
 const parseNexMessageArgs = ${parseNexMessageArgs.toString()};
 const MESSAGE_USAGE = "nex message --id | nex message <通信ID或完整会话键> (--text <正文> | --file <路径>) [--json]";
-const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "park", "decide", "done", "ask", "report", "escalate", "note"]);
+const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "park", "handoff", "decide", "done", "ask", "report", "escalate", "note"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
-const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "pool", "park", "inbox", "reply", "approve", "read", "stop", "decide", "done", "board"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "pool", "park", "inbox", "reply", "approve", "read", "stop", "handoff", "decide", "done", "board"]);
 const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const HOOK_STDIN_LIMIT = 256 * 1024;
@@ -787,7 +788,7 @@ function usage() {
     ...(process.env.NEX_SESSION && process.env.NEX_TEAM_ROLE !== "worker"
       ? ["主会话通信: " + MESSAGE_USAGE, "用户本轮指定收件会话和原文时免确认。自主发信或回复会弹卡征得用户同意，成功仅表示消息已入队。"] : []),
     "可用设备:   nex devices | nex wake <设备名或ID>",
-    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status [--pool] | pool | park <工人> | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | board | guide",
+    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status [--pool] | pool | park <工人> | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | handoff <工人> --to <agent> | decide | done | board | guide",
     "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note | board",
     "团队板命令: board read [--after <n>] [--include-closed] | post --kind <decision|finding|task|blocker> --text <内容> | update | claim | renew | resolve | delete",
@@ -894,7 +895,7 @@ function parseCliArgs(argv) {
   let json = false;
   const positional = [];
   const flags = Object.create(null);
-  const valueFlags = new Set(["file", "findings", "title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason", "limit"]);
+  const valueFlags = new Set(["file", "findings", "title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason", "limit", "to", "account", "note"]);
   const boolFlags = new Set(["deny", "escalate", "always"]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -1024,9 +1025,13 @@ function buildPayload(command, positional, flags) {
     if (flags.deny) args.decision = "deny";
     else if (flags.escalate) args.decision = "escalate";
     if (flags.always) args.always = true;
+  } else if (command === "handoff") {
+    if (positional.length !== 1 || flags.to === undefined) throw new Error("用法: nex handoff <工人> --to <claude|codex|agy|pi>");
+    args.worker = positional[0];
+    args.to = flags.to;
   }
 
-  for (const key of ["title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason"]) {
+  for (const key of ["title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason", "account", "note"]) {
     if (flags[key] !== undefined) args[key] = flags[key];
   }
   if (flags.assignment !== undefined) args.assignmentId = flags.assignment;
@@ -2318,7 +2323,12 @@ async function main() {
     if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
     process.exit(0);
   }
-  process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "协作命令失败") + "\\n");
+  const errorText = reply && typeof reply.error === "string" ? reply.error : "协作命令失败";
+  if (command === "handoff" && /未知命令|unknown command|not found/i.test(errorText)) {
+    process.stderr.write("当前 Core 不支持 nex handoff，请升级 Core 后重试。\\n");
+  } else {
+    process.stderr.write(errorText + "\\n");
+  }
   process.exit(1);
 }
 
@@ -2364,6 +2374,7 @@ const NATIVE_LEAD_TOOL_NAMES = new Set([
   "nex_approve",
   "nex_read",
   "nex_stop",
+  "nex_handoff",
   "nex_decide",
   "nex_done",
   "nex_board",
@@ -2551,6 +2562,18 @@ const TOOLS = [
       type: "object",
       properties: { worker: { type: "string" }, reason: { type: "string" } },
       required: ["worker"],
+    },
+  },
+  {
+    name: "nex_handoff", command: "handoff", description: "停止旧会话后把同一任务交给另一个 Agent，保留目录、审查关卡、轮次和指派历史。仅主会话可用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        worker: { type: "string" },
+        to: { type: "string", enum: ["claude", "codex", "agy", "pi"] },
+        account: { type: "string" }, model: { type: "string" }, effort: { type: "string" }, note: { type: "string" },
+      },
+      required: ["worker", "to"],
     },
   },
   {
@@ -3471,7 +3494,11 @@ async function handleRequest(msg) {
     }
     const meta = params && typeof params._meta === "object" && params._meta !== null && !Array.isArray(params._meta) ? params._meta : null;
     const reply = await invokeTool(tool, params?.arguments === undefined ? {} : params.arguments, meta);
-    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "命令失败");
+    const rawError = reply?.error || "命令失败";
+    const mappedError = tool.command === "handoff" && /未知命令|unknown command|not found/i.test(rawError)
+      ? "当前 Core 不支持 nex handoff，请升级 Core 后重试。"
+      : rawError;
+    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : mappedError;
     writeMessage({
       jsonrpc: "2.0",
       id,

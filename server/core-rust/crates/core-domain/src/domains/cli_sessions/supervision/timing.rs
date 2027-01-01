@@ -34,7 +34,22 @@ pub fn reset_time(text: &str, at: i64) -> Option<i64> {
             return minute.checked_add(i64::from(time.second())*1000 + i64::from(time.nanosecond()/1_000_000))
         }
     }
-    let relative=matcher!(r"(?i)\b(?:in|after)\b\s*(?:([0-9]+)\s*(?:hours?|hrs?|h)\b)?\s*(?:and\s*)?(?:([0-9]+)\s*(?:minutes?|mins?|m)\b)?")
+    if let Some(m) = matcher!(
+        r"\b(?:(?i:resets?|resetting))\s+(?:(?i:in|after))\s+(?:([0-9]+)\s*h)?\s*(?:([0-9]+)\s*m)?\s*(?:([0-9]+)\s*s)?(?:[^a-zA-Z]|$)"
+    )
+    .captures(text)
+        && (m.get(1).is_some() || m.get(2).is_some() || m.get(3).is_some())
+    {
+        let number = |i| m.get(i).map_or(Some(0), |s| s.as_str().parse::<i64>().ok());
+        let secs = number(1)?
+            .checked_mul(3600)?
+            .checked_add(number(2)?.checked_mul(60)?)?
+            .checked_add(number(3)?)?;
+        if secs > 0 {
+            return at.checked_add(secs.checked_mul(1000)?);
+        }
+    }
+    let relative=matcher!(r"\b(?:(?i:in|after))\b\s*(?:([0-9]+)\s*(?:(?i:hours?|hrs?)|h)\b)?\s*(?:(?i:and\s*))?(?:([0-9]+)\s*(?:(?i:minutes?|mins?)|m)\b)?")
         .captures(text).or_else(||matcher!(r"(?:([0-9]+)\s*小时)?\s*(?:([0-9]+)\s*分钟?)?\s*后").captures(text));
     if let Some(m) = relative
         && (m.get(1).is_some() || m.get(2).is_some())

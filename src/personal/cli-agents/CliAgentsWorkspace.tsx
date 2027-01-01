@@ -154,6 +154,7 @@ interface SelectedSessionPaneHostProps {
   onTeamCancel: SessionPaneProps["onTeamCancel"];
   onTeamStopWorker: SessionPaneProps["onTeamStopWorker"];
   onTeamRetryWorker: SessionPaneProps["onTeamRetryWorker"];
+  onTeamRefresh: SessionPaneProps["onTeamRefresh"];
   onTeamAnswer: SessionPaneProps["onTeamAnswer"];
   permissionDetail: SessionPaneProps["permissionDetail"];
   requestFor: SessionPaneProps["requestFor"];
@@ -186,7 +187,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
     launching, statusConnected, dark, paneVisible, transcriptPaneVisible, canSidePane,
     canBranchReply, canOpenFloat, collapsedTabId, sideCount, stream, requests, answerError, now,
     echo, onEchoSettled, onBack, backLabel, back, onSelectSession, onTeamPause,
-    onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer,
+    onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamRefresh, onTeamAnswer,
     permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, autoFocusComposer,
     onInspectPaste, sessionsByKeyRef, handlers,
   } = props;
@@ -362,6 +363,7 @@ function SelectedSessionPaneHost(props: SelectedSessionPaneHostProps) {
       onTeamCancel={onTeamCancel}
       onTeamStopWorker={onTeamStopWorker}
       onTeamRetryWorker={onTeamRetryWorker}
+      onTeamRefresh={onTeamRefresh}
       onTeamAnswer={onTeamAnswer}
       permissionDetail={permissionDetail}
       requestFor={requestFor}
@@ -1588,6 +1590,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
                   onTeamCancel={teams.cancel}
                   onTeamStopWorker={teams.stopWorker}
                   onTeamRetryWorker={teams.retryWorker}
+                  onTeamRefresh={teams.refresh}
                   onTeamAnswer={answer}
                   permissionDetail={permissionDetail}
                   requestFor={requestFor}

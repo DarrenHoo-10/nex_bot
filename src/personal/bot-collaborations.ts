@@ -15,7 +15,7 @@ import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api } from "./api";
 import { answerRequest } from "./cli-agents/api";
 import { ENGINE_LABEL } from "./cli-agents/session-model";
-import { parseTeamCard } from "./cli-agents/team";
+import { formatTeamStopReason, parseTeamCard } from "./cli-agents/team";
 import { permissionRequestResult } from "./cli-agents/waiting-queue";
 import { MESSAGE_CONFIRM_TOOL } from "./cli-agents/requests";
 import { isGateReviewer, reviewState } from "./review-phase";
@@ -141,10 +141,30 @@ export function requestDetail(request: CliRequestView): string | undefined {
 export type CollaborationTone = "run" | "wait" | "done" | "fail" | "idle";
 export interface CollaborationState { label: string; tone: CollaborationTone }
 
+export function memberCanHandoff(member: BotCollaborationMember): boolean {
+  return Boolean(!member.lead && !member.handedTo && member.canHandoff === true && member.runId);
+}
+
+export function handoffStartingText(
+  member: BotCollaborationMember,
+  members: readonly BotCollaborationMember[],
+  itemTitle?: string,
+): string {
+  if (member.activity && member.activity !== "接手中" && member.activity !== itemTitle) {
+    return member.activity;
+  }
+  const prev = member.takenFrom ? members.find((entry) => entry.name === member.takenFrom) : undefined;
+  return prev ? `等 ${memberLabel(prev.engine)} 停下后开始` : "正在启动";
+}
+
 export function memberState(member: BotCollaborationMember, waiting: boolean, alone = false): CollaborationState {
+  if (member.handedTo) return { label: `已交给 ${member.handedTo}`, tone: "idle" };
+  if (member.stop) return { label: formatTeamStopReason(member.stop) ?? "已停下", tone: "fail" };
   if (waiting || member.status === "waiting") return { label: "等你定", tone: "wait" };
+  if (member.takenFrom && member.status === "starting") return { label: "接手中", tone: "run" };
   const review = member.status === "failed" || member.status === "stopped" ? undefined : reviewState(member);
   if (review) return review;
+  if (member.takenFrom && member.status === "running") return { label: "接手中", tone: "run" };
   if (member.status === "starting") return { label: "准备中", tone: "idle" };
   if (member.status === "running") return { label: member.round > 1 ? `第 ${member.round} 轮` : member.lead && !alone ? "带队中" : "进行中", tone: "run" };
   if (member.status === "failed") return { label: "失败", tone: "fail" };
@@ -235,6 +255,11 @@ export function currentStep(item: BotCollaboration): string {
   const running = item.members.filter((member) => member.status === "running");
   const member = running.filter((entry) => !entry.lead).at(-1) ?? running[0];
   if (member) return describe(member);
+  const stopped = item.members.find((entry) => entry.stop && !entry.handedTo);
+  if (stopped?.stop) {
+    const reason = formatTeamStopReason(stopped.stop);
+    if (reason) return `${memberLabel(stopped.engine)} ${reason}`;
+  }
   return collaborationState(item).label;
 }
 

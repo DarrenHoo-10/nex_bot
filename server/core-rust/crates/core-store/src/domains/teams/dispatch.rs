@@ -228,7 +228,7 @@ impl PgWrite {
         let name:String=sqlx::query_scalar("SELECT $2::text||'-'||n FROM generate_series(1,100000) n WHERE NOT EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=app.current_wid() AND w.run_id=$1 AND w.name=$2||'-'||n) LIMIT 1").bind(run).bind(engine).fetch_one(self.connection()).await.map_err(db_error)?;
         exec!(
             self,
-            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,role,title,permissions,model,effort,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,'full',$9,$10,'starting',$11,$11)",
+            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,role,title,permissions,model,effort,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'starting',$12,$12)",
             &worker,
             run,
             &name,
@@ -237,6 +237,7 @@ impl PgWrite {
             s(spec, "cwd"),
             spec["role"].as_str(),
             title,
+            match s(spec, "permissions") { "readonly" | "ask" | "plan" | "auto" | "default" => s(spec, "permissions"), _ => "full" },
             spec["model"].as_str(),
             spec["effort"].as_str(),
             now
@@ -427,23 +428,18 @@ impl PgWrite {
             )));
         }
         let after = strings(&a["after"], 20);
-        let mut pending = vec![];
-        for dep in &after {
-            let w = self.team_worker(c.run_id(), dep).await?;
-            if w.is_null() {
+        let pending = match self.team_dependencies(c.run_id(), &after).await? {
+            DepState::Ready => Vec::new(),
+            DepState::Waiting(pending) => pending,
+            DepState::Missing(dep) => {
                 return Ok(fail(format!("`--after` 指定的工人 {dep} 不存在")));
             }
-            let phase = self.team_dependency(&w).await?;
-            match phase.as_str() {
-                "accepted" => {}
-                "failed" | "cancelled" => {
-                    return Ok(fail(format!(
-                        "依赖的工人 {dep} 未能成功完成（状态：{phase}），无法作为 --after 依赖"
-                    )));
-                }
-                _ => pending.push(dep.clone()),
+            DepState::Failed { dep, phase } => {
+                return Ok(fail(format!(
+                    "依赖的工人 {dep} 未能成功完成（状态：{phase}），无法作为 --after 依赖"
+                )));
             }
-        }
+        };
         if by_worker && pending.is_empty() && other["session_key"].is_null() {
             return Ok(fail(format!(
                 "工人 {mode} 尚未启动完成，无法立即共用其目录；请加上 `--after {mode}` 或等待其启动完成"
@@ -460,8 +456,12 @@ impl PgWrite {
         // Capture that choice when advertised so a later switch of the
         // default cannot silently move the source to another account.
         let account = account.or_else(|| reuse::default_account(d, &engine));
+        let permissions = match s(a, "permissions") {
+            "readonly" | "ask" | "plan" | "auto" | "default" => s(a, "permissions"),
+            _ => "full",
+        };
         let spec = compact(
-            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":model,"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"],
+            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":permissions,"model":model,"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"],
                 "reuse":reuse_mode,"area":area,"teamResumeV1":d["teamResumeV1"]==true}),
         );
         if reuse::explicit(reuse_mode) && pending.is_empty() {
@@ -647,7 +647,7 @@ impl PgWrite {
             json!({"runId":record["run_id"],"taskId":task,"dispatchId":op["data"]["dispatchId"],"workerName":record["name"],"role":record["role"],"title":record["title"],"leadRef":lead_ref}),
         );
         op["args"] = compact(
-            json!({"engine":spec["engine"],"cwd":spec["cwd"],"permissions":"full","team":meta,"worktree":spec["worktree"],"model":spec["model"],"effort":spec["effort"],"accountId":spec["accountId"]}),
+            json!({"engine":spec["engine"],"cwd":spec["cwd"],"permissions":spec["permissions"],"team":meta,"worktree":spec["worktree"],"model":spec["model"],"effort":spec["effort"],"accountId":spec["accountId"]}),
         );
         exec!(
             self,

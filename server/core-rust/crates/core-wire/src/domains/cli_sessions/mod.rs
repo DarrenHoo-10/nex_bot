@@ -17,6 +17,7 @@ pub const FEATURES: &[&str] = &[
     "sessionManage",
     "workerHistoryV1",
     "team",
+    "teamHandoff",
     "teamResumeV1",
     "files",
     "probe",

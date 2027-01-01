@@ -140,6 +140,12 @@ impl Command<'_> {
         json!({"caller":self.key,"command":self.call.command,"request":self.request})
     }
 }
+pub(super) enum DepState {
+    Ready,
+    Waiting(Vec<String>),
+    Failed { dep: String, phase: String },
+    Missing(String),
+}
 impl<M> PgTx<M> {
     async fn team_time(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
@@ -216,6 +222,35 @@ impl<M> PgTx<M> {
             s(&self.team_task(w).await?, "status"),
             self.team_gate(w).await?["phase"].as_str(),
         ))
+    }
+    pub(super) async fn team_dependencies(
+        &mut self,
+        run: &str,
+        after: &[String],
+    ) -> Result<DepState> {
+        let mut pending = Vec::new();
+        for dep in after {
+            let w = self.team_worker(run, dep).await?;
+            if w.is_null() {
+                return Ok(DepState::Missing(dep.clone()));
+            }
+            let phase = self.team_dependency(&w).await?;
+            match phase.as_str() {
+                "accepted" => {}
+                "failed" | "cancelled" => {
+                    return Ok(DepState::Failed {
+                        dep: dep.clone(),
+                        phase,
+                    });
+                }
+                _ => pending.push(dep.clone()),
+            }
+        }
+        if pending.is_empty() {
+            Ok(DepState::Ready)
+        } else {
+            Ok(DepState::Waiting(pending))
+        }
     }
 }
 impl PgRead {
@@ -431,13 +466,14 @@ impl PgWrite {
                     if !c.run.is_null() {
                         self.team_apply_run(&c.run, c.now, false).await?;
                     }
-                    self.team_stop(
+                    self.team_stop_with_facts(
                         cipher,
                         c.run_id(),
                         &field(c.args(), &["worker", "target"], 64),
                         c.args()["reason"].as_str().unwrap_or("主会话停止"),
                         false,
                         now,
+                        Some(c.facts),
                     )
                     .await?
                 }
@@ -456,6 +492,34 @@ impl PgWrite {
                 "send" | "reply" => self.team_lead_message(&c).await?,
                 "report" => self.team_report(&c, &mut target.assignment).await?,
                 "start" => self.team_start(&c).await?,
+                "handoff" => {
+                    if c.run.is_null() {
+                        fail("当前没有进行中的协作")
+                    } else {
+                        let target = field(c.args(), &["worker", "target"], 64);
+                        if target.is_empty() {
+                            fail("缺少工人名称：`nex handoff <工人> --to <agent>`")
+                        } else {
+                            match self
+                                .team_worker_handoff(
+                                    c.cipher,
+                                    c.facts,
+                                    &c.run,
+                                    &target,
+                                    c.args(),
+                                    Some(&c.request),
+                                    now,
+                                )
+                                .await
+                            {
+                                Ok(v) => v,
+                                Err(CoreError::NotFound) => fail(format!("找不到工人 {target}")),
+                                Err(err @ CoreError::Cli { .. }) => fail(err.public().message),
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                }
                 "wake" => self.team_devices(&c).await?,
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
             }
@@ -542,7 +606,11 @@ impl<M> PgTx<M> {
             return Err(CoreError::Conflict);
         }
         if !worker["review_replaced_by"].is_null() {
-            return Ok(Err(fail("本次审查已改派，请勿继续执行")));
+            return Ok(Err(json!({
+                "ok": false,
+                "error": "该任务已交接给其他工人，当前指派已失效，请勿继续执行",
+                "data": {"code": "stale_assignment"}
+            })));
         }
         if call.native && !worker.is_null() {
             return Ok(Err(fail("协作工人不能通过原生入口执行协作命令")));
@@ -691,6 +759,7 @@ fn legacy_cases() -> V {
     .unwrap()
 }
 mod effects;
+mod handoff;
 mod help;
 mod life;
 mod lifecycle;
@@ -708,7 +777,7 @@ mod review;
 mod revive;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]
-mod tests;
+pub(crate) mod tests;
 mod turn;
 mod turn_results;
 mod views;

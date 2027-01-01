@@ -1,6 +1,6 @@
 // The official CLI and its ACP server share the same on-device conversations.
 // Discover metadata here, and open transcript content only for a read/watch/search.
-import { existsSync } from "node:fs";
+import { existsSync, openSync, closeSync, fstatSync, readSync, realpathSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import os from "node:os";
@@ -606,6 +606,69 @@ export async function agyLastStep(dir: string, id: string): Promise<number | und
     return undefined; // concurrent export; use the send time as a conservative fallback
   } finally {
     await handle.close();
+  }
+}
+
+/** Returns the latest ERROR_MESSAGE text recorded after `afterStep` in the session's transcript.
+ * Used when ACP settles a turn normally even though a mid-turn quota/API error interrupted it. */
+export async function agyTurnErrorSince(dir: string, id: string, afterStep: number): Promise<string | undefined> {
+  return agyTurnErrorSinceSync(dir, id, afterStep);
+}
+
+/** Synchronous variant of `agyTurnErrorSince` so `promptSettled` can inspect any
+ * local transcript ERROR_MESSAGE without deferring `endTurn` across async I/O ticks. */
+export function agyTurnErrorSinceSync(dir: string, id: string, afterStep: number): string | undefined {
+  if (!isAgyId(id) || !dir) return undefined;
+  let root: string;
+  try {
+    root = realpathSync(dir);
+  } catch {
+    return undefined;
+  }
+  let file = "";
+  for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
+    const requested = path.join(root, "brain", id, ".system_generated", "logs", name);
+    try {
+      const resolved = realpathSync(requested);
+      if (resolved === requested) {
+        file = resolved;
+        break;
+      }
+    } catch {
+      // absent
+    }
+  }
+  if (!file) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const { size } = fstatSync(fd);
+    if (!size) return undefined;
+    const length = Math.min(65536, size);
+    const buffer = Buffer.alloc(length);
+    const bytesRead = readSync(fd, buffer, 0, length, size - length);
+    const raw = buffer.toString("utf8", 0, bytesRead);
+    const lines = (length < size ? raw.slice(raw.indexOf("\n") + 1) : raw).split("\n");
+    let found: string | undefined;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) continue;
+      let row: AgyRecord;
+      try { row = agyRecord(JSON.parse(trimmed)); } catch { continue; }
+      const step = row.step_index;
+      if (typeof step === "number" && Number.isSafeInteger(step) && step <= afterStep) continue;
+      if (row.type === "ERROR_MESSAGE") {
+        const message = (agyString(row.error) || agyString(row.content)).trim();
+        if (message) found = message;
+      }
+    }
+    return found;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 

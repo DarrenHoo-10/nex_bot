@@ -15,6 +15,8 @@ use core_wire::{
 mod board_tests;
 #[path = "bot_tests.rs"]
 mod bot_tests;
+#[path = "handoff_tests.rs"]
+mod handoff_tests;
 #[path = "reuse_tests.rs"]
 mod reuse_tests;
 #[path = "revive_tests.rs"]
@@ -42,7 +44,7 @@ impl GrantVerifier for Owner {
 async fn context(wid: Uuid) -> WorkspaceContext {
     test_context(wid, Principal::Device("dev".into())).await
 }
-async fn test_context(wid: Uuid, principal: Principal) -> WorkspaceContext {
+pub(crate) async fn test_context(wid: Uuid, principal: Principal) -> WorkspaceContext {
     let raw = serde_json::to_vec(&RouteEnvelope {
         version: ROUTE_VERSION,
         wid,

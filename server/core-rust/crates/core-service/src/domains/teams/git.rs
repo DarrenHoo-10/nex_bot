@@ -70,6 +70,36 @@ async fn probe(
         json!({"token":token,"version":version,"strong":info["fingerprint"].as_str().is_some_and(|s|!s.is_empty())}),
     ))
 }
+pub(super) async fn probe_handoff_worker(
+    port: &dyn Sessions,
+    ctx: &WorkspaceContext,
+    facts: &Snapshot,
+    run_id: &str,
+    worker_id: &str,
+    key: &str,
+) -> Option<(String, Value)> {
+    if key.is_empty() {
+        return None;
+    }
+    let session = facts.sessions.get(key)?;
+    if session["online"] != true
+        || session["synced"] == false
+        || session["hidden"] == true
+        || session["archived"] == true
+    {
+        return None;
+    }
+    let request = json!({"key": key, "fingerprint": false, "actor": format!("team:{run_id}")});
+    let info = tokio::time::timeout(Duration::from_secs(3), port.git(ctx, &request))
+        .await
+        .ok()?
+        .ok()?;
+    if !info.is_object() || info["source"] == "failed" || info["ok"] == false {
+        return None;
+    }
+    Some((format!("handoff:{worker_id}"), info))
+}
+
 pub(super) async fn refresh(
     state: &AppState,
     ctx: &WorkspaceContext,
@@ -80,13 +110,42 @@ pub(super) async fn refresh(
     if !facts.synced || facts.automation_paused {
         return Ok(());
     }
-    let targets = state.store()?.read(ctx).await?.team_probes(manual).await?;
-    if targets.is_empty() {
+    let mut read = state.store()?.read(ctx).await?;
+    let targets = read.team_probes(manual).await?;
+    let handoffs = if manual.is_none() {
+        read.team_handoff_probes().await?
+    } else {
+        Vec::new()
+    };
+    drop(read);
+    if targets.is_empty() && handoffs.is_empty() {
         return Ok(());
     }
     let sessions = state.service::<Teams>()?;
+    let port = &*sessions.0;
+    let snap: &Snapshot = facts;
     let probes = stream::iter(targets)
-        .map(|token| probe(&*sessions.0, ctx, facts, token))
+        .map(|token| probe(port, ctx, snap, token))
+        .buffer_unordered(6)
+        .collect::<Vec<_>>()
+        .await;
+    let handoff_probes = stream::iter(handoffs)
+        .map(|target| async move {
+            let key = target["key"].as_str()?;
+            let session = snap.sessions.get(key)?;
+            if !matches!(session["state"].as_str(), Some("idle" | "stopped")) {
+                return None;
+            }
+            probe_handoff_worker(
+                port,
+                ctx,
+                snap,
+                target["runId"].as_str()?,
+                target["workerId"].as_str()?,
+                key,
+            )
+            .await
+        })
         .buffer_unordered(6)
         .collect::<Vec<_>>()
         .await;
@@ -100,6 +159,9 @@ pub(super) async fn refresh(
         {
             facts.probes.insert(w, p);
         }
+    }
+    for (k, info) in handoff_probes.into_iter().flatten() {
+        facts.probes.insert(k, info);
     }
     facts.sessions = current.sessions;
     Ok(())

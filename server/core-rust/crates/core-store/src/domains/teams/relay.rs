@@ -269,12 +269,13 @@ impl<M: Send> PgTx<M> {
         let ids: Vec<&str> = list.iter().map(|d| s(d, "id")).collect();
         let mut history = History::default();
         let mut runs = HashSet::new();
-        for row in rows!(self,"SELECT coalesce(to_jsonb(w),'{}')||jsonb_build_object('owner',d.id,'linked',r.id,'live',r.status IN ('active','paused'),'lead_cwd',r.cwd,'link_round',link.value->'round','summary',CASE WHEN (link.value->>'round')=d.rework_count::text THEN r.summary END,'reviewer',g.reviewer,'implementer',g.implementer,'phase',g.phase,'round',g.round,'max',g.max_rounds,'decision',g.decision_id,'task_status',t.status,'task_title',t.title,'rounds',t.rounds,'result',t.result)
+        for row in rows!(self,"SELECT coalesce(to_jsonb(w),'{}')||jsonb_build_object('owner',d.id,'linked',r.id,'live',r.status IN ('active','paused'),'lead_cwd',r.cwd,'link_round',link.value->'round','summary',CASE WHEN (link.value->>'round')=d.rework_count::text THEN r.summary END,'reviewer',g.reviewer,'implementer',g.implementer,'phase',g.phase,'round',g.round,'max',g.max_rounds,'decision',g.decision_id,'task_status',t.status,'task_title',t.title,'rounds',t.rounds,'result',t.result,'handoff_status',h.status)
  FROM app.bot_cli_dispatches d CROSS JOIN LATERAL jsonb_array_elements(d.team_runs_json::jsonb) WITH ORDINALITY link(value,ord)
  JOIN app.cli_team_runs r ON (r.wid,r.id,r.lead_key)=(d.wid,link.value->>'id',d.session_key)
  LEFT JOIN app.cli_team_workers w ON (w.wid,w.run_id)=(r.wid,r.id)
  LEFT JOIN app.cli_team_reviews g ON (g.wid,g.run_id)=(w.wid,w.run_id) AND w.id IN (g.implementer,g.reviewer)
  LEFT JOIN LATERAL(SELECT t.status,t.title,t.rounds,t.result FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id)=(w.wid,w.id) ORDER BY (t.status='running') DESC,t.legacy_seq DESC LIMIT 1)t ON true
+ LEFT JOIN LATERAL(SELECT h.status FROM app.cli_team_handoffs h WHERE (h.wid,h.new_worker_id)=(w.wid,w.id) ORDER BY h.created_at DESC LIMIT 1)h ON true
  WHERE d.wid=app.current_wid() AND d.id=ANY($1) ORDER BY d.id,link.ord,w.created_at,w.legacy_seq",&ids){
  runs.insert(s(&row,"linked").to_owned());
  history.workers.entry(s(&row,"owner").into()).or_default().push(row);
@@ -398,7 +399,6 @@ impl History {
             );
             let role = s(&w, "role").to_lowercase();
             let reviewer = w["reviewer"] == id
-                || replaced
                 || ["审查", "复审", "review"].iter().any(|t| role.contains(t));
             let planned = matches!(s(&w, "task_status"), "waiting" | "ready");
             let reserved = w["reviewer"] == id
@@ -419,8 +419,20 @@ impl History {
                     next = Some(summary::clip(&format!("{} {task}", s(&w, "name")), 40))
                 }
             }
-            if attempts.is_empty()
-                && (replaced || reserved || planned && w["session_key"].is_null())
+            let handed_to = workers
+                .iter()
+                .find(|other| other["id"] == w["review_replaced_by"])
+                .map(|other| other["name"].clone());
+            let prev_worker = workers
+                .iter()
+                .find(|other| other["review_replaced_by"] == id);
+            let taken_from = prev_worker.map(|other| other["name"].clone());
+            let handoff_pending = taken_from.is_some() && w["status"] == "starting";
+            if !handoff_pending
+                && attempts.is_empty()
+                && (replaced
+                    || reserved
+                    || w["session_key"].is_null() && (planned || w["status"] == "stopped"))
             {
                 continue;
             }
@@ -448,20 +460,53 @@ impl History {
             } else {
                 s(&result, "summary").to_owned()
             };
-            let task = match s(&w, "phase") {
-                "fixing" if active => "按意见修改",
-                "reviewing" if active && n(&w, "round") > 1 => "复查修改",
-                _ => w["title"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or("协作任务"),
+            let handoff_activity: String;
+            let task = if handoff_pending {
+                if w["handoff_status"] == "launching" {
+                    "正在启动"
+                } else if let Some(prev) = prev_worker {
+                    handoff_activity = format!("等 {} 停下后开始", views::label(s(prev, "engine")));
+                    handoff_activity.as_str()
+                } else {
+                    "正在启动"
+                }
+            } else {
+                match s(&w, "phase") {
+                    "fixing" if active => "按意见修改",
+                    "reviewing" if active && n(&w, "round") > 1 => "复查修改",
+                    _ => w["title"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or("协作任务"),
+                }
             };
             let seen = n(&w, "progress_at")
                 .max(n(last, "settled_at"))
                 .max(self.seen.get(id).copied().unwrap_or(0))
                 .max(n(current, "lastActivityAt"));
+            let can_handoff = w["live"] == true
+                && w["review_replaced_by"].is_null()
+                && w["parked"] != true
+                && !matches!(s(&w, "phase"), "accepted" | "cancelled")
+                && matches!(state, "running" | "waiting" | "failed" | "reported");
+            let stop_unconfirmed_resolved = w["stop_json"].is_object()
+                && s(&w["stop_json"], "text").starts_with("停止未确认")
+                && facts.synced
+                && current["online"] == true
+                && current["synced"] == true
+                && current["state"] == "stopped";
+            let stop_view = (w["stop_json"].is_object()
+                && !stop_unconfirmed_resolved
+                && (w["status"] == "failed"
+                    || w["status"] == "stopped"
+                    || w["phase"] == "needs_decision"))
+                .then(|| {
+                    let mut v = w["stop_json"].clone();
+                    v["text"] = stop::display(&v).into();
+                    v
+                });
             let mut member = compact(
-                json!({"name":w["name"],"lead":false,"engine":w["engine"],"role":w["role"].as_str().filter(|v|!v.is_empty()).unwrap_or("工人"),"status":state,"round":round,"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"replaced":replaced.then_some(true),"findings":result["findings"].as_array().map(Vec::len).filter(|_|reviewer),"activity":activity(&note,current,task),"seenAt":(seen>=n(&w,"created_at")&&seen>0).then_some(seen)}),
+                json!({"name":w["name"],"lead":false,"engine":w["engine"],"role":w["role"].as_str().filter(|v|!v.is_empty()).unwrap_or("工人"),"status":state,"round":round,"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"replaced":replaced.then_some(true),"findings":result["findings"].as_array().map(Vec::len).filter(|_|reviewer),"activity":activity(&note,current,task),"seenAt":(seen>=n(&w,"created_at")&&seen>0).then_some(seen),"runId":w["linked"],"stop":stop_view,"handedTo":handed_to,"takenFrom":taken_from,"canHandoff":can_handoff.then_some(true)}),
             );
             member["sessionKey"] = w["session_key"].clone();
             if w["phase"].is_string() {
@@ -487,7 +532,28 @@ impl History {
                     samples.insert(path, (at, stat["changes"].clone()));
                 }
             }
-            for a in attempts {
+            if handoff_pending && attempts.is_empty() {
+                let from_label = prev_worker
+                    .map(|p| views::label(s(p, "engine")))
+                    .unwrap_or("");
+                let to_label = views::label(s(&w, "engine"));
+                let handoff_label = if from_label.is_empty() {
+                    format!("{to_label} 接手中")
+                } else {
+                    format!("{from_label} → {to_label} 接手中")
+                };
+                steps.push(json!({
+                    "id": format!("handoff:{id}"),
+                    "member": w["name"],
+                    "engine": w["engine"],
+                    "kind": if reviewer { "review" } else { "work" },
+                    "state": "active",
+                    "label": handoff_label,
+                    "startedAt": w["created_at"],
+                    "endedAt": V::Null,
+                }));
+            }
+            for (idx, a) in attempts.iter().enumerate() {
                 assigned.insert(n(&w, "link_round"));
                 let report = a["review_result"]
                     .as_str()
@@ -495,7 +561,17 @@ impl History {
                     .transpose()?
                     .or_else(|| self.reports.get(s(a, "id")).cloned())
                     .unwrap_or_default();
-                steps.push(step(a, &w, &report, live, waiting, reviewer))
+                let mut item_step = step(a, &w, &report, live, waiting, reviewer);
+                if idx == 0
+                    && let Some(prev) = prev_worker
+                {
+                    let from_label = views::label(s(prev, "engine"));
+                    let to_label = views::label(s(&w, "engine"));
+                    if matches!(s(&item_step, "state"), "active" | "waiting") {
+                        item_step["label"] = format!("{from_label} → {to_label} 接手").into();
+                    }
+                }
+                steps.push(item_step)
             }
         }
         let git = parse(&d, "git_changes_json");

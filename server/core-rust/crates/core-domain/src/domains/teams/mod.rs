@@ -6,6 +6,7 @@ pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
 pub mod action;
 pub mod reuse;
 pub mod shots;
+pub mod stop;
 pub mod summary;
 pub const TOPIC: &str = "cli.team";
 pub const DEFAULT_MAIL_PER_HOUR: i64 = 1_000;
@@ -104,6 +105,7 @@ pub fn mutating(command: &str) -> bool {
             | "report"
             | "escalate"
             | "note"
+            | "handoff"
             | "wake"
             | "pull-ack"
     )
@@ -121,7 +123,7 @@ pub fn deny(command: &str, worker: bool, native: bool) -> Option<String> {
             }
             (true, "decide") => "仅主会话可以裁决审查",
             (true, "done") => "工人不能结束协作；完成任务后请运行 `nex report`",
-            (true, "reply" | "approve" | "read" | "stop" | "park" | "pool" | "wake") => {
+            (true, "reply" | "approve" | "read" | "stop" | "park" | "pool" | "wake" | "handoff") => {
                 return Some(format!("仅主会话可以使用 `nex {command}`"));
             }
             (false, "task") => "当前会话不是协作工人，主会话请使用 `nex status` 或 `nex inbox`",
@@ -185,6 +187,8 @@ mod tests {
         assert!(valid_effort("zcode", "ultra"));
         assert!(!valid_effort("pi", "ultra"));
         assert!(!valid_effort("claude", "minimal"));
+        assert!(mutating("handoff"));
+        assert_eq!(deny("handoff", true, false), Some("仅主会话可以使用 `nex handoff`".into()));
     }
 }
 

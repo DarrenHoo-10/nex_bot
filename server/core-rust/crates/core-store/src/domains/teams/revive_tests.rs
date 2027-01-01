@@ -702,3 +702,347 @@ case!(
         );
     }
 );
+
+case!(
+    explicit_stop_forces_running_failed_worker_retries_after_failure_and_keeps_done_gentle,
+    |tx, c| {
+        // Worker is already failed (e.g. quota error) while its device process is still running.
+        let running = facts(LEAD, "running");
+        let stop_cmd = command(LEAD, "stop", json!({"worker": "worker"}));
+        let res = tx.team_call(&stop_cmd, &running, c).await?;
+        assert_eq!(res["ok"], true, "{res}");
+
+        // Explicit stop on non-released worker MUST NOT wait for idle; claims immediately with force:true!
+        let job = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("explicit stop must claim immediately even while running");
+        assert_eq!(job.operation["op"], "stop");
+        assert_eq!(action::request(&job.operation)["force"], true);
+
+        // Repeating stop while the first attempt is still in-flight must NOT stage a duplicate.
+        let dup = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&dup, &running, c).await?["ok"], true);
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(count(*)) FROM app.cli_team_effects WHERE operation='stop'"
+            ),
+            1
+        );
+
+        // First stop fails without device confirmation -> worker must show stop failure reason (not clean stopped).
+        tx.team_settle(
+            c,
+            &job,
+            &json!({"ok": false, "status": "failed", "code": "device_offline", "error": "设备离线"}),
+        )
+        .await?;
+        let r = tx.team_run(LEAD).await?;
+        let view = tx.team_view(&r, c, &running, false).await?;
+        let w_view = view["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_view["stop"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("停止未确认")),
+            "failed stop must surface failure reason in stop_json: {w_view}"
+        );
+
+        // Clicking stop again after failure must stage a new force:true attempt and claim immediately.
+        let retry_cmd = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&retry_cmd, &running, c).await?["ok"], true);
+        let job2 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("second stop after failure must issue a new force:true stop");
+        assert_ne!(job2.operation["id"], job.operation["id"]);
+        assert_eq!(action::request(&job2.operation)["force"], true);
+
+        // Once device confirms stopped, the stop-failure reason clears cleanly.
+        tx.team_settle(c, &job2, &json!({"ok": true, "status": "succeeded"}))
+            .await?;
+        let view2 = tx.team_view(&r, c, &running, false).await?;
+        let w_view2 = view2["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(w_view2["stop"].is_null(), "confirmed stop clears stop-failure reason: {w_view2}");
+
+        // Meanwhile, a reported worker stopped via `nex done` still uses gentle force:false and waits for idle.
+        exec!(
+            tx,
+            "INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+             VALUES(app.current_wid(),'dev:pi:w2','dev','pi','w2','','/src','running',1,1,1)"
+        );
+        exec!(
+            tx,
+            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,permissions,status,session_key,created_at,updated_at)
+             VALUES(app.current_wid(),'w2','r','second-done','pi','dev','/src','full','active','dev:pi:w2',2,2)"
+        );
+        exec!(
+            tx,
+            "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,launch_json,status,created_at,updated_at)
+             VALUES(app.current_wid(),'t2','r','w2','done task','spec','{}','succeeded',2,2)"
+        );
+        exec!(
+            tx,
+            "INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,status,created_at,updated_at,settled_at)
+             VALUES(app.current_wid(),'a2','t2','w2','reported',2,2,2)"
+        );
+        exec!(
+            tx,
+            "UPDATE app.cli_team_workers SET status='stopped' WHERE wid=app.current_wid() AND id='review'"
+        );
+        let mut live2 = facts(LEAD, "running");
+        live2.sessions.insert(
+            "dev:pi:w2".into(),
+            json!({"state": "running", "online": true, "synced": true, "turn": 1, "generation": live2.generation}),
+        );
+        let done_cmd = command(LEAD, "done", json!({"body": "all done"}));
+        assert_eq!(tx.team_call(&done_cmd, &live2, c).await?["ok"], true);
+        assert!(
+            tx.team_claim_background(c, false, false, &live2)
+                .await?
+                .is_none(),
+            "nex done must still wait for idle while running"
+        );
+        exec!(
+            tx,
+            "UPDATE app.cli_team_effects SET due_ms=0 WHERE operation='stop'"
+        );
+        live2.sessions.get_mut("dev:pi:w2").unwrap()["state"] = "idle".into();
+        let done_job = tx
+            .team_claim_background(c, false, false, &live2)
+            .await?
+            .expect("nex done claims once idle");
+        assert_eq!(done_job.operation["sessionKey"], "dev:pi:w2");
+        assert_eq!(action::request(&done_job.operation)["force"], false);
+    }
+);
+
+case!(
+    stop_after_confirmed_stop_reissues_force_when_running_and_stopped_snapshot_clears_unconfirmed_hint,
+    |tx, c| {
+        // 1) Stop succeeds once, then session becomes running again -> clicking stop again must issue a new force stop!
+        let running = facts(LEAD, "running");
+        let stop1 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop1, &running, c).await?["ok"], true);
+        let job1 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("first force stop");
+        assert_eq!(action::request(&job1.operation)["force"], true);
+        tx.team_settle(c, &job1, &json!({"ok": true, "status": "succeeded"}))
+            .await?;
+
+        // Session is still/again running -> clicking stop again must NOT be a no-op!
+        let stop2 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop2, &running, c).await?["ok"], true);
+        let job2 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("stop after confirmed stop must re-issue force stop when session is running again");
+        assert_ne!(job2.operation["id"], job1.operation["id"]);
+        assert_eq!(action::request(&job2.operation)["force"], true);
+
+        // 2) This stop fails -> worker shows "停止未确认..." in stop_json.
+        tx.team_settle(
+            c,
+            &job2,
+            &json!({"ok": false, "status": "failed", "code": "device_offline", "error": "设备离线"}),
+        )
+        .await?;
+        let r = tx.team_run(LEAD).await?;
+        let view_fail = tx.team_view(&r, c, &running, false).await?;
+        let w_fail = view_fail["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_fail["stop"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("停止未确认")),
+            "failed stop must display unconfirmed hint: {w_fail}"
+        );
+
+        // 3) Later device snapshot reports session state == "stopped" -> sweep clears "停止未确认" hint!
+        let stopped_snap = facts(LEAD, "stopped");
+        exec!(tx, "UPDATE app.cli_team_runs SET next_check=0 WHERE wid=app.current_wid() AND id='r'");
+        tx.team_sweep(c, &stopped_snap).await?;
+        let r2 = tx.team_run(LEAD).await?;
+        let view_cleared = tx.team_view(&r2, c, &stopped_snap, false).await?;
+        let w_cleared = view_cleared["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_cleared["stop"].is_null(),
+            "stopped session snapshot must clear '停止未确认' hint: {w_cleared}"
+        );
+    }
+);
+
+case!(
+    t13_1_unknown_stop_after_lookup_allows_force_restop_and_ignores_stale_receipt,
+    |tx, c| {
+        let running = facts(LEAD, "running");
+        let stop1 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop1, &running, c).await?["ok"], true);
+        let job1 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("first force stop");
+        assert_eq!(job1.operation["id"], "force-stop:1:w");
+        assert_eq!(action::request(&job1.operation)["force"], true);
+
+        // Device disconnects during stop -> settles as unknown (lookup_attempts=0).
+        tx.team_settle(c, &job1, &json!({"ok": false, "uncertain": true}))
+            .await?;
+
+        // While lookup_attempts=0, clicking stop again must treat it as inflight (no duplicate).
+        let dup = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&dup, &running, c).await?["ok"], true);
+        assert!(
+            tx.team_claim_background(c, false, false, &running)
+                .await?
+                .is_none(),
+            "unknown stop with lookup_attempts=0 must still be inflight"
+        );
+
+        // Lookup checks once (lookup_attempts=1) and still gets unknown.
+        let lookup1 = tx
+            .team_claim(c, true, false)
+            .await?
+            .expect("lookup for unknown stop");
+        tx.team_settle(c, &lookup1, &json!({"ok": false, "uncertain": true}))
+            .await?;
+
+        // Hold an in-flight lookup for job1 that will arrive late after job2 succeeds.
+        exec!(
+            tx,
+            "UPDATE app.cli_team_effects SET due_ms=0 WHERE wid=app.current_wid() AND operation='stop'"
+        );
+        let late_lookup = tx
+            .team_claim(c, true, false)
+            .await?
+            .expect("second lookup claim before new force stop");
+        assert_eq!(late_lookup.operation["id"], "force-stop:1:w");
+
+        // Now clicking stop again MUST issue a new force stop (force-stop:2:w)!
+        let stop2 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop2, &running, c).await?["ok"], true);
+        let job2 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("unknown stop after lookup must allow a new force stop");
+        assert_eq!(job2.operation["id"], "force-stop:2:w");
+        assert_eq!(action::request(&job2.operation)["force"], true);
+
+        // Old unknown entry must no longer be in active cli_team_effects lookup queue.
+        exec!(
+            tx,
+            "UPDATE app.cli_team_effects SET due_ms=0 WHERE wid=app.current_wid() AND operation='stop'"
+        );
+        assert!(
+            tx.team_claim(c, true, false).await?.is_none(),
+            "superseded unknown stop must not remain in lookup queue"
+        );
+
+        // New force stop succeeds -> clears "停止未确认".
+        tx.team_settle(c, &job2, &json!({"ok": true, "stopped": true}))
+            .await?;
+        let r = tx.team_run(LEAD).await?;
+        let view_ok = tx.team_view(&r, c, &running, false).await?;
+        let w_ok = view_ok["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(w_ok["stop"].is_null(), "new force stop must clear stop_json: {w_ok}");
+
+        // Late failed receipt for old force-stop:1:w arrives -> must NOT overwrite new success!
+        tx.team_settle(
+            c,
+            &late_lookup,
+            &json!({"ok": false, "status": "failed", "sourceKey": "force-stop:1:w", "key": KEY, "error": "设备离线"}),
+        )
+        .await?;
+        let view_after = tx.team_view(&r, c, &running, false).await?;
+        let w_after = view_after["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_after["stop"].is_null(),
+            "late failure from superseded stop must not overwrite new success: {w_after}"
+        );
+    }
+);
+
+case!(
+    t13_2_stop_reply_ok_true_stopped_false_treated_as_failed_for_worker_stop,
+    |tx, c| {
+        let running = facts(LEAD, "running");
+        let stop1 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop1, &running, c).await?["ok"], true);
+        let job1 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("first force stop");
+        tx.team_settle(
+            c,
+            &job1,
+            &json!({"ok": false, "status": "failed", "code": "device_offline", "error": "设备离线"}),
+        )
+        .await?;
+
+        // Retry stop; device replies ok:true but stopped:false -> MUST be treated as failure!
+        let stop2 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop2, &running, c).await?["ok"], true);
+        let job2 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("second force stop");
+        let effect_key = EffectKey::new(TOPIC, s(&job2.operation, "id"), "stop", 0)?;
+        tx.team_settle(c, &job2, &json!({"ok": true, "stopped": false}))
+            .await?;
+
+        // Outbox must be failed (not sent), and "停止未确认" must NOT be cleared.
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(state) FROM app.outbox WHERE wid=app.current_wid() AND effect_key=$1",
+                effect_key.as_str()
+            ),
+            "failed"
+        );
+        let r = tx.team_run(LEAD).await?;
+        let view = tx.team_view(&r, c, &running, false).await?;
+        let w_view = view["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_view["stop"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("停止未确认")),
+            "ok:true with stopped:false must not clear '停止未确认': {w_view}"
+        );
+    }
+);

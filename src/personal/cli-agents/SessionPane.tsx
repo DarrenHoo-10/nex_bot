@@ -101,6 +101,7 @@ export interface SessionPaneProps extends DispatchActions {
   onTeamCancel?(runId: string): Promise<void>;
   onTeamStopWorker?(runId: string, workerName: string): Promise<void>;
   onTeamRetryWorker?: TeamPanelProps["onRetryWorker"];
+  onTeamRefresh?: TeamPanelProps["onHandoffDone"];
   permissionDetail?: TeamPanelProps["permissionDetail"];
   requestFor?: TeamPanelProps["requestFor"];
   onOpenWaitingRequest?: TeamPanelProps["onOpenWaitingRequest"];
@@ -149,7 +150,7 @@ function LiveTeamPanel({ leadKey, fallbackRuns, ...props }: { leadKey: CliSessio
   return <TeamPanel key={runs.find(run => isRunLive(run.status))?.id} runs={runs} {...props} devices={props.devices ?? liveDevices ?? undefined} />;
 }
 
-function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, answerError, onDismissAnswerError, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, notificationNonce, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
+function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, onCancelDispatch, reportDraft, onKeyChange, onBack, backLabel = "返回会话列表", back, waitingSynced = true, retryWaiting, requests = NO_REQUESTS, now = Date.now(), onAnswer, answerError, onDismissAnswerError, onDismissRequests, onBranchReply, onSideOpen, terminal, paneVisible = true, notificationNonce, onTerminalOpen, onSideRestore, sideCount = 0, compact, onOpenFloat, onFloatSent, title, features, echo, onEchoSettled, status, startFailure, teamRuns, workerBinding, leadTitle, onSelectSession, onTeamPause, onTeamResume, onTeamCancel, onTeamStopWorker, onTeamRetryWorker, onTeamRefresh, onTeamAnswer, permissionDetail, requestFor, onOpenWaitingRequest, workspaceTelemetry, hideCompanions, autoFocusComposer, onInspectPaste, activeAccountId, hasPendingHandoff, onSwitchAccount, onManageAccounts }: SessionPaneProps) {
   const review=useReview();
   const details=review?.records[session.key];
   const heading=summarizeUserMessage(details?.title||title?.trim()||"")||sessionTitle(session);
@@ -1163,7 +1164,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
             inert={!teamOpen}
             aria-hidden={!teamOpen}
             onKeyDown={(event) => {
-              if (event.key === "Escape") { setTeamOpen(false); teamToggle.current?.focus(); }
+              if (event.key === "Escape" && !(event.target as Element).closest("dialog")) { setTeamOpen(false); teamToggle.current?.focus(); }
             }}
           >
             {teamOpen ? (
@@ -1177,6 +1178,7 @@ function SessionPaneImpl({ session, device, stream, attention, bots, onOpenBot, 
                 onCancel={onTeamCancel ?? (async () => {})}
                 onStopWorker={onTeamStopWorker ?? (async () => {})}
                 onRetryWorker={onTeamRetryWorker}
+                onHandoffDone={onTeamRefresh}
                 onAnswer={onTeamAnswer}
                 permissionDetail={permissionDetail}
                 requestFor={requestFor}
