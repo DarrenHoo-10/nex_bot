@@ -228,6 +228,7 @@ pub(super) const STEPS:&[Step]=&[
     remove("assistant_working_notes","t.task_id IN (@tasks)").named("assistant_working_notes_1"),
     remove("assistant_memory_imports","t.bot_id IN (@bots)"),
     remove("assistant_memory_steps","t.bot_id IN (@bots)"),
+    remove("knowledge_attempts","t.bot_id IN (@bots)"),
     remove("memory_work","t.bot_id IN (@bots)"),
     change("assistant_memory_settings","t.bot_id IN (@bots) AND (t.consolidated_at<>0 OR t.profile_at<>0)",
         "version=t.version+1,consolidated_at=0,profile_at=0"),

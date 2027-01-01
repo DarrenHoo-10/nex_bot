@@ -461,7 +461,8 @@ impl LibrarySources {
                     &related,
                     &*svc.memory,
                     names,
-                    self.owner.0.window(&cursor.bot),
+                    f.input_window
+                        .unwrap_or_else(|| self.owner.0.window(&cursor.bot)),
                 ) else {
                     return Ok(None);
                 };

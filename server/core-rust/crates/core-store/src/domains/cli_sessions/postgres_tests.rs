@@ -143,6 +143,40 @@ fn indexed(plan: Vec<String>, table: &str, index: &str) {
 }
 
 #[tokio::test]
+async fn archived_unverifiable_input_keeps_its_receipt_and_paused_queue_visibility() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,SYNC_HEAD).await;
+        db.seed(&store,&ctx,&fence,"
+        INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+        VALUES(app.current_wid(),'d:pi:n','d','pi','n','','/demo','idle',1,1,1);
+        INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,created_at,updated_at)
+        VALUES(app.current_wid(),'wb','d:pi:n','d',1,1);
+        INSERT INTO app.cli_agent_queue_state(wid,workbench_id,session_key,updated_at,next_seq)
+        VALUES(app.current_wid(),'wb','d:pi:n',1,3);
+        INSERT INTO app.cli_agent_outbox(wid,id,workbench_id,session_key,seq,client_message_id,request_id,body,delivery,status,op_id,created_at,updated_at)
+        VALUES(app.current_wid(),'old','wb','d:pi:n',1,'one','req','opaque','send','uncertain','missing',1,1),
+              (app.current_wid(),'proof','wb','d:pi:n',2,'two','req2','opaque','send','uncertain','pending',2,2);
+        INSERT INTO app.cli_input_proofs(wid,entry_id,session_key,previous_ids)
+        VALUES(app.current_wid(),'proof','d:pi:n','{}');").await;
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        let live: Vec<Value> = sqlx::query_scalar(queue::LIVE_ENTRIES).bind("wb")
+            .fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(live.len(),1);
+        assert_eq!(live[0]["id"],"proof");
+        sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1 WHERE workbench_id='wb'")
+            .execute(tx.connection()).await.unwrap();
+        let paused: Vec<Value> = sqlx::query_scalar(queue::LIVE_ENTRIES).bind("wb")
+            .fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(paused.len(),2);
+        assert_eq!(paused[0]["status"],"uncertain");
+        assert_eq!(paused[0]["op_id"],"missing");
+    }).await;
+}
+
+#[tokio::test]
 async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
     async fn run(db: Database) {
         let store = db.store().await;

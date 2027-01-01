@@ -506,7 +506,7 @@ export class Bridge {
         const {
           compactMode, firstEntry, lastEntry, startedAt, endedAt, gatheredAt, isEpisodeBoundary, contextTokens,
           originalTokens, text, invokeId, notesSnapshot, durationMs, checkpointId, strategy, savedTokens, batchScalePct,
-          segments, ruleRevision, decisionReason,
+          segments, ruleRevision, decisionReason, compactTrace,
         } = event;
         check(firstEntry && lastEntry);
         const mappedSegments = Array.isArray(segments) && segments.length > 0
@@ -526,7 +526,7 @@ export class Bridge {
           isEpisodeBoundary,
           contextTokens,
           originalTokens,
-          ...(compactMode === "record_failure" ? { failure: text } : { text }),
+          ...(compactMode === "record_failure" ? { failure: text, ...(compactTrace ? { compactTrace } : {}) } : { text }),
           invokeId,
           notesSnapshot,
           durationMs,

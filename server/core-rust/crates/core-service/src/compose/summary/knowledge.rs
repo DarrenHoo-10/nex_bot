@@ -44,17 +44,26 @@ pub(in crate::compose) async fn prepare(
     })
 }
 impl Prepared {
-    pub(in crate::compose) async fn send(mut self, background_timeout: Option<Duration>) -> Answer {
-        // Only the platform background queue opts into its dedicated deadline.
+    pub(in crate::compose) async fn send(
+        mut self,
+        background_timeout: Option<Duration>,
+        purpose: &str,
+    ) -> Answer {
+        // Only background tasks opt into a dedicated deadline.
         // Keep the HTTP client and the whole-response deadline in agreement.
         if let Some(limit) = background_timeout {
             *self.request.timeout_mut() = Some(limit);
         }
+        let limit = background_timeout.unwrap_or(REQUEST_TIMEOUT);
+        let mut timing = ResponseTiming::default();
+        let started = std::time::Instant::now();
         let result = tokio::time::timeout(
-            background_timeout.unwrap_or(REQUEST_TIMEOUT),
-            send_once(self.http, self.request, self.anthropic),
+            limit,
+            send_observed(self.http, self.request, self.anthropic, &mut timing),
         )
         .await;
+        let elapsed_ms = started.elapsed().as_millis();
+        let timed_out = result.is_err() || timing.transport_timeout;
         let (status, counts, value) = match result {
             Ok(SendOutcome::Succeeded(text, usage)) => {
                 let raw = text.trim();
@@ -86,6 +95,19 @@ impl Prepared {
             }
             Err(_) | Ok(SendOutcome::Unknown) => ("unknown", UsageCounts::default(), None),
         };
+        // This transport returns JSON, not a stream. Headers are not model TTFT.
+        let purpose = match purpose {
+            "topic" | "library" | "retain" | "consolidate" => purpose,
+            _ => "other",
+        };
+        eprintln!(
+            "knowledge.model purpose={purpose} status={status} timed_out={timed_out} elapsed_ms={elapsed_ms} limit_ms={} headers_ms={:?} http_status={:?} reserved_tokens={} output_tokens={:?}",
+            limit.as_millis(),
+            timing.headers_ms,
+            timing.http_status,
+            self.tokens,
+            counts.output
+        );
         Answer {
             usage: Receipt {
                 status,

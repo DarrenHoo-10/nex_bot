@@ -337,7 +337,7 @@ async fn run_erasure(size: usize) {
           INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
           INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
           INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'b',1,1);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'b',1);
           INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'b','local-owner',10001);
           INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','b','local-owner','open');
           INSERT INTO app.assistant_core_memory VALUES(app.current_wid(),'bot','b','{\"topics\":[{\"title\":\"清除样本\",\"line\":\"旧记录\",\"ref\":\"memory:d1\"}]}',1,1)").await;
@@ -428,11 +428,13 @@ async fn run_erasure(size: usize) {
         drop(guard);
         eprintln!("D27 erasure barrier {:?}",started.elapsed());
         check_hidden(&store,&ctx,&fence).await;
-        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.run_lease(wid,conversation_id,run_id,generation,runtime_id,owner_epoch,checkpoint_id,through,deadline_ms,created_ms)
-            SELECT app.current_wid(),'chat','new-run',2,'session',1,branch_head,through,9999999,10
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.maintenance_runs(wid,id,conversation_id,bot_id,runtime_session_id,model_id,reason,status,estimate,started_at)
+            VALUES(app.current_wid(),'new-run','chat','b','session','model','digest','active',0,10);
+            INSERT INTO app.run_lease(wid,conversation_id,run_id,generation,runtime_id,owner_epoch,checkpoint_id,through,deadline_ms,created_ms)
+            SELECT app.current_wid(),'chat','new-run',2,'session',1,branch_head,through,9007199254740991,10
             FROM app.session_checkpoint WHERE conversation_id='chat' ORDER BY through DESC LIMIT 1"#).await;
         check_runtime(&store,&ctx).await;
-        db.seed(&store,&ctx,&fence,"DELETE FROM app.run_lease WHERE run_id='new-run'").await;
+        db.seed(&store,&ctx,&fence,"DELETE FROM app.run_lease WHERE run_id='new-run'; DELETE FROM app.maintenance_runs WHERE id='new-run'").await;
         let pending=read_cost(&store,&ctx).await;
         eprintln!("D27 read size={size} median_ms (document, note, message, memory) idle={baseline:?} pending={pending:?}");
         let mut interrupted=0;
@@ -640,7 +642,7 @@ async fn check_runtime(store: &PgStore, ctx: &WorkspaceContext) {
         bot: "b".into(),
         conversation: "chat".into(),
         runtime: "session".into(),
-        deadline: 9999999,
+        deadline: 9007199254740991,
         through: 3,
     };
     let start = StartRun {
@@ -676,7 +678,7 @@ async fn check_runtime(store: &PgStore, ctx: &WorkspaceContext) {
         restrict_private_network: true,
         allowed_private_model_hosts: vec![],
         committed_through: 3,
-        deadline: 9999999,
+        deadline: 9007199254740991,
     };
     let spec = store
         .read(ctx)

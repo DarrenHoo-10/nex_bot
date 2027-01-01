@@ -232,6 +232,67 @@ impl PgWrite {
         Ok(())
     }
 
+    // An older failed task could leave a proposal on the latest checkpoint.
+    // Close only an interrupted owner task with no invocation of its own.
+    // An ambiguous tool/model result must retain its normal receipt path.
+    async fn close_empty_reconciliations(&mut self, ports: &Ports) -> Result<()> {
+        let tasks: Vec<String> = sqlx::query_scalar(
+            "UPDATE app.tasks t SET status='failed',ended_at=$1,version=t.version+1,
+             result_summary='任务已中断，未执行模型或工具调用。'
+             WHERE t.wid=app.current_wid() AND t.status='needs_reconciliation' AND t.ended_at IS NULL
+             AND t.run_generation=1
+             AND EXISTS (SELECT FROM app.agent_task_links a
+                         WHERE a.wid=t.wid AND a.task_id=t.id AND a.origin='owner')
+             AND EXISTS (SELECT FROM app.task_runs r WHERE r.wid=t.wid AND r.task_id=t.id
+                         AND r.run_no=t.run_generation AND r.status='interrupted' AND r.ended_at IS NOT NULL)
+             AND NOT EXISTS (SELECT FROM app.run_lease l WHERE l.wid=t.wid AND l.conversation_id=t.conversation_id)
+             AND NOT EXISTS (SELECT FROM app.tasks n WHERE n.wid=t.wid AND n.conversation_id=t.conversation_id
+                             AND n.id<>t.id AND (n.ended_at IS NULL OR n.created_at>=t.created_at))
+             AND NOT EXISTS (SELECT FROM app.runtime_proposal r WHERE r.wid=t.wid AND r.task_id=t.id)
+             AND NOT EXISTS (SELECT FROM app.tool_calls c WHERE c.wid=t.wid
+                            AND (c.task_id=t.id OR (c.conversation_id=t.conversation_id
+                                AND c.status IN ('unknown','executing','awaiting_approval'))))
+             AND NOT EXISTS (SELECT FROM app.runtime_deliveries d WHERE d.wid=t.wid
+                            AND d.conversation_id=t.conversation_id AND d.status='pending')
+             AND NOT EXISTS (SELECT FROM app.task_runs r JOIN app.model_invocations m
+                              ON m.wid=r.wid AND m.run_id=r.id WHERE r.wid=t.wid AND r.task_id=t.id)
+             AND EXISTS (
+                SELECT FROM app.pending_tool p
+                JOIN app.runtime_proposal r ON r.wid=p.wid AND r.conversation_id=p.conversation_id
+                    AND r.call_id=p.call_id AND r.event_id=p.event_id
+                JOIN app.tasks prev ON prev.wid=r.wid AND prev.id=r.task_id AND prev.conversation_id=p.conversation_id
+                WHERE p.wid=t.wid AND p.conversation_id=t.conversation_id
+                  AND p.through=(SELECT max(through) FROM app.session_checkpoint cp WHERE cp.wid=p.wid AND cp.conversation_id=p.conversation_id)
+                  AND prev.status='failed' AND prev.ended_at<t.created_at
+                  AND NOT EXISTS (SELECT FROM app.tool_calls c WHERE c.wid=p.wid AND c.id=p.call_id)
+                  AND NOT EXISTS (SELECT FROM app.pending_tool p2 WHERE p2.wid=p.wid
+                                  AND p2.conversation_id=p.conversation_id AND p2.call_id<>p.call_id))
+             RETURNING t.id"
+        )
+        .bind(now())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for id in tasks {
+            // Recheck the exact stale checkpoint and preserve any evidence of
+            // real calls, pending deliveries or a newer lease. This runs
+            // before admitting work, in the same transaction as the close.
+            exec!(self,"DELETE FROM app.pending_tool p USING app.tasks t, app.runtime_proposal r, app.tasks prev
+                WHERE t.wid=app.current_wid() AND t.id=$1 AND t.status='failed'
+                  AND (p.wid,p.conversation_id)=(t.wid,t.conversation_id)
+                  AND (r.wid,r.conversation_id,r.call_id,r.event_id)=(p.wid,p.conversation_id,p.call_id,p.event_id)
+                  AND (prev.wid,prev.conversation_id,prev.id)=(r.wid,r.conversation_id,r.task_id)
+                  AND prev.status='failed' AND prev.ended_at<t.created_at
+                  AND p.through=(SELECT max(through) FROM app.session_checkpoint cp WHERE cp.wid=p.wid AND cp.conversation_id=p.conversation_id)
+                  AND NOT EXISTS(SELECT FROM app.tool_calls c WHERE c.wid=p.wid AND c.id=p.call_id)
+                  AND NOT EXISTS(SELECT FROM app.run_lease l WHERE l.wid=p.wid AND l.conversation_id=p.conversation_id)
+                  AND NOT EXISTS(SELECT FROM app.runtime_deliveries d WHERE d.wid=p.wid AND d.conversation_id=p.conversation_id AND d.status='pending')
+                  AND NOT EXISTS(SELECT FROM app.pending_tool x WHERE x.wid=p.wid AND x.conversation_id=p.conversation_id AND x.call_id<>p.call_id)",&id);
+            self.on_terminated(&id, "failed", ports).await?;
+        }
+        Ok(())
+    }
+
     /// Called once on boot before any work is admitted. A claimed effect can
     /// return to ready, but a sending mutation is never inferred safe from EOF.
     pub async fn recover_runs(&mut self, ports: &Ports) -> Result<()> {
@@ -239,6 +300,7 @@ impl PgWrite {
         self.recover_effects().await?;
         let at = now();
         let pending = self.recover_completions(at).await?;
+        self.close_empty_reconciliations(ports).await?;
         exec!(
             self,
             "UPDATE app.model_invocations SET status='unknown',finished_at=$1 WHERE status='in_flight'",
@@ -731,7 +793,11 @@ impl PgWrite {
             let interrupted = status == "interrupted";
             let failed = status != "ended" && !interrupted;
             let (run_status, outcome, retry_at) = if interrupted {
-                ("interrupted", "interrupted", Some(at.saturating_add(15_000)))
+                (
+                    "interrupted",
+                    "interrupted",
+                    Some(at.saturating_add(15_000)),
+                )
             } else if failed {
                 let twice: bool = val!(
                     self,

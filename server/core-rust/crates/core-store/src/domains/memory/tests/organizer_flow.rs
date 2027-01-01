@@ -72,8 +72,10 @@ pub(in crate::domains::memory) async fn setup(db: &Database) -> (PgStore, Worksp
         .await;
     db.seed(&store,&ctx,&fence,"UPDATE app.bots SET name='Muse' WHERE id='b';
         INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'b','muse',repeat('e',64),1,1);
+        INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode,version)
+        VALUES(app.current_wid(),'a','personal','local-owner','{}','ask',1);
         UPDATE app.workspace_memory_settings SET organizer_bot_id='b',version=7;
-        INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+        INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',1)").await;
     (store, ctx)
 }
 pub(in crate::domains::memory) async fn writer(store: &PgStore, ctx: &WorkspaceContext) -> PgWrite {
@@ -342,10 +344,12 @@ async fn terminal_failure_does_not_authorize_newer_material() {
         assert!(tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
         tx.commit().await.unwrap();
         let mut tx = writer(&store, &owner).await;
-        sqlx::query("UPDATE app.workspace_memory_settings SET version=version+1")
-            .execute(tx.connection())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE app.workspace_memory_settings SET version=version+1,organizer_bot_id=NULL",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
         desk.0.store(3, Ordering::SeqCst);
         assert!(!tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
         assert_eq!(work_count(&mut tx).await, 0);

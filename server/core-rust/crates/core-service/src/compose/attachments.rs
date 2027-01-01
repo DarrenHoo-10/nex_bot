@@ -839,9 +839,9 @@ mod tests {
                         (app.current_wid(),'b1','personal','local-owner','{{\"inheritDefaults\":true}}','ask',1),
                         (app.current_wid(),'b2','personal','local-owner','{{\"inheritDefaults\":true}}','ask',1);
                      INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-                     INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES
-                        (app.current_wid(),'b1',1,1),
-                        (app.current_wid(),'b2',1,1);
+                     INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES
+                        (app.current_wid(),'b1',1),
+                        (app.current_wid(),'b2',1);
                      INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id) VALUES
                         (app.current_wid(),'fin-1','https://stock.example','sub-1','g-1','lease-1',9999999999999,'c-fin');
                      INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease) VALUES

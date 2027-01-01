@@ -108,7 +108,7 @@ async fn delegated_messages_and_removed_topic_marks_cannot_be_archived() {
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         db.seed(&store,&ctx,&fence,"DELETE FROM app.assistant_topic_evidence; DELETE FROM app.assistant_topics; DELETE FROM app.assistant_memories;
-          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,1,3);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,3);
           INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
             VALUES(app.current_wid(),'delegated','a','fixture','chat','succeeded',1,9,4);
           INSERT INTO app.topic_delegations(wid,task_id,topic_id,target_bot_id,created_at) VALUES(app.current_wid(),'delegated','topic','b',3);
@@ -161,6 +161,8 @@ async fn compact_catalog_preserves_composer_without_exposing_text() {
         let ctx = workspace(db.wid, 1).0;
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &fence, BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode)
+           VALUES(app.current_wid(),'b','personal','fixture','{}','ask')").await;
         let bridge = LibraryBridge {
             wid: db.wid,
             gate: Arc::new(Gate(false)),
@@ -453,4 +455,95 @@ async fn release_shared_book_preserves_visible_workspace_pages() {
         assert_eq!(docs[0].book_id.as_deref(),Some("book"));
         assert!(docs[0].bot_id.is_none());
     }).await;
+}
+#[tokio::test]
+async fn workspace_settings_preserve_progress_and_retries_including_retired_bots() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        db.seed(&store, &ctx, &fence, "
+            INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq,next_attempt,last_error)
+            VALUES(app.current_wid(),'a',10,42,987654321,'retry');
+            INSERT INTO app.assistant_memory_steps(wid,bot_id,step,failures,next_at,error,updated_at)
+            VALUES(app.current_wid(),'a','retain',3,987654321,'retry',10);
+            UPDATE app.bots SET status='archived' WHERE id='b';
+            INSERT INTO app.bots(wid,id,owner_user_id,status)
+            VALUES(app.current_wid(),'gone','fixture','deleted'),
+                  (app.current_wid(),'fresh','fixture','active');").await;
+
+        for enabled in [true,false,true] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let prior = tx.memory_settings("fixture").await.unwrap();
+            tx.save_memory_settings("fixture",&json!({"version":prior["version"],"enabled":enabled})).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.read(&ctx).await.unwrap();
+            assert_eq!(tx.memory_settings("fixture").await.unwrap()["enabled"], i64::from(enabled));
+            let unchanged: bool = sqlx::query_scalar(
+                "SELECT (SELECT count(*) FROM app.assistant_memory_settings)=2 AND EXISTS(
+                SELECT FROM app.assistant_memory_settings s JOIN app.assistant_memory_steps t USING(wid,bot_id)
+                WHERE s.bot_id='a' AND s.cursor_seq=42 AND s.updated_at=10 AND s.next_attempt=987654321
+                    AND s.last_error='retry' AND t.failures=3 AND t.next_at=987654321)",
+            ).fetch_one(tx.connection()).await.unwrap();
+            assert!(unchanged);
+            let due=tx.memory_candidates("fixture").await.unwrap();
+            assert_eq!(due.contains(&("fresh".into(),true)), enabled);
+            assert!(due.iter().all(|(id,_)| id!="b" && id!="gone"));
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.ensure_memory_progress("fixture","fresh").await.unwrap();
+        tx.ensure_memory_progress("fixture","fresh").await.unwrap();
+        assert!(tx.memory_candidates("fixture").await.unwrap().contains(&("fresh".into(),false)));
+        tx.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn memory_queue_survives_model_edits_and_rejects_obsolete_writes() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at)
+            VALUES(app.current_wid(),'a',1)",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.memory_schedule("fixture", "a", &Inbox).await.unwrap());
+        let key: String = sqlx::query_scalar("SELECT id FROM app.memory_work WHERE bot_id='a'")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        let input = json!({"version":0,"enabled":true,"memoryModelSource":"platform"});
+        tx.save_memory_settings("fixture", &input).await.unwrap();
+        assert!(tx.save_memory_settings("fixture", &input).await.is_err());
+        let row: Value =
+            sqlx::query_scalar("SELECT to_jsonb(w) FROM app.memory_work w WHERE id=$1")
+                .bind(&key)
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        let pending = tx.current_work("fixture", &row).await.unwrap().unwrap();
+        assert_eq!(pending.settings["memoryModelSource"], "platform");
+        assert_eq!(pending.settings["version"], 1);
+        tx.save_memory_settings(
+            "fixture",
+            &json!({"version":1,"enabled":true,"memoryModelSource":"custom"}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.memory_complete("fixture", &key, &json!({"items":[]}), &Inbox)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+    })
+    .await;
 }

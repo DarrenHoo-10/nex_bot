@@ -80,7 +80,7 @@ impl<M: Send> PgTx<M> {
              JOIN app.sync_head h ON h.wid=s.wid
              LEFT JOIN app.memory_work w ON w.wid=s.wid AND w.bot_id=s.bot_id
              WHERE s.wid=app.current_wid() AND s.bot_id=$1 AND b.owner_user_id=$2 AND b.status='active'
-              AND s.enabled=1 AND s.next_attempt<=$3 AND (w.id IS NULL OR w.organizer IS NOT NULL)
+              AND s.next_attempt<=$3 AND (w.id IS NULL OR w.organizer IS NOT NULL)
               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=s.bot_id)")
             .bind(bot).bind(owner).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some((cursor, offset, attempt, version, organizer, privacy)) = current else {
@@ -398,7 +398,7 @@ impl PgWrite {
                         }
                     } else {
                         exec!(self,"UPDATE app.assistant_memory_settings SET cursor_seq=$4,cursor_offset=0
-                          WHERE wid=app.current_wid() AND bot_id=$1 AND cursor_seq=$2 AND cursor_offset=$3 AND enabled=1
+                          WHERE wid=app.current_wid() AND bot_id=$1 AND cursor_seq=$2 AND cursor_offset=$3
                           AND next_attempt=$5 AND version=$6 AND NOT EXISTS(SELECT FROM app.memory_work WHERE wid=app.current_wid() AND bot_id=$1)",
                           bot,start,offset,skipped.ok_or(CoreError::Internal)?,state.attempt,state.version)
                     };
@@ -439,6 +439,28 @@ impl PgWrite {
                     .await?;
                     return Ok(Step::Done(Continue));
                 }
+                // Only commit progress over the contiguous prefix actually dispatched.
+                // Target records can provide context, but cannot form a topic by themselves.
+                let mut rows = rows;
+                let mut left = 11_000usize;
+                let mut n = 0;
+                for row in &rows {
+                    let cost = tokens(&canonical(row)) + 2;
+                    if n > 0 && cost > left {
+                        break;
+                    }
+                    n += 1;
+                    left = left.saturating_sub(cost);
+                }
+                if stage == Selection::Topics && rows[..n].iter().all(|r| r["target"] == true) {
+                    let at = rows
+                        .iter()
+                        .position(|r| r["target"] != true)
+                        .ok_or(CoreError::Conflict)?;
+                    rows = vec![rows[at].clone()];
+                } else {
+                    rows.truncate(n);
+                }
                 (stage.kind(), rows, None)
             }
             Action::Triaged => {
@@ -467,10 +489,11 @@ impl PgWrite {
                     let sql = if page.scanned >= page.through {
                         "DELETE FROM app.memory_episode_requests"
                     } else {
-                        "UPDATE app.memory_episode_requests SET scan_seq=$5"
+                        "UPDATE app.memory_episode_requests SET scan_seq=$5,fragment_seq=0,fragment_hash='',fragment_offset=0"
                     };
                     let sql=format!("{sql} WHERE wid=app.current_wid() AND conversation_id=$1 AND request_id::text=$2
-                       AND scan_seq=$3 AND through_seq=$4 AND $5::bigint<=through_seq");
+                       AND scan_seq=$3 AND through_seq=$4 AND $5::bigint<=through_seq
+                       AND fragment_seq=$6 AND fragment_offset=$7 AND fragment_hash=$8");
                     if exec!(
                         self,
                         &sql,
@@ -478,7 +501,10 @@ impl PgWrite {
                         &page.request,
                         page.after,
                         page.through,
-                        page.scanned
+                        page.scanned,
+                        page.part_seq,
+                        page.offset,
+                        &page.part_hash
                     ) != 1
                     {
                         return Err(CoreError::Conflict);
@@ -490,7 +516,7 @@ impl PgWrite {
             }
             Action::Idle => {
                 if exec!(self,"UPDATE app.assistant_memory_settings SET next_attempt=$2 WHERE wid=app.current_wid()
-                   AND bot_id=$1 AND enabled=1 AND cursor_seq=$3 AND cursor_offset=$4 AND next_attempt=$5 AND version=$6
+                   AND bot_id=$1 AND cursor_seq=$3 AND cursor_offset=$4 AND next_attempt=$5 AND version=$6
                    AND NOT EXISTS(SELECT FROM app.memory_work WHERE wid=app.current_wid() AND bot_id=$1)",
                    bot,now()+5000,state.cursor,state.offset,state.attempt,state.version)!=1{return Err(CoreError::Conflict)}
                 return Ok(Step::Done(Idle));
@@ -513,18 +539,18 @@ impl PgWrite {
             _ => None,
         };
         let key = id();
-        if exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer)
-            SELECT s.wid,$1,s.bot_id,$3,$4,$5,w.version,$7,$8,$9,$10
+        if exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer,input_estimate)
+            SELECT s.wid,$1,s.bot_id,$3,$4,$5,w.version,$7,$8,$9,$10,$17
             FROM app.assistant_memory_settings s JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
             JOIN app.workspace_memory_settings w ON w.wid=s.wid AND w.id=1 AND w.enabled=1 AND w.version=$6
-            WHERE s.wid=app.current_wid() AND s.bot_id=$2 AND s.enabled=1 AND b.status='active' AND b.owner_user_id=$11
+            WHERE s.wid=app.current_wid() AND s.bot_id=$2 AND b.status='active' AND b.owner_user_id=$11
               AND s.cursor_seq=$12 AND s.cursor_offset=$13 AND s.next_attempt=$14 AND s.version=$15
               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id IN ($2,$10))
               AND $16::jsonb IS NOT DISTINCT FROM (SELECT jsonb_build_array(i.id,i.from_seq,i.to_seq,i.\"offset\")
                    FROM app.assistant_memory_imports i WHERE i.wid=s.wid AND i.bot_id=s.bot_id ORDER BY i.legacy_seq LIMIT 1)
             ON CONFLICT(wid,bot_id) DO NOTHING",
             &key,bot,kind,&ids,digest,state.settings["version"].as_i64(),state.import_id(),
-            last,now(),organizer.as_deref(),owner,state.cursor,state.offset,state.attempt,state.version,state.import.as_ref().map(|i|json!(i)))!=1{return Err(CoreError::Conflict)}
+            last,now(),organizer.as_deref(),owner,state.cursor,state.offset,state.attempt,state.version,state.import.as_ref().map(|i|json!(i)),tokens(&canonical(&input)) as i64)!=1{return Err(CoreError::Conflict)}
         Ok(Step::Dispatch(Box::new(Work {
             id: key,
             bot: bot.into(),

@@ -128,7 +128,7 @@ async fn rule_before_task_filters_late_conversation_and_message() {
         let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
         assert!(read.memory_rows(&reader,Pool::Message,&Filter{ids:&["late".into()],exact:true,..Default::default()},10).await.unwrap().is_empty());
         drop(read);
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1)").await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq) VALUES(app.current_wid(),'a',0,1)").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let monitor=tx.memory_monitor("fixture","a").await.unwrap();
         assert_eq!(monitor["pending"],0);

@@ -10,6 +10,7 @@ use core_domain::{
     },
 };
 use std::{collections::HashMap, sync::Arc};
+pub(crate) mod catalog;
 mod notes;
 mod pages;
 mod sources;
@@ -52,7 +53,7 @@ impl Policy for LibraryBridge {
 impl LibraryBridge {
     async fn authorize<M: Send>(&self, tx: &mut PgTx<M>) -> Result<String> {
         let ctx = tx.context();
-        if self.wid != ctx.wid() {
+        if self.wid != ctx.wid() || matches!(ctx.principal(), Principal::ExternalBot(_)) {
             return Err(CoreError::Forbidden);
         }
         let grant = self.gate.verify(ctx)?;
@@ -70,9 +71,7 @@ impl LibraryBridge {
         }
         match &principal {
             Principal::User(user) if user == &grant.owner && session.is_some() => Ok(grant.owner),
-            Principal::Job(_) | Principal::Device(_) | Principal::ExternalBot(_)
-                if grant.owner == "local-owner" =>
-            {
+            Principal::Job(_) | Principal::Device(_) if grant.owner == "local-owner" => {
                 Ok(grant.owner)
             }
             _ => Err(CoreError::Forbidden),
@@ -105,86 +104,105 @@ impl LibraryBridge {
             return Err(CoreError::Forbidden);
         }
         tx.check_owner(&owner)?;
-        let device = matches!(
-            tx.context().principal(),
-            Principal::Device(_) | Principal::ExternalBot(_)
-        );
+        // A D22 resolver already rechecked the exact task and input keys.
+        // Only that scoped path can project a chapter for an external organizer.
+        if matches!(tx.context().principal(), Principal::ExternalBot(_)) && input.is_none() {
+            return Err(CoreError::Forbidden);
+        }
+        let device = matches!(tx.context().principal(), Principal::Device(_));
+        let enabled = if let Some(enabled) = tx.read_facts.as_ref().and_then(|f| f.memory_enabled) {
+            enabled
+        } else {
+            let enabled: bool = val!(
+                tx,
+                "SELECT EXISTS(SELECT FROM app.workspace_memory_settings WHERE wid=app.current_wid() AND id=1 AND enabled=1)"
+            );
+            if let Some(facts) = tx.read_facts.as_mut() {
+                facts.memory_enabled = Some(enabled);
+            }
+            enabled
+        };
         let mut result = Snapshot {
             workspace: "personal".into(),
             owner_user_id: owner.clone(),
-            enabled: tx.memory_settings(&owner).await?["enabled"] == 1,
+            enabled,
             ..Default::default()
         };
         let visibility = page_visibility(device);
-        let body = if headers { "''::text" } else { "c.content" };
-        let provenance = if headers {
-            "jsonb_strip_nulls(jsonb_build_object('origin',d.source_json::jsonb->>'origin','generatedBy',d.source_json::jsonb->>'generatedBy','actor',d.source_json::jsonb->>'actor'))"
+        if headers && !lock && input.is_none() && ids.is_empty() {
+            result.documents = catalog::load(tx, &owner, device, &visibility).await?;
         } else {
-            "d.source_json::jsonb"
-        };
-        if lock {
-            // A write snapshot locks all visible pages. Acquire its book
-            // locks before the first page, including on the D26 edit path.
-            exec!(
-                tx,
-                r#"SELECT id FROM app.kb_books WHERE wid=app.current_wid()
+            let body = if headers { "''::text" } else { "c.content" };
+            let provenance = if headers {
+                "jsonb_strip_nulls(jsonb_build_object('origin',d.source_json::jsonb->>'origin','generatedBy',d.source_json::jsonb->>'generatedBy','actor',d.source_json::jsonb->>'actor'))"
+            } else {
+                "d.source_json::jsonb"
+            };
+            if lock {
+                // A write snapshot locks all visible pages. Acquire its book
+                // locks before the first page, including on the D26 edit path.
+                exec!(
+                    tx,
+                    r#"SELECT id FROM app.kb_books WHERE wid=app.current_wid()
                 AND owner_user_id=$1 AND workspace_id='personal' AND status='active'
                 AND (NOT $2 OR scope='workspace') ORDER BY id COLLATE "C" FOR UPDATE"#,
-                &owner,
-                device
-            );
-        }
-        let locking = if lock { "FOR UPDATE OF d,c" } else { "" };
-        let sql=format!("SELECT jsonb_build_object('id',d.id,'title',d.title,'content',{body},'slug',coalesce(d.page_slug,d.id),'summary',d.summary,
+                    &owner,
+                    device
+                );
+            }
+            let locking = if lock { "FOR UPDATE OF d,c" } else { "" };
+            let sql=format!("SELECT jsonb_build_object('id',d.id,'title',d.title,'content',{body},'slug',coalesce(d.page_slug,d.id),'summary',d.summary,
        'source',{provenance},'writer',writer.name,'version',d.version,'access_level',d.access_level,'page_order',d.page_order,
        'created_at',d.created_at,'updated_at',d.updated_at,'legacy_seq',d.legacy_seq),d.book_id,d.scope,d.bot_id,b.name
      FROM app.memory_documents d JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
-     LEFT JOIN app.bots b ON b.id=d.bot_id AND b.owner_user_id=$1 AND b.status='active'
-     LEFT JOIN app.tool_calls tc ON tc.id=d.source_json::jsonb->>'callId'
-     LEFT JOIN app.bots writer ON writer.id=tc.bot_id AND writer.owner_user_id=$1 AND writer.status='active'
+     LEFT JOIN app.bots b ON b.wid=d.wid AND b.id=d.bot_id AND b.owner_user_id=$1 AND b.status='active'
+     LEFT JOIN app.tool_calls tc ON tc.wid=d.wid AND tc.id=d.source_json::jsonb->>'callId'
+     LEFT JOIN app.bots writer ON writer.wid=d.wid AND writer.id=tc.bot_id AND writer.owner_user_id=$1 AND writer.status='active'
      WHERE {visibility} AND (cardinality($4::text[])=0 OR d.id=ANY($4))
        AND ($3::bigint IS NULL OR d.legacy_seq>$3)
        AND ($5::text IS NULL OR d.scope='workspace' OR (NOT $8 AND d.bot_id=$5))
        AND (NOT $6 OR (d.book_id IS NULL AND d.source_json::jsonb->>'generatedBy'='nexagent-decisions'
                 AND ('document:'||d.id)=ANY($7::text[])))
        ORDER BY d.legacy_seq LIMIT 256 {locking}");
-        let mut cursor = None::<i64>;
-        loop {
-            let rows = sqlx::query_as::<
-                _,
-                (
-                    Value,
-                    Option<String>,
-                    String,
-                    Option<String>,
-                    Option<String>,
-                ),
-            >(&sql)
-            .bind(&owner)
-            .bind(false)
-            .bind(cursor)
-            .bind(ids)
-            .bind(input.map(|i| i.recipient.as_str()))
-            .bind(input.is_some_and(|i| i.chapter))
-            .bind(input.map(|i| i.keys.as_slice()))
-            .bind(headers)
-            .fetch_all(tx.connection())
-            .await
-            .map_err(db_error)?;
-            let done = rows.len() < 256;
-            for (page, book_id, scope, bot_id, bot_name) in rows {
-                let page: Page = serde_json::from_value(page).map_err(|_| CoreError::Internal)?;
-                cursor = Some(page.legacy_seq);
-                result.documents.push(Document {
-                    book_id,
-                    scope,
-                    bot_id,
-                    bot_name,
-                    page,
-                });
-            }
-            if done {
-                break;
+            let mut cursor = None::<i64>;
+            loop {
+                let rows = sqlx::query_as::<
+                    _,
+                    (
+                        Value,
+                        Option<String>,
+                        String,
+                        Option<String>,
+                        Option<String>,
+                    ),
+                >(&sql)
+                .bind(&owner)
+                .bind(false)
+                .bind(cursor)
+                .bind(ids)
+                .bind(input.map(|i| i.recipient.as_str()))
+                .bind(input.is_some_and(|i| i.chapter))
+                .bind(input.map(|i| i.keys.as_slice()))
+                .bind(headers)
+                .fetch_all(tx.connection())
+                .await
+                .map_err(db_error)?;
+                let done = rows.len() < 256;
+                for (page, book_id, scope, bot_id, bot_name) in rows {
+                    let page: Page =
+                        serde_json::from_value(page).map_err(|_| CoreError::Internal)?;
+                    cursor = Some(page.legacy_seq);
+                    result.documents.push(Document {
+                        book_id,
+                        scope,
+                        bot_id,
+                        bot_name,
+                        page,
+                    });
+                }
+                if done {
+                    break;
+                }
             }
         }
         // A pending title/description match must not expose the book
@@ -223,11 +241,10 @@ impl LibraryBridge {
             }
             if result.enabled {
                 result.compose_bot=opt!(tx,"SELECT b.id FROM app.bots b
-                    JOIN app.assistant_memory_settings s ON s.wid=b.wid AND s.bot_id=b.id
                     WHERE b.wid=app.current_wid() AND b.owner_user_id=$1
                     AND EXISTS(SELECT FROM app.bot_policies p WHERE p.wid=b.wid AND p.bot_id=b.id)
                     AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.wid=b.wid AND e.bot_id=b.id)
-                    AND b.workspace_id='personal' AND b.status='active' AND s.enabled=1
+                    AND b.workspace_id='personal' AND b.status='active'
                     AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=b.id)
                     ORDER BY b.created_at,b.id LIMIT 1",&owner);
             }

@@ -23,7 +23,7 @@ async fn ten_thousand_automatic_memories_under_forced_rls() {
             INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
             INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','fixture','active');
             INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-            INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+            INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
             INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'a','fixture');
             INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','a','fixture','open');
             INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at) VALUES(app.current_wid(),'chat','a','public','{}',0)").await;
@@ -113,7 +113,7 @@ async fn folded_facts_cannot_exhaust_agent_dense_candidates() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
           UPDATE app.assistant_topics SET owner='bot',parent_id=NULL,sensitivity='normal' WHERE topic_id='t';
           INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
             SELECT app.current_wid(),'near'||i,'a','fact','每周','计划',m.refs_json,i,i FROM generate_series(0,65) i CROSS JOIN app.assistant_memories m WHERE m.id='f';
@@ -145,7 +145,7 @@ async fn container_requires_complete_child_evidence() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
            UPDATE app.assistant_topics SET role='container',overview_stale=0 WHERE topic_id='parent';").await;
         let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
         let ids=vec!["parent".to_owned()];
@@ -166,7 +166,7 @@ async fn fifty_thousand_dense_candidates_are_authorized_before_return() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0)").await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0)").await;
         for lo in (1..=50_000).step_by(100) {
             if lo%500==1{store.renew(&ctx,&fence).await.unwrap();}
             db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
@@ -232,7 +232,7 @@ async fn current_refs_keep_order_and_require_every_visible_source() {
         let fence = ctx.claim(&store, &call()).await.unwrap();
         let seed = |sql| db.seed(&store, &ctx, &fence, sql);
         seed(BASE).await;
-        seed(r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+        seed(r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
                 INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
                 VALUES(app.current_wid(),'ep','a','chat','e1','e2',2,3,'标题','摘要','','[ ]',1,4,'','{"n": 1}')"#).await;
         let body = "标题\n摘要\n\n[ ]\n{\"n\": 1}";

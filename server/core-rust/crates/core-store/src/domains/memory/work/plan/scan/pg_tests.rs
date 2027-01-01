@@ -26,8 +26,8 @@ const SEED_BOT: &str = r#"
         INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
         INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','fixture','active');
         INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-        INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq)
-          VALUES(app.current_wid(),'a',1,1,10);
+        INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq)
+          VALUES(app.current_wid(),'a',1,10);
         INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'a','fixture',11);
         INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
           VALUES(app.current_wid(),'chat','a','fixture','open');
@@ -87,7 +87,7 @@ async fn topics_selection_skips_covered_paginates_and_preserves_privacy_and_snap
               FROM generate_series(1,80) i ORDER BY i;
 
             INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at,asserted_by)
-              SELECT app.current_wid(),k,'a',kind,k,'合成内容',
+              SELECT app.current_wid(),k,'a',v.kind,k,'合成内容',
                 jsonb_build_array(jsonb_build_object('id','msg','hash',m.content_hash))::text,2000+ord,2000+ord,by_who
               FROM app.message m
               CROSS JOIN (VALUES

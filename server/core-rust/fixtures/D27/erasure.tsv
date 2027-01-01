@@ -100,3 +100,6 @@
 清理	D27 归档助手共享复查分派回执只含页编号，父页清理时级联删除	memory_archived_routes
 清理	D27 原任务或文档永久遗忘时删除版本级复查结论	memory_document_reviews
 清理	D26 本地模型不保存输入，撤销过期加密答复并清除脱离工作项的结果	memory_model_results
+清理	D27 记忆来源倒排表与整理请求，随来源删除或撤销	assistant_memory_refs assistant_memory_refs_long assistant_memory_refs_short knowledge_attempts
+清理	会话压缩历史与短时事件批次由对应运行时清理	compaction_failures auto_event_batches
+保留	工人调度与旧版导入关联标识，不包含记忆正文	cli_team_worker_pool stock_import_origin

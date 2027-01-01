@@ -14,7 +14,7 @@ INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid(
 INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_wid(),'other','active');
 INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','fixture','active'),(app.current_wid(),'a','fixture','active'),(app.current_wid(),'z','other','active');
 INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'b',1,0);
+INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'b',0);
 INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,access_level,version,summary)
  VALUES(app.current_wid(),'doc','personal','fixture','workspace','周报','doc',repeat('a',64),'{}','active',1,1,'L2',2,'sensitive');
 INSERT INTO app.memory_content VALUES(app.current_wid(),'doc','secret body');
@@ -322,7 +322,7 @@ async fn only_one_work_receipt_survives_restart() {
     isolated(|db|async move{
     let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
     db.seed(&store,&ctx,&fence,BASE).await;
-    db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'ext','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'ext','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='ext'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+    db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'ext','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'ext','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='ext'; INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',1)").await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     let due=tx.memory_due("fixture").await.unwrap();
     assert_eq!(tx.memory_batch("fixture",&Inbox,&due,&due,&Default::default()).await.unwrap(),1);
@@ -753,7 +753,7 @@ async fn ambiguous_inbox_delivery_does_not_start_a_second_worker() {
     isolated(|db|async move{
     let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
     db.seed(&store,&ctx,&fence,BASE).await;
-    db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'uncertain','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'uncertain','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='uncertain'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+    db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'uncertain','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'uncertain','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='uncertain'; INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',1)").await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
     tx.commit().await.unwrap();
@@ -827,6 +827,13 @@ async fn library_note_headers_and_single_input_recheck_current_access() {
         assert!(catalog.documents[0].page.content.is_empty());
         assert!(catalog.documents[0].page.source.get("raw").is_none());
         assert_eq!(catalog.documents[0].page.source["origin"],"manual");
+        let mut warmer=store.read(&ctx).await.unwrap();
+        let warm=bridge.catalog(&mut warmer).await.unwrap().source;
+        assert_eq!(warm.documents.len(),1);
+        assert_eq!(warm.documents[0].page.title,catalog.documents[0].page.title);
+        assert_eq!(warm.documents[0].page.source,catalog.documents[0].page.source);
+        assert!(warm.documents[0].page.content.is_empty());
+        drop(warmer);
         let input=bridge.note_index_input(&mut read,"sourced").await.unwrap().unwrap();
         assert_eq!((input.id.as_str(),input.version,input.title.as_str(),input.sensitivity.as_str()),("sourced",7,"标题","normal"));
         assert_eq!(input.first_line,"首行");
@@ -843,10 +850,14 @@ async fn library_note_headers_and_single_input_recheck_current_access() {
         sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE id='doc'").execute(tx.connection()).await.unwrap();
         tx.queue_forget(&JournalEntry{id:"note".into(),plan:ForgetPlan{workspace_memories:vec!["plain".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         for id in ["sourced","plain"]{assert!(bridge.note_index_input(&mut tx,id).await.unwrap().is_none());}
-        assert_eq!(bridge.catalog(&mut tx).await.unwrap().source.notes.len(),1);
+        let changed=bridge.catalog(&mut tx).await.unwrap().source;
+        assert_eq!(changed.notes.len(),1);
+        assert!(changed.documents.is_empty());
         tx.commit().await.unwrap();
         let mut read=store.read(&ctx).await.unwrap();
-        assert_eq!(bridge.catalog(&mut read).await.unwrap().source.notes.len(),1);
+        let after=bridge.catalog(&mut read).await.unwrap().source;
+        assert_eq!(after.notes.len(),1);
+        assert!(after.documents.is_empty());
         for id in ["sourced","plain"]{assert!(bridge.note_index_input(&mut read,id).await.unwrap().is_none());}
     }).await;
 }
@@ -902,7 +913,7 @@ async fn migration_and_incremental_topics_resume_after_receipts() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1);
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq) VALUES(app.current_wid(),'a',0,1);
           INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
           SELECT wid,k,'a',k,k,'旧资料',refs_json,1,1 FROM app.assistant_memories CROSS JOIN unnest(ARRAY['understanding','observation','experience']) k WHERE id='f'").await;
         for (kind,answer) in [
@@ -934,7 +945,7 @@ async fn deletion_review_never_replays_deleted_sources() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,2);
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq) VALUES(app.current_wid(),'a',0,2);
          INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms) VALUES(app.current_wid(),'live','a','fixture',2,'chat','user','message','ok','仍在',2);
          UPDATE app.assistant_memories SET refs_json=(refs_json::jsonb||jsonb_build_array(jsonb_build_object('id','live','hash',encode(sha256(convert_to('仍在','UTF8')),'hex'))))::text WHERE id='f';
          UPDATE app.message SET deleted_ms=3,content='[已遗忘]' WHERE id='msg'").await;
@@ -1006,7 +1017,7 @@ async fn agent_matter_scope_and_message_source() {
           VALUES(app.current_wid(),'book','personal','fixture','matters-repo','repo','','workspace','active',1,1,1,'repo');
           UPDATE app.memory_documents SET book_id='book',page_slug='weekly' WHERE id='doc';
           INSERT INTO app.matter_pages VALUES(app.current_wid(),'doc','repo','[]','不要注入正文',true,(extract(epoch FROM now())*1000)::bigint,'[]','[]',2,'{}',1);
-          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
           INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
           VALUES(app.current_wid(),'rule','personal','fixture','workspace','rule','项目规则','不要注入正文',repeat('1',64),3,3);").await;
         let scope=AgentScope{owner:"fixture",project:Some("repo"),others:false,only:false};
@@ -1074,7 +1085,7 @@ async fn legacy_cleanup_classifies_then_folds_only_equal_permissions() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1);
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq) VALUES(app.current_wid(),'a',0,1);
          INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
            SELECT m.wid,k,'a','topic','同一主题','合成摘要',m.refs_json,1,2 FROM app.assistant_memories m CROSS JOIN unnest(ARRAY['first','second','third']) k WHERE m.id='f';
          INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner,sensitivity)
@@ -1275,7 +1286,7 @@ async fn fallback_failure_settles_original_and_owner_can_close_accepted() {
         let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'inbox','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'inbox','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='inbox';
-         INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+         INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',1)").await;
         for action in ["failed","close","correction"]{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
             sqlx::query("UPDATE app.assistant_memory_settings SET next_attempt=0 WHERE bot_id='a'").execute(tx.connection()).await.unwrap();
@@ -1316,7 +1327,7 @@ async fn sensitive_pages_advance_only_their_own_cursor_and_never_leave_the_store
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         db.seed(&store,&ctx,&fence,"DELETE FROM app.assistant_topic_evidence; DELETE FROM app.assistant_topics; DELETE FROM app.assistant_memories;
-           INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1);
+           INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',1);
            UPDATE app.message SET seq=130,created_ms=130 WHERE id='msg';
            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
            SELECT app.current_wid(),'secret'||i,'a','fixture',i,'chat','user','message','hidden'||i,'password=sample-only',i FROM generate_series(1,129) i;
@@ -1361,7 +1372,7 @@ async fn resumes_utf16_offset_in_import_and_regular_extraction() {
     isolated(|db|async move{
         let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq,cursor_offset) VALUES(app.current_wid(),'a',1,1,1,3);
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq,cursor_offset) VALUES(app.current_wid(),'a',1,1,3);
          UPDATE app.message SET content='甲😀'||repeat('乙',8100) WHERE id='msg';
          INSERT INTO app.assistant_memory_imports(wid,id,bot_id,from_seq,to_seq,\"offset\") VALUES(app.current_wid(),'import','a',2,1,3)").await;
         for (import,offset,expected) in [(true,3,8003),(true,8003,0),(false,3,8003),(false,8003,0)]{
@@ -1385,7 +1396,7 @@ async fn keep_removes_only_dead_evidence_and_hidden_index_does_not_stall() {
     isolated(|db|async move{
         let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1);
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq) VALUES(app.current_wid(),'a',0,1);
         INSERT INTO app.assistant_core_memory VALUES(app.current_wid(),'bot','a','{"about":["手工资料"],"topics":[{"title":"失效","line":"删除","ref":"memory:unknown"}]}',1,1);
         INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,deleted_ms)
          VALUES(app.current_wid(),'gone','a','fixture',2,'chat','user','message','g','已删除',2,3);
@@ -1976,7 +1987,7 @@ async fn memory_attachment_ownership_fast_paths_and_scoped_verification() {
           INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
           INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','local-owner','active');
           INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
           INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'a','local-owner');
           INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','a','local-owner','open');
           INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)

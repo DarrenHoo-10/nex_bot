@@ -191,6 +191,20 @@ export function LibraryPreferences({ state, openMemories }: { state: State; open
                 {offered ? summary.platformMemory?.label || summary.platformMemory?.model || "平台模型" : "平台模型暂不可用"}
               </span>
             </div> : field(false)}
+            {platform && (summary.platformMemory?.muse || summary.allowPlatformMuse) && <div className="ms-row">
+              <span className="ms-row-title">允许平台 Muse 整理脱敏资料</span>
+              <Switch name="allowPlatformMuse" aria-label="允许平台 Muse 整理脱敏资料" checked={!!summary.allowPlatformMuse}
+                disabled={busy || (!summary.allowPlatformMuse && !summary.platformMemory?.muse)}
+                onChange={event => void save({ allowPlatformMuse: event.target.checked })}/>
+            </div>}
+            {summary.knowledgeQueue && <div className="ms-row">
+              <span className="ms-row-title">整理进度</span>
+              <span className="ms-row-val">待处理 {summary.knowledgeQueue.pending} · 处理中 {summary.knowledgeQueue.running + summary.knowledgeQueue.received} · 待核对 {summary.knowledgeQueue.unknown}</span>
+            </div>}
+            {!!summary.knowledgeQueue?.lastFinished && <div className="ms-row">
+              <span className="ms-row-title">最近整理</span>
+              <span className="ms-row-val">{new Date(summary.knowledgeQueue.lastFinished).toLocaleString()}</span>
+            </div>}
             {organizer && <div className="ms-row-sub memory-fallback-note">用于对话归档、删除复核和助手未接手的任务</div>}
             <div className="ms-row">
               <span className="ms-row-title">已用 Token</span>

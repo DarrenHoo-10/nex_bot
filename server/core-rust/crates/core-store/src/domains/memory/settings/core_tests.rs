@@ -12,7 +12,7 @@ INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_
 INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES
  (app.current_wid(),'a','fixture','active'),(app.current_wid(),'b','other','active');
 INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
 INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'a','fixture');
 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','a','fixture','open');
 INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
