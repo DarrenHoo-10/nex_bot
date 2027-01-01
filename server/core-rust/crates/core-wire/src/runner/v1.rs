@@ -488,9 +488,35 @@ pub enum CompactMode {
     RecordFailure,
 }
 
+/// Only structured timing and an allowlisted stage cross the runner boundary.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactStage {
+    Stream,
+    FirstTextTimeout,
+    IdleTimeout,
+    TotalTimeout,
+    Finish,
+    Segment,
+    Merge,
+    Coverage,
+    Reduction,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactTrace {
+    pub stage: CompactStage,
+    pub first_text_ms: Option<u64>,
+    pub stream_ms: Option<u64>,
+    pub elapsed_ms: u64,
+    pub limit_ms: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Compact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_trace: Option<CompactTrace>,
     // Only the supervisor can construct a proof. No field in an incoming
     // Compact frame participates in this decision.
     #[serde(skip)]

@@ -119,7 +119,9 @@ pub fn model_input(
     if let Some(projects) = projects {
         data["projects"] = json!(projects)
     }
-    let budget = (window / 2).saturating_sub(tokens(&instruction("nexagent-matters", &data)));
+    let budget = (window / 2)
+        .min(16_000)
+        .saturating_sub(tokens(&instruction("nexagent-matters", &data)));
     if budget <= 256 {
         return None;
     }

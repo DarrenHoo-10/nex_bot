@@ -422,14 +422,22 @@ impl PgWrite {
             let summary = required(output, "summary", 12000)?;
             validate_content(title, summary)?;
             let (open_items, detail) = episode_fields(output)?;
-            exec!(self,"INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
-      VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING",
-       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,open_items,w["source_ids"].to_string(),tokens(summary) as i64,ts,clip(summary,200),detail);
+            exec!(self,"INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json,fragment_start)
+      VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING",
+       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,open_items,w["source_ids"].to_string(),tokens(summary) as i64,ts,clip(summary,200),detail,last["fragmentStart"].as_i64().unwrap_or(0));
             let scanned = w["last_seq"]
                 .as_i64()
                 .or_else(|| last["seq"].as_i64())
                 .ok_or(CoreError::Internal)?;
-            self.advance_episode(conv, scanned).await?;
+            let next = last["nextOffset"].as_i64().unwrap_or(0);
+            if next > 0 {
+                if exec!(self,"UPDATE app.memory_episode_requests SET scan_seq=$2,fragment_offset=$3,fragment_seq=$4,fragment_hash=$5
+                WHERE wid=app.current_wid() AND conversation_id=$1 AND scan_seq<=$2 AND through_seq>=$4
+                 AND (fragment_seq<>$4 OR fragment_hash<>$5 OR fragment_offset=$6)",
+                conv,scanned,next,last["seq"].as_i64(),string(last,"sourceHash"),last["fragmentStart"].as_i64())!=1{return Err(CoreError::Conflict)}
+            } else {
+                self.advance_episode(conv, scanned).await?;
+            }
         } else {
             let items = output["items"]
                 .as_array()
@@ -561,7 +569,7 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.memory_episode_requests SET scan_seq=$2 WHERE wid=app.current_wid() AND conversation_id=$1 AND scan_seq<$2",
+            "UPDATE app.memory_episode_requests SET scan_seq=$2,fragment_seq=0,fragment_offset=0,fragment_hash='' WHERE wid=app.current_wid() AND conversation_id=$1 AND scan_seq<$2",
             conversation,
             seq
         );

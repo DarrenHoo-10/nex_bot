@@ -71,7 +71,18 @@ pub struct Dispatch {
     pub timeout: i64,
 }
 
-pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q WHERE wid=app.current_wid() AND workbench_id=$1 AND status NOT IN ('confirmed','withdrawn') ORDER BY seq,id LIMIT 200";
+// Legacy imports can have the deduplication key without the originating
+// operation. Keep the receipt and its unknown outcome, but do not present
+// it as an actively claimed delivery. A paused queue must stay actionable.
+pub(super) const LIVE_ENTRIES: &str = "SELECT to_jsonb(q) FROM app.cli_agent_outbox q
+WHERE q.wid=app.current_wid() AND q.workbench_id=$1 AND q.status NOT IN ('confirmed','withdrawn')
+ AND NOT (q.status='uncertain' AND q.op_id IS NOT NULL
+ AND EXISTS (SELECT FROM app.cli_agent_queue_state s WHERE s.wid=q.wid
+             AND s.workbench_id=q.workbench_id AND s.paused=0)
+ AND NOT EXISTS (SELECT FROM app.cli_agent_ops o WHERE o.wid=q.wid AND o.id=q.op_id)
+ AND NOT EXISTS (SELECT FROM app.cli_op_receipts r WHERE r.wid=q.wid AND r.op_id=q.op_id)
+ AND NOT EXISTS (SELECT FROM app.cli_input_proofs p WHERE p.wid=q.wid AND p.entry_id=q.id))
+ORDER BY q.seq,q.id LIMIT 200";
 
 // Start with the sparse pending set. The bounded lookups below keep a
 // workspace with thousands of dormant sessions off the one-second hot path.

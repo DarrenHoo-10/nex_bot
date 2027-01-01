@@ -321,6 +321,10 @@ impl PgWrite {
         let mut parked_authors = Vec::new();
         for ((c, next_at, locked_out), digest) in entries.iter_mut().zip(digests) {
             c.recoveries = counts.get(&digest).copied().unwrap_or(0);
+            // Preserve the original cursor and lower the turn count on a retry.
+            if c.flight.is_none() {
+                c.limit = c.limit.min(12usize >> c.recoveries.clamp(0, 3));
+            }
             if !*locked_out
                 && *next_at == i64::MAX
                 && let Some(f) = c.flight.as_ref()

@@ -439,6 +439,28 @@ impl PgWrite {
                     .await?;
                     return Ok(Step::Done(Continue));
                 }
+                // Only commit progress over the contiguous prefix actually dispatched.
+                // Target records can provide context, but cannot form a topic by themselves.
+                let mut rows = rows;
+                let mut left = 11_000usize;
+                let mut n = 0;
+                for row in &rows {
+                    let cost = tokens(&canonical(row)) + 2;
+                    if n > 0 && cost > left {
+                        break;
+                    }
+                    n += 1;
+                    left = left.saturating_sub(cost);
+                }
+                if stage == Selection::Topics && rows[..n].iter().all(|r| r["target"] == true) {
+                    let at = rows
+                        .iter()
+                        .position(|r| r["target"] != true)
+                        .ok_or(CoreError::Conflict)?;
+                    rows = vec![rows[at].clone()];
+                } else {
+                    rows.truncate(n);
+                }
                 (stage.kind(), rows, None)
             }
             Action::Triaged => {
@@ -467,10 +489,11 @@ impl PgWrite {
                     let sql = if page.scanned >= page.through {
                         "DELETE FROM app.memory_episode_requests"
                     } else {
-                        "UPDATE app.memory_episode_requests SET scan_seq=$5"
+                        "UPDATE app.memory_episode_requests SET scan_seq=$5,fragment_seq=0,fragment_hash='',fragment_offset=0"
                     };
                     let sql=format!("{sql} WHERE wid=app.current_wid() AND conversation_id=$1 AND request_id::text=$2
-                       AND scan_seq=$3 AND through_seq=$4 AND $5::bigint<=through_seq");
+                       AND scan_seq=$3 AND through_seq=$4 AND $5::bigint<=through_seq
+                       AND fragment_seq=$6 AND fragment_offset=$7 AND fragment_hash=$8");
                     if exec!(
                         self,
                         &sql,
@@ -478,7 +501,10 @@ impl PgWrite {
                         &page.request,
                         page.after,
                         page.through,
-                        page.scanned
+                        page.scanned,
+                        page.part_seq,
+                        page.offset,
+                        &page.part_hash
                     ) != 1
                     {
                         return Err(CoreError::Conflict);
@@ -513,8 +539,8 @@ impl PgWrite {
             _ => None,
         };
         let key = id();
-        if exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer)
-            SELECT s.wid,$1,s.bot_id,$3,$4,$5,w.version,$7,$8,$9,$10
+        if exec!(self,"INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,import_id,last_seq,created_at,organizer,input_estimate)
+            SELECT s.wid,$1,s.bot_id,$3,$4,$5,w.version,$7,$8,$9,$10,$17
             FROM app.assistant_memory_settings s JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
             JOIN app.workspace_memory_settings w ON w.wid=s.wid AND w.id=1 AND w.enabled=1 AND w.version=$6
             WHERE s.wid=app.current_wid() AND s.bot_id=$2 AND s.enabled=1 AND b.status='active' AND b.owner_user_id=$11
@@ -524,7 +550,7 @@ impl PgWrite {
                    FROM app.assistant_memory_imports i WHERE i.wid=s.wid AND i.bot_id=s.bot_id ORDER BY i.legacy_seq LIMIT 1)
             ON CONFLICT(wid,bot_id) DO NOTHING",
             &key,bot,kind,&ids,digest,state.settings["version"].as_i64(),state.import_id(),
-            last,now(),organizer.as_deref(),owner,state.cursor,state.offset,state.attempt,state.version,state.import.as_ref().map(|i|json!(i)))!=1{return Err(CoreError::Conflict)}
+            last,now(),organizer.as_deref(),owner,state.cursor,state.offset,state.attempt,state.version,state.import.as_ref().map(|i|json!(i)),tokens(&canonical(&input)) as i64)!=1{return Err(CoreError::Conflict)}
         Ok(Step::Dispatch(Box::new(Work {
             id: key,
             bot: bot.into(),

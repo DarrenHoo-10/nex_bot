@@ -147,6 +147,19 @@ struct MemorySettingsSection: View {
                     }
                 }), options: processors, disabled: saving, identifier: "memory-processing")
             }
+            if source == "platform" && (current.platformMemory?.muse == true || current.allowPlatformMuse) {
+                Toggle("允许平台 Muse 整理脱敏资料", isOn: Binding(
+                    get: { current.allowPlatformMuse }, set: { save(allowPlatformMuse: $0) }
+                )).disabled(saving)
+            }
+            if let q = current.knowledgeQueue {
+                Text("待处理 \(q.pending) · 处理中 \(q.running + q.received) · 待核对 \(q.unknown)")
+                    .font(.subheadline).foregroundStyle(Theme.muted)
+                if let last = q.lastFinished {
+                    Text("最近整理 \(Date(timeIntervalSince1970: Double(last) / 1000).formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption).foregroundStyle(Theme.muted)
+                }
+            }
             if !bot.isEmpty && sources.count > 1 {
                 ToneSelectField(label: "兜底来源",
                                 selection: Binding(get: { source }, set: { save(memoryModelSource: $0) }),
@@ -227,7 +240,7 @@ struct MemorySettingsSection: View {
     }
 
     private func save(enabled: Bool? = nil, model: String? = nil, modelConnectionId: String? = nil,
-                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, memoryModelSource: String? = nil) {
+                      fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, memoryModelSource: String? = nil, allowPlatformMuse: Bool? = nil) {
         guard active, let current = summary, !saving else { return }
         let mine = generation
         saving = true
@@ -238,7 +251,7 @@ struct MemorySettingsSection: View {
                 let value = try await workspace.saveMemorySettings(enabled: enabled ?? current.enabled, model: model,
                                                                   modelConnectionId: modelConnectionId, fallbackModel: fallbackModel,
                                                                   fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId,
-                                                                  memoryModelSource: memoryModelSource, version: current.version)
+                                                                  memoryModelSource: memoryModelSource, allowPlatformMuse: allowPlatformMuse, version: current.version)
                 if generation == mine { summary = value }
             } catch {
                 guard generation == mine else { return }

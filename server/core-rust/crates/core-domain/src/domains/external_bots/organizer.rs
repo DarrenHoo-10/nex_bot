@@ -173,7 +173,7 @@ pub trait Sources<T: Writer>: Send + Sync {
 
 pub const JOB: &str = "external.organizer";
 pub const REQUESTS: usize = 10;
-pub const TOKENS: i64 = 40_000;
+pub const TOKENS: i64 = 16_000;
 pub const PICKUP: i64 = 12 * 60_000;
 pub const QUIET: i64 = 10 * 60_000;
 pub const ANSWER: i64 = 30 * 60_000;

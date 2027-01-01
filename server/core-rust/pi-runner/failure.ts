@@ -33,9 +33,9 @@ export function reason(error: unknown, status?: number): Reason {
   if (/超出模型窗口|超出上下文窗口|资料太多/.test(detail)) return "context_overflow";
   if (/上下文(?:自动|应急)压缩失败/.test(detail)) return "compaction_failed";
   if (/截断/.test(detail)) return "truncated";
-  if (/交接说明比原文更长/.test(detail)) return "summary_too_long";
+  if (/交接说明比原文更长|摘要未缩小/.test(detail)) return "summary_too_long";
   if (/交接说明.*(工具调用|为空|缺少|未完整)/.test(detail)) return "invalid_summary";
-  if (/超时|超过总时限|秒无新内容/.test(detail)) return "model_timeout";
+  if (/超时|超过总时限|秒无新内容|秒无有效输出|秒未输出首个有效正文/.test(detail)) return "model_timeout";
   if (/域名解析失败/.test(detail)) return "dns_failure";
   if (/TLS 证书/.test(detail)) return "tls_failure";
   if (/服务拒绝连接/.test(detail)) return "connection_refused";

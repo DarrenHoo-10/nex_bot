@@ -5,6 +5,7 @@ use core_domain::{
     domains::models::{Bot, ModelConfig},
     legacy_digest::canonical,
 };
+use core_store::domains::{memory::attempts::Claim, models::Receipt};
 use core_store::{
     ReadTx,
     domains::{
@@ -14,10 +15,12 @@ use core_store::{
     postgres::PgTx,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+pub(crate) mod shared;
 
 pub(super) struct Model {
     store: PgStore,
     job: WorkspaceContext,
+    vault: Arc<core_domain::domains::vault::VaultKey>,
     cipher: Arc<WorkspaceCipher>,
     network: Network,
     library_first: AtomicBool,
@@ -120,12 +123,14 @@ impl Model {
     pub(super) fn new(
         store: PgStore,
         job: WorkspaceContext,
+        vault: Arc<core_domain::domains::vault::VaultKey>,
         cipher: Arc<WorkspaceCipher>,
         network: Network,
     ) -> Self {
         Self {
             store,
             job,
+            vault,
             cipher,
             network,
             library_first: AtomicBool::new(false),
@@ -138,6 +143,9 @@ impl Model {
             return Err(CoreError::Forbidden);
         }
         if req.settings["memoryModelSource"] == "platform" {
+            if req.settings["allowPlatformMuse"] == true {
+                return Err(CoreError::Busy);
+            }
             // Never fall through to the user's chat credentials on a platform outage.
             return memory_admin::model().map_err(|_| CoreError::Busy);
         }
@@ -218,12 +226,32 @@ impl Model {
             }
         }
     }
-    async fn prepare(&self, req: &Request) -> Result<(ModelConfig, knowledge::Prepared)> {
+    async fn validate_material<M: Send>(
+        &self,
+        snapshot: &mut PgTx<M>,
+        req: &Request,
+    ) -> Result<()> {
+        if !matches!(req.target, Target::Reflect(_))
+            && mem::tokens(&req.content) + mem::tokens(&req.instruction) > 16_000
+        {
+            return Err(CoreError::TooLarge);
+        }
         let data: Value = serde_json::from_str(&req.content).map_err(|_| CoreError::Invalid)?;
         mem::validate_outbound(&data)?;
-        let cfg = self
-            .config(&mut self.store.read(&self.job).await?, req)
-            .await?;
+        let (_, masks) = snapshot.vault_mask_snapshot(&self.vault).await?;
+        if masks.mask_deep(&data).1 > 0
+            || masks.contains(&req.content)
+            || masks.contains(&req.instruction)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
+    async fn prepare(&self, req: &Request) -> Result<(ModelConfig, knowledge::Prepared)> {
+        let mut snapshot = self.store.read(&self.job).await?;
+        self.validate_material(&mut snapshot, req).await?;
+        let cfg = self.config(&mut snapshot, req).await?;
+        drop(snapshot);
         let public = Network::Public {
             exceptions: Vec::new(),
         };
@@ -292,11 +320,12 @@ impl Model {
         if config.version != fresh.version || json!(config.selection) != json!(fresh.selection) {
             return Err(CoreError::Conflict);
         }
-        let background_timeout = if run.is_some() && req.settings["memoryModelSource"] == "platform"
-        {
+        let background_timeout = if run.is_none() {
+            None
+        } else if req.settings["memoryModelSource"] == "platform" {
             Some(memory_admin::background_timeout(config.version)?)
         } else {
-            None
+            Some(Duration::from_secs(600))
         };
         let invoice = Uuid::new_v4().to_string();
         let target = match &req.target {
@@ -339,6 +368,28 @@ impl Model {
         {
             return Err(CoreError::Conflict);
         }
+        if let Some(timeout) = background_timeout {
+            let (lane, source, version) = req.source()?;
+            tx.claim_knowledge(Claim {
+                id: &invoice,
+                lane,
+                source,
+                version,
+                bot: &req.bot,
+                config: req.settings["version"].as_i64().ok_or(CoreError::Invalid)?,
+                fingerprint: &req.fingerprint(),
+                executor: if platform.is_some() {
+                    "platform"
+                } else {
+                    "custom"
+                },
+                profile: platform.map(|(_, v)| v),
+                worker_key: None,
+                estimate: send.tokens,
+                due: mem::now() + timeout.as_millis() as i64 + 60_000,
+            })
+            .await?;
+        }
         tx.commit().await?;
         drop(config);
         drop(fresh);
@@ -348,13 +399,18 @@ impl Model {
         let result = tokio::select! {
             biased;
             ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
-            v=send.send(background_timeout)=>v
+            v=send.send(background_timeout, &req.purpose)=>v
         };
         drop(effects);
         let _receipt = match run {
             Some(r) => r.db_permit("knowledge.model").await?,
             None => None,
         };
+        if run.is_some() {
+            self.capture(fence, &invoice, result.usage, result.value.as_ref())
+                .await?;
+            return Ok(None);
+        }
         let unknown = result.usage.status == "unknown";
         self.store
             .register_result(
@@ -470,9 +526,58 @@ impl Dispatch {
 pub(super) async fn pump(r: Run) -> Result<Option<Instant>> {
     let db = r.db_permit("knowledge.model").await?;
     let dispatch = r.state.service::<Dispatch>()?;
-    if !dispatch.refresh(r.state.store()?, &r.context).await? {
+    let store = r.state.store()?;
+    let wid = r.context.wid();
+    let next = store
+        .read(&r.context)
+        .await?
+        .next_knowledge_attempt()
+        .await?;
+    if let Some(row) = next {
+        let id = mem::string(&row, "id");
+        if row["status"] == "received" {
+            if let Err(error) = dispatch.model.commit_received(&r.fence, &row).await {
+                let mut tx = store.write(&r.context, &r.fence).await?;
+                tx.defer_knowledge_commit(id).await?;
+                tx.commit().await?;
+                return Err(error);
+            }
+            shared::remove(wid, Some(id));
+            return Ok(Some(Instant::now()));
+        }
+        let expired = row["due_at"].as_i64().unwrap_or_default() <= mem::now();
+        if !expired
+            && row["executor"] == "muse"
+            && store
+                .read(&r.context)
+                .await?
+                .current_knowledge_attempt(id)
+                .await?
+                .is_some()
+        {
+            // Pause and provider changes affect new claims only. Even if
+            // the original binding was removed, keep the flight until expiry.
+            if memory_admin::known_worker(mem::string(&row, "worker_key"), wid) {
+                shared::restore(&dispatch, &row);
+            } else {
+                shared::remove(wid, Some(id));
+            }
+            return Ok(Some(Instant::now() + Duration::from_secs(30)));
+        }
+        let mut tx = store.write(&r.context, &r.fence).await?;
+        tx.expire_knowledge(id, !expired).await?;
+        tx.commit().await?;
+        shared::remove(wid, Some(id));
+        return Ok(Some(Instant::now()));
+    }
+    if !dispatch.refresh(store, &r.context).await? {
+        shared::remove(wid, None);
         // Leave queued work intact while the operator has paused this provider.
-        return Ok(Some(Instant::now() + Duration::from_secs(5)));
+        return Ok(Some(Instant::now() + Duration::from_secs(30)));
+    }
+    if !store.read(&r.context).await?.knowledge_pending().await? {
+        shared::remove(wid, None);
+        return Ok(Some(Instant::now() + Duration::from_secs(60)));
     }
     let first = dispatch
         .model
@@ -484,9 +589,222 @@ pub(super) async fn pump(r: Run) -> Result<Option<Instant>> {
         }
         if let Some(request) = dispatch.pending(&r, lane).await? {
             drop(db);
+            let executor = Executor::for_settings(wid, &request.settings);
+            if let Executor::Muse(version) = executor {
+                // Permanently invalid material must not occupy the first
+                // worker slot or block the rest of the queue.
+                let mut snapshot = store.read(&r.context).await?;
+                let checked = dispatch
+                    .model
+                    .validate_material(&mut snapshot, &request)
+                    .await;
+                drop(snapshot);
+                match checked {
+                    Ok(()) => shared::offer(&dispatch, &request, version)?,
+                    Err(
+                        CoreError::Invalid
+                        | CoreError::Forbidden
+                        | CoreError::TooLarge
+                        | CoreError::Legacy {
+                            status: 400 | 422, ..
+                        },
+                    ) => {
+                        let mut tx = store.write(&r.context, &r.fence).await?;
+                        if dispatch.model.valid(&mut tx, &request).await? {
+                            match &request.target {
+                                Target::Memory(w) => {
+                                    tx.memory_complete(
+                                        OWNER,
+                                        &w.id,
+                                        &json!({"failed":true}),
+                                        &WorkspaceMemory,
+                                    )
+                                    .await?;
+                                }
+                                Target::Library(key, at) => {
+                                    tx.set_library_model(key, *at, "failed", None).await?;
+                                }
+                                Target::Reflect(_) => return Err(CoreError::Invalid),
+                            }
+                        }
+                        tx.commit().await?;
+                        shared::remove(wid, None);
+                        return Ok(Some(Instant::now()));
+                    }
+                    Err(e) => return Err(e),
+                }
+                return Ok(Some(Instant::now() + Duration::from_secs(60)));
+            }
+            shared::remove(wid, None);
+            let _slot = match executor {
+                Executor::PlatformApi => match ApiSlot::acquire(memory_admin::tuning().1) {
+                    Some(slot) => Some(slot),
+                    None => return Ok(Some(Instant::now() + Duration::from_secs(5))),
+                },
+                Executor::PersonalApi => None,
+                _ => return Ok(Some(Instant::now() + Duration::from_secs(60))),
+            };
             dispatch.model.execute(request, &r.fence, Some(&r)).await?;
             return Ok(Some(Instant::now()));
         }
     }
-    Ok(Some(Instant::now() + Duration::from_secs(5)))
+    shared::remove(wid, None);
+    Ok(Some(Instant::now() + Duration::from_secs(30)))
+}
+
+impl Request {
+    fn source(&self) -> Result<(&'static str, &str, i64)> {
+        match &self.target {
+            Target::Memory(w) => Ok(("memory", &w.id, 0)),
+            Target::Library(key, v) => Ok(("library", key, *v)),
+            Target::Reflect(_) => Err(CoreError::Invalid),
+        }
+    }
+    fn fingerprint(&self) -> String {
+        core_domain::legacy_digest::hash(&canonical(&json!([
+            self.bot,
+            self.instruction,
+            self.content
+        ])))
+    }
+}
+
+impl Model {
+    fn receipt_body(id: &str, usage: &Receipt<'_>, answer: Option<&Value>) -> Value {
+        json!({
+            "id":id,"status":usage.status,"answer":answer,"input":usage.input,
+            "output":usage.output,"read":usage.read,"write":usage.write
+        })
+    }
+    fn seal(
+        &self,
+        id: &str,
+        usage: &Receipt<'_>,
+        answer: Option<&Value>,
+    ) -> Result<(String, String)> {
+        let body = Self::receipt_body(id, usage, answer);
+        Ok((
+            self.cipher.encrypt_json(&body)?,
+            core_domain::legacy_digest::hash(&canonical(&body)),
+        ))
+    }
+    async fn capture(
+        &self,
+        fence: &WriteFence,
+        id: &str,
+        usage: Receipt<'_>,
+        answer: Option<&Value>,
+    ) -> Result<()> {
+        let (envelope, digest) = self.seal(id, &usage, answer)?;
+        let mut tx = self.store.write(&self.job, fence).await?;
+        tx.receive_knowledge(id, usage, &envelope, &digest).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn commit_received(&self, fence: &WriteFence, row: &Value) -> Result<()> {
+        let id = mem::string(row, "id");
+        let body: Value = serde_json::from_str(&self.cipher.decrypt(mem::string(row, "envelope"))?)
+            .map_err(|_| CoreError::Internal)?;
+        if body["id"] != id
+            || row["reply_digest"] != core_domain::legacy_digest::hash(&canonical(&body))
+        {
+            return Err(CoreError::Invalid);
+        }
+        let key = mem::string(row, "source_id");
+        let target = match mem::string(row, "lane") {
+            "memory" => ModelTarget::Memory(key),
+            "library" => ModelTarget::Library(
+                key,
+                row["source_version"].as_i64().ok_or(CoreError::Invalid)?,
+                &self.cipher,
+            ),
+            _ => return Err(CoreError::Invalid),
+        };
+        let usage = Receipt {
+            status: mem::string(&body, "status"),
+            input: body["input"].as_i64(),
+            output: body["output"].as_i64(),
+            read: body["read"].as_i64(),
+            write: body["write"].as_i64(),
+        };
+        self.store
+            .register_result(
+                &self.job,
+                fence,
+                &ModelReceipt {
+                    id,
+                    bot: mem::string(row, "bot_id"),
+                    target,
+                    usage,
+                    answer: body.get("answer").filter(|v| v.is_object()),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Executor {
+    PersonalApi,
+    PlatformApi,
+    Muse(i64),
+    Paused,
+}
+impl Executor {
+    fn for_settings(wid: Uuid, s: &Value) -> Self {
+        if s["enabled"] != 1 {
+            return Self::Paused;
+        }
+        if s["memoryModelSource"] == "custom" {
+            return Self::PersonalApi;
+        }
+        if s["memoryModelSource"] != "platform" {
+            return Self::Paused;
+        }
+        match (memory_admin::active_muse(), s["allowPlatformMuse"] == true) {
+            (Some((m, v)), true) if m.accepts(wid) => Self::Muse(v),
+            (None, false) if memory_admin::availability().is_some() => Self::PlatformApi,
+            _ => Self::Paused,
+        }
+    }
+}
+// The provider slot is held only during dispatch, not by queued jobs.
+static ACTIVE_API: AtomicUsize = AtomicUsize::new(0);
+struct ApiSlot;
+impl ApiSlot {
+    fn acquire(max: usize) -> Option<Self> {
+        ACTIVE_API
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for ApiSlot {
+    fn drop(&mut self) {
+        ACTIVE_API.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test]
+    fn no_paid_fallback_on_disabled_platform() {
+        let wid = Uuid::new_v4();
+        assert_eq!(
+            Executor::for_settings(wid, &json!({"enabled":1,"memoryModelSource":"custom"})),
+            Executor::PersonalApi
+        );
+        for s in [
+            json!({"enabled":0,"memoryModelSource":"custom"}),
+            json!({"enabled":1,"memoryModelSource":"platform","allowPlatformMuse":true}),
+            json!({"enabled":1}),
+        ] {
+            assert_eq!(Executor::for_settings(wid, &s), Executor::Paused);
+        }
+    }
 }

@@ -331,19 +331,34 @@ impl PgWrite {
         kind: &str,
         summary: &str,
         now: i64,
+        expected: Option<&Value>,
     ) -> Result<bool> {
-        Ok(sqlx::query("INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
- VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(wid,monitor_id,fingerprint) DO NOTHING")
- .bind(self.context().wid()).bind(mid).bind(fingerprint).bind(kind).bind(summary).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1)
+        let inserted=sqlx::query("INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
+ SELECT $1,$2,$3,$4,$5,$6 WHERE $7::text IS NULL OR EXISTS(
+     SELECT FROM app.personal_connector_monitors m JOIN app.personal_connectors c
+       ON (m.wid,m.connector_id)=(c.wid,c.id)
+     WHERE m.wid=$1 AND m.id=$2 AND m.enabled=1 AND c.id=$7 AND c.provider='github' AND c.enabled=1
+       AND c.version=$8 AND encode(sha256(convert_to(c.credential,'UTF8')),'hex')=$9 AND c.account IS NOT DISTINCT FROM $10 AND c.checked_at IS NOT DISTINCT FROM $11
+ ) ON CONFLICT(wid,monitor_id,fingerprint) DO NOTHING")
+ .bind(self.context().wid()).bind(mid).bind(fingerprint).bind(kind).bind(summary).bind(now)
+ .bind(expected.and_then(|c|c["id"].as_str())).bind(expected.and_then(|c|c["version"].as_i64()))
+ .bind(expected.map(stamp)).bind(expected.and_then(|c|c["account"].as_str()))
+ .bind(expected.and_then(|c|c["checked_at"].as_i64()))
+ .execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
+        if !inserted && let Some(snapshot) = expected {
+            self.check_monitor_connector(snapshot).await?;
+        }
+        Ok(inserted)
     }
     async fn deliver_monitor(
         &mut self,
         svc: &Services<'_>,
         m: &Value,
         e: Event,
-        hook: bool,
+        snapshot: Option<&Value>,
         now: i64,
     ) -> Result<()> {
+        let hook = snapshot.is_some();
         let wid = self.context().wid();
         let mid = get(m, "id")?;
         let bot = get(m, "botId")?;
@@ -353,7 +368,7 @@ impl PgWrite {
         if let Some(identity)=&e.shared&&sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.connector_matches WHERE wid=$1 AND monitor_id=$2 AND identity=$3 AND fingerprint=$4 AND paired)")
             .bind(wid).bind(mid).bind(identity).bind(&e.fingerprint).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
         if !self
-            .record_delivery(mid, &e.fingerprint, &e.kind, &summary, now)
+            .record_delivery(mid, &e.fingerprint, &e.kind, &summary, now, snapshot)
             .await?
         {
             return Ok(());
@@ -376,7 +391,9 @@ impl PgWrite {
         if let Some(plan) =
             core_domain::domains::auto_events::github_monitor_policy(task, mid, bot, &e)
         {
-            let connector_version: Option<i64> = if let Some(cid) = m["connectorId"].as_str() {
+            let connector_version: Option<i64> = if let Some(c) = snapshot {
+                Some(num(c, "version")?)
+            } else if let Some(cid) = m["connectorId"].as_str() {
                 sqlx::query_scalar(
                     "SELECT version FROM app.personal_connectors WHERE wid=$1 AND id=$2",
                 )
@@ -447,6 +464,32 @@ impl<M: Send> crate::postgres::PgTx<M> {
     }
 }
 impl PgWrite {
+    async fn monitor_connector(&mut self, id: &str) -> Result<Value> {
+        let c = self.read_connector(id, false).await?;
+        if c["provider"] != "github" || c["enabled"] != 1 || !c["credential"].is_string() {
+            return Err(CoreError::Conflict);
+        }
+        Ok(c)
+    }
+    // Admission is conditional on the original version. Recheck any
+    // changes visible before return. Later changes are checked at execution.
+    async fn check_monitor_connector(&mut self, previous: &Value) -> Result<()> {
+        let current = self.monitor_connector(get(previous, "id")?).await?;
+        if [
+            "version",
+            "credential",
+            "account",
+            "checked_at",
+            "scan_stamp",
+            "scan_refreshed",
+        ]
+        .iter()
+        .any(|key| previous[*key] != current[*key])
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
     pub async fn github_hook(&mut self, svc: &Services<'_>, h: &Hook<'_>) -> Result<HookAnswer> {
         use HookAnswer::{Identify, Reply};
         let now = self.connector_now().await?;
@@ -475,7 +518,7 @@ impl PgWrite {
         let kind = format!("webhook.{}", prefix(h.event, 64));
         let summary = json!({"repo":repo,"deliveryId":prefix(h.delivery,100),"hookId":h.hook,"outcome":if h.event=="ping"{"received"}else{"processed"}});
         if h.event != "ping" {
-            let c = self.connector(get(&row, "connector_id")?).await?;
+            let c = self.monitor_connector(get(&row, "connector_id")?).await?;
             let state = decode(&row, "state_json");
             let login = c["account"]
                 .as_str()
@@ -508,6 +551,7 @@ impl PgWrite {
                         .await?
                     }
                 };
+                self.check_monitor_connector(&c).await?;
                 return Ok(Identify(ticket));
             }
             let e = match monitor::webhook(&m, h, &p, &repo, login) {
@@ -515,14 +559,22 @@ impl PgWrite {
                 Err(reason) => return Ok(Reply(Ok(accepted(reason)))),
             };
             if !self
-                .record_delivery(mid, &fingerprint, &kind, &summary.to_string(), now)
+                .record_delivery(
+                    mid,
+                    &fingerprint,
+                    &kind,
+                    &summary.to_string(),
+                    now,
+                    Some(&c),
+                )
                 .await?
             {
                 return Ok(Reply(Ok(accepted(""))));
             }
-            self.deliver_monitor(svc, &m, e, true, now).await?;
+            self.deliver_monitor(svc, &m, e, Some(&c), now).await?;
+            self.check_monitor_connector(&c).await?;
         } else {
-            self.record_delivery(mid, &fingerprint, &kind, &summary.to_string(), now)
+            self.record_delivery(mid, &fingerprint, &kind, &summary.to_string(), now, None)
                 .await?;
         }
         Ok(Reply(Ok(accepted(""))))
@@ -608,7 +660,8 @@ impl PgWrite {
         m: &Value,
         now: i64,
     ) -> Result<String> {
-        let c = self.connector(get(m, "connector_id")?).await?;
+        let cid = get(m, "connector_id")?;
+        let c = self.monitor_connector(cid).await?;
         let credentials = secret(svc, &c, now)?;
         let same = c["scan_stamp"] == stamp(&c);
         let refreshed = same && c["scan_refreshed"] == true;
@@ -618,22 +671,31 @@ impl PgWrite {
                     .as_i64()
                     .is_none_or(|at| at <= now + 60000))
         {
-            return self.refresh_connector(svc, &c, now).await;
+            // Refresh deduplication is a read-modify-write decision. Preserve
+            // its original lock and recheck every input after acquiring it.
+            let locked = self.connector(cid).await?;
+            if locked != c {
+                return Err(CoreError::Conflict);
+            }
+            return self.refresh_connector(svc, &locked, now).await;
         }
-        let data = json!({"monitor":monitor::view(m),"state":decode(m,"state_json"),"connector":c["id"],"version":c["version"],"refreshed":refreshed});
-        self.queue_connector(
-            svc,
-            work::Intent {
-                op: "scan",
-                target: get(m, "id")?,
-                version: num(m, "version")?,
-                stamp: stamp(&c),
-                provider: "github",
-                args: &data,
-            },
-            now,
-        )
-        .await
+        let data = json!({"monitor":monitor::view(m),"state":decode(m,"state_json"),"connector":c["id"],"version":c["version"],"refreshed":refreshed,"scanStamp":c["scan_stamp"],"scanRefreshed":c["scan_refreshed"]});
+        let ticket = self
+            .queue_connector(
+                svc,
+                work::Intent {
+                    op: "scan",
+                    target: get(m, "id")?,
+                    version: num(m, "version")?,
+                    stamp: stamp(&c),
+                    provider: "github",
+                    args: &data,
+                },
+                now,
+            )
+            .await?;
+        self.check_monitor_connector(&c).await?;
+        Ok(ticket)
     }
     /// Recover a committed observation even when its sender lost the COMMIT
     /// reply. Recheck the monitor and credential before admitting any task.
@@ -719,7 +781,7 @@ impl PgWrite {
             sqlx::query("DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND monitor_id=$2 AND fingerprint=$3").bind(wid).bind(mid).bind(fingerprint).execute(self.connection()).await.map_err(db_error)?;
         }
         for event in scan.events {
-            self.deliver_monitor(svc, m, event, false, now).await?
+            self.deliver_monitor(svc, m, event, None, now).await?
         }
         scan.state["accountLogin"] = json!(scan.login);
         scan.state["accountStamp"] = json!(credential_stamp);

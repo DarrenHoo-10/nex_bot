@@ -1432,6 +1432,8 @@ export async function run(value: Bridge) {
     let idleTimer: NodeJS.Timeout | undefined;
     let totalTimer: NodeJS.Timeout | undefined;
     let timeoutReason: string | undefined;
+    let stage: NonNullable<WorkerEvent["compactTrace"]>["stage"] = "stream";
+    let streamMs: number | undefined;
     let hasBodyText = false;
     let compactFirstValidTextMs: number | undefined;
     let emptyHeartbeatCount = 0;
@@ -1441,6 +1443,8 @@ export async function run(value: Bridge) {
       if (timeoutController.signal.aborted) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
+        if (timeoutController.signal.aborted) return;
+        stage = "idle_timeout";
         timeoutReason = `交接说明超过 ${Math.max(1, Math.round(idleTimeoutMs / 1000))} 秒无有效输出`;
         timeoutController.abort(new Error(timeoutReason));
       }, idleTimeoutMs);
@@ -1448,11 +1452,14 @@ export async function run(value: Bridge) {
     };
     firstTextTimer = setTimeout(() => {
       if (hasBodyText || timeoutController.signal.aborted) return;
+      stage = "first_text_timeout";
       timeoutReason = `交接说明超过 ${Math.max(1, Math.round(firstTextTimeoutMs / 1000))} 秒未输出首个有效正文`;
       timeoutController.abort(new Error(timeoutReason));
     }, firstTextTimeoutMs);
     firstTextTimer.unref?.();
     totalTimer = setTimeout(() => {
+      if (timeoutController.signal.aborted) return;
+      stage = "total_timeout";
       timeoutReason = `交接说明超过总时限（${Math.max(1, Math.round(totalTimeoutMs / 1000))} 秒）`;
       timeoutController.abort(new Error(timeoutReason));
     }, totalTimeoutMs);
@@ -1510,6 +1517,8 @@ export async function run(value: Bridge) {
         }
       }
       const result = await stream.result();
+      streamMs = Math.max(0, Math.round(performance.now() - monoStart));
+      if (!timeoutReason) stage = "finish";
       const usage = result.usage;
       const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
       const outputTokens = usage.output;
@@ -1537,6 +1546,7 @@ export async function run(value: Bridge) {
       if (result.content.some((part) => part.type === "toolCall")) throw new Error("交接说明包含工具调用");
       const rawSegmentText = unwrapCodeFence(result.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(""));
       // Validate ONLY the newly generated segment body against the new covered turns.
+      stage = "segment";
       const segmentValidation = validateHandoverSummary({
         text: rawSegmentText,
         coveredIds,
@@ -1550,6 +1560,7 @@ export async function run(value: Bridge) {
       const allBranch = snapshot();
       const firstNonCompaction = coveredEntries.find((entry) => entry.type !== "compaction");
       const segFirstEntry = firstNonCompaction?.id ?? firstEntry;
+      stage = "merge";
       const assembled = appendStableSegment(
         activePriorSegments,
         {
@@ -1562,10 +1573,12 @@ export async function run(value: Bridge) {
         },
         { contextWindow: config.contextWindow },
       );
+      stage = "coverage";
       const chainCheck = validateSegmentChainCoverage(assembled.segments, manager.getBranch(), {
         resolveAnchor: (id) => bridge.boundary(id),
       });
       if (!chainCheck.valid) throw new Error(chainCheck.reason ?? "分段范围校验失败");
+      stage = "reduction";
       const combinedTokens = tokens(assembled.summary);
       if (effectiveSpanOriginalTokens > 0 && combinedTokens >= effectiveSpanOriginalTokens) {
         throw new Error("摘要未缩小");
@@ -1602,6 +1615,12 @@ export async function run(value: Bridge) {
           strategy: "incremental",
           batchScalePct: batchBudget.scalePct,
           text: reason(failure, httpFailure?.status),
+          compactTrace: {
+            stage, limitMs: totalTimeoutMs,
+            elapsedMs: Math.max(0, Math.round(performance.now() - monoStart)),
+            ...(streamMs !== undefined ? { streamMs } : {}),
+            ...(compactFirstValidTextMs !== undefined ? { firstTextMs: compactFirstValidTextMs } : {}),
+          },
         });
       } catch { /* best-effort failure recording */ }
       throw failure;

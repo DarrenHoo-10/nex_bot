@@ -13,6 +13,49 @@ fn merge_stamp(book: &Book) -> String {
     hash(&json!([book.id, book.version, book.project_key, book.title, members]).to_string())
 }
 
+// Keep the same stable page ordinals when reconstructing a pending
+// request. Bound the optional project context independently of page data.
+fn group_item(i: usize, p: &Page, key: &str, loose: bool) -> Value {
+    let mut item = json!({"id":(i+1).to_string(),"title":p.title,"conclusion":p.summary});
+    if !loose {
+        item["from"] = json!(key)
+    }
+    // A page summary is a preview. Trim its preview only for pathological
+    // imported fields, retaining its original ID, version and source page.
+    if prompts::tokens(&item.to_string()) > 3_000 {
+        if prompts::tokens(&item["from"].to_string()) > 800 {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("from");
+            }
+        }
+        for field in ["title", "conclusion"] {
+            let mut text = string(&item[field]).to_owned();
+            while prompts::tokens(&json!(text).to_string()) > 1000 {
+                text.truncate(text.floor_char_boundary(text.len() / 2));
+            }
+            item[field] = json!(text);
+        }
+    }
+    item
+}
+
+fn group_count(pages: &[(&Page, &str, bool)], window: usize) -> usize {
+    let target = if window == 0 {
+        12_000
+    } else {
+        (window / 2).clamp(4_096, 16_000)
+    };
+    let mut left = target.saturating_sub(3_000 + prompts::tokens(prompts::REGROUP) + 64);
+    for (i, (p, key, loose)) in pages.iter().take(150).enumerate() {
+        let cost = prompts::tokens(&group_item(i, p, key, *loose).to_string()) + 1;
+        if i > 0 && cost > left {
+            return i;
+        }
+        left = left.saturating_sub(cost);
+    }
+    pages.len().min(150)
+}
+
 pub(super) fn group_prompt(
     inv: &Inventory,
     svc: &Services,
@@ -63,16 +106,19 @@ pub(super) fn group_prompt(
             .take(40)
             .map(|key| json!({"key":key})),
     );
+    let mut left = 3000usize;
+    projects.retain(|project| {
+        let cost = prompts::tokens(&project.to_string()) + 1;
+        if cost > left {
+            return false;
+        }
+        left -= cost;
+        true
+    });
     let items = pages
         .iter()
         .enumerate()
-        .map(|(i, (p, key, loose))| {
-            let mut v = json!({"id":(i+1).to_string(),"title":p.title,"conclusion":p.summary});
-            if !loose {
-                v["from"] = json!(key)
-            }
-            v
-        })
+        .map(|(i, (p, key, loose))| group_item(i, p, key, *loose))
         .collect::<Vec<_>>();
     let merge_books = inv
         .books
@@ -175,8 +221,13 @@ pub(super) async fn regroup(
         }
     }
     pages.sort_by_key(|v| &v.0.id);
-    let done = pages.len() <= 150;
-    pages.truncate(150);
+    let n = if state.flight.is_some() {
+        pages.len().min(150)
+    } else {
+        group_count(&pages, w.0.window(&bot))
+    };
+    let done = pages.len() <= n;
+    pages.truncate(n);
     let (data, counts_by_key, merge_books) = group_prompt(inv, svc, &pages);
     if state.flight.is_none()
         && pages.is_empty()
@@ -293,15 +344,22 @@ pub(super) async fn regroup(
             return Ok(true);
         }
         _ if !flight.range_key.is_empty() => {
-            tx.library_finish_sort(&flight, at).await?;
-            return Ok(true);
+            // The main cursor has already advanced over this detached range.
+            // Retain the exact unprocessed page IDs for explicit recovery.
+            flight.park();
+            tx.library_defer_sort(&mut flight, at).await?;
+            return Ok(false);
         }
         _ if state.failures < 3 => {
             tx.library_sorted(&state.cursor, state.failures + 1, false, at)
                 .await?;
             return Ok(false);
         }
-        _ => json!({"items":[]}),
+        _ => {
+            flight.park();
+            tx.library_defer_sort(&mut flight, at).await?;
+            return Ok(false);
+        }
     };
     apply_plan(
         tx,
@@ -805,5 +863,29 @@ async fn merge_step(
         Ok(None) => Err(CoreError::Conflict),
         Err(CoreError::Busy | CoreError::Timeout) => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    #[test]
+    fn grouping_limits_a_contiguous_prefix_including_json_escapes() {
+        let page = Page {
+            title: "test".into(),
+            summary: "\\\"\n摘要".repeat(300),
+            ..Default::default()
+        };
+        let rows = vec![(&page, "project", false); 150];
+        let n = group_count(&rows, 24_000);
+        assert!(n > 0 && n < rows.len());
+        let items: Vec<_> = (0..n)
+            .map(|i| group_item(i, &page, "project", false))
+            .collect();
+        assert_eq!(items[n - 1]["id"], n.to_string());
+        assert!(
+            prompts::tokens(&json!(items).to_string()) + prompts::tokens(prompts::REGROUP) + 3000
+                <= 12_000
+        );
     }
 }

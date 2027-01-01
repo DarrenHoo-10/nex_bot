@@ -333,6 +333,9 @@ impl PgWrite {
         if port.organizer(source.domain).is_none_or(|p| !p.available()) {
             return Ok(Receipt::TaskUndelivered);
         }
+        if material.size() > organizer::TOKENS {
+            return Err(CoreError::TooLarge);
+        }
         if !self.organizer_available(bot).await? {
             return Ok(Receipt::TaskUndelivered);
         }

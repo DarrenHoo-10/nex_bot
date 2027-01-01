@@ -59,7 +59,19 @@ const BINDING: &str = concat!(
 impl<M: Send> PgTx<M> {
     /// D04 can use this on its own transaction. Old delegations remain restricted after rotation.
     pub async fn is_finance_session(&mut self, session: &str) -> Result<bool> {
-        Ok(one!(self,"SELECT to_jsonb(session_id) FROM app.stock_finance_sessions WHERE wid=$1 AND session_id=$2",session).is_some())
+        if let Some((id, restricted)) = self
+            .read_facts
+            .as_ref()
+            .and_then(|f| f.session_scope.as_ref())
+            && id == session
+        {
+            return Ok(*restricted);
+        }
+        let restricted = one!(self,"SELECT to_jsonb(session_id) FROM app.stock_finance_sessions WHERE wid=$1 AND session_id=$2",session).is_some();
+        if let Some(facts) = self.read_facts.as_mut() {
+            facts.session_scope = Some((session.to_owned(), restricted));
+        }
+        Ok(restricted)
     }
     /// A missing provider is distinguishable from a missing binding.
     /// Never infer "unbound" from missing configuration or an unavailable peer.

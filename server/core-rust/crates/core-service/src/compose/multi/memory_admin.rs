@@ -48,6 +48,34 @@ struct Catalog {
     _legacy_token: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     profiles: Vec<Profile>,
+    #[serde(default)]
+    muse: Vec<Muse>,
+}
+
+// Provision a dedicated external bot in a separate admin workspace. No
+// browser can redirect a task to another principal or enlarge its scope.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Muse {
+    pub id: String,
+    pub label: String,
+    pub workspace: Uuid,
+    pub bot: String,
+    pub isolated_sessions: bool,
+    #[serde(default)]
+    pub allowed_workspaces: BTreeSet<Uuid>,
+    #[serde(default)]
+    pub public: bool,
+}
+impl Muse {
+    pub(crate) fn worker_key(&self) -> String {
+        core_domain::legacy_digest::hash(&format!("{}:{}:{}", self.workspace, self.id, self.bot))
+    }
+    pub fn accepts(&self, wid: Uuid) -> bool {
+        self.isolated_sessions
+            && self.workspace != wid
+            && (self.public || self.allowed_workspaces.contains(&wid))
+    }
 }
 
 #[derive(Deserialize)]
@@ -74,15 +102,41 @@ struct Loaded {
     secret: Zeroizing<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Choice {
     version: i64,
     enabled: bool,
     profile_id: Option<String>,
+    #[serde(default = "batch_default")]
+    batch_tokens: usize,
+    #[serde(default = "workers_default")]
+    concurrency: usize,
+}
+fn batch_default() -> usize {
+    12_000
+}
+fn workers_default() -> usize {
+    1
+}
+impl Choice {
+    fn bounds(&self) -> bool {
+        (1..=4).contains(&self.concurrency)
+            && matches!(self.batch_tokens, 10_000 | 12_000 | 14_000 | 16_000)
+    }
+}
+pub(crate) fn tuning() -> (usize, usize) {
+    if let Some(p) = PLATFORM.get() {
+        let s = p.selected.borrow();
+        if s.bounds() {
+            return (s.batch_tokens, s.concurrency);
+        }
+    }
+    (batch_default(), workers_default())
 }
 
 struct Platform {
+    muse: Vec<Muse>,
     profiles: Vec<Loaded>,
     state_file: PathBuf,
     selected: watch::Sender<Choice>,
@@ -142,6 +196,30 @@ impl Platform {
                 secret: Zeroizing::new(key.to_owned()),
             });
         }
+        let mut bindings = BTreeSet::new();
+        if catalog.muse.len() > 32 {
+            return Err(CoreError::Invalid);
+        }
+        for m in &catalog.muse {
+            if m.id.is_empty()
+                || m.id.len() > 64
+                || !m
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || !ids.insert(m.id.clone())
+                || !bindings.insert((m.workspace, m.bot.clone()))
+                || m.label.trim().is_empty()
+                || m.label.len() > 128
+                || m.label.chars().any(char::is_control)
+                || m.bot.is_empty()
+                || m.bot.len() > 128
+                || m.workspace.is_nil()
+                || !m.isolated_sessions
+            {
+                return Err(CoreError::Invalid);
+            }
+        }
         let state_file = path
             .parent()
             .ok_or(CoreError::Invalid)?
@@ -157,16 +235,24 @@ impl Platform {
             Ok(_) => {
                 serde_json::from_str(&read_private(&state_file)?).map_err(|_| CoreError::Invalid)?
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Choice::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Choice {
+                enabled: false,
+                version: 0,
+                profile_id: None,
+                batch_tokens: batch_default(),
+                concurrency: workers_default(),
+            },
             Err(_) => return Err(CoreError::Invalid),
         };
-        if !(0..=MAX_VERSION).contains(&selected.version)
+        if !selected.bounds()
+            || !(0..=MAX_VERSION).contains(&selected.version)
             || (selected.enabled && selected.version == 0)
         {
             return Err(CoreError::Invalid);
         }
         let (selected, _) = watch::channel(selected);
         Ok(Self {
+            muse: catalog.muse,
             profiles,
             state_file,
             selected,
@@ -185,7 +271,41 @@ impl Platform {
 }
 
 // Public user responses must use this projection exclusively, never the provider credentials.
+pub(crate) fn dedicated(wid: Uuid, bot: &str) -> bool {
+    PLATFORM
+        .get()
+        .is_some_and(|p| p.muse.iter().any(|m| m.workspace == wid && m.bot == bot))
+}
+
+// A paused or replaced worker may still return a previously claimed job.
+pub(crate) fn bound_muse(wid: Uuid, bot: &str) -> Option<&'static Muse> {
+    PLATFORM
+        .get()?
+        .muse
+        .iter()
+        .find(|m| m.workspace == wid && m.bot == bot)
+}
+pub(crate) fn known_worker(key: &str, owner: Uuid) -> bool {
+    PLATFORM.get().is_some_and(|p| {
+        p.muse
+            .iter()
+            .any(|m| m.worker_key() == key && m.accepts(owner))
+    })
+}
+pub(crate) fn active_muse() -> Option<(&'static Muse, i64)> {
+    let p = PLATFORM.get()?;
+    let s = p.selected.borrow();
+    if !s.enabled {
+        return None;
+    }
+    let id = s.profile_id.as_deref()?;
+    Some((p.muse.iter().find(|m| m.id == id)?, s.version))
+}
+
 pub(crate) fn availability() -> Option<(String, String, i64)> {
+    if let Some((m, v)) = active_muse() {
+        return Some((m.label.clone(), "Muse".into(), v));
+    }
     let p = PLATFORM.get()?;
     let s = p.selected.borrow();
     let m = &p.active(&s)?.profile;
@@ -193,6 +313,9 @@ pub(crate) fn availability() -> Option<(String, String, i64)> {
 }
 
 pub(crate) fn window() -> Option<usize> {
+    if active_muse().is_some() {
+        return Some(tuning().0 * 2);
+    }
     let p = PLATFORM.get()?;
     Some(p.active(&p.selected.borrow())?.profile.context_window as usize)
 }
@@ -241,10 +364,17 @@ struct Range {
 
 type WebResult<T> = std::result::Result<T, StatusCode>;
 
-async fn read_one(state: Arc<http::AppState>, start: i64, end: i64) -> Result<Vec<Value>> {
+async fn read_one(state: Arc<http::AppState>, start: i64, end: i64) -> Result<(Vec<Value>, Value)> {
     let ctx = state.service::<Reader>()?;
     let mut tx = state.store()?.read(&ctx.0).await?;
-    tx.platform_memory_usage(start, end).await
+    let usage = tx.platform_memory_usage(start, end).await?;
+    let mut backlog = tx.knowledge_backlog(Some(start), end).await?;
+    backlog["workspaceId"] = json!(ctx.0.wid());
+    if backlog["replanReady"] == true {
+        backlog["retryKey"] = json!(retry_key(ctx.0.wid()));
+    }
+    backlog["trend"] = tx.knowledge_trend(end).await?;
+    Ok((usage, backlog))
 }
 
 async fn overview(
@@ -278,13 +408,17 @@ async fn overview(
             })
             .buffer_unordered(4);
     let mut rows = Vec::new();
+    let mut backlog = Vec::new();
     while let Some(result) = reads.next().await {
         match result {
-            Ok(Ok(data)) => rows.extend(data),
+            Ok(Ok((data, queue))) => {
+                rows.extend(data);
+                backlog.push(queue);
+            }
             _ => missing += 1,
         }
     }
-    let profiles: Vec<_> = platform
+    let mut profiles: Vec<_> = platform
         .profiles
         .iter()
         .map(|s| {
@@ -292,9 +426,16 @@ async fn overview(
             json!({"id":p.id,"label":p.label,"model":p.model,"provider":p.provider})
         })
         .collect();
+    profiles.extend(
+        platform
+            .muse
+            .iter()
+            .map(|m| json!({"id":m.id,"label":m.label,"model":"Muse","provider":"muse"})),
+    );
     let config = platform.selected.borrow().clone();
     Ok(Json(
-        json!({"profiles":profiles,"config":config,"rows":rows,"incompleteWorkspaces":missing,"start":start,"end":end}),
+        json!({"profiles":profiles,"config":config,"rows":rows,"backlog":backlog,
+        "executor":crate::compose::platform_jobs::health(),"incompleteWorkspaces":missing,"start":start,"end":end}),
     ))
 }
 
@@ -310,11 +451,12 @@ async fn configure(Json(mut proposed): Json<Choice>) -> WebResult<StatusCode> {
     if proposed.version != selected.version || selected.version >= MAX_VERSION {
         return Err(StatusCode::CONFLICT);
     }
-    if (proposed.enabled && proposed.profile_id.is_none())
-        || proposed
-            .profile_id
-            .as_ref()
-            .is_some_and(|id| !platform.profiles.iter().any(|p| p.profile.id == *id))
+    if !proposed.bounds()
+        || (proposed.enabled && proposed.profile_id.is_none())
+        || proposed.profile_id.as_ref().is_some_and(|id| {
+            !platform.profiles.iter().any(|p| p.profile.id == *id)
+                && !platform.muse.iter().any(|m| m.id == *id)
+        })
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -335,6 +477,7 @@ async fn configure(Json(mut proposed): Json<Choice>) -> WebResult<StatusCode> {
             proposed.version, proposed.enabled
         );
         platform.selected.send_replace(proposed);
+        crate::compose::platform_jobs::reconfigured();
         #[cfg(unix)]
         if let Some(parent) = path.parent() {
             std::fs::File::open(parent)
@@ -353,6 +496,7 @@ async fn configure(Json(mut proposed): Json<Choice>) -> WebResult<StatusCode> {
 fn router(host: Arc<MultiWorkspaceHost>) -> Router {
     Router::new()
         .route("/overview", get(overview))
+        .route("/retry", put(retry))
         .route("/config", put(configure))
         .layer(DefaultBodyLimit::max(2048))
         .with_state(host)
@@ -495,5 +639,104 @@ mod tests {
             "profileId":"a","endpoint":"https://example.invalid"}))
             .is_err()
         );
+    }
+}
+
+fn retry_key(wid: Uuid) -> String {
+    static NONCE: OnceLock<Uuid> = OnceLock::new();
+    core_domain::legacy_digest::hash(&format!("{}:{}", NONCE.get_or_init(Uuid::new_v4), wid))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Retry {
+    retry_key: String,
+    before: i64,
+}
+
+async fn retry(
+    State(host): State<Arc<MultiWorkspaceHost>>,
+    Json(body): Json<Retry>,
+) -> WebResult<StatusCode> {
+    use core_domain::ports::Call;
+    use core_store::WriteTx;
+    let slot = host
+        .slots
+        .read()
+        .await
+        .values()
+        .find(|s| s.ready() && retry_key(s.wid) == body.retry_key)
+        .map(|s| s.state.clone())
+        .ok_or(StatusCode::CONFLICT)?;
+    let result: Result<u64> = async {
+        let store = slot.store()?;
+        let ctx = slot.service::<Reader>()?;
+        let fence = ctx
+            .0
+            .claim(
+                store,
+                &Call {
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(3),
+                    cancel: store.revoked(),
+                },
+            )
+            .await?;
+        let mut tx = store.write(&ctx.0, &fence).await?;
+        let n = tx.replan_knowledge(body.before).await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+    .await;
+    match result {
+        Ok(n) => {
+            eprintln!("knowledge admin replan count={n}");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(CoreError::Conflict) => Err(StatusCode::CONFLICT),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+#[cfg(test)]
+mod execution_tests {
+    use super::*;
+    #[test]
+    fn existing_configs_do_not_opt_into_shared_processing() {
+        let choice: Choice = serde_json::from_value(json!({"enabled":false,"version":0})).unwrap();
+        assert_eq!((choice.batch_tokens, choice.concurrency), (12_000, 1));
+        assert!(choice.bounds());
+        assert!(
+            serde_json::from_value::<Choice>(
+                json!({"enabled":true,"version":1,"workspace":"other"})
+            )
+            .is_err()
+        );
+        for (batch, n) in [(1, 1), (16_001, 1), (12_000, 0), (10_000, 5)] {
+            let invalid: Choice = serde_json::from_value(
+                json!({"enabled":true,"version":2,"batchTokens":batch,"concurrency":n}),
+            )
+            .unwrap();
+            assert!(!invalid.bounds());
+        }
+    }
+    #[test]
+    fn platform_worker_denies_unknown_owners_and_self() {
+        let w = Uuid::new_v4();
+        let allowed = Uuid::new_v4();
+        let mut worker = Muse {
+            id: "fixture".into(),
+            label: "fixture".into(),
+            bot: "worker".into(),
+            workspace: w,
+            allowed_workspaces: BTreeSet::from([allowed]),
+            isolated_sessions: true,
+            public: false,
+        };
+        assert!(!worker.accepts(w));
+        assert!(worker.accepts(allowed));
+        assert!(!worker.accepts(Uuid::new_v4()));
+        worker.isolated_sessions = false;
+        worker.public = true;
+        assert!(!worker.accepts(allowed));
     }
 }
