@@ -2229,6 +2229,13 @@ async fn github_auto_event_aggregation_merges_same_pr_isolates_others_and_handle
         .expect("pending after disable");
         assert_eq!(pending_after_disable, 0);
 
+        // CaptureDeliver returned task-3 without creating a task row.
+        // Settle that earlier batch before measuring an unrelated retry.
+        // Otherwise the recovery pass itself requests one immediate tick.
+        store.connector_tick(&worker, &f, &svc, &stop)
+            .await.expect("settle prior mock delivery");
+        assert_eq!(capture.deliveries.lock().unwrap().len(), 3);
+
         // 7) LatestOnly supersedes older pending item; duplicate source_key does NOT supersede live item
         //    or mutate item_count; IdempotentDedup drops duplicate source_key.
         let mut tx = store.write(&user, &f).await.expect("policies tx");
