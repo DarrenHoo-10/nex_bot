@@ -89,6 +89,8 @@ public struct CliAccountView: Sendable, Hashable, Identifiable, Codable {
     public var weekly: [CliAccountWeeklyWindow]?
     /// Set when this account is an endpoint and key rather than a sign-in.
     public var api: CliAccountApi?
+    /// An AGY account backed by a remote account pool.
+    public var agyPool: CliAgyPool?
     /// Lead agents may pick this account for their workers.
     public var team: Bool?
 
@@ -106,6 +108,7 @@ public struct CliAccountView: Sendable, Hashable, Identifiable, Codable {
         statusDetail: String? = nil,
         weekly: [CliAccountWeeklyWindow]? = nil,
         api: CliAccountApi? = nil,
+        agyPool: CliAgyPool? = nil,
         team: Bool? = nil
     ) {
         self.id = id
@@ -121,6 +124,7 @@ public struct CliAccountView: Sendable, Hashable, Identifiable, Codable {
         self.statusDetail = statusDetail
         self.weekly = weekly
         self.api = api
+        self.agyPool = agyPool
         self.team = team
     }
 }
@@ -166,10 +170,11 @@ public struct CliAccountUpsertInput: Sendable, Encodable {
     public var configDir: String?
     public var mainDir: String?
     public var api: CliAccountApiInput?
+    public var agyPool: CliAgyPoolInput?
     public var team: Bool?
 
     public init(id: String? = nil, engine: CliEngine, name: String, sharedHome: Bool? = nil, configDir: String? = nil, mainDir: String? = nil,
-                api: CliAccountApiInput? = nil, team: Bool? = nil) {
+                api: CliAccountApiInput? = nil, agyPool: CliAgyPoolInput? = nil, team: Bool? = nil) {
         self.id = id
         self.engine = engine
         self.name = name
@@ -177,6 +182,7 @@ public struct CliAccountUpsertInput: Sendable, Encodable {
         self.configDir = configDir
         self.mainDir = mainDir
         self.api = api
+        self.agyPool = agyPool
         self.team = team
     }
 }
