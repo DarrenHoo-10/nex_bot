@@ -765,11 +765,15 @@ async fn hook_poll_delivery_once_after_takeover() {
         // Ordinary PR opened buffers in the 5-second auto-event window and deduplicates hook/poll;
         // once the window matures, a single task is delivered.
         assert_eq!(mock.0.load(Ordering::SeqCst), 0);
-        sqlx::query("UPDATE app.auto_event_batches SET due_at=0 WHERE wid=$1 AND status='pending'")
+        // The new lease owns even simulated timer updates after takeover.
+        let mut clock = store.write(&worker, &f).await.expect("timer transaction");
+        let matured = sqlx::query("UPDATE app.auto_event_batches SET due_at=0 WHERE wid=$1 AND status='pending'")
             .bind(db.wid)
-            .execute(&db.admin)
+            .execute(clock.connection())
             .await
             .expect("mature window");
+        assert_eq!(matured.rows_affected(), 1);
+        clock.commit().await.expect("publish timer");
         store
             .connector_tick(&worker, &f, &svc, &stop)
             .await
