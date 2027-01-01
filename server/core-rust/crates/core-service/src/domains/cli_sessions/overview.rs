@@ -641,21 +641,33 @@ impl Hub {
     pub(crate) async fn overview_for_state(&self, tx: &mut PgRead) -> Result<Value> {
         let (online, archived) = self.overview_devices_set()?;
         let now = now_ms();
-        let plan = {
+        enum FastOrPlan {
+            Fast(CliOverviewCounts, Option<i64>),
+            Plan(RefreshPlan),
+        }
+        let step = {
             let cache = self.overview_cache()?;
             let plan = cache.plan(&online, false);
             if plan.is_empty() {
-                let counts = cache.data.counts(&online, &archived, now);
-                let next_due = cache.data.next_transition_at(&online, &archived, now);
-                drop(cache);
+                FastOrPlan::Fast(
+                    cache.data.counts(&online, &archived, now),
+                    cache.data.next_transition_at(&online, &archived, now),
+                )
+            } else {
+                FastOrPlan::Plan(plan)
+            }
+        };
+        let plan = match step {
+            FastOrPlan::Fast(mut counts, next_due) => {
+                counts.needs_you = self.attention_needs_you(tx).await?;
                 self.arm_overview_timer(next_due, now);
                 return Ok(counts.to_json());
             }
-            plan
+            FastOrPlan::Plan(plan) => plan,
         };
         let loaded = load_plan(tx, &plan, now).await?;
         let (online_now, archived_now) = self.overview_devices_set()?;
-        let (counts, next_due) = {
+        let (mut counts, next_due) = {
             let mut cache = self.overview_cache()?;
             // The caller opened `tx` before entering this method, so only slices
             // that have never been mutated since boot (`version == 0`) are
@@ -672,6 +684,7 @@ impl Hub {
                 .flatten();
             (counts, next_due)
         };
+        counts.needs_you = self.attention_needs_you(tx).await?;
         if let Some(due) = next_due {
             self.arm_overview_timer(Some(due), now);
         }
@@ -807,6 +820,7 @@ impl Hub {
             cache.dirty.sessions.remove(device);
             cache.versions.bump_device(device);
         }
+        self.mark_attention_dirty();
         self.publish_overview_if_warm(WsEmit::None);
     }
 
@@ -820,6 +834,7 @@ impl Hub {
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
             cache.versions.workbench = cache.versions.workbench.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         self.sync_overview_best_effort(&self.0.job).await;
     }
 
@@ -894,6 +909,7 @@ impl Hub {
                 cache.versions.requests = cache.versions.requests.wrapping_add(1);
             }
         }
+        self.mark_attention_dirty();
         let is_ready = self
             .links()
             .is_ok_and(|l| l.get(device).is_some_and(|link| link.ready));
@@ -908,6 +924,7 @@ impl Hub {
             cache.dirty.paused = false;
             cache.versions.paused = cache.versions.paused.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         if !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(ctx).await;
         }
@@ -936,6 +953,7 @@ impl Hub {
                 need_session_reload = true;
             }
         }
+        self.mark_attention_dirty();
         if need_session_reload || !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(&self.0.job).await;
         }
@@ -951,6 +969,7 @@ impl Hub {
             }
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         if !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(&self.0.job).await;
         }
@@ -971,6 +990,7 @@ impl Hub {
             }
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
         if !self.publish_overview_if_warm(WsEmit::None) {
             self.sync_overview_best_effort(&self.0.job).await;
         }
@@ -981,6 +1001,7 @@ impl Hub {
             cache.dirty.requests = true;
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_vault_dirty(&self) {
@@ -988,6 +1009,7 @@ impl Hub {
             cache.dirty.vault_requests = true;
             cache.versions.vault_requests = cache.versions.vault_requests.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_workbench_dirty(&self) {
@@ -995,6 +1017,7 @@ impl Hub {
             cache.dirty.workbench = true;
             cache.versions.workbench = cache.versions.workbench.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_on_deleted_keys(&self, keys: &[String]) {
@@ -1015,6 +1038,7 @@ impl Hub {
             cache.versions.requests = cache.versions.requests.wrapping_add(1);
             cache.versions.attention = cache.versions.attention.wrapping_add(1);
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_sessions_dirty<I>(&self, devices: I)
@@ -1027,6 +1051,7 @@ impl Hub {
                 cache.dirty.sessions.insert(device);
             }
         }
+        self.mark_attention_dirty();
     }
 
     pub(super) fn overview_mark_attention_dirty(&self, check_requests_key: Option<&str>) {
@@ -1040,6 +1065,7 @@ impl Hub {
                 cache.versions.requests = cache.versions.requests.wrapping_add(1);
             }
         }
+        self.mark_attention_dirty();
     }
 }
 
@@ -1372,7 +1398,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection) VALUES
-                     (app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}'),
+                     (app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}'),
                      (app.current_wid(),'dev2','personal','local-owner','d2','linux','1','bound','[]',1,1,'{s2}');"
                 ),
             )
@@ -1420,7 +1446,7 @@ mod tests {
             let state1 = fetch_state(&app).await;
             assert_eq!(
                 state1["cliAgents"],
-                json!({"running":1,"waiting":1,"paused":false,"needsYou":0})
+                json!({"running":1,"waiting":1,"paused":false,"needsYou":1})
             );
             let rev1 = state1["sync"]["revision"].as_i64().unwrap();
             assert!(rev1 > before_rev, "binding Sync must catch up SSE revision");
@@ -1448,7 +1474,7 @@ mod tests {
             let state2 = fetch_state(&app).await;
             assert_eq!(
                 state2["cliAgents"],
-                json!({"running":1,"waiting":2,"paused":false,"needsYou":0})
+                json!({"running":1,"waiting":2,"paused":false,"needsYou":2})
             );
             let rev2 = state2["sync"]["revision"].as_i64().unwrap();
             assert!(rev2 > rev1);
@@ -1467,7 +1493,7 @@ mod tests {
             let state3 = fetch_state(&app).await;
             assert_eq!(
                 state3["cliAgents"],
-                json!({"running":0,"waiting":2,"paused":false,"needsYou":0})
+                json!({"running":0,"waiting":2,"paused":false,"needsYou":2})
             );
             let rev3 = state3["sync"]["revision"].as_i64().unwrap();
             assert!(rev3 > rev2);
@@ -1478,7 +1504,7 @@ mod tests {
             let state4 = fetch_state(&app).await;
             assert_eq!(
                 state4["cliAgents"],
-                json!({"running":0,"waiting":2,"paused":true,"needsYou":0})
+                json!({"running":0,"waiting":2,"paused":true,"needsYou":2})
             );
             let rev4 = state4["sync"]["revision"].as_i64().unwrap();
             assert!(rev4 > rev3);
@@ -1495,7 +1521,7 @@ mod tests {
             let state5 = fetch_state(&app).await;
             assert_eq!(
                 state5["cliAgents"],
-                json!({"running":0,"waiting":1,"paused":true,"needsYou":0})
+                json!({"running":0,"waiting":1,"paused":true,"needsYou":1})
             );
             let rev5 = state5["sync"]["revision"].as_i64().unwrap();
             assert!(rev5 > rev4);
@@ -1505,7 +1531,7 @@ mod tests {
             let state6 = fetch_state(&app).await;
             assert_eq!(
                 state6["cliAgents"],
-                json!({"running":0,"waiting":2,"paused":true,"needsYou":0})
+                json!({"running":0,"waiting":2,"paused":true,"needsYou":2})
             );
             assert!(state6["sync"]["revision"].as_i64().unwrap() > rev5);
 
@@ -1549,7 +1575,11 @@ mod tests {
                 &job,
                 &fence,
                 &format!(
-                    "INSERT INTO app.cli_session_attention
+                    "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1);
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                     VALUES(app.current_wid(),'dev1:pi:err','dev1','pi','err','','/a','err','idle',1,1,1);
+                     INSERT INTO app.cli_session_attention
                      (wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,seen_at)
                      VALUES(app.current_wid(),'dev1:pi:err','personal','local-owner','error',{ended_at},{ended_at},{ended_at},'error',0)"
                 ),
@@ -1626,7 +1656,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -1756,7 +1786,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -1777,7 +1807,7 @@ mod tests {
                 "dev1",
                 s1,
                 Some(json!({
-                    "type": "cli.directory",
+                    "type": "cli.sessions",
                     "full": true,
                     "seq": 1,
                     "upserts": [
@@ -1937,7 +1967,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -1976,7 +2006,7 @@ mod tests {
             let before = fetch_state(&app).await;
             assert_eq!(
                 before["cliAgents"],
-                json!({"running":0,"waiting":1,"paused":false,"needsYou":0})
+                json!({"running":0,"waiting":1,"paused":false,"needsYou":1})
             );
             let rev_before = before["sync"]["revision"].as_i64().unwrap();
             let mut ws_rx = hub.0.events.subscribe();
@@ -2051,7 +2081,7 @@ mod tests {
                 &fence,
                 &format!(
                     "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
-                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','mac','1','bound','[]',1,1,'{s1}');"
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','d1','macos','1','bound','[]',1,1,'{s1}');"
                 ),
             )
             .await;
@@ -2085,7 +2115,7 @@ mod tests {
             let before = fetch_state(&app).await;
             assert_eq!(
                 before["cliAgents"],
-                json!({"running":0,"waiting":1,"paused":false,"needsYou":0})
+                json!({"running":0,"waiting":1,"paused":false,"needsYou":1})
             );
             let rev_before = before["sync"]["revision"].as_i64().unwrap();
             let _ = drain_summaries(&mut ws_rx);

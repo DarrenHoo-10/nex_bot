@@ -1738,7 +1738,7 @@ async fn overview_snapshot_loads_workbench_exclusions_team_holds_vault_and_timed
         let s2 = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection) VALUES
-             (app.current_wid(),'d1','personal','owner','d1','mac','1','bound','[]',1,1,$1),
+             (app.current_wid(),'d1','personal','owner','d1','macos','1','bound','[]',1,1,$1),
              (app.current_wid(),'d2','personal','owner','d2','linux','1','bound','[]',1,1,$2)",
         )
         .bind(s1)
@@ -1819,7 +1819,10 @@ async fn overview_snapshot_loads_workbench_exclusions_team_holds_vault_and_timed
              (wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,seen_at) VALUES
              (app.current_wid(),'d1:pi:run','personal','owner','needs_you',1,NULL,NULL,NULL,0),
              (app.current_wid(),'d1:pi:held','personal','owner','error',$1,$1,$1,'error',0),
-             (app.current_wid(),'d2:codex:vault-idle','personal','owner','error',1,1,1,'interrupted',0)",
+             (app.current_wid(),'d2:codex:vault-idle','personal','owner','error',1,1,1,'interrupted',0)
+             ON CONFLICT(wid,session_key) DO UPDATE SET phase=excluded.phase,phase_since=excluded.phase_since,
+               turn_ended_at=excluded.turn_ended_at,turn_device_ended_at=excluded.turn_device_ended_at,
+               turn_reason=excluded.turn_reason,seen_at=excluded.seen_at",
         )
         .bind(recent_err)
         .execute(tx.connection())

@@ -35,6 +35,8 @@ impl PgWrite {
             )
         };
         if changed > 0 {
+            self.queue_withdraw("bot", bot, core_domain::domains::sync_push::now_ms())
+                .await?;
             self.notify_push_activity();
         }
         Ok(())

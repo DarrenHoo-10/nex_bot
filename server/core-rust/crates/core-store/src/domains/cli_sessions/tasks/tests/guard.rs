@@ -183,32 +183,66 @@ async fn unknown_bot_and_fork_turns_only_refresh_desktop_and_pending_is_deferred
     let c=WorkspaceCipher::from_root(&[25;32],None).unwrap();
     db.seed(&store,&ctx,&fence,SEED).await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
-    for (n,actor) in [(1,""),(2,"team:a"),(3,"bot:a"),(4,"core"),(5,"user"),(6,"user")] {
-        if !actor.is_empty(){
-            sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
-                VALUES(app.current_wid(),$1,'d',$2,'send',$3,'succeeded',$4,$5)")
-                .bind(n.to_string()).bind(KEY).bind(json!({"turn":n}).to_string()).bind(actor).bind(i64::from(n)).execute(tx.connection()).await.unwrap();
+    for (n, actor) in [
+        (1, ""),
+        (2, "team:a"),
+        (3, "bot:a"),
+        (4, "core"),
+        (5, "user"),
+        (6, "user"),
+    ] {
+        let op_at = now_ms();
+        sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+            VALUES(app.current_wid(),$1,'d',$2,'send',$3,'succeeded',$4,$5)")
+            .bind(n.to_string()).bind(KEY).bind(json!({"turn":n}).to_string()).bind(actor).bind(op_at).execute(tx.connection()).await.unwrap();
+        if n == 5 {
+            sqlx::query("UPDATE app.cli_agent_sessions SET derived=true")
+                .execute(tx.connection())
+                .await
+                .unwrap();
         }
-        if n==5 {
-            sqlx::query("UPDATE app.cli_agent_sessions SET derived=true").execute(tx.connection()).await.unwrap();
+        let event = json!({"type":"cli.turn","turn":n,"endedAt":n,"reason":"end"});
+        tx.cli_event(KEY, &event, &c, "ws", "owner").await.unwrap();
+        tx.cli_plan_turn(KEY, &event, &c).await.unwrap();
+        let at = now_ms() + 20000;
+        if n < 5 {
+            let turn_by_bot: i64 = sqlx::query_scalar(
+                "SELECT turn_by_bot FROM app.cli_session_attention WHERE wid=app.current_wid() AND session_key=$1",
+            )
+            .bind(KEY)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(turn_by_bot, 1);
+            assert!(
+                tx.cli_attention().await.unwrap()["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
         }
-        let event=json!({"type":"cli.turn","turn":n,"endedAt":n,"reason":"end"});
-        tx.cli_event(KEY,&event,&c,"ws","owner").await.unwrap();
-        tx.cli_plan_turn(KEY,&event,&c).await.unwrap();
-        let at=now_ms()+20000;
-        if n<5 {assert_eq!(tx.cli_attention().await.unwrap()["sessions"][0]["turnByBot"],true)}
-        if n==6 {
-            sqlx::query("UPDATE app.cli_agent_sessions SET derived=false").execute(tx.connection()).await.unwrap();
+        if n == 6 {
+            sqlx::query("UPDATE app.cli_agent_sessions SET derived=false")
+                .execute(tx.connection())
+                .await
+                .unwrap();
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
                 VALUES(app.current_wid(),'fork','d',$1,'start','{\"forkFrom\":\"parent\"}','succeeded','user',0)").bind(KEY).execute(tx.connection()).await.unwrap();
         }
-        assert!(tx.cli_mobile_batch(at,&c).await.unwrap().is_empty());
-        let refresh:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_tasks WHERE kind='attention' AND due_at BETWEEN $1::bigint-2000 AND $1)")
+        assert!(tx.cli_mobile_batch(at, &c).await.unwrap().is_empty());
+        let refresh: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_tasks WHERE kind='attention' AND due_at BETWEEN $1::bigint-2000 AND $1)")
             .bind(at).fetch_one(tx.connection()).await.unwrap();
         assert!(refresh);
     }
-    sqlx::query("DELETE FROM app.cli_agent_ops WHERE id='fork'").execute(tx.connection()).await.unwrap();
-    sqlx::query("UPDATE app.cli_agent_ops SET args_json='{\"turn\":7}' WHERE id='6'").execute(tx.connection()).await.unwrap();
+    sqlx::query("DELETE FROM app.cli_agent_ops WHERE id='fork'")
+        .execute(tx.connection())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE app.cli_agent_ops SET args_json='{\"turn\":7}', created_at=$1 WHERE id='6'")
+        .bind(now_ms())
+        .execute(tx.connection())
+        .await
+        .unwrap();
     plan(&mut tx,&c,7,"overloaded").await;
     let at=now_ms()+20000;
     assert!(tx.cli_mobile_batch(at,&c).await.unwrap().is_empty());
@@ -809,7 +843,7 @@ async fn mobile_errors_strip_sensitive_fields_before_truncation_and_keep_supervi
                 assert_eq!(row["error"], error);
                 assert_eq!(
                     row["mobilePreview"],
-                    error.chars().take(140).collect::<String>()
+                    core_domain::domains::sync_push::preview::clip_preview(error, 140)
                 );
             }
             assert_eq!(

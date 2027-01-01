@@ -146,6 +146,13 @@ impl PgWrite {
             .bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
                 let keys: Vec<String> = serde_json::from_value(entry["keys"].clone())
                     .map_err(|_| CoreError::Invalid)?;
+                let req_ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND session_key=ANY($1)",
+                )
+                .bind(&keys)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
                 for sql in [
                     "DELETE FROM app.cli_agent_requests WHERE wid=app.current_wid() AND session_key=ANY($1)",
                     "DELETE FROM app.cli_agent_pastes WHERE wid=app.current_wid() AND session_key=ANY($1)",
@@ -160,7 +167,17 @@ impl PgWrite {
                         .await
                         .map_err(db_error)?;
                 }
+                for rid in &req_ids {
+                    self.queue_withdraw("request", rid, now).await?;
+                }
+                for k in &keys {
+                    self.queue_withdraw("session", k, now).await?;
+                }
                 removed.extend(keys);
+            } else if action == "sessions/archive" {
+                for k in &keys {
+                    self.queue_withdraw("session", k, now).await?;
+                }
             }
         }
         let root = plan.last().ok_or(CoreError::Invalid)?;

@@ -7,7 +7,7 @@ impl crate::postgres::PgRead {
         &mut self,
         b: &core_wire::domains::sync_push::Binding,
     ) -> Result<bool> {
-        if b.hashes.is_empty() || b.hashes.len() > 2 || b.target.is_nil() || b.version.is_nil() {
+        if b.hashes.is_empty() || b.hashes.len() > 3 || b.target.is_nil() || b.version.is_nil() {
             return Err(CoreError::Invalid);
         }
         sqlx::query_scalar(

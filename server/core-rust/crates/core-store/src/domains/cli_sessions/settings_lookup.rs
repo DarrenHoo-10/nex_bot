@@ -278,6 +278,17 @@ impl<M> PgTx<M> {
                 .map_err(db_error),
         }
     }
+
+    pub async fn cli_list_keys(&mut self, keys: &[String]) -> Result<Vec<Value>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        sqlx::query_scalar(LIST_CHANGED_QUERY)
+            .bind(keys)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
 }
 
 impl crate::postgres::PgRead {

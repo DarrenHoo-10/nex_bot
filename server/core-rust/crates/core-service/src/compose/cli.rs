@@ -51,6 +51,9 @@ pub(super) fn install(
     if let Some(sync) = state.optional_service::<domains::sync_push::Sync>() {
         hub.bind_sync(&sync);
     }
+    if let Some(vault) = state.optional_service::<core_domain::domains::vault::VaultKey>() {
+        hub.bind_vault(vault);
+    }
     hub.bind_nex_scope(Arc::new(Scope))?;
     let cipher = state.service::<core_domain::legacy_crypto::WorkspaceCipher>()?;
     let chat = state.service::<domains::conversations::Links>()?.0.clone();

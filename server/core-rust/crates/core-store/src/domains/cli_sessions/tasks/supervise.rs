@@ -68,12 +68,16 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_close_triage(&mut self, op: &str) -> Result<Option<(String, String)>> {
-        sqlx::query_as("UPDATE app.cli_agent_requests a SET status='resolved',decided_by='nexbot'
+        let closed: Option<(String, String)> = sqlx::query_as("UPDATE app.cli_agent_requests a SET status='resolved',decided_by='nexbot'
             FROM app.cli_op_receipts r JOIN app.cli_agent_ops o ON o.wid=r.wid AND o.id=r.op_id
             WHERE r.wid=app.current_wid() AND r.op_id=$1 AND o.status='succeeded' AND a.wid=r.wid
               AND r.source_key='triage_answer:'||a.id AND a.status='answered' AND a.decided_by='nexbot' AND a.tool='nexbot:triage'
             RETURNING a.session_key,a.id")
-            .bind(op).fetch_optional(self.connection()).await.map_err(db_error)
+            .bind(op).fetch_optional(self.connection()).await.map_err(db_error)?;
+        if let Some((_, ref id)) = closed {
+            self.queue_withdraw("request", id, now_ms()).await?;
+        }
+        Ok(closed)
     }
     pub(super) async fn plan_supervision(
         &mut self,
@@ -89,9 +93,13 @@ impl PgWrite {
         if !current {
             return Ok(());
         }
-        sqlx::query("UPDATE app.cli_agent_requests SET status='resolved',decided_by='terminal'
-            WHERE wid=app.current_wid() AND session_key=$1 AND tool='nexbot:triage' AND status='pending' AND created_at<$2")
-            .bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        let resolved_triage: Vec<String> = sqlx::query_scalar("UPDATE app.cli_agent_requests SET status='resolved',decided_by='terminal'
+            WHERE wid=app.current_wid() AND session_key=$1 AND tool='nexbot:triage' AND status='pending' AND created_at<$2
+            RETURNING id")
+            .bind(key).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+        for id in &resolved_triage {
+            self.queue_withdraw("request", id, now).await?;
+        }
         sqlx::query("UPDATE app.cli_agent_supervision_actions SET status='cancelled',reason='newer_turn',finished_at=$4
             WHERE wid=app.current_wid() AND session_key=$1 AND status='pending' AND (turn,ended_at)<>($2,$3)")
             .bind(key).bind(turn).bind(end).bind(now).execute(self.connection()).await.map_err(db_error)?;

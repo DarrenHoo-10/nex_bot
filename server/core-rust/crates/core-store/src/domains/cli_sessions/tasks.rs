@@ -104,41 +104,19 @@ impl<M> PgTx<M> {
             .map_err(db_error)
     }
     pub async fn cli_attention(&mut self) -> Result<Value> {
-        let mut rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object('key',a.session_key,'phase',a.phase,'rank',CASE a.phase WHEN 'error' THEN 0 WHEN 'needs_you' THEN 10 WHEN 'decide' THEN 11 WHEN 'done' THEN 20 WHEN 'working' THEN 30 WHEN 'dispatched' THEN 31 WHEN 'reviewing' THEN 32 ELSE 40 END,'counted',a.phase IN ('error','needs_you','decide'),'since',coalesce(a.phase_since,0),'seenAt',a.seen_at,'turnEndedAt',a.turn_ended_at,'turnReason',a.turn_reason,'turnByBot',a.turn_by_bot=1,'isChild',coalesce(s.derived,false) OR EXISTS(SELECT FROM app.cli_agent_workbench w WHERE w.wid=a.wid AND w.session_key=a.session_key AND (w.kind<>'main' OR w.parent_id IS NOT NULL)) OR EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=a.wid AND tw.session_key=a.session_key))) FROM app.cli_session_attention a LEFT JOIN app.cli_agent_sessions s ON s.wid=a.wid AND s.key=a.session_key WHERE a.wid=app.current_wid() AND a.phase IS NOT NULL ORDER BY a.phase_since DESC,a.session_key LIMIT 5000")
- .fetch_all(self.connection()).await.map_err(db_error)?;
-        let now = now_ms();
-        for row in &mut rows {
-            let is_child = row
-                .as_object_mut()
-                .and_then(|map| map.remove("isChild"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if is_child && matches!(row["phase"].as_str(), Some("done" | "asked")) {
-                row["phase"] = json!("idle");
-                row["rank"] = json!(40);
-                row["counted"] = json!(false);
-                continue;
-            }
-            if matches!(row["phase"].as_str(), Some("error" | "done")) {
-                let ended = row["turnEndedAt"].as_i64().unwrap_or_default();
-                let seen = ended <= row["seenAt"].as_i64().unwrap_or_default();
-                let pending = ended.saturating_add(20000) > now;
-                if seen || pending || row["turnReason"] == "interrupted" {
-                    row["phase"] = json!("idle");
-                    row["rank"] = json!(40);
-                    row["counted"] = json!(false);
-                    if !seen && pending && !is_child {
-                        row["pendingResult"] = json!(true)
-                    }
-                }
-            }
-        }
-        let needs = rows.iter().filter(|v| v["counted"] == true).count();
-        let unread = rows
-            .iter()
-            .filter(|v| matches!(v["phase"].as_str(), Some("done" | "asked")))
-            .count();
-        Ok(json!({"type":"attention","sessions":rows,"needsYou":needs,"unread":unread}))
+        let empty_live = std::collections::HashMap::new();
+        let out = self
+            .compute_cli_attention(&AttentionInput {
+                now_ms: now_ms(),
+                boot_ms: 0,
+                online_devices: None,
+                live_sessions: &empty_live,
+                watched_keys: None,
+                cipher: None,
+                masks: None,
+            })
+            .await?;
+        Ok(out.frame)
     }
 }
 impl PgWrite {

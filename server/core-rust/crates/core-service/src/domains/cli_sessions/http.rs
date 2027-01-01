@@ -154,6 +154,7 @@ async fn query(
 ) -> Reply {
     let h = app.service::<Hub>()?;
     h.bind_sync_from_state(&app);
+    h.bind_vault_from_state(&app);
     h.owner(&ctx, &call).await?;
     response(h.query(&ctx, path(&uri), json!(q), &call).await)
 }
@@ -166,6 +167,7 @@ async fn change(
 ) -> Reply {
     let h = app.service::<Hub>()?;
     h.bind_sync_from_state(&app);
+    h.bind_vault_from_state(&app);
     h.owner(&ctx, &call).await?;
     response(
         h.change_with_state(&ctx, Some(&app), path(&uri), input.value, &call)
@@ -256,7 +258,7 @@ impl Hub {
                 } else {
                     None
                 };
-                let mut body = json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?});
+                let mut body = json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":self.requests_for_client(&mut tx, None).await?,"queues":queues,"paused":tx.cli_paused().await?});
                 if let Some(runs) = teams {
                     body["teams"] = json!(runs);
                 }
@@ -279,7 +281,10 @@ impl Hub {
             | "next-step/settings" => self.settings(ctx, path, call).await,
             "file" => self.file_view(ctx, call, &q).await,
             "queue" => Ok(json!({"queue":read().await?.cli_queue(string(&q,"key")?,c).await?})),
-            "requests" => Ok(json!({"requests":read().await?.cli_requests(key,c).await?})),
+            "requests" => {
+                let mut tx = read().await?;
+                Ok(json!({"requests":self.requests_for_client(&mut tx, key).await?}))
+            }
             "send-receipt" => {
                 read()
                     .await?
@@ -860,13 +865,12 @@ impl Hub {
                 let v = tx.cli_mark(path, &b).await?;
                 tx.commit().await?;
                 if path == "seen" {
-                    self.emit(self.0.store.read(ctx).await?.cli_attention().await?);
+                    self.flush_attention_now(ctx).await?;
                     self.overview_mark_attention_dirty(None);
                     self.sync_overview_best_effort(ctx).await;
                 } else if path == "hide" {
-                    let upserts = self.sessions(ctx, Some(&key)).await?;
-                    self.emit(json!({"type":"list.delta","upserts":upserts,"removes":[]}));
                     let mut devices = std::collections::HashSet::new();
+                    let mut hide_keys = Vec::new();
                     let hidden = b["hidden"] == true;
                     if let Some(arr) = b["keys"].as_array() {
                         for item in arr.iter().filter_map(Value::as_str) {
@@ -876,12 +880,18 @@ impl Hub {
                             if let Some((d, _)) = session_key(item) {
                                 devices.insert(d.to_owned());
                             }
+                            hide_keys.push(item.to_owned());
                         }
                     } else if let Some((d, _)) = session_key(&key) {
                         if hidden {
                             self.forget_fresh_auto_context(&key);
                         }
                         devices.insert(d.to_owned());
+                        hide_keys.push(key.clone());
+                    }
+                    if self.0.events.receiver_count() > 0 {
+                        let upserts = self.sessions_by_keys(ctx, &hide_keys).await?;
+                        self.emit_list_delta(ctx, upserts, vec![], None).await;
                     }
                     if !devices.is_empty() {
                         self.overview_mark_sessions_dirty(devices);

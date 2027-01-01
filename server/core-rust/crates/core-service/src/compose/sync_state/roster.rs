@@ -102,6 +102,23 @@ fn preview(bot: &mut Value, row: Value, masks: &Masks) {
     bot["notification_is_knowledge_reminder"] = json!(i32::from(reminder));
     bot["notification_report"] = json!(report);
     bot["notification_urgent"] = json!(error || question);
+    if report {
+        let stage = if error {
+            "error"
+        } else if question {
+            "asked"
+        } else {
+            "done"
+        };
+        bot["notification_stage"] = json!(stage);
+        if let Some(started) = row["task_created_at"].as_i64().filter(|&v| v > 0)
+            && let Some(ended) = row["task_ended_at"]
+                .as_i64()
+                .or_else(|| row["msg_created_at"].as_i64())
+        {
+            bot["notification_duration_ms"] = json!(ended.saturating_sub(started).max(0));
+        }
+    }
     bot["notification_report_title"] = if report {
         json!(report_title(
             masks,

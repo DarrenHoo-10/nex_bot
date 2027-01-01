@@ -98,6 +98,9 @@ pub(super) const MOBILE_ROOTS: &str = "
         SELECT FROM app.cli_team_workers w
         WHERE w.wid=app.current_wid() AND w.session_key=c.session_key
     ) AND NOT EXISTS (
+        SELECT FROM app.cli_team_worker_pool tp
+        WHERE tp.wid=app.current_wid() AND tp.session_key=c.session_key
+    ) AND NOT EXISTS (
         SELECT FROM app.bot_cli_dispatches d
         WHERE d.wid=app.current_wid() AND d.session_key=c.session_key
           AND (d.status IN ('running','needs_user')

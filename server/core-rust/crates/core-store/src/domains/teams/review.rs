@@ -110,6 +110,16 @@ impl PgWrite {
                 payload_json=CASE WHEN $4 THEN jsonb_set(payload_json::jsonb,'{decidedAt}',to_jsonb($3::bigint))::text ELSE payload_json END
                 WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND type='escalation'
                 AND payload_json::jsonb->>'assignmentId'=$2",s(gate,"run_id"),token,now,decided);
+            let lead_key: Option<String> = sqlx::query_scalar(
+                "SELECT lead_key FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1",
+            )
+            .bind(s(gate, "run_id"))
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+            if let Some(lead) = lead_key {
+                self.queue_withdraw("session", &lead, now).await?;
+            }
         }
         Ok(())
     }
@@ -154,7 +164,32 @@ impl PgWrite {
         let w = self.team_member(s(g, "implementer")).await?;
         let reason = cipher.decrypt(s(g, "decision_reason"))?;
         let msg = hint(s(&w, "name"), g, &reason);
-        self.team_mail(cipher,s(g,"run_id"),json!({"sender":"nex","recipient":"lead","type":"escalation","subject":if g["decision_kind"]=="fail"{"审查没通过，需裁决"}else{"审查没能进行，需裁决"},"body":msg,"payload":{"cardKind":"escalation","assignmentId":g["decision_id"],"brief":msg,"needsHelp":msg}}),now).await
+        let run_id = s(g, "run_id");
+        let mail_id = self.team_mail(cipher,run_id,json!({"sender":"nex","recipient":"lead","type":"escalation","subject":if g["decision_kind"]=="fail"{"审查没通过，需裁决"}else{"审查没能进行，需裁决"},"body":msg,"payload":{"cardKind":"escalation","assignmentId":g["decision_id"],"brief":msg,"needsHelp":msg}}),now).await?;
+        let lead_key: Option<String> = sqlx::query_scalar(
+            "SELECT lead_key FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(run_id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some(lead) = lead_key {
+            let roots = self.cli_mobile_roots(&[lead.clone()]).await?;
+            if roots.contains(&lead) {
+                let decision_id = s(g, "decision_id");
+                let since = g["updated_at"].as_i64().unwrap_or(now);
+                if !decision_id.is_empty() {
+                    self.queue_apple_if_enabled(
+                        &format!("{lead}:decide:{decision_id}:{since}"),
+                        crate::domains::sync_push::Audience::Cli,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+            self.notify_push_activity();
+        }
+        Ok(mail_id)
     }
     pub(super) async fn team_review_error(
         &mut self,

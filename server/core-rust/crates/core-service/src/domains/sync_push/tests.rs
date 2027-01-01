@@ -931,7 +931,7 @@ async fn dispatch_all_channels_once_without_network() {
         let cipher = WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap();
         let r=Registration::parse(&json!({"token":"ab".repeat(32),"activityToken":"ac".repeat(32),"platform":"ios","environment":"production","bundleId":"example","cliEnabled":true,"replyBotIds":[]}),"example").unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        let now = now_ms() - 2000;
+        let now = now_ms() - 3000;
         tx.register_push("fixture", &client(), &r, &cipher, Uuid::new_v4())
             .await
             .unwrap();
@@ -1125,6 +1125,9 @@ fn alert_masks_before_truncation_and_obeys_cooldown() {
                     subtitle: Some("~~~code~~~"),
                     body,
                     look: None,
+                    stage: None,
+                    request: None,
+                    quiet: false,
                     target: apns::Target::Bot {
                         id: "bot",
                         approval: true,
@@ -1758,4 +1761,1221 @@ async fn state_stream_lists_first_then_watches_the_publisher_without_apns_dispat
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn withdraw_clears_unbatched_and_strips_post_batch_deliveries_with_timestamps() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[31; 32]).unwrap();
+        let now = now_ms();
+        let exp = now + 600_000;
+        let tok = "a1".repeat(32);
+        let ver = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "platform": "ios", "environment": "sandbox",
+                "bundleId": "example", "cliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-race", &client(), &reg, &cipher, ver)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // Simulate a withdraw sent just now so the next withdraw waits 60s.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "UPDATE app.apns_devices SET withdraw_last_sent_at={now} WHERE wid=app.current_wid()"
+            ),
+        )
+        .await;
+
+        let make_ref = |ev: String| PushRef {
+            channel: Channel::Apns,
+            version: ver,
+            digest: hash(&tok),
+            event: ev,
+            expires_ms: exp,
+        };
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for s in ["dev1:pi:s1", "dev1:pi:s2", "dev1:pi:s3"] {
+            tx.push_result(&make_ref(format!("{s}:done:{now}")), ProviderResult::Accepted)
+                .await
+                .unwrap();
+        }
+
+        // Seen s1 and s3 -> queued unbatched withdraws delayed by 60s rate limit.
+        tx.queue_withdraw("session", "dev1:pi:s1", now + 1_000)
+            .await
+            .unwrap();
+        tx.queue_withdraw("session", "dev1:pi:s3", now + 1_000)
+            .await
+            .unwrap();
+
+        // 30s later, new results arrive for s1 (Accepted) and s3 (Unknown).
+        tx.push_result(
+            &make_ref(format!("dev1:pi:s1:done:{}", now + 30_000)),
+            ProviderResult::Accepted,
+        )
+        .await
+        .unwrap();
+        tx.push_result(
+            &make_ref(format!("dev1:pi:s3:done:{}", now + 30_000)),
+            ProviderResult::Unknown,
+        )
+        .await
+        .unwrap();
+
+        // 60s later, neither s1 nor s3 may be withdrawn.
+        tx.schedule_due_withdraws("example", now + 65_000)
+            .await
+            .unwrap();
+        let attempts = tx.claim_due("push", 4).await.unwrap();
+        assert!(
+            attempts.is_empty(),
+            "new deliveries must clear pending unbatched withdraws for s1/s3"
+        );
+
+        // Post-batch race: queue s2 + card-keep, batch at t_batch, then deliver new s2 before render.
+        tx.push_result(&make_ref("card:card-keep".into()), ProviderResult::Accepted)
+            .await
+            .unwrap();
+        tx.queue_withdraw("session", "dev1:pi:s2", now + 66_000)
+            .await
+            .unwrap();
+        tx.queue_withdraw("request", "card-keep", now + 66_000)
+            .await
+            .unwrap();
+        let t_batch = now + 75_000;
+        tx.schedule_due_withdraws("example", t_batch).await.unwrap();
+        let mut batched = tx.claim_due("push", 4).await.unwrap();
+        assert_eq!(batched.len(), 1);
+        let attempt = batched.pop().unwrap();
+        let w_ref: PushRef = serde_json::from_str(&attempt.payload_ref).unwrap();
+        let batch_id = Uuid::parse_str(w_ref.event.strip_prefix("withdraw:").unwrap()).unwrap();
+
+        // New notification for s2 arrives AFTER batching, BEFORE payload build.
+        tx.push_result(
+            &make_ref(format!("dev1:pi:s2:done:{}", t_batch + 1_000)),
+            ProviderResult::Accepted,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut read = store.read(&ctx).await.unwrap();
+        let (batched_at, items) = read
+            .push_withdraw_batch_items(&w_ref.digest, batch_id)
+            .await
+            .unwrap();
+        drop(read);
+        assert_eq!(batched_at, t_batch);
+        let payload = apns::withdraw_payload(&items, batched_at).expect("card-keep remains");
+        let body: Value = serde_json::from_str(&payload.body).unwrap();
+        assert_eq!(body["withdraw"]["at"], t_batch);
+        assert_eq!(body["withdraw"]["requests"], json!(["card-keep"]));
+        assert_eq!(body["withdraw"]["sessions"], json!([]));
+
+        // If the only remaining key in a batch is also superseded, cancelling via end_preflight
+        // must remove its batch rows so subsequent withdraws for the device are not wedged.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.end_preflight(&attempt, false).await.unwrap();
+        tx.commit().await.unwrap();
+        let leftover: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(leftover, 0, "cancelled withdraw batch must not leave wedged rows");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn separate_start_and_withdraw_backoffs_never_block_alerts_or_lock_start_for_8h() {
+    use core_domain::domains::sync_push::LIVE_START_COOLDOWN_MS;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[32; 32]).unwrap();
+        let now = now_ms();
+        let exp = now + 3_600_000;
+        let tok = "b1".repeat(32);
+        let start_tok = "b2".repeat(32);
+
+        for code in [400_u16, 429, 503] {
+            let sess = format!("sess-iso-{code}");
+            let ver = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": tok, "startToken": start_tok, "platform": "ios",
+                    "environment": "sandbox", "bundleId": "example",
+                    "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                    "features": ["withdraw"]
+                }),
+                "example",
+            )
+            .unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.register_push(&sess, &client(), &reg, &cipher, ver)
+                .await
+                .unwrap();
+
+            // 1. live:start Rejected(code) must NOT block card: alerts or set retry_after/last_error.
+            let start_ref = PushRef {
+                channel: Channel::Activity,
+                version: ver,
+                digest: hash(&start_tok),
+                event: "live:start:0".into(),
+                expires_ms: exp,
+            };
+            tx.push_result(&start_ref, ProviderResult::Rejected(code))
+                .await
+                .unwrap();
+            let card_ref = PushRef {
+                channel: Channel::Apns,
+                version: ver,
+                digest: hash(&tok),
+                event: format!("card:after-start-{code}"),
+                expires_ms: exp,
+            };
+            assert!(
+                tx.push_address(&card_ref).await.unwrap().is_some(),
+                "live:start Rejected({code}) must not block card: push_address"
+            );
+            assert!(
+                tx.push_alert_device(ver, &hash(&tok), &sess, now_ms())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "live:start Rejected({code}) must not block push_alert_device"
+            );
+            assert_eq!(
+                tx.push_status(&sess, "example", now_ms()).await.unwrap(),
+                Some(false),
+                "live:start Rejected({code}) must not touch retry_after/last_error"
+            );
+            assert!(
+                tx.push_address(&start_ref).await.unwrap().is_none(),
+                "live:start Rejected({code}) must still back off live:start itself"
+            );
+
+            // Rejected start must NOT trigger 8h no-token lockout: after backoff+10m (16 min),
+            // a new remote start must be allowed again!
+            let active_state = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+            let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+            tx.schedule_activity(&dev, &active_state, now_ms() + 16 * 60_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let start_seq_after: i64 = sqlx::query_scalar(
+                "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+            )
+            .bind(db.wid)
+            .bind(hash(&tok))
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(
+                start_seq_after >= 1,
+                "live:start Rejected({code}) must NOT lock out remote start for 8h"
+            );
+
+            // 2. withdraw Rejected(code) must NOT block card: alerts or set retry_after/last_error.
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let w_ref = PushRef {
+                channel: Channel::Apns,
+                version: ver,
+                digest: hash(&tok),
+                event: format!("withdraw:{}", Uuid::new_v4()),
+                expires_ms: exp,
+            };
+            tx.push_result(&w_ref, ProviderResult::Rejected(code))
+                .await
+                .unwrap();
+            assert!(
+                tx.push_address(&card_ref).await.unwrap().is_some(),
+                "withdraw Rejected({code}) must not block card: push_address"
+            );
+            assert!(
+                tx.push_alert_device(ver, &hash(&tok), &sess, now_ms())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "withdraw Rejected({code}) must not block push_alert_device"
+            );
+            assert_eq!(
+                tx.push_status(&sess, "example", now_ms()).await.unwrap(),
+                Some(false),
+                "withdraw Rejected({code}) must not touch retry_after/last_error"
+            );
+            assert!(
+                tx.push_address(&w_ref).await.unwrap().is_none(),
+                "withdraw Rejected({code}) must still back off withdraw itself"
+            );
+            tx.commit().await.unwrap();
+        }
+
+        // 3. Reverse direction: ordinary alert Rejected(503) sets retry_after,
+        // which must NOT block live:start or withdraw!
+        let ver_rev = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-rev", &client(), &reg, &cipher, ver_rev)
+            .await
+            .unwrap();
+        let alert_ref = PushRef {
+            channel: Channel::Apns,
+            version: ver_rev,
+            digest: hash(&tok),
+            event: "card:fail-503".into(),
+            expires_ms: exp,
+        };
+        tx.push_result(&alert_ref, ProviderResult::Rejected(503))
+            .await
+            .unwrap();
+        assert!(
+            tx.push_address(&alert_ref).await.unwrap().is_none(),
+            "ordinary alert itself is backed off after 503"
+        );
+        let start_ref = PushRef {
+            channel: Channel::Activity,
+            version: ver_rev,
+            digest: hash(&start_tok),
+            event: "live:start:0".into(),
+            expires_ms: exp,
+        };
+        let w_ref = PushRef {
+            channel: Channel::Apns,
+            version: ver_rev,
+            digest: hash(&tok),
+            event: format!("withdraw:{}", Uuid::new_v4()),
+            expires_ms: exp,
+        };
+        assert!(
+            tx.push_address(&start_ref).await.unwrap().is_some(),
+            "ordinary alert retry_after must NOT block live:start"
+        );
+        assert!(
+            tx.push_address(&w_ref).await.unwrap().is_some(),
+            "ordinary alert retry_after must NOT block withdraw"
+        );
+
+        // 4. Unknown on live:start STILL counts as sent and locks out for 8h when no token returns.
+        tx.push_result(&start_ref, ProviderResult::Unknown)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.apns_devices SET activity_had_active=false, activity_start_round=false WHERE wid=app.current_wid()",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+        let active_state = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+        tx.schedule_activity(
+            &dev,
+            &active_state,
+            now_ms() + LIVE_START_COOLDOWN_MS + 300_000,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let seq_after_unknown: i64 = sqlx::query_scalar(
+            "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            seq_after_unknown, 0,
+            "Unknown on live:start must still enforce 8h no-token lockout"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_activity_ignores_sse_stream_and_delays_remote_start_by_5s() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[33; 32]).unwrap();
+        let now = now_ms();
+        let tok = "c1".repeat(32);
+        let act_tok = "c2".repeat(32);
+        let start_tok = "c3".repeat(32);
+
+        // 1. Live SSE stream on "fixture" must NOT suppress Live Activity push delivery.
+        let reg_live = Registration::parse(
+            &json!({
+                "token": tok, "activityToken": act_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let ver1 = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("fixture", &client(), &reg_live, &cipher, ver1)
+            .await
+            .unwrap();
+        let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+        tx.schedule_activity(
+            &dev,
+            &json!({"working":0,"waiting":1,"unread":0,"phase":"needs_you","key":"dev1:pi:s1","items":[{"key":"dev1:pi:s1","phase":"needs_you","request":{"id":"c1"}}]}),
+            now,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mock = Arc::new(Mock(AtomicUsize::new(0)));
+        let source = Arc::new(Sample(ctx.clone()));
+        let app = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            source.clone(),
+        )
+        .with_service(Sync {
+            access: source.clone(),
+            workspace_core_id: "personal".into(),
+            streams: Streams::default(),
+            projection: source,
+            push: Some(Push {
+                topic: Some("example".into()),
+                cipher: WorkspaceCipher::from_workspace_key(&[33; 32]).unwrap(),
+                directory: mock.clone(),
+                provider: mock.clone(),
+            }),
+        });
+
+        // Open a real active /api/events SSE stream for "fixture" and hold it open.
+        let mut stream = http::router(&[ROUTES], app.clone())
+            .oneshot(
+                Request::get("/api/events?after=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"id: 0\n"));
+
+        push::dispatch(jobs::Run {
+            state: app.clone(),
+            fence: fence.clone(),
+            context: ctx.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            mock.0.load(Ordering::SeqCst),
+            1,
+            "active SSE connection must NOT suppress Live Activity updates"
+        );
+        drop(stream);
+
+        // 2. Running task with startToken and no card token queues live:start with +5s due,
+        // and state changes during the 5s window keep the start valid.
+        let tok_start = "c4".repeat(32);
+        let mut client_start = client();
+        client_start.device_id = Some("phone-start".into());
+        let reg_start = Registration::parse(
+            &json!({
+                "token": tok_start, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let ver2 = Uuid::new_v4();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-start", &client_start, &reg_start, &cipher, ver2)
+            .await
+            .unwrap();
+        let dev = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_start))
+            .unwrap();
+        let t0 = now_ms();
+        tx.schedule_activity(
+            &dev,
+            &json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]}),
+            t0,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (start_payload, due_ms): (String, i64) = sqlx::query_as(
+            "SELECT payload_ref, (extract(epoch FROM due_at)*1000)::bigint
+             FROM app.outbox WHERE wid=$1 AND kind='push' AND state='ready'
+             ORDER BY due_at DESC LIMIT 1",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        let start_ref: PushRef = serde_json::from_str(&start_payload).unwrap();
+        assert!(start_ref.event.starts_with("live:start:"));
+        assert!(
+            due_ms >= t0 + 4_500,
+            "remote start due must be delayed by 5s (got delta {}ms)",
+            due_ms - t0
+        );
+
+        // State changes 2s later while still waiting to send -> start remains valid at same seq.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev2 = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_start))
+            .unwrap();
+        tx.schedule_activity(
+            &dev2,
+            &json!({"working":0,"waiting":1,"unread":0,"phase":"needs_you","key":"dev1:pi:s1","items":[]}),
+            t0 + 2_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.push_address(&start_ref).await.unwrap().is_some(),
+            "state change within 5s window must keep queued live:start valid"
+        );
+        tx.commit().await.unwrap();
+
+        // 3. If app uploads activityToken within the 5s window -> start MUST NOT fire.
+        let ver3 = Uuid::new_v4();
+        let act_tok2 = "c5".repeat(32);
+        let reg_both = Registration::parse(
+            &json!({
+                "token": tok_start, "activityToken": act_tok2, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-start", &client_start, &reg_both, &cipher, ver3)
+            .await
+            .unwrap();
+        assert!(
+            tx.push_address(&start_ref).await.unwrap().is_none(),
+            "uploading activityToken during 5s delay must prevent remote start"
+        );
+        let same_ver_ref = PushRef {
+            version: ver3,
+            event: "live:start:0".into(),
+            ..start_ref
+        };
+        assert!(
+            tx.push_address(&same_ver_ref).await.unwrap().is_none(),
+            "presence of fresh activityToken must block live:start even at matching binding"
+        );
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn quiet_hours_suppresses_remote_start_until_quiet_ends_while_existing_card_updates() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[35; 32]).unwrap();
+        // 2026-12-31 15:00:00Z = 23:00 Asia/Shanghai (inside 22:00-08:00 quiet window).
+        let quiet_ms = 1_798_729_200_000_i64;
+        // 2027-01-01 01:00:00Z = 09:00 Asia/Shanghai (after quiet window ends).
+        let day_ms = 1_798_765_200_000_i64;
+        let quiet_rules = json!({
+            "attention": true,
+            "completion": "always",
+            "replies": true,
+            "quiet": true,
+            "quietStart": 22 * 60,
+            "quietEnd": 8 * 60,
+            "timeZone": "Asia/Shanghai"
+        });
+
+        let tok_a = "d1".repeat(32);
+        let start_a = "d2".repeat(32);
+        let reg_a = Registration::parse(
+            &json!({
+                "token": tok_a, "startToken": start_a, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                "rules": quiet_rules
+            }),
+            "example",
+        )
+        .unwrap();
+
+        let tok_b = "d3".repeat(32);
+        let act_b = "d4".repeat(32);
+        let reg_b = Registration::parse(
+            &json!({
+                "token": tok_b, "activityToken": act_b, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all",
+                "rules": quiet_rules
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut client_b = client();
+        client_b.device_id = Some("phone-b".into());
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-a", &client(), &reg_a, &cipher, Uuid::new_v4())
+            .await
+            .unwrap();
+        tx.register_push("sess-b", &client_b, &reg_b, &cipher, Uuid::new_v4())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let active_state = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+
+        // 1. During quiet hours: Device A (no card) must NOT remote-start and must NOT mark started/active.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev_a = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_a))
+            .unwrap();
+        tx.schedule_activity(&dev_a, &active_state, quiet_ms)
+            .await
+            .unwrap();
+        // Device B (already has active card) MUST still update during quiet hours!
+        let dev_b = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_b))
+            .unwrap();
+        tx.schedule_activity(&dev_b, &active_state, quiet_ms)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let (a_seq, a_started, a_had): (i64, bool, bool) = sqlx::query_as(
+            "SELECT activity_seq, activity_start_round, activity_had_active
+             FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok_a))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(a_seq, 0, "quiet hours must not schedule live:start");
+        assert!(!a_started, "quiet hours must not mark activity_start_round");
+        assert!(!a_had, "quiet hours must not mark activity_had_active");
+
+        let b_seq: i64 = sqlx::query_scalar(
+            "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok_b))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(b_seq, 1, "existing card must still update during quiet hours");
+
+        // 2. Once quiet hours end while task is STILL running: Device A starts normally!
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let dev_a2 = tx
+            .activity_devices("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.token_hash == hash(&tok_a))
+            .unwrap();
+        tx.schedule_activity(&dev_a2, &active_state, day_ms)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let a_seq_after: i64 = sqlx::query_scalar(
+            "SELECT activity_seq FROM app.apns_devices WHERE wid=$1 AND token_hash=$2",
+        )
+        .bind(db.wid)
+        .bind(hash(&tok_a))
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            a_seq_after, 1,
+            "when quiet hours end while task is still running, remote start must trigger"
+        );
+    })
+    .await;
+}
+
+/// Core refreshes activity every few seconds, so a start blocked only by time must
+/// survive the refreshes in between and still happen once the wait is over.
+#[tokio::test]
+async fn blocked_remote_start_survives_refreshes_and_rebinding() {
+    use core_domain::domains::sync_push::LIVE_START_COOLDOWN_MS;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[37; 32]).unwrap();
+        let tok = "f1".repeat(32);
+        let start_tok = "f2".repeat(32);
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let active = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+        let idle = json!({"working":0,"waiting":0,"unread":0,"phase":"idle","key":"","items":[]});
+        let refresh = async |state: &Value, at: i64| -> i64 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+            tx.schedule_activity(&dev, state, at).await.unwrap();
+            tx.commit().await.unwrap();
+            sqlx::query_scalar("SELECT activity_seq FROM app.apns_devices WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap()
+        };
+        let register = async |version: Uuid| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.register_push("sess-retry", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        let result = async |version: Uuid, seq: i64, result: ProviderResult| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.push_result(
+                &PushRef {
+                    channel: Channel::Activity,
+                    version,
+                    digest: hash(&start_tok),
+                    event: format!("live:start:{seq}"),
+                    expires_ms: now_ms() + 120_000,
+                },
+                result,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        };
+
+        // A binding change while the start still waits its 5s must not use up the round.
+        let t0 = now_ms();
+        register(Uuid::new_v4()).await;
+        assert_eq!(refresh(&active, t0).await, 1);
+        let version = Uuid::new_v4();
+        register(version).await;
+        assert_eq!(
+            refresh(&active, t0 + 1_000).await,
+            1,
+            "a start voided by re-registration must be queued again"
+        );
+
+        // Apple rejects it: refreshes during the backoff must not give the round up.
+        result(version, 1, ProviderResult::Rejected(503)).await;
+        for delta in [15_000, 60_000, 300_000] {
+            assert_eq!(refresh(&active, t0 + delta).await, 1, "still backing off");
+        }
+        let t1 = t0 + 20 * 60_000;
+        assert_eq!(
+            refresh(&active, t1).await,
+            2,
+            "a rejected start must be retried once the backoff is over"
+        );
+
+        // Started, finished, then a new round inside the 10-minute cooldown.
+        result(version, 2, ProviderResult::Accepted).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "UPDATE app.apns_devices SET activity_start_at={t1},activity_token_at={t1} WHERE wid=app.current_wid()"
+            ),
+        )
+        .await;
+        assert_eq!(refresh(&idle, t1 + 60_000).await, 2);
+        for delta in [120_000, 135_000] {
+            assert_eq!(refresh(&active, t1 + delta).await, 2, "still cooling down");
+        }
+        assert_eq!(
+            refresh(&active, t1 + LIVE_START_COOLDOWN_MS).await,
+            3,
+            "a task still running after the cooldown must get its card"
+        );
+        assert_eq!(
+            refresh(&active, t1 + 3 * LIVE_START_COOLDOWN_MS).await,
+            3,
+            "one start per round"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn in_flight_or_lost_withdraw_batch_neither_spins_nor_blocks_the_device() {
+    use core_domain::domains::sync_push::WITHDRAW_SEND_WINDOW_MS;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[38; 32]).unwrap();
+        let tok = "a7".repeat(32);
+        let ver = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "platform": "ios", "environment": "sandbox",
+                "bundleId": "example", "cliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let now = now_ms();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-lost", &client(), &reg, &cipher, ver)
+            .await
+            .unwrap();
+        for id in ["one", "two"] {
+            tx.push_result(
+                &PushRef {
+                    channel: Channel::Apns,
+                    version: ver,
+                    digest: hash(&tok),
+                    event: format!("dev1:pi:{id}:done:{now}"),
+                    expires_ms: now + 600_000,
+                },
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+        }
+
+        // The first batch is mid-send when Core restarts, so no result is ever recorded.
+        tx.queue_withdraw("session", "dev1:pi:one", now - 70_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.push_delay(Some("example")).await.unwrap(),
+            1,
+            "an overdue withdraw is due at once"
+        );
+        for topic in [Some("other"), None] {
+            assert!(
+                tx.push_delay(topic).await.unwrap() > 1_000,
+                "a withdraw this Core cannot send must not spin the dispatcher"
+            );
+        }
+        tx.schedule_due_withdraws("example", now).await.unwrap();
+        let attempt = tx.claim_due("push", 1).await.unwrap().pop().unwrap();
+        tx.sending_for(&attempt, Duration::from_secs(30)).await.unwrap();
+
+        // Another withdraw falls due meanwhile.
+        tx.queue_withdraw("session", "dev1:pi:two", now - 70_000)
+            .await
+            .unwrap();
+        assert!(
+            tx.push_delay(Some("example")).await.unwrap() > 1_000,
+            "waiting for a batch in flight must not spin the dispatcher"
+        );
+        tx.schedule_due_withdraws("example", now + 60_000)
+            .await
+            .unwrap();
+        assert!(tx.claim_due("push", 1).await.unwrap().is_empty());
+
+        // Once it can no longer be sent, the device withdraws again.
+        tx.schedule_due_withdraws("example", now + WITHDRAW_SEND_WINDOW_MS)
+            .await
+            .unwrap();
+        let attempt = tx.claim_due("push", 1).await.unwrap().pop().unwrap();
+        let next: PushRef = serde_json::from_str(&attempt.payload_ref).unwrap();
+        let batch = Uuid::parse_str(next.event.strip_prefix("withdraw:").unwrap()).unwrap();
+        let (_, items) = tx
+            .push_withdraw_batch_items(&next.digest, batch)
+            .await
+            .unwrap();
+        assert_eq!(items, vec![("session".to_owned(), "dev1:pi:two".to_owned())]);
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn card_resolved_in_flight_immediately_queues_withdraw_on_result() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[36; 32]).unwrap();
+        let now = now_ms();
+        let exp = now + 600_000;
+        let h64 = "a".repeat(64);
+        let req_sum = cipher.encrypt_json(&json!({"summary": "npm test"})).unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                   VALUES(app.current_wid(),'b1','personal','local-owner','active','助手',1);
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                   VALUES(app.current_wid(),'c1','b1','local-owner','open','对话');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+                   VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',{now},{exp});
+                 INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                   VALUES(app.current_wid(),'rs1','personal','local-owner','c1','b1','k','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                   VALUES(app.current_wid(),'run1','t1','personal','local-owner','c1','b1','rs1',1,'w','m',1,'m','active',1);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at) VALUES
+                   (app.current_wid(),'tc1','t1','run1','personal','local-owner','c1','b1','rs1','e1','p1','device.exec','1','device','dev1','{{}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc2','t1','run1','personal','local-owner','c1','b1','rs1','e2','p2','device.exec','1','device','dev1','{{}}','{{}}','{h64}','executing',{now});
+                 INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,decided_by_session_id,decided_at,created_at,expires_at,version) VALUES
+                   (app.current_wid(),'apr-pending','tc1','personal','local-owner','{h64}',1,'pending',NULL,NULL,{now},{exp},1),
+                   (app.current_wid(),'apr-done','tc2','personal','local-owner','{h64}',1,'approved','sess-web',{now},{now},{exp},1);
+                 INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                   VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                   VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','会话','waiting',{now},1,{now});
+                 INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at) VALUES
+                   (app.current_wid(),'cli-pending','dev1:pi:s1','permission','bash','{req_sum}','pending',{now},{exp}),
+                   (app.current_wid(),'cli-done','dev1:pi:s1','permission','bash','{req_sum}','resolved',{now},{exp});
+                 INSERT INTO app.vault_requests(wid,id,kind,requester,cli_request_id,status,created_at,expires_at) VALUES
+                   (app.current_wid(),'vr-1','fill','cli:dev1:pi:s1','v-pending','pending',{now},{exp}),
+                   (app.current_wid(),'vr-2','fill','cli:dev1:pi:s1','v-done','provided',{now},{exp});"
+            ),
+        )
+        .await;
+
+        let tok = "e1".repeat(32);
+        let ver = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "platform": "ios", "environment": "sandbox",
+                "bundleId": "example", "cliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-inflight", &client(), &reg, &cipher, ver)
+            .await
+            .unwrap();
+
+        let make_ref = |ev: &str| PushRef {
+            channel: Channel::Apns,
+            version: ver,
+            digest: hash(&tok),
+            event: ev.into(),
+            expires_ms: exp,
+        };
+        for (ev, res) in [
+            ("approval:apr-done", ProviderResult::Accepted),
+            ("approval:apr-pending", ProviderResult::Accepted),
+            ("card:cli-done", ProviderResult::Unknown),
+            ("card:cli-pending", ProviderResult::Accepted),
+            ("card:v-done", ProviderResult::Accepted),
+            ("card:v-pending", ProviderResult::Accepted),
+        ] {
+            tx.push_result(&make_ref(ev), res).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let mut queued: Vec<String> = sqlx::query_scalar(
+            "SELECT target_id FROM app.push_withdraw_queue WHERE wid=$1 AND kind='request' ORDER BY target_id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        queued.sort();
+        assert_eq!(
+            queued,
+            vec!["apr-done", "cli-done", "v-done"],
+            "cards resolved in flight (approvals/cli_agent_requests/vault_requests) must queue immediate withdraw"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn bot_device_approval_db_lookup_and_subtitle() {
+    use core_domain::domains::{sync_push::preview::assess_bot_approval, vault::Masks};
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let now = now_ms();
+        let exp = now + 600_000;
+        let h64 = "c".repeat(64);
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                   VALUES(app.current_wid(),'b1','personal','local-owner','active','运维助手',1);
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                   VALUES(app.current_wid(),'c1','b1','local-owner','open','对话');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+                   VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',{now},{exp});
+                 INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                   VALUES(app.current_wid(),'rs1','personal','local-owner','c1','b1','k','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                   VALUES(app.current_wid(),'run1','t1','personal','local-owner','c1','b1','rs1',1,'w','m',1,'m','active',1);
+                 INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,revoked_at,version,connection) VALUES
+                   (app.current_wid(),'dev-ok','personal','local-owner','开发机.local','macos','1','bound','[]',1,NULL,1,'11111111-1111-1111-1111-111111111111'),
+                   (app.current_wid(),'dev-ip','personal','local-owner','10.0.0.5','linux','1','bound','[]',1,NULL,1,'22222222-2222-2222-2222-222222222222'),
+                   (app.current_wid(),'dev-rev','personal','local-owner','旧电脑','macos','1','revoked','[]',1,{now},1,NULL);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at) VALUES
+                   (app.current_wid(),'tc-ok','t1','run1','personal','local-owner','c1','b1','rs1','e1','p1','device.exec','1','device','dev-ok','{{\"action\":\"device.exec\",\"deviceId\":\"dev-ok\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc-ip','t1','run1','personal','local-owner','c1','b1','rs1','e2','p2','device.exec','1','device','dev-ip','{{\"action\":\"device.exec\",\"deviceId\":\"dev-ip\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc-rev','t1','run1','personal','local-owner','c1','b1','rs1','e3','p3','device.exec','1','device','dev-rev','{{\"action\":\"device.exec\",\"deviceId\":\"dev-rev\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now}),
+                   (app.current_wid(),'tc-miss','t1','run1','personal','local-owner','c1','b1','rs1','e4','p4','device.exec','1','device','dev-none','{{\"action\":\"device.exec\",\"deviceId\":\"dev-none\",\"command\":\"cargo test --lib\"}}','{{}}','{h64}','awaiting_approval',{now});
+                 INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at,version) VALUES
+                   (app.current_wid(),'apr-ok','tc-ok','personal','local-owner','{h64}',1,'pending',{now},{exp},1),
+                   (app.current_wid(),'apr-ip','tc-ip','personal','local-owner','{h64}',1,'pending',{now},{exp},1),
+                   (app.current_wid(),'apr-rev','tc-rev','personal','local-owner','{h64}',1,'pending',{now},{exp},1),
+                   (app.current_wid(),'apr-miss','tc-miss','personal','local-owner','{h64}',1,'pending',{now},{exp},1);"
+            ),
+        )
+        .await;
+
+        let masks = Masks::default();
+        let sounds = apns::Sounds::default();
+        let mut read = store.read(&ctx).await.unwrap();
+
+        // 1. Known bound device -> subtitle "等你批准 · 开发机", quick=true, category=nexbot.approval.
+        let ok_row = read.push_approval_alert("apr-ok", now).await.unwrap().unwrap();
+        let ok_assessed = assess_bot_approval(
+            &masks,
+            &ok_row.tool_name,
+            &ok_row.arguments_json,
+            &ok_row.authorization_snapshot_json,
+            ok_row.device_name.as_deref(),
+        );
+        assert!(ok_assessed.quick);
+        assert_eq!(ok_assessed.device_subtitle.as_deref(), Some("开发机"));
+        let ok_payload = sounds
+            .payload(
+                apns::Alert {
+                    title: &ok_row.bot_name,
+                    subtitle: ok_assessed.device_subtitle.as_deref(),
+                    body: &ok_assessed.preview,
+                    look: None,
+                    stage: Some("needs_you"),
+                    request: Some(apns::AlertRequest {
+                        id: &ok_row.id,
+                        kind: ok_assessed.kind,
+                        quick: ok_assessed.quick,
+                        command: ok_assessed.command,
+                        hash: Some(&ok_row.argument_hash),
+                    }),
+                    quiet: false,
+                    target: apns::Target::Bot {
+                        id: &ok_row.bot_id,
+                        approval: true,
+                        urgent: false,
+                        reminder: false,
+                        report: false,
+                    },
+                },
+                "sess-1",
+                "approval:apr-ok",
+                now,
+            )
+            .unwrap();
+        let ok_json: Value = serde_json::from_str(&ok_payload.body).unwrap();
+        assert_eq!(ok_json["aps"]["alert"]["subtitle"], "等你批准 · 开发机");
+        assert_eq!(ok_json["aps"]["category"], "nexbot.approval");
+        assert_eq!(ok_json["request"]["quick"], true);
+
+        // 2. IP-only name, revoked device, and unknown deviceId -> subtitle "等你批准", quick=false, category=nexbot.message.
+        for apr_id in ["apr-ip", "apr-rev", "apr-miss"] {
+            let row = read.push_approval_alert(apr_id, now).await.unwrap().unwrap();
+            let assessed = assess_bot_approval(
+                &masks,
+                &row.tool_name,
+                &row.arguments_json,
+                &row.authorization_snapshot_json,
+                row.device_name.as_deref(),
+            );
+            assert!(!assessed.quick, "{apr_id} without clean device name must NOT be quick");
+            assert_eq!(assessed.device_subtitle, None, "{apr_id}");
+            let payload = sounds
+                .payload(
+                    apns::Alert {
+                        title: &row.bot_name,
+                        subtitle: assessed.device_subtitle.as_deref(),
+                        body: &assessed.preview,
+                        look: None,
+                        stage: Some("needs_you"),
+                        request: Some(apns::AlertRequest {
+                            id: &row.id,
+                            kind: assessed.kind,
+                            quick: assessed.quick,
+                            command: assessed.command,
+                            hash: Some(&row.argument_hash),
+                        }),
+                        quiet: false,
+                        target: apns::Target::Bot {
+                            id: &row.bot_id,
+                            approval: true,
+                            urgent: false,
+                            reminder: false,
+                            report: false,
+                        },
+                    },
+                    "sess-1",
+                    &format!("approval:{apr_id}"),
+                    now,
+                )
+                .unwrap();
+            let body: Value = serde_json::from_str(&payload.body).unwrap();
+            assert_eq!(body["aps"]["alert"]["subtitle"], "等你批准", "{apr_id}");
+            assert_eq!(body["aps"]["category"], "nexbot.message", "{apr_id}");
+            assert_eq!(body["request"]["quick"], false, "{apr_id}");
+        }
+    })
+    .await;
+}
+
+#[test]
+fn push_v3_tables_are_registered_in_d27_erasure_inventory() {
+    use std::collections::BTreeMap;
+    let mut registry = BTreeMap::new();
+    for line in include_str!("../../../../../fixtures/D27/erasure.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.trim().is_empty())
+    {
+        let mut fields = line.split('\t');
+        let disposition = fields.next().expect("disposition");
+        assert!(matches!(disposition, "清理" | "保留" | "不适用"));
+        let why = fields.next().expect("why");
+        assert!(!why.is_empty());
+        for name in fields.next().expect("tables").split_whitespace() {
+            assert!(
+                registry.insert(name, (disposition, why)).is_none(),
+                "duplicate table in erasure.tsv: {name}"
+            );
+        }
+    }
+    let apns_disp = registry.get("apns_devices").expect("apns_devices").0;
+    for table in ["push_deliveries", "push_withdraw_queue"] {
+        let (disp, why) = registry
+            .get(table)
+            .unwrap_or_else(|| panic!("{table} must be registered in fixtures/D27/erasure.tsv"));
+        assert_eq!(*disp, apns_disp, "{table} should match apns_devices disposition");
+        assert!(!why.trim().is_empty(), "{table} must have a clear explanation");
+    }
 }

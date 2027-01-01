@@ -71,39 +71,54 @@ impl PgWrite {
         Ok(())
     }
     async fn expire_cards(&mut self, now: i64) -> Result<bool> {
-        let cli_flags: Vec<bool> = sqlx::query_scalar(
+        let rows: Vec<(bool, Option<String>)> = sqlx::query_as(
             "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
                 SELECT ctid FROM app.vault_requests WHERE wid=$1 AND status='pending' AND expires_at<=$2 ORDER BY expires_at LIMIT 128))
-             RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%')",
+             RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%'), cli_request_id",
         )
         .bind(self.context().wid())
         .bind(now)
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        let n = cli_flags.len();
-        if cli_flags.into_iter().any(|v| v) {
+        let n = rows.len();
+        let mut any_cli = false;
+        for (is_cli, cli_id) in rows {
+            if is_cli {
+                any_cli = true;
+                if let Some(id) = cli_id.as_deref().filter(|s| !s.is_empty()) {
+                    self.queue_withdraw("request", id, now).await?;
+                }
+            }
+        }
+        if any_cli {
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.notify_push_activity();
         }
         Ok(n == 128)
     }
     pub async fn vault_expire_cli(&mut self) -> Result<(usize, bool)> {
         let now = self.vault_now().await?;
-        let n = sqlx::query(
+        let expired: Vec<String> = sqlx::query_scalar(
             "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
                 SELECT ctid FROM app.vault_requests
                 WHERE wid=$1 AND status='pending' AND expires_at<=$2
                   AND cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%'
-                ORDER BY expires_at LIMIT 128))",
+                ORDER BY expires_at LIMIT 128))
+             RETURNING cli_request_id",
         )
         .bind(self.context().wid())
         .bind(now)
-        .execute(self.connection())
+        .fetch_all(self.connection())
         .await
-        .map_err(db_error)?
-        .rows_affected() as usize;
+        .map_err(db_error)?;
+        let n = expired.len();
+        for cli_id in &expired {
+            self.queue_withdraw("request", cli_id, now).await?;
+        }
         if n > 0 {
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.notify_push_activity();
         }
         Ok((n, n == 128))
     }
@@ -256,9 +271,12 @@ impl PgWrite {
                 },
             )
             .await?;
-            sqlx::query("UPDATE app.vault_requests SET status='superseded',decided_at=$5 WHERE wid=$1 AND requester=$2 AND kind='fill'
-                AND status='pending' AND expires_at>$5 AND (lower(scene COLLATE \"C\")=lower($3 COLLATE \"C\") OR item_id=$4)")
-                .bind(wid).bind(requester).bind(scene).bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            let superseded: Vec<Option<String>> = sqlx::query_scalar("UPDATE app.vault_requests SET status='superseded',decided_at=$5 WHERE wid=$1 AND requester=$2 AND kind='fill'
+                AND status='pending' AND expires_at>$5 AND (lower(scene COLLATE \"C\")=lower($3 COLLATE \"C\") OR item_id=$4) RETURNING cli_request_id")
+                .bind(wid).bind(requester).bind(scene).bind(id).bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
+            for cli_id in superseded.into_iter().flatten().filter(|s| !s.is_empty()) {
+                self.queue_withdraw("request", &cli_id, now).await?;
+            }
             if let Some(slots) = &fill_cards {
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.vault_requests WHERE wid=$1 AND status='pending' AND kind='fill'
                     AND expires_at>$4 AND (conversation_id=$2 OR ($2 IS NULL AND requester=$3))").bind(wid).bind(conv).bind(requester).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -287,8 +305,17 @@ impl PgWrite {
             .bind(wid).bind(&rid).bind(kind).bind(id).bind(scene).bind(form).bind(requester)
             .bind(conv).bind(cli_req).bind(tool_call_id).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected).bind(&request_hash)
             .execute(self.connection()).await.map_err(db_error)?;
-        if cli_req.is_some() && requester.starts_with("cli:") {
+        if let Some(cli_id) = cli_req.filter(|id| !id.is_empty())
+            && requester.starts_with("cli:")
+        {
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.queue_apple_if_enabled(
+                &format!("card:{cli_id}"),
+                crate::domains::sync_push::Audience::Cli,
+                now,
+            )
+            .await?;
+            self.notify_push_activity();
         }
         let card = self
             .vault_card(CardLookup::Id(&rid))
@@ -418,9 +445,11 @@ impl PgWrite {
             self.queue_vault_wakeup(&r, &result, session, now).await?
         }
         if requester.starts_with("cli:")
-            && r["cli_request_id"].as_str().is_some_and(|s| !s.is_empty())
+            && let Some(cli_id) = r["cli_request_id"].as_str().filter(|s| !s.is_empty())
         {
+            self.queue_withdraw("request", cli_id, now).await?;
             self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+            self.notify_push_activity();
         }
         Ok(result)
     }
