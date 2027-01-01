@@ -25,6 +25,10 @@ func cliAccountStatusLabel(_ account: CliAccountView) -> (text: String, color: C
     if account.api != nil, account.status != .ok, let detail = account.statusDetail {
         return (detail, account.status == .conflict ? Theme.danger : Theme.approval)
     }
+    if account.agyPool != nil {
+        guard let st = CliAgyPool.status(for: account) else { return nil }
+        return (st.label, st.tone == .danger ? Theme.danger : Theme.approval)
+    }
     return switch account.status {
     case .ok: nil
     case .unauth: ("未登录", Theme.approval)
@@ -141,7 +145,7 @@ struct CliAccountOptionRow: View {
         let shape = RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous)
         let defaultBadge = cliAccountDefaultBadge(account)
         let statusBadge = cliAccountStatusLabel(account)
-        let hasQuota = account.api != nil || account.weekly?.isEmpty == false
+        let hasQuota = account.api != nil || account.agyPool != nil || account.weekly?.isEmpty == false
         Button(action: onSelect) {
             HStack(alignment: hasQuota ? .top : .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -172,6 +176,12 @@ struct CliAccountOptionRow: View {
                     }
                     if let api = account.api {
                         Text(api.summary)
+                            .font(Theme.font(11))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if let pool = account.agyPool {
+                        Text(pool.host)
                             .font(Theme.font(11))
                             .foregroundStyle(Theme.nexAgentMuted)
                             .lineLimit(1)
@@ -566,6 +576,7 @@ struct CliAccountManagerSheet: View {
     private enum Route {
         case list
         case form(engine: CliEngine, editing: CliAccountView?)
+        case pool(editing: CliAccountView?)
         case auth(account: CliAccountView)
         case shell
     }
@@ -588,7 +599,18 @@ struct CliAccountManagerSheet: View {
     @State private var formKey = ""
     @State private var formModel = ""
     @State private var formTeam = false
-    @State private var support = (api: false, shell: false)
+    @State private var support = (api: false, shell: false, pool: false)
+
+    // Account pool state
+    @State private var poolImport: CliAgyPoolLocalImport?
+    @State private var poolImportGeneration = 0
+    @State private var sheetActive = true
+    @State private var poolName = ""
+    @State private var poolUrl = ""
+    @State private var poolCode = ""
+    @State private var poolTeam = true
+    @State private var poolNameEdited = false
+    @State private var poolConnector = CliAgyPoolConnector()
 
     // Shell alias import
     @State private var shellImports: [CliShellImport]?
@@ -615,6 +637,8 @@ struct CliAccountManagerSheet: View {
             listBody
         case .form(let engine, let editing):
             formBody(engine: engine, editing: editing)
+        case .pool(let editing):
+            poolBody(editing: editing)
         case .auth(let account):
             authBody(account: account)
         case .shell:
@@ -629,10 +653,7 @@ struct CliAccountManagerSheet: View {
                     if !isListRoute {
                         HStack(spacing: 8) {
                             Button {
-                                Task { await cancelActiveFlow() }
-                                flow = nil
-                                error = nil
-                                route = .list
+                                backToList()
                             } label: {
                                 Label("返回账号列表", systemImage: "chevron.left")
                                     .font(.subheadline.weight(.medium))
@@ -662,12 +683,7 @@ struct CliAccountManagerSheet: View {
                                 if isListRoute {
                                     Button("关闭") { cancelAndDismiss() }
                                 } else {
-                                    Button("返回") {
-                                        Task { await cancelActiveFlow() }
-                                        flow = nil
-                                        error = nil
-                                        route = .list
-                                    }
+                                    Button("返回") { backToList() }
                                 }
                             }
                             if isListRoute {
@@ -695,10 +711,25 @@ struct CliAccountManagerSheet: View {
             onSubRouteChange?(!inList)
         }
         .task {
-            if let known = try? await client.cliAccountSupport(deviceId: deviceId) { support = known }
+            if let known = try? await client.cliAccountSupport(deviceId: deviceId) {
+                support = known
+                if known.pool {
+                    Task { await refreshPoolImport() }
+                }
+            }
             await refresh(probe: true)
             if let initialAuthAccountId, let found = accounts.first(where: { $0.id == initialAuthAccountId }) {
-                if found.api != nil { openForm(engine: found.engine, editing: found) } else { openAuth(found) }
+                if found.api != nil {
+                    openForm(engine: found.engine, editing: found)
+                } else if found.agyPool != nil {
+                    if CliAgyPool.action(for: found) == .loginLocal {
+                        openAuth(defaultAgyAccount())
+                    } else {
+                        openPool(editing: found)
+                    }
+                } else {
+                    openAuth(found)
+                }
             }
         }
         .onChange(of: model?.activeAuthFlows) { _, flows in
@@ -706,12 +737,17 @@ struct CliAccountManagerSheet: View {
             guard (updated.deviceId == nil || updated.deviceId == deviceId), updated.accountId == expected.accountId else { return }
             applyFlow(updated)
         }
+        .onAppear {
+            sheetActive = true
+        }
         .onDisappear {
+            sheetActive = false
+            poolImportGeneration &+= 1
+            poolConnector.cancel()
+            poolCode = ""
             pollTask?.cancel()
             pollTask = nil
-            if embedded {
-                Task { await cancelActiveFlow() }
-            }
+            Task { await cancelActiveFlow() }
         }
         .confirmationDialog(
             removeTarget.map { "移除「\($0.name)」？" } ?? "移除账号？",
@@ -722,7 +758,13 @@ struct CliAccountManagerSheet: View {
             Button("确认移除", role: .destructive) { Task { await remove(target) } }
             Button("取消", role: .cancel) {}
         } message: { target in
-            Text(target.api != nil ? "同时删除这台电脑上保存的 API Key，会话历史保留。" : "仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。")
+            Text(
+                target.api != nil
+                    ? "同时删除这台电脑上保存的 API Key，会话历史保留。"
+                    : target.agyPool != nil
+                        ? "同时删除这台电脑上保存的账号池令牌，不影响本机 agy-rotate 配置和会话历史。"
+                        : "仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。"
+            )
         }
     }
 
@@ -730,6 +772,7 @@ struct CliAccountManagerSheet: View {
         switch route {
         case .list: "\(deviceName) · 账号"
         case .form(let engine, let editing): editing != nil ? "编辑账号" : "添加 \(cliAccountEngineLabel(engine))"
+        case .pool(let editing): editing.map { "编辑 \($0.name)" } ?? "接入账号池"
         case .auth(let account): "登录 \(account.name)"
         case .shell: "从终端 alias 导入"
         }
@@ -743,6 +786,19 @@ struct CliAccountManagerSheet: View {
             if support.shell {
                 Button { Task { await openShell() } } label: {
                     Label("从终端 alias 导入", systemImage: "terminal")
+                }
+            }
+            if support.pool, poolImport?.available == true, let gatewayUrl = poolImport?.gatewayUrl, poolImport?.added != true {
+                CliAgyPoolImportRow(
+                    subtitle: CliAgyPool.displayHost(for: gatewayUrl),
+                    busy: busy || poolConnector.isRunning
+                ) {
+                    startLocalPoolImport(gatewayUrl: gatewayUrl)
+                }
+            }
+            if support.pool {
+                Button { openPool(editing: nil) } label: {
+                    Label("接入账号池", systemImage: "key")
                 }
             }
             ForEach(cliAccountEngines, id: \.self) { engine in
@@ -772,66 +828,32 @@ struct CliAccountManagerSheet: View {
     }
 
     private func accountRow(_ acc: CliAccountView) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(acc.name).font(.subheadline.weight(.medium))
-                if let defaultBadge = cliAccountDefaultBadge(acc) {
-                    Text(defaultBadge)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Theme.nexAgentAccent)
-                        .padding(.horizontal, 6).padding(.vertical, 1.5)
-                        .background(Theme.nexAgentSoft, in: Capsule())
+        let poolAction = CliAgyPool.action(for: acc)
+        return VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    accountRowIdentity(acc)
+                    Spacer(minLength: 6)
+                    accountRowTrailing(acc, poolAction: poolAction)
                 }
-                if acc.api != nil {
-                    Text("API").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Theme.wash, in: Capsule())
-                }
-                if acc.team == true && !acc.isDefault {
-                    Text("协作可用").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Theme.wash, in: Capsule())
-                }
-                if acc.engine == .codex && acc.sharedHome && !acc.builtIn && acc.api == nil {
-                    Text("共享会话").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Theme.wash, in: Capsule())
-                }
-                if let st = cliAccountStatusLabel(acc) {
-                    Text(st.text).font(.caption2.weight(.semibold)).foregroundStyle(st.color)
-                        .padding(.horizontal, 6).padding(.vertical, 1.5)
-                        .background(st.color.opacity(0.12), in: Capsule())
-                }
-                Spacer()
-                if acc.status != .ok && acc.api == nil {
-                    Button { openAuth(acc) } label: {
-                        Text("登录")
-                            .font(Theme.font(11.5, weight: .semibold))
-                            .foregroundStyle(Theme.primaryForeground)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Theme.primary, in: Capsule())
+                VStack(alignment: .leading, spacing: 6) {
+                    accountRowIdentity(acc)
+                    HStack(spacing: 8) {
+                        accountRowTrailing(acc, poolAction: poolAction)
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.plain)
                 }
-                Menu {
-                    if !acc.isDefault {
-                        Button("设为默认") { Task { await setDefault(acc) } }
-                    }
-                    if acc.api == nil {
-                        Button(acc.status == .ok ? "重新登录" : "登录") { openAuth(acc) }
-                    }
-                    Button("编辑") { openForm(engine: acc.engine, editing: acc) }
-                    if !acc.builtIn {
-                        Button("移除", role: .destructive) { removeTarget = acc }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .foregroundStyle(Theme.muted)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
             }
             if let api = acc.api {
                 Text(api.keyHint.isEmpty ? api.summary : "\(api.summary) · Key …\(api.keyHint)")
                     .font(.caption).foregroundStyle(Theme.muted).lineLimit(1).truncationMode(.middle)
+            } else if let pool = acc.agyPool {
+                let parts = [pool.host, acc.statusDetail?.nilIfEmpty].compactMap { $0 }
+                Text(parts.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
             } else {
                 if let detail = acc.statusDetail ?? (acc.dirLabel.isEmpty ? nil : acc.dirLabel) {
                     Text(detail).font(.caption).foregroundStyle(Theme.muted).lineLimit(1)
@@ -840,6 +862,118 @@ struct CliAccountManagerSheet: View {
             }
         }
         .padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private func accountRowIdentity(_ acc: CliAccountView) -> some View {
+        HStack(spacing: 6) {
+            Text(acc.name)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+            if let defaultBadge = cliAccountDefaultBadge(acc) {
+                Text(defaultBadge)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.nexAgentAccent)
+                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                    .background(Theme.nexAgentSoft, in: Capsule())
+                    .fixedSize()
+            }
+            if acc.api != nil {
+                Text("API").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Theme.wash, in: Capsule())
+                    .fixedSize()
+            }
+            if acc.agyPool != nil {
+                Text("账号池").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Theme.wash, in: Capsule())
+                    .fixedSize()
+            }
+            if acc.team == true && !acc.isDefault {
+                Text("协作可用").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Theme.wash, in: Capsule())
+                    .fixedSize()
+            }
+            if acc.engine == .codex && acc.sharedHome && !acc.builtIn && acc.api == nil && acc.agyPool == nil {
+                Text("共享会话").font(.caption2).padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Theme.wash, in: Capsule())
+                    .fixedSize()
+            }
+            if let st = cliAccountStatusLabel(acc) {
+                Text(st.text).font(.caption2.weight(.semibold)).foregroundStyle(st.color)
+                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                    .background(st.color.opacity(0.12), in: Capsule())
+                    .fixedSize()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func accountRowTrailing(_ acc: CliAccountView, poolAction: CliAgyPoolNextAction) -> some View {
+        if acc.agyPool != nil {
+            if poolAction == .loginLocal {
+                Button { openAuth(defaultAgyAccount()) } label: {
+                    Text("登录本机")
+                        .font(Theme.font(11.5, weight: .semibold))
+                        .foregroundStyle(Theme.primaryForeground)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Theme.primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+            } else if poolAction == .reconnect {
+                Button { openPool(editing: acc) } label: {
+                    Text("重新接入")
+                        .font(Theme.font(11.5, weight: .semibold))
+                        .foregroundStyle(Theme.primaryForeground)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Theme.primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+            }
+        } else if acc.status != .ok && acc.api == nil {
+            Button { openAuth(acc) } label: {
+                Text("登录")
+                    .font(Theme.font(11.5, weight: .semibold))
+                    .foregroundStyle(Theme.primaryForeground)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Theme.primary, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+        Menu {
+            if !acc.isDefault {
+                Button("设为默认") { Task { await setDefault(acc) } }
+            }
+            if acc.agyPool != nil {
+                if poolAction == .loginLocal {
+                    Button("登录本机") { openAuth(defaultAgyAccount()) }
+                } else if poolAction == .reconnect {
+                    Button("重新接入") { openPool(editing: acc) }
+                }
+            } else if acc.api == nil {
+                Button(acc.status == .ok ? "重新登录" : "登录") { openAuth(acc) }
+            }
+            Button("编辑") {
+                if acc.agyPool != nil {
+                    openPool(editing: acc)
+                } else {
+                    openForm(engine: acc.engine, editing: acc)
+                }
+            }
+            if !acc.builtIn {
+                Button("移除", role: .destructive) { removeTarget = acc }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .foregroundStyle(Theme.muted)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
     }
 
     private func formBody(engine: CliEngine, editing: CliAccountView?) -> some View {
@@ -851,6 +985,17 @@ struct CliAccountManagerSheet: View {
                 Picker("账号类型", selection: $formUsesApi) {
                     Text("原生登录").tag(false)
                     Text("API 配置").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            if editing == nil && support.pool && engine == .agy {
+                Picker("账号类型", selection: Binding(
+                    get: { false },
+                    set: { if $0 { openPool(editing: nil) } }
+                )) {
+                    Text("原生登录").tag(false)
+                    Text("账号池").tag(true)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -1088,6 +1233,198 @@ struct CliAccountManagerSheet: View {
         return nil
     }
 
+    @ViewBuilder
+    private func poolBody(editing: CliAccountView?) -> some View {
+        if let progress = poolConnector.progress {
+            CliAgyPoolProgressView(
+                progress: progress,
+                isRunning: poolConnector.isRunning,
+                authBusy: busy,
+                error: error,
+                flow: flow,
+                authInput: $authInput,
+                onStartLocalLogin: {
+                    Task { await startAuth(account: defaultAgyAccount(), method: .oauth, claudeType: nil) }
+                },
+                onOpenLoginUrl: { url in openURL(url) },
+                onSubmitAuth: { flowId in
+                    Task { await submitAuth(flowId: flowId) }
+                },
+                onRetryLogin: { flow = nil },
+                onDone: { backToList() },
+                onBackToForm: {
+                    Task { await cancelActiveFlow() }
+                    flow = nil
+                    error = nil
+                    poolConnector.backToForm()
+                },
+                onCancel: { backToList() },
+                onRetry: {
+                    error = nil
+                    configurePoolConnector()
+                    poolConnector.retry()
+                }
+            )
+        } else {
+            CliAgyPoolFormView(
+                editing: editing,
+                supportTeam: support.api || support.pool,
+                poolImport: poolImport,
+                busy: busy || poolConnector.isRunning,
+                error: error,
+                name: $poolName,
+                poolUrl: $poolUrl,
+                poolCode: $poolCode,
+                team: $poolTeam,
+                nameEdited: $poolNameEdited,
+                onSwitchToNativeAgy: {
+                    poolConnector.cancel()
+                    poolCode = ""
+                    openForm(engine: .agy, editing: nil)
+                },
+                onStartLocalImport: { gatewayUrl in
+                    startLocalPoolImport(gatewayUrl: gatewayUrl)
+                },
+                onSubmit: {
+                    Task { await submitPool(editing: editing) }
+                }
+            )
+        }
+    }
+
+    private func defaultAgyAccount() -> CliAccountView {
+        accounts.first(where: { $0.id == CliAgyPool.defaultAgyAccountId }) ?? CliAgyPool.defaultAgyAccountFallback()
+    }
+
+    private func configurePoolConnector() {
+        let deps = CliAgyPoolConnectDependencies.live(
+            client: client,
+            deviceId: deviceId,
+            supportsPool: support.pool,
+            fallbackAccounts: { accounts },
+            onAccountsUpdated: { next in
+                guard sheetActive else { return }
+                accounts = next
+                onAccountsChange?(next)
+            },
+            onPoolImportUpdated: { next in
+                guard sheetActive else { return }
+                poolImportGeneration &+= 1
+                poolImport = next
+            }
+        )
+        poolConnector.configure(dependencies: deps) {
+            poolCode = ""
+        }
+    }
+
+    private func refreshPoolImport() async {
+        poolImportGeneration &+= 1
+        let generation = poolImportGeneration
+        guard support.pool else {
+            poolImport = nil
+            return
+        }
+        if let scanned = try? await client.cliScanAgyPool(deviceId: deviceId),
+           sheetActive,
+           poolImportGeneration == generation {
+            poolImport = scanned
+        }
+    }
+
+    private func backToList() {
+        poolConnector.cancel()
+        poolCode = ""
+        Task { await cancelActiveFlow() }
+        flow = nil
+        error = nil
+        route = .list
+    }
+
+    private func openPool(editing: CliAccountView?) {
+        poolConnector.cancel()
+        Task { await cancelActiveFlow() }
+        error = nil
+        flow = nil
+        authInput = ""
+        poolNameEdited = editing != nil
+        poolUrl = editing?.agyPool?.gatewayUrl ?? ""
+        poolCode = ""
+        poolName = editing?.name ?? ""
+        poolTeam = editing.map { $0.team == true } ?? true
+        route = .pool(editing: editing)
+        Task { await refreshPoolImport() }
+    }
+
+    private func startLocalPoolImport(gatewayUrl: String) {
+        let hostName = CliAgyPool.defaultName(for: gatewayUrl).nilIfEmpty ?? CliAgyPool.displayHost(for: gatewayUrl)
+        let inPoolRoute: Bool = if case .pool = route { true } else { false }
+        let trimmedName = (inPoolRoute && poolNameEdited ? poolName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty : nil) ?? hostName
+        let allowTeam = inPoolRoute ? poolTeam : true
+        error = nil
+        flow = nil
+        authInput = ""
+        poolUrl = gatewayUrl
+        poolCode = ""
+        poolName = trimmedName
+        poolTeam = allowTeam
+        route = .pool(editing: nil)
+        configurePoolConnector()
+        poolConnector.start(
+            mode: .importLocal,
+            gatewayUrl: gatewayUrl,
+            accountName: trimmedName,
+            team: allowTeam,
+            includeTeam: support.api || support.pool
+        )
+    }
+
+    private func submitPool(editing: CliAccountView?) async {
+        guard !busy && !poolConnector.isRunning else { return }
+        switch CliAgyPool.validateForm(rawUrl: poolUrl, rawName: poolName, rawCode: poolCode, editing: editing) {
+        case .failure(let formError):
+            error = formError.localizedDescription
+            return
+        case .success(let form):
+            if form.metadataOnly, let editing {
+                busy = true; defer { busy = false }
+                error = nil
+                let input = CliAccountUpsertInput(
+                    id: editing.id,
+                    engine: .agy,
+                    name: form.name,
+                    agyPool: CliAgyPoolInput(gatewayUrl: form.gatewayUrl),
+                    team: (support.api || support.pool) && !editing.isDefault ? poolTeam : nil
+                )
+                do {
+                    _ = try await client.cliUpsertAccount(deviceId: deviceId, input: input)
+                    await refresh(probe: false)
+                    if case .pool(let currentEditing) = route, currentEditing?.id == editing.id {
+                        poolCode = ""
+                        route = .list
+                    }
+                } catch {
+                    if case .pool(let currentEditing) = route, currentEditing?.id == editing.id {
+                        self.error = error.localizedDescription
+                    }
+                }
+                return
+            }
+            error = nil
+            configurePoolConnector()
+            poolConnector.start(
+                mode: editing != nil && form.accessCode == nil ? .edit : .code,
+                gatewayUrl: form.gatewayUrl,
+                accountName: form.name,
+                team: poolTeam,
+                accessCode: form.accessCode,
+                existingId: editing?.id,
+                existingIsDefault: editing?.isDefault == true,
+                includeTeam: support.api || support.pool
+            )
+        }
+    }
+
     private func openForm(engine: CliEngine, editing: CliAccountView?) {
         error = nil
         formName = editing?.name ?? ""
@@ -1184,6 +1521,7 @@ struct CliAccountManagerSheet: View {
         do {
             try await client.cliRemoveAccount(deviceId: deviceId, id: acc.id)
             await refresh(probe: false)
+            await refreshPoolImport()
         } catch { self.error = error.localizedDescription }
     }
 
@@ -1192,9 +1530,17 @@ struct CliAccountManagerSheet: View {
         flow = updated
         if updated.phase == .succeeded {
             expectedFlow = nil
+            pollTask?.cancel()
+            pollTask = nil
             Task { await refresh(probe: false) }
+            if case .pool = route, updated.accountId == CliAgyPool.defaultAgyAccountId, poolConnector.resumeAfterLocalLogin() {
+                flow = nil
+                authInput = ""
+            }
         } else if updated.isTerminal {
             expectedFlow = nil
+            pollTask?.cancel()
+            pollTask = nil
         }
     }
 
@@ -1257,6 +1603,8 @@ struct CliAccountManagerSheet: View {
     }
 
     private func cancelAndDismiss() {
+        poolConnector.cancel()
+        poolCode = ""
         Task { await cancelActiveFlow() }
         dismiss()
     }
