@@ -10,7 +10,7 @@ use core_domain::{
         Client, LIVE_COALESCE_MS, LIVE_KEEPALIVE_MS, LIVE_MIN_INTERVAL_MS,
         LIVE_START_COOLDOWN_MS, LIVE_START_DELAY_MS, LIVE_TOKEN_MAX_AGE_MS, NotificationRules,
         PUSH_DELIVERY_RETENTION_MS, ProviderResult, Registration, WITHDRAW_COALESCE_MS,
-        WITHDRAW_MIN_INTERVAL_MS, fit_withdraw_batch, now_ms,
+        WITHDRAW_MIN_INTERVAL_MS, WITHDRAW_SEND_WINDOW_MS, fit_withdraw_batch, now_ms,
     },
     legacy_crypto::WorkspaceCipher,
     legacy_digest::{JsValue, hash, json_stringify},
@@ -31,7 +31,11 @@ pub enum Audience<'a> {
     Activity,
 }
 impl<M: Send> PgTx<M> {
-    pub async fn push_delay(&mut self) -> Result<u64> {
+    /// Milliseconds until the next push work. Only withdraws that
+    /// `schedule_due_withdraws` can batch right now count: a device with a batch
+    /// in flight, or one bound to another topic, would otherwise read as overdue
+    /// forever and spin the dispatcher.
+    pub async fn push_delay(&mut self, topic: Option<&str>) -> Result<u64> {
         let w = self.context().wid();
         let now = now_ms();
         let outbox_ms = sqlx::query_scalar::<_, i64>(
@@ -47,10 +51,16 @@ impl<M: Send> PgTx<M> {
              FROM app.push_withdraw_queue q
              JOIN app.apns_devices d ON (d.wid, d.token_hash) = (q.wid, q.token_hash)
              WHERE q.wid=$1 AND q.batch_id IS NULL
-               AND 'withdraw' = ANY(d.features)",
+               AND d.bundle_id=$3 AND 'withdraw' = ANY(d.features)
+               AND NOT EXISTS (
+                 SELECT 1 FROM app.push_withdraw_queue inflight
+                 WHERE inflight.wid=q.wid AND inflight.token_hash=q.token_hash
+                   AND inflight.batch_id IS NOT NULL
+               )",
         )
         .bind(w)
         .bind(WITHDRAW_MIN_INTERVAL_MS)
+        .bind(topic)
         .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
@@ -294,6 +304,28 @@ impl PgWrite {
             if count != prior.detached_start.len() as u64 {
                 return Err(CoreError::Conflict);
             }
+        }
+        // The new binding voids a remote start still waiting to be sent, so give
+        // the round back; otherwise it would count as started without a card.
+        if let Some(expected) = prior.token {
+            sqlx::query(
+                "UPDATE app.apns_devices AS d SET activity_start_round=false,activity_had_active=false
+                 WHERE d.wid=$1 AND d.token_hash=$2 AND d.binding=$3 AND d.activity_start_round
+                   AND EXISTS(
+                     SELECT 1 FROM app.outbox o
+                     WHERE o.wid=$1 AND o.kind='push' AND o.state IN ('ready','claimed')
+                       AND CASE WHEN o.payload_ref IS JSON OBJECT
+                           THEN o.payload_ref::jsonb->>'version'=$3::text
+                                AND o.payload_ref::jsonb->>'event' LIKE 'live:start:%'
+                           ELSE false END
+                   )",
+            )
+            .bind(w)
+            .bind(&digest)
+            .bind(expected)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
         }
         // Never fall back to INSERT for a missing prior token. The primary
         // and device keys turn racing first registrations into conflicts.
@@ -798,6 +830,18 @@ impl PgWrite {
 
     pub async fn schedule_due_withdraws(&mut self, topic: &str, at: i64) -> Result<()> {
         let w = self.context().wid();
+        // A Core restart while a batch is being sent leaves no result to clear its
+        // rows. Past the send window it counts as sent, like any unknown result;
+        // otherwise this device could never withdraw again.
+        sqlx::query(
+            "DELETE FROM app.push_withdraw_queue
+             WHERE wid=$1 AND batch_id IS NOT NULL AND batched_at<=$2",
+        )
+        .bind(w)
+        .bind(at.saturating_sub(WITHDRAW_SEND_WINDOW_MS))
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         let devices: Vec<(String, Uuid)> = sqlx::query_as(
             "SELECT DISTINCT d.token_hash, d.binding
              FROM app.push_withdraw_queue q
@@ -868,7 +912,7 @@ impl PgWrite {
                     version: binding,
                     digest: token_hash,
                     event: format!("withdraw:{batch_id}"),
-                    expires_ms: at.max(now_ms()) + 300_000,
+                    expires_ms: at.max(now_ms()) + WITHDRAW_SEND_WINDOW_MS,
                 },
                 send_due,
             )
@@ -1370,10 +1414,12 @@ impl PgWrite {
             && !device.activity_had_active
             && !device.activity_start_round
             && !device.activity_dismissed_round
-            && device.activity_start_retry_at <= at
-            && cooldown_ok
-            && lockout_ok
         {
+            // Blocked only by time: leave the round unmarked so a later refresh
+            // starts the card if the task is still running by then.
+            if device.activity_start_retry_at > at || !cooldown_ok || !lockout_ok {
+                return Ok(());
+            }
             let seq: Option<i64> = sqlx::query_scalar(
                 "UPDATE app.apns_devices
                  SET activity_had_active=true,

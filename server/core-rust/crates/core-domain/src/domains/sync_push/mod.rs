@@ -304,6 +304,8 @@ pub const WITHDRAW_MAX_IDS: usize = 40;
 pub const WITHDRAW_MAX_BYTES: usize = 4096;
 pub const WITHDRAW_COALESCE_MS: i64 = 5_000;
 pub const WITHDRAW_MIN_INTERVAL_MS: i64 = 60_000;
+/// How long a batched withdraw may still be sent; past it the batch is settled.
+pub const WITHDRAW_SEND_WINDOW_MS: i64 = 300_000;
 pub const PUSH_DELIVERY_RETENTION_MS: i64 = 7 * 86_400_000;
 pub const LIVE_COALESCE_MS: i64 = 2_500;
 pub const LIVE_MIN_INTERVAL_MS: i64 = 30_000;

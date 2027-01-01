@@ -2490,6 +2490,221 @@ async fn quiet_hours_suppresses_remote_start_until_quiet_ends_while_existing_car
     .await;
 }
 
+/// Core refreshes activity every few seconds, so a start blocked only by time must
+/// survive the refreshes in between and still happen once the wait is over.
+#[tokio::test]
+async fn blocked_remote_start_survives_refreshes_and_rebinding() {
+    use core_domain::domains::sync_push::LIVE_START_COOLDOWN_MS;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[37; 32]).unwrap();
+        let tok = "f1".repeat(32);
+        let start_tok = "f2".repeat(32);
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "startToken": start_tok, "platform": "ios",
+                "environment": "sandbox", "bundleId": "example",
+                "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+            }),
+            "example",
+        )
+        .unwrap();
+        let active = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+        let idle = json!({"working":0,"waiting":0,"unread":0,"phase":"idle","key":"","items":[]});
+        let refresh = async |state: &Value, at: i64| -> i64 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let dev = tx.activity_devices("example").await.unwrap().pop().unwrap();
+            tx.schedule_activity(&dev, state, at).await.unwrap();
+            tx.commit().await.unwrap();
+            sqlx::query_scalar("SELECT activity_seq FROM app.apns_devices WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap()
+        };
+        let register = async |version: Uuid| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.register_push("sess-retry", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        let result = async |version: Uuid, seq: i64, result: ProviderResult| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.push_result(
+                &PushRef {
+                    channel: Channel::Activity,
+                    version,
+                    digest: hash(&start_tok),
+                    event: format!("live:start:{seq}"),
+                    expires_ms: now_ms() + 120_000,
+                },
+                result,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        };
+
+        // A binding change while the start still waits its 5s must not use up the round.
+        let t0 = now_ms();
+        register(Uuid::new_v4()).await;
+        assert_eq!(refresh(&active, t0).await, 1);
+        let version = Uuid::new_v4();
+        register(version).await;
+        assert_eq!(
+            refresh(&active, t0 + 1_000).await,
+            1,
+            "a start voided by re-registration must be queued again"
+        );
+
+        // Apple rejects it: refreshes during the backoff must not give the round up.
+        result(version, 1, ProviderResult::Rejected(503)).await;
+        for delta in [15_000, 60_000, 300_000] {
+            assert_eq!(refresh(&active, t0 + delta).await, 1, "still backing off");
+        }
+        let t1 = t0 + 20 * 60_000;
+        assert_eq!(
+            refresh(&active, t1).await,
+            2,
+            "a rejected start must be retried once the backoff is over"
+        );
+
+        // Started, finished, then a new round inside the 10-minute cooldown.
+        result(version, 2, ProviderResult::Accepted).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "UPDATE app.apns_devices SET activity_start_at={t1},activity_token_at={t1} WHERE wid=app.current_wid()"
+            ),
+        )
+        .await;
+        assert_eq!(refresh(&idle, t1 + 60_000).await, 2);
+        for delta in [120_000, 135_000] {
+            assert_eq!(refresh(&active, t1 + delta).await, 2, "still cooling down");
+        }
+        assert_eq!(
+            refresh(&active, t1 + LIVE_START_COOLDOWN_MS).await,
+            3,
+            "a task still running after the cooldown must get its card"
+        );
+        assert_eq!(
+            refresh(&active, t1 + 3 * LIVE_START_COOLDOWN_MS).await,
+            3,
+            "one start per round"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn in_flight_or_lost_withdraw_batch_neither_spins_nor_blocks_the_device() {
+    use core_domain::domains::sync_push::WITHDRAW_SEND_WINDOW_MS;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[38; 32]).unwrap();
+        let tok = "a7".repeat(32);
+        let ver = Uuid::new_v4();
+        let reg = Registration::parse(
+            &json!({
+                "token": tok, "platform": "ios", "environment": "sandbox",
+                "bundleId": "example", "cliEnabled": true, "replyMode": "all",
+                "features": ["withdraw"]
+            }),
+            "example",
+        )
+        .unwrap();
+        let now = now_ms();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.register_push("sess-lost", &client(), &reg, &cipher, ver)
+            .await
+            .unwrap();
+        for id in ["one", "two"] {
+            tx.push_result(
+                &PushRef {
+                    channel: Channel::Apns,
+                    version: ver,
+                    digest: hash(&tok),
+                    event: format!("dev1:pi:{id}:done:{now}"),
+                    expires_ms: now + 600_000,
+                },
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+        }
+
+        // The first batch is mid-send when Core restarts, so no result is ever recorded.
+        tx.queue_withdraw("session", "dev1:pi:one", now - 70_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.push_delay(Some("example")).await.unwrap(),
+            1,
+            "an overdue withdraw is due at once"
+        );
+        for topic in [Some("other"), None] {
+            assert!(
+                tx.push_delay(topic).await.unwrap() > 1_000,
+                "a withdraw this Core cannot send must not spin the dispatcher"
+            );
+        }
+        tx.schedule_due_withdraws("example", now).await.unwrap();
+        let attempt = tx.claim_due("push", 1).await.unwrap().pop().unwrap();
+        tx.sending_for(&attempt, Duration::from_secs(30)).await.unwrap();
+
+        // Another withdraw falls due meanwhile.
+        tx.queue_withdraw("session", "dev1:pi:two", now - 70_000)
+            .await
+            .unwrap();
+        assert!(
+            tx.push_delay(Some("example")).await.unwrap() > 1_000,
+            "waiting for a batch in flight must not spin the dispatcher"
+        );
+        tx.schedule_due_withdraws("example", now + 60_000)
+            .await
+            .unwrap();
+        assert!(tx.claim_due("push", 1).await.unwrap().is_empty());
+
+        // Once it can no longer be sent, the device withdraws again.
+        tx.schedule_due_withdraws("example", now + WITHDRAW_SEND_WINDOW_MS)
+            .await
+            .unwrap();
+        let attempt = tx.claim_due("push", 1).await.unwrap().pop().unwrap();
+        let next: PushRef = serde_json::from_str(&attempt.payload_ref).unwrap();
+        let batch = Uuid::parse_str(next.event.strip_prefix("withdraw:").unwrap()).unwrap();
+        let (_, items) = tx
+            .push_withdraw_batch_items(&next.digest, batch)
+            .await
+            .unwrap();
+        assert_eq!(items, vec![("session".to_owned(), "dev1:pi:two".to_owned())]);
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn card_resolved_in_flight_immediately_queues_withdraw_on_result() {
     isolated(|db| async move {

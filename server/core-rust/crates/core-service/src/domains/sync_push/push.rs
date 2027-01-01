@@ -200,7 +200,7 @@ pub(super) async fn dispatch(run: jobs::Run) -> core_domain::Result<Option<Insta
             }
         }
         let Some(attempt) = tx.claim_due("push", 1).await?.pop() else {
-            let delay = if full { 0 } else { tx.push_delay().await? };
+            let delay = if full { 0 } else { tx.push_delay(push.topic.as_deref()).await? };
             tx.commit().await?;
             return Ok(Some(Instant::now() + Duration::from_millis(delay)));
         };
