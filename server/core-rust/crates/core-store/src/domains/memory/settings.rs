@@ -68,21 +68,21 @@ impl<M: Send> PgTx<M> {
         self.check_owner(owner)?;
         let config: Option<Value> = opt!(
             self,
-            "SELECT jsonb_build_object('enabled',enabled,'memoryModelSource',memory_model_source,'model',model,'modelConnectionId',model_connection_id,'fallbackModel',fallback_model,'fallbackConnectionId',fallback_connection_id,'organizerBotId',organizer_bot_id,'version',version) FROM app.workspace_memory_settings WHERE id=1"
+            "SELECT jsonb_build_object('enabled',enabled,'memoryModelSource',memory_model_source,'allowPlatformMuse',allow_platform_muse,'model',model,'modelConnectionId',model_connection_id,'fallbackModel',fallback_model,'fallbackConnectionId',fallback_connection_id,'organizerBotId',organizer_bot_id,'version',version) FROM app.workspace_memory_settings WHERE id=1"
         );
-        Ok(config.unwrap_or_else(||json!({"enabled":0,"memoryModelSource":"custom","model":"","version":0,"fallbackModel":"","organizerBotId":null,"modelConnectionId":null,"fallbackConnectionId":null})))
+        Ok(config.unwrap_or_else(||json!({"enabled":0,"memoryModelSource":"custom","allowPlatformMuse":false,"model":"","version":0,"fallbackModel":"","organizerBotId":null,"modelConnectionId":null,"fallbackConnectionId":null})))
     }
     pub async fn memory_enabled(&mut self, owner: &str, bot: &str) -> Result<bool> {
         self.memory_bot(owner, bot).await?;
         Ok(val!(
             self,
-            "SELECT EXISTS(SELECT FROM app.workspace_memory_settings w JOIN app.assistant_memory_settings a ON a.bot_id=$1 WHERE w.enabled=1 AND a.enabled=1)",
-            bot
+            "SELECT EXISTS(SELECT FROM app.workspace_memory_settings WHERE id=1 AND enabled=1)"
         ))
     }
     pub async fn memory_monitor(&mut self, owner: &str, bot: &str) -> Result<Value> {
         self.memory_bot(owner, bot).await?;
-        let mut v:Value=val!(self,"SELECT jsonb_build_object('settings',(SELECT to_jsonb(a)-'wid' FROM app.assistant_memory_settings a WHERE bot_id=$1),
+        let mut v:Value=val!(self,"SELECT jsonb_build_object('settings',coalesce((SELECT to_jsonb(a)-'wid' FROM app.assistant_memory_settings a WHERE bot_id=$1),'{}'::jsonb)
+        || jsonb_build_object('enabled',coalesce((SELECT enabled FROM app.workspace_memory_settings WHERE id=1),0)),
      'pending',(SELECT count(*) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND NOT EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.wid=app.current_wid() AND p.kind='tasks' AND p.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq>a.cursor_seq AND m.role IN ('user','assistant','peer') AND m.source_key NOT LIKE 'stock-history:%'),
      'compression',(SELECT jsonb_build_object('count',count(*),'largest',max(tokens_before)) FROM app.context_checkpoints WHERE bot_id=$1 AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=$1)),
      'historyRange',(SELECT jsonb_build_object('first',min(created_at),'last',max(created_at)) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND NOT EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.wid=app.current_wid() AND p.kind='tasks' AND p.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq<=a.cursor_seq),
@@ -144,9 +144,10 @@ impl<M: Send> PgTx<M> {
         bot: &str,
         public: bool,
     ) -> Result<String> {
-        let disabled: bool = val!(self, "SELECT EXISTS(
-            SELECT FROM app.assistant_memory_settings a WHERE a.bot_id=$1 AND a.version>0 AND
-            (a.enabled<>1 OR NOT EXISTS(SELECT FROM app.workspace_memory_settings w WHERE w.enabled=1)))", bot);
+        let disabled: bool = val!(
+            self,
+            "SELECT NOT EXISTS(SELECT FROM app.workspace_memory_settings WHERE id=1 AND enabled=1)"
+        );
         if disabled {
             return Ok("长期记忆已关闭；连续对话和原文历史检索仍可使用。".into());
         }
@@ -426,29 +427,37 @@ impl PgWrite {
                 .filter(|s| !s.is_empty())
         };
         if let Some(bot) = get("organizerBotId")
+            && Some(bot) != old["organizerBotId"].as_str()
             && !self.memory_organizer_available(owner, bot).await?
         {
             return Err(error("请选择可用的外部整理助手"));
         }
+        let consent = enabled == 1
+            && model_source == "platform"
+            && v.get("allowPlatformMuse")
+                .unwrap_or(&old["allowPlatformMuse"])
+                .as_bool()
+                .unwrap_or(false);
         let cancel = get("organizerBotId") != old["organizerBotId"].as_str()
             || enabled == 0 && old["enabled"] == 1;
-        if cancel
-            && queue.is_none()
-            && (get("organizerBotId").is_some() || old["organizerBotId"].is_string())
-        {
+        if cancel && queue.is_none() && old["organizerBotId"].is_string() {
             return Err(CoreError::MissingService);
         }
         let version = old["version"].as_i64().ok_or(CoreError::Internal)?;
-        let sql = if version == 0 {
-            "INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version,memory_model_source)
-             VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1,$8) ON CONFLICT(wid,id) DO UPDATE
-             SET enabled=$1,model=$2,model_connection_id=$3,fallback_model=$4,fallback_connection_id=$5,
-                 organizer_bot_id=$6,version=1,memory_model_source=$8 WHERE workspace_memory_settings.version=$7"
-        } else {
-            "UPDATE app.workspace_memory_settings SET enabled=$1,model=$2,model_connection_id=$3,
-                fallback_model=$4,fallback_connection_id=$5,organizer_bot_id=$6,memory_model_source=$8,version=version+1
-             WHERE id=1 AND version=$7"
-        };
+        // Ordinary preferences never rotate the authorization of a running job.
+        // A newer provider applies when the next job is claimed.
+        let sql = "INSERT INTO app.workspace_memory_settings AS w
+            (wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,
+             organizer_bot_id,version,memory_model_source,allow_platform_muse,enabled_at)
+            SELECT app.current_wid(),1,$1,$2,$3,$4,$5,$6,1,$8,$9,CASE WHEN $1::bigint=1 THEN $10::bigint ELSE 0 END
+            WHERE $7::bigint=0 OR EXISTS(SELECT FROM app.workspace_memory_settings WHERE id=1 AND version=$7)
+            ON CONFLICT(wid,id) DO UPDATE SET
+              enabled=$1,model=$2,model_connection_id=$3,fallback_model=$4,fallback_connection_id=$5,
+              organizer_bot_id=$6,memory_model_source=$8,allow_platform_muse=$9,version=w.version+1,
+              enabled_at=CASE WHEN w.enabled=0 AND $1=1 THEN $10 ELSE w.enabled_at END,
+              accept_from=CASE WHEN w.enabled=1 AND $1=0 THEN w.version+1 ELSE w.accept_from END,
+              muse_from=CASE WHEN w.allow_platform_muse AND NOT $9 THEN w.version+1 ELSE w.muse_from END
+            WHERE w.version=$7";
         if exec!(
             self,
             sql,
@@ -459,31 +468,20 @@ impl PgWrite {
             backup.1,
             get("organizerBotId"),
             version,
-            model_source
+            model_source,
+            consent,
+            now()
         ) != 1
         {
             return Err(error("记忆设置已变化，请刷新"));
         }
-        if cancel && let Some(queue) = queue {
+        self.notify_on_commit("knowledge.model");
+        if cancel
+            && old["organizerBotId"].is_string()
+            && let Some(queue) = queue
+        {
             queue.cancel(self).await?;
         }
-        exec!(
-            self,
-            "DELETE FROM app.memory_work WHERE NOT uncertain AND bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
-            owner
-        );
-        exec!(self,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,cursor_seq,episode_cursor,updated_at)
-     SELECT b.wid,b.id,$1,coalesce((SELECT max(seq) FROM app.message WHERE bot_id=b.id),0),coalesce((SELECT max(created_at) FROM app.conversation_episodes WHERE bot_id=b.id),0),$2 FROM app.bots b WHERE b.owner_user_id=$3
-     ON CONFLICT(wid,bot_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at,version=assistant_memory_settings.version+1,last_error=NULL,next_attempt=0,
-       cursor_seq=CASE WHEN $4 THEN excluded.cursor_seq ELSE assistant_memory_settings.cursor_seq END,
-       cursor_offset=CASE WHEN $4 THEN 0 ELSE assistant_memory_settings.cursor_offset END,
-       episode_cursor=CASE WHEN $4 THEN excluded.episode_cursor ELSE assistant_memory_settings.episode_cursor END",
-       enabled,now(),owner,old["enabled"]==0&&enabled==1);
-        exec!(
-            self,
-            "DELETE FROM app.assistant_memory_steps WHERE bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
-            owner
-        );
         self.notify_on_commit("memory.due");
         Ok(())
     }
@@ -537,6 +535,7 @@ impl PgWrite {
             .as_i64()
             .filter(|n| *n >= from)
             .ok_or(CoreError::Invalid)?;
+        self.ensure_memory_progress(owner, bot).await?;
         let cursor: i64 = val!(
             self,
             "SELECT cursor_seq FROM app.assistant_memory_settings WHERE bot_id=$1",

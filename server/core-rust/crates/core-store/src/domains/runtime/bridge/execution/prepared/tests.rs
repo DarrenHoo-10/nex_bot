@@ -72,7 +72,7 @@ INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created
 INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
  VALUES(app.current_wid(),'task','a','owner','synthetic');
 INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at) VALUES(app.current_wid(),'a',0);
 INSERT INTO app.assistant_core_memory VALUES
  (app.current_wid(),'bot','a','{"about":["fixture-private"],"topics":[]}',1,1);
 "#;
@@ -215,7 +215,7 @@ async fn private_task_recall_is_reused_without_storing_or_reviving_text() {
             INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
               VALUES(app.current_wid(),'in','a','local-owner',1,'user','message','Which cache?','agent-input:a:query','task',100,'chat-a');
             INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
-              VALUES(app.current_wid(),'hint','personal','local-owner','workspace','fact','Cache rules','not-for-prompt','fixture-hash',100,100);
+              VALUES(app.current_wid(),'hint','personal','local-owner','workspace','fact','Cache rules','not-for-prompt',encode(sha256(convert_to('not-for-prompt','UTF8')),'hex'),100,100);
         "#).await;
         let job = job(db.wid).await;
         let vault = VaultKey::from_root(&[7; 32], None).unwrap();

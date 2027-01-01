@@ -41,6 +41,8 @@ internal data class CliAttentionSnapshot(
     val mobilePreview: String? = null,
     val workerCards: List<WorkerCard> = emptyList(),
     val mobileSilent: Boolean = false,
+    val request: NotificationRequestMeta? = null,
+    val durationMs: Long? = null,
 )
 
 internal data class CliRequestSnapshot(
@@ -51,6 +53,8 @@ internal data class CliRequestSnapshot(
     val mobilePreview: String? = null,
     val expiresAt: Long = 0L,
     val mobileTitle: String? = null,
+    val quick: Boolean? = null,
+    val command: Boolean? = null,
 )
 
 internal data class CliNotificationEvent(
@@ -59,6 +63,9 @@ internal data class CliNotificationEvent(
     val body: String,
     val eventId: String,
     val passive: Boolean = false,
+    val stage: String? = null,
+    val request: NotificationRequestMeta? = null,
+    val durationMs: Long? = null,
 )
 
 /**
@@ -78,9 +85,18 @@ internal class CliNotificationTracker(
 
     private val sessions = mutableMapOf<String, CliSessionSnapshot>()
     private val attentionPhases = mutableMapOf<String, String>()
+    private val workingStartedAt = mutableMapOf<String, Long>()
     private val pendingRequestsByKey = mutableMapOf<String, MutableMap<String, PendingRequest>>()
     private val knownEvents = LinkedHashSet<String>()
+    private val withdrawnSessions = LinkedHashSet<String>()
     private var seeded = false
+
+    fun drainWithdrawnSessions(): List<String> {
+        if (withdrawnSessions.isEmpty()) return emptyList()
+        val result = withdrawnSessions.toList()
+        withdrawnSessions.clear()
+        return result
+    }
 
     fun onFrame(text: String): List<CliNotificationEvent> {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return emptyList()
@@ -138,7 +154,10 @@ internal class CliNotificationTracker(
             val notify = seeded && fresh && attentionPhases[key] != "dispatched"
             active[request.id] = PendingRequest(request.expiresAt, if (notify) request else null)
         }
-        if (active.isEmpty()) return emptyList()
+        if (active.isEmpty()) {
+            if (seeded && !previous.isNullOrEmpty()) withdrawnSessions.add(key)
+            return emptyList()
+        }
         pendingRequestsByKey[key] = active
         return listOfNotNull(takeCard(key))
     }
@@ -164,19 +183,37 @@ internal class CliNotificationTracker(
             latest.kind == "plan" -> latest.mobilePreview ?: "方案已整理好，可以开始吗？"
             else -> latest.mobilePreview ?: "有一项操作待你批准"
         }
+        val normalizedKind = when {
+            latest.hasSecret || latest.kind.startsWith("secret-") -> "secret"
+            latest.kind == "question" -> "question"
+            latest.kind == "permission" -> "permission"
+            else -> latest.kind
+        }
+        val meta = NotificationRequestMeta(
+            id = latest.id,
+            kind = normalizedKind,
+            // Safety gate: never infer quick=true; keep Core's explicit boolean only.
+            quick = if (normalizedKind == "permission" && latest.quick == true) true else null,
+            command = latest.command,
+        )
         return CliNotificationEvent(
             sessionKey = key,
             title = notificationTitle(latest.mobileTitle),
             body = body,
             eventId = "card:${latest.id}",
+            stage = "needs_you",
+            request = meta,
         )
     }
 
     internal fun onRequestResolved(key: String, id: String) {
         if (key.isBlank() || id.isBlank()) return
-        val active = pendingRequestsByKey[key] ?: return
-        active.remove(id)
-        if (active.isEmpty()) pendingRequestsByKey.remove(key)
+        val active = pendingRequestsByKey[key]
+        active?.remove(id)
+        if (active == null || active.isEmpty()) {
+            pendingRequestsByKey.remove(key)
+            if (seeded) withdrawnSessions.add(key)
+        }
     }
 
     internal fun onAttention(views: List<CliAttentionSnapshot>): List<CliNotificationEvent> {
@@ -184,6 +221,11 @@ internal class CliNotificationTracker(
         val nextPhases = HashMap<String, String>(views.size)
         for (view in views) {
             if (view.key.isBlank()) continue
+            if (view.phase == "working") {
+                workingStartedAt.putIfAbsent(view.key, if (view.since > 0L) view.since else clock())
+            } else if (view.phase != "done") {
+                workingStartedAt.remove(view.key)
+            }
             if (view.hasDispatch) {
                 pendingRequestsByKey[view.key]?.values?.forEach { it.unclassified = null }
                 nextPhases[view.key] = "dispatched"
@@ -192,7 +234,21 @@ internal class CliNotificationTracker(
                 for (card in view.workerCards) {
                     // The worker's own requests frame is silent and can arrive first.
                     if (!rememberEvent("card:" + card.id) || !seeded || !isMobileNotifyEligible(sessions[view.key])) continue
-                    events.add(CliNotificationEvent(view.key, notificationTitle(view.mobileTitle), card.preview, "card:${card.id}"))
+                    events.add(CliNotificationEvent(view.key, notificationTitle(view.mobileTitle), card.preview, "card:${card.id}", stage = "needs_you"))
+                }
+            }
+        }
+        if (seeded) {
+            for ((prevKey, prevFp) in attentionPhases) {
+                val prevNotifiable = prevFp.startsWith("needs_you:") || prevFp.startsWith("decide:") ||
+                    prevFp.startsWith("asked:") || prevFp.startsWith("error:") || prevFp.startsWith("done:")
+                val nextFp = nextPhases[prevKey]
+                val stillNotifiable = nextFp != null && (
+                    nextFp.startsWith("needs_you:") || nextFp.startsWith("decide:") ||
+                        nextFp.startsWith("asked:") || nextFp.startsWith("error:") || nextFp.startsWith("done:")
+                    )
+                if (prevNotifiable && !stillNotifiable && activeRequests(prevKey).isEmpty()) {
+                    withdrawnSessions.add(prevKey)
                 }
             }
         }
@@ -208,9 +264,15 @@ internal class CliNotificationTracker(
                 if (view.workerCards.isNotEmpty() || !session.online || session.state != "waiting") continue
                 if (activeRequests(view.key).isNotEmpty()) continue
             }
+            val durationMs = if (view.phase == "done") {
+                view.durationMs ?: workingStartedAt.remove(view.key)?.let { started -> (clock() - started).coerceAtLeast(0L) }
+            } else {
+                null
+            }
             val body = when (view.phase) {
                 "error" -> view.mobilePreview?.let { formatErrorPreview(it) } ?: "运行出错"
                 "asked" -> view.mobilePreview ?: "有个问题等你确认"
+                "decide" -> view.mobilePreview ?: "需要你拍板"
                 "done" -> view.mobilePreview ?: "查看最新回复"
                 "needs_you" -> view.mobilePreview ?: "需要你确认一下"
                 else -> continue
@@ -222,6 +284,9 @@ internal class CliNotificationTracker(
                     passive = view.phase == "done",
                     body = body,
                     eventId = eventId,
+                    stage = view.phase,
+                    request = view.request?.takeIf { view.phase == "needs_you" },
+                    durationMs = durationMs,
                 ),
             )
         }
@@ -237,7 +302,9 @@ internal class CliNotificationTracker(
         for (removedKey in removes) {
             sessions.remove(removedKey)
             attentionPhases.remove(removedKey)
+            workingStartedAt.remove(removedKey)
             pendingRequestsByKey.remove(removedKey)
+            if (seeded) withdrawnSessions.add(removedKey)
         }
         // A list update may classify a previously received card, but a waiting
         // state alone is never enough: it may be held for automated review.
@@ -258,7 +325,7 @@ internal class CliNotificationTracker(
     }
 
     companion object {
-        private val NOTIFIABLE_PHASES = setOf("error", "needs_you", "asked", "done")
+        private val NOTIFIABLE_PHASES = setOf("error", "needs_you", "decide", "asked", "done")
         private val ERROR_CUE = Regex("(?:^(?:出错|错误|失败|异常)[：:]|(?:未完成|未能|出错|失败|异常|中断|超时|不足|无效|拒绝|断开|过期|受限|无法))")
         private const val MAX_KNOWN_EVENTS = 2048
 
@@ -274,8 +341,44 @@ internal class CliNotificationTracker(
                 !session.archived
 
         internal fun attentionPhaseKey(view: CliAttentionSnapshot): String = when (view.phase) {
-            "needs_you", "error", "done", "asked" -> "${view.phase}:${view.since}"
+            "needs_you", "decide", "error", "done", "asked" -> "${view.phase}:${view.since}"
             else -> view.phase
+        }
+
+        internal fun parseRequestMeta(obj: JSONObject?): NotificationRequestMeta? {
+            if (obj == null) return null
+            val id = optNullableString(obj, "id") ?: return null
+            val kind = optNullableString(obj, "kind") ?: return null
+            return NotificationRequestMeta(
+                id = id,
+                kind = kind,
+                quick = optNullableBoolean(obj, "quick"),
+                command = optNullableBoolean(obj, "command"),
+                hash = optNullableString(obj, "hash"),
+            )
+        }
+
+        internal fun filterForRules(
+            event: CliNotificationEvent,
+            rules: NotificationRules,
+            nowMs: Long,
+        ): Pair<CliNotificationEvent, Boolean>? {
+            val isCompletion = event.passive || event.stage == "done"
+            val quiet = rules.isQuietAt(nowMs)
+            if (isCompletion) {
+                if (quiet) return null
+                return when (rules.completion) {
+                    NotificationRules.Completion.Off -> null
+                    NotificationRules.Completion.Long -> {
+                        val dur = event.durationMs
+                        if (dur != null && dur < NotificationRules.Completion.LONG_TURN_MS) null
+                        else event to false
+                    }
+                    NotificationRules.Completion.Always -> event to false
+                }
+            }
+            if (!rules.attention) return null
+            return event to quiet
         }
 
         private fun optNullableBoolean(obj: JSONObject, name: String): Boolean? {
@@ -330,6 +433,14 @@ internal class CliNotificationTracker(
                         mobilePreview = optNullableString(item, "mobilePreview"),
                         hasDispatch = item.has("dispatch") && !item.isNull("dispatch"),
                         mobileSilent = item.optBoolean("mobileSilent", false),
+                        request = parseRequestMeta(item.optJSONObject("request")),
+                        durationMs = if (item.has("turnDurationMs") && !item.isNull("turnDurationMs")) {
+                            item.optLong("turnDurationMs")
+                        } else if (item.has("durationMs") && !item.isNull("durationMs")) {
+                            item.optLong("durationMs")
+                        } else {
+                            null
+                        },
                         workerCards = buildList {
                             val cards = item.optJSONArray("workerCards") ?: return@buildList
                             for (i in 0 until cards.length()) {
@@ -362,6 +473,8 @@ internal class CliNotificationTracker(
                         mobilePreview = optNullableString(item, "mobilePreview"),
                         hasSecret = item.has("secret") && !item.isNull("secret"),
                         expiresAt = item.optLong("expiresAt", 0L),
+                        quick = optNullableBoolean(item, "quick"),
+                        command = optNullableBoolean(item, "command"),
                     ),
                 )
             }
@@ -398,9 +511,10 @@ internal class CliNotificationMonitor(
     fun start() {
         if (observer != null) return
         observer = scope.launch {
-            combine(repository.state, repository.cliNotificationsEnabled, repository.sessionStreamEpoch) { state, enabled, epoch ->
+            combine(repository.state, repository.notificationRules, repository.sessionStreamEpoch) { state, rules, epoch ->
                 val conn = state.connection
-                if (!enabled || conn == null || state.phase != Repository.Phase.Ready) null
+                val wantsCli = rules.attention || rules.completion != NotificationRules.Completion.Off
+                if (!wantsCli || conn == null || state.phase != Repository.Phase.Ready) null
                 else notificationAccountDigest(conn.origin, conn.publicCoreId, conn.sessionId)?.let { Target(it, epoch) }
             }.distinctUntilChanged().collectLatest { target ->
                 if (target == null) return@collectLatest
@@ -442,13 +556,29 @@ internal class CliNotificationMonitor(
             }
             override fun text(id: String, text: String) {
                 val events = tracker.onFrame(text)
-                if (events.isEmpty()) return
+                val withdrawn = tracker.drainWithdrawnSessions()
+                if (events.isEmpty() && withdrawn.isEmpty()) return
                 owner.launch {
-                    if (done.isCompleted || !repository.cliNotificationsEnabled.value ||
-                        !repository.isSameAccountDigest(digest)) return@launch
+                    if (done.isCompleted || !repository.isSameAccountDigest(digest)) return@launch
+                    for (key in withdrawn) {
+                        notifier.cancelCliSession(key)
+                    }
+                    val rules = repository.notificationRules.value
+                    val nowMs = System.currentTimeMillis()
                     for (event in events) {
-                        if (!repository.isCliSessionSuppressedInForeground(event.sessionKey)) {
-                            notifier.cliSession(event.sessionKey, event.title, event.body, digest, event.eventId, event.passive)
+                        val (allowed, silent) = CliNotificationTracker.filterForRules(event, rules, nowMs) ?: continue
+                        if (!repository.isCliSessionSuppressedInForeground(allowed.sessionKey)) {
+                            notifier.cliSession(
+                                sessionKey = allowed.sessionKey,
+                                title = allowed.title,
+                                body = allowed.body,
+                                accountDigest = digest,
+                                eventId = allowed.eventId,
+                                passive = allowed.passive,
+                                stage = allowed.stage,
+                                request = allowed.request,
+                                silent = silent,
+                            )
                         }
                     }
                 }

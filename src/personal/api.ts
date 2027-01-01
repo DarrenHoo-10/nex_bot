@@ -227,7 +227,8 @@ type Bridge = {
   workspaceReady?(): Promise<unknown>;
   setActiveView?(view: { kind: "bot"; id: string } | { kind: "cli"; key: string } | { kind: "none" }): Promise<unknown>;
   setCliNotifyPreference?(enabled: boolean): Promise<unknown>;
-  notificationState?(): Promise<{ enabled: boolean; permission: boolean; explicit?: boolean }>;
+  notificationState?(): Promise<import("./cli-agents/notifications").AndroidNotificationState>;
+  setNotificationRules?(rules: import("./cli-agents/notifications").AndroidNotificationRules): Promise<import("./cli-agents/notifications").AndroidNotificationState>;
   openNotificationSettings?(): Promise<unknown>;
   ensureMicrophone?(): Promise<string>;
   recentPhotos?(requestPermission?: boolean): Promise<NativeRecentPhotosResult>;

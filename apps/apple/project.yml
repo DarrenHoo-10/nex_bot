@@ -135,6 +135,7 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSSupportsLiveActivities: true
+        UIBackgroundModes: [remote-notification]
         NSUserActivityTypes: [INSendMessageIntent]
         CFBundleURLTypes:
           - CFBundleURLName: NexAgentActivity
@@ -316,7 +317,7 @@ targets:
           NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).NotificationViewController"
           NSExtensionAttributes:
-            UNNotificationExtensionCategory: nexbot.message
+            UNNotificationExtensionCategory: [nexbot.message, nexbot.approval, nexbot.reply]
             UNNotificationExtensionDefaultContentHidden: true
             UNNotificationExtensionInitialContentSizeRatio: 0.4
     settings:

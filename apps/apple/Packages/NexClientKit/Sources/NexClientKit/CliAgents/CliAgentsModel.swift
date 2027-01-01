@@ -2,23 +2,48 @@ import Foundation
 import Observation
 
 public enum CliNotificationKind: Sendable {
-    case request, waiting, question, error, reply
+    case request, waiting, decide, question, error, reply
+}
+
+/// Optional metadata accompanying a local CLI notification so iOS fallback alerts match remote pushes.
+public struct CliNotificationDetails: Equatable, Sendable {
+    public var stage: String?
+    public var request: NotificationRequestMetadata?
+    public var durationMs: Int?
+
+    public init(stage: String? = nil, request: NotificationRequestMetadata? = nil, durationMs: Int? = nil) {
+        self.stage = stage
+        self.request = request
+        self.durationMs = durationMs
+    }
 }
 
 /// Shows a local notification. The app supplies the implementation.
 public protocol CliNotifying: AnyObject {
-    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String)
-    @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind)
-    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind)
+    @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind, details: CliNotificationDetails)
 }
 
 public extension CliNotifying {
-    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
-        notify(title: title, subtitle: subtitle, body: body, key: key, kind: .request)
+    @MainActor func notify(title: String, body: String, key: CliSessionKey, kind: CliNotificationKind) {
+        notify(title: title, subtitle: nil, body: body, key: key, kind: kind, details: CliNotificationDetails())
     }
 
     @MainActor func notify(title: String, subtitle: String?, body: String, key: CliSessionKey, kind: CliNotificationKind) {
-        notify(title: title, body: body, key: key, kind: kind)
+        notify(title: title, subtitle: subtitle, body: body, key: key, kind: kind, details: CliNotificationDetails())
+    }
+
+    @MainActor func notifyRequest(title: String, subtitle: String?, body: String, key: CliSessionKey, id: String) {
+        notify(
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            key: key,
+            kind: .request,
+            details: CliNotificationDetails(
+                stage: "needs_you",
+                request: NotificationRequestMetadata(id: id, kind: "permission", quick: nil, command: nil)
+            )
+        )
     }
 }
 
@@ -274,6 +299,10 @@ public final class CliAgentsModel {
     public var onWorkspaceCleared: (@MainActor () -> Void)?
     /// Called when a session is removed/deleted from the workspace so app-level send/draft state drops it.
     public var onSessionDeleted: (@MainActor (_ key: CliSessionKey) -> Void)?
+    /// Fired when Core confirms a request card has been resolved, so the app can withdraw delivered notifications.
+    public var onRequestResolved: (@MainActor (_ key: CliSessionKey, _ id: String) -> Void)?
+    /// Fired when a session is marked seen, so the app can withdraw delivered notifications for that session.
+    public var onSessionSeen: (@MainActor (_ key: CliSessionKey) -> Void)?
     /// Parses the newest replies of a stored session off the main thread before they are shown, so opening it does not do
     /// that inside the push animation. Set by the phone app.
     @ObservationIgnored public var prepareReplies: (@Sendable ([String]) async -> Void)?
@@ -311,6 +340,7 @@ public final class CliAgentsModel {
     @ObservationIgnored private var previousRequestIds: Set<String>?
     @ObservationIgnored private var notifiedAttentionEvents: Set<String> = []
     @ObservationIgnored private var notifiedAttentionOrder: [String] = []
+    @ObservationIgnored private var workingStartedAt: [CliSessionKey: Int] = [:]
     @ObservationIgnored private var subscribed: [CliSessionKey: Int] = [:]
     private static let hotSessionLimit = 20
     private static let directoryCacheKey = "cli-dir"
@@ -452,6 +482,7 @@ public final class CliAgentsModel {
         let status: CliAccountStatus
         let continuationKey: String
         let api: CliAccountApi?
+        let agyPool: CliAgyPool?
     }
     @ObservationIgnored private var launchTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var catalogs: [String: (at: Int, catalog: CliModelCatalog)] = [:]
@@ -1387,7 +1418,7 @@ public final class CliAgentsModel {
         devices = []; sessions = []; loaded = false; loadError = nil
         requests = CliRequestStore(); queues.removeAll(); compactRequests.removeAll(); queueAnchors.removeAll(); queueRevision.removeAll(); pendingQueuePriorEchoIDs.removeAll(); telemetries.removeAll(); suggestions.removeAll()
         previousRequestIds = nil; previousStates = nil
-        notifiedAttentionEvents.removeAll(); notifiedAttentionOrder.removeAll()
+        notifiedAttentionEvents.removeAll(); notifiedAttentionOrder.removeAll(); workingStartedAt.removeAll()
         deletedKeys.removeAll(); pendingRemovals.removeAll(); pendingHides.removeAll(); removalError = nil
         setWorkbench([]); setTeams([])
         attention = nil
@@ -1648,6 +1679,7 @@ public final class CliAgentsModel {
               let token = seenTracker.begin(view, source: source ?? .explicit) else { return nil }
         let gen = seenGeneration
         let client = clientProvider()
+        onSessionSeen?(token.key)
         return Task { [weak self] in
             do {
                 try await client.markSeen(key: token.key, source: source)
@@ -2871,11 +2903,11 @@ public final class CliAgentsModel {
         }
     }
 
-    private static func changedAccountEngines(previous: [CliAccountView]?, next: [CliAccountView]) -> Set<CliEngine> {
+    internal static func changedAccountEngines(previous: [CliAccountView]?, next: [CliAccountView]) -> Set<CliEngine> {
         guard let previous else { return accountCatalogEngines }
         func fingerprint(_ list: [CliAccountView], engine: CliEngine) -> [AccountCatalogFingerprint] {
             list.filter { $0.engine == engine }
-                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey, api: $0.api) }
+                .map { AccountCatalogFingerprint(id: $0.id, isDefault: $0.isDefault, status: $0.status, continuationKey: $0.continuationKey, api: $0.api, agyPool: $0.agyPool) }
                 .sorted { $0.id < $1.id }
         }
         var changed: Set<CliEngine> = []
@@ -3554,8 +3586,37 @@ public final class CliAgentsModel {
                   rememberAttentionEvent("card:" + request.id) else { continue }
             let title = CliNotify.mobileTitle(request.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(request.mobileSubtitle)
-            let body = request.mobilePreview ?? (request.kind == .question ? "有个问题等你确认" : "有一项操作待你批准")
-            notifier.notifyRequest(title: title, subtitle: subtitle, body: body, key: request.key, id: request.id)
+            let body: String
+            if let preview = request.mobilePreview, !preview.isEmpty {
+                body = preview
+            } else {
+                switch request.kind {
+                case .secretFill: body = "请填写密钥"
+                case .secretReveal: body = "允许使用密钥吗？"
+                case .question: body = "有个问题等你确认"
+                case .permission: body = "有一项操作待你批准"
+                }
+            }
+            let normalizedKind: String = switch request.kind {
+            case .permission: "permission"
+            case .question: "question"
+            case .secretFill, .secretReveal: "secret"
+            }
+            // Safety gate: never infer quick=true; keep Core's explicit boolean only.
+            let meta = NotificationRequestMetadata(
+                id: request.id,
+                kind: normalizedKind,
+                quick: normalizedKind == "permission" && request.quick == true ? true : nil,
+                command: request.command
+            )
+            notifier.notify(
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                key: request.key,
+                kind: .request,
+                details: CliNotificationDetails(stage: "needs_you", request: meta)
+            )
             #else
             let title = shown.first { $0.key == request.key }.map(CliSessions.title) ?? "Agent 会话"
             let body = CliNotify.requestBody(request)
@@ -3571,8 +3632,24 @@ public final class CliAgentsModel {
             guard att?.workerCards.isEmpty != false else { continue }
             let title = CliNotify.mobileTitle(att?.mobileTitle)
             let subtitle = CliNotify.mobileSubtitle(att?.mobileSubtitle)
-            let waitingBody = "需要你确认一下"
-            notifier.notify(title: title, subtitle: subtitle, body: waitingBody, key: session.key, kind: .waiting)
+            let waitingBody = att?.mobilePreview ?? "需要你确认一下"
+            let attReq = att?.request.map { req in
+                NotificationRequestMetadata(
+                    id: req.id,
+                    kind: req.kind,
+                    quick: req.kind == "permission" && req.quick == true ? true : nil,
+                    command: req.command,
+                    hash: req.hash
+                )
+            }
+            notifier.notify(
+                title: title,
+                subtitle: subtitle,
+                body: waitingBody,
+                key: session.key,
+                kind: .waiting,
+                details: CliNotificationDetails(stage: "needs_you", request: attReq)
+            )
             #else
             let title = CliSessions.title(session)
             let waitingBody = "等你处理"
@@ -4030,6 +4107,7 @@ public final class CliAgentsModel {
             requestsGeneration += 1
             let before = requests
             requests.resolve(key, id, by: by)
+            onRequestResolved?(key, id)
             if requests != before {
                 scheduleBoardRefresh()
             }
@@ -4038,6 +4116,16 @@ public final class CliAgentsModel {
             let next = CliAttentionSnapshot(sessions: views, needsYou: needsYou, unread: unread)
             #if os(iOS)
             let previous = attention
+            let nowMs = Self.currentMs()
+            for view in views {
+                if view.phase == .working {
+                    if workingStartedAt[view.key] == nil {
+                        workingStartedAt[view.key] = view.since > 0 ? view.since : nowMs
+                    }
+                } else if view.phase != .done {
+                    workingStartedAt.removeValue(forKey: view.key)
+                }
+            }
             #endif
             if attention != next { attention = next }
             #if os(iOS)
@@ -4046,13 +4134,28 @@ public final class CliAgentsModel {
                     guard rememberAttentionEvent("card:" + card.id), previous != nil, notificationsOn,
                           let notifier, mobileRoot(view.key) != nil,
                           !isNotificationSuppressed(for: view.key) else { continue }
-                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle),
-                                    subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
-                                    body: card.preview, key: view.key, kind: .request)
+                    let matchingReq = view.request?.id == card.id ? view.request : nil
+                    let meta = matchingReq.map { req in
+                        NotificationRequestMetadata(
+                            id: req.id,
+                            kind: req.kind,
+                            quick: req.kind == "permission" && req.quick == true ? true : nil,
+                            command: req.command,
+                            hash: req.hash
+                        )
+                    } ?? NotificationRequestMetadata(id: card.id, kind: "permission", quick: nil, command: nil)
+                    notifier.notify(
+                        title: CliNotify.mobileTitle(view.mobileTitle),
+                        subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
+                        body: card.preview,
+                        key: view.key,
+                        kind: .request,
+                        details: CliNotificationDetails(stage: "needs_you", request: meta)
+                    )
                 }
             }
             if previous == nil {
-                for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
+                for view in views where view.phase == .asked || view.phase == .decide || view.phase == .error || view.phase == .done {
                     _ = rememberAttentionEvent("\(view.key):\(view.phase.rawValue):\(view.since)")
                 }
                 for view in mobileCompletions where view.phase == .done || view.phase == .error {
@@ -4070,18 +4173,44 @@ public final class CliAgentsModel {
                     guard !view.mobileSilent, let row = self.mobileRoot(view.key),
                           self.rememberAttentionEvent(eventID),
                           !self.isNotificationSuppressed(for: row.key) else { return }
-                    let text = view.phase == .error ? "运行出错" : view.phase == .asked ? "有个问题等你确认" : "查看最新回复"
+                    let text: String = switch view.phase {
+                    case .error: "运行出错"
+                    case .asked: "有个问题等你确认"
+                    case .decide: "需要你拍板"
+                    default: "查看最新回复"
+                    }
                     let detail = view.mobilePreview.map { preview -> String in
                         guard view.phase == .error else { return preview }
                         let hasCue = errorReasonCues.contains { preview.contains($0) }
                         return hasCue ? preview : "出错：" + preview
                     }
-                    notifier.notify(title: CliNotify.mobileTitle(view.mobileTitle),
-                                    subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
-                                    body: detail ?? text, key: row.key,
-                                    kind: view.phase == .done ? .reply : view.phase == .asked ? .question : .error)
+                    let kind: CliNotificationKind = switch view.phase {
+                    case .done: .reply
+                    case .asked: .question
+                    case .decide: .decide
+                    default: .error
+                    }
+                    let durationMs: Int?
+                    if view.phase == .done {
+                        let localStarted = self.workingStartedAt.removeValue(forKey: view.key)
+                        durationMs = view.turnDurationMs ?? localStarted.map { max(0, nowMs - $0) }
+                    } else {
+                        durationMs = nil
+                    }
+                    notifier.notify(
+                        title: CliNotify.mobileTitle(view.mobileTitle),
+                        subtitle: CliNotify.mobileSubtitle(view.mobileSubtitle),
+                        body: detail ?? text,
+                        key: row.key,
+                        kind: kind,
+                        details: CliNotificationDetails(
+                            stage: view.phase.rawValue,
+                            request: nil,
+                            durationMs: durationMs
+                        )
+                    )
                 }
-                for view in views where view.phase == .asked || view.phase == .error || view.phase == .done {
+                for view in views where view.phase == .asked || view.phase == .decide || view.phase == .error || view.phase == .done {
                     notifyView(view, true)
                 }
                 for view in mobileCompletions where view.phase == .done || view.phase == .error {

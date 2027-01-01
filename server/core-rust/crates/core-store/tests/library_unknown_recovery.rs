@@ -103,9 +103,9 @@ async fn seed_workspace(
                  (app.current_wid(),'b-other','personal','local-owner','{}','ask',1);
          INSERT INTO app.workspace_memory_settings(wid,id,enabled,version)
            VALUES(app.current_wid(),1,1,1);
-         INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,model,daily_budget,cursor_seq,updated_at)
-           VALUES(app.current_wid(),'b',1,'m',50000,0,1),
-                 (app.current_wid(),'b-other',1,'m',50000,0,1);",
+         INSERT INTO app.assistant_memory_settings(wid,bot_id,model,daily_budget,cursor_seq,updated_at)
+           VALUES(app.current_wid(),'b','m',50000,0,1),
+                 (app.current_wid(),'b-other','m',50000,0,1);",
     )
     .await;
 }

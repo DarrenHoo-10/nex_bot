@@ -488,7 +488,10 @@ impl PgWrite {
             .and_then(|v| i64::try_from(v).ok())
             .map(|v| v.clamp(0, window.saturating_mul(2)))
             .unwrap_or(0);
-        let estimate = db_tokens.saturating_add(2500).max(invoked_tokens).max(reported);
+        let estimate = db_tokens
+            .saturating_add(2500)
+            .max(invoked_tokens)
+            .max(reported);
         let pct = estimate.saturating_mul(100) / window;
         let has_topic_mark: bool = val!(
             self,
@@ -612,11 +615,22 @@ impl PgWrite {
             let at = now();
             let code = c.failure.unwrap_or(FailureCode::CompactionFailed);
             let err_class = failure_class(code);
+            if let Some(trace) = c.compact_trace {
+                eprintln!(
+                    "D08 compaction_trace stage={:?} first_text_ms={:?} stream_ms={:?} elapsed_ms={} limit_ms={} error_class={err_class}",
+                    trace.stage,
+                    trace.first_text_ms,
+                    trace.stream_ms,
+                    trace.elapsed_ms,
+                    trace.limit_ms
+                );
+            }
             // Unified lock-free foreground/background cooldown keyed by workspace/conversation/last checkpoint/strategy.
             // Uses `run.runtime` as `runtime_id` so runtime-scoped cleanup and `blocked(runtime)` stay coherent,
             // removes stale legacy `range:` rows so 30m/6h legacy timers never fight shrunken retries from the same first_entry,
             // does NOT invalidate when new tail entries are appended, and shrinks batch size after failure.
-            let last_cp: Option<String> = match c.checkpoint_id.as_deref().filter(|s| !s.is_empty()) {
+            let last_cp: Option<String> = match c.checkpoint_id.as_deref().filter(|s| !s.is_empty())
+            {
                 Some(cp) => Some(cp.to_owned()),
                 None => get!(
                     self,
@@ -846,8 +860,7 @@ impl PgWrite {
             );
             let (body, seg_json, saved_rule_rev, created_at) =
                 prepared.ok_or(CoreError::StaleFence)?;
-            if saved_rule_rev.map_or(current_rule_rev > created_at, |rev| rev != current_rule_rev)
-            {
+            if saved_rule_rev.map_or(current_rule_rev > created_at, |rev| rev != current_rule_rev) {
                 return Err(CoreError::StaleFence);
             }
             let seg_count = seg_json

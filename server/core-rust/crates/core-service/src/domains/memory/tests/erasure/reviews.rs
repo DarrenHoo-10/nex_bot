@@ -84,8 +84,8 @@ async fn withdraw_and_review(db: core_store::postgres::fixture::Database, bot: &
             INSERT INTO app.chat_copies(wid,original,copy)
                 SELECT app.current_wid(),'reply',id FROM app.message WHERE bot_id='b' AND conversation_id='copies';
             INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
-            INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq)
-                VALUES(app.current_wid(),'{bot}',1,0,90);
+            INSERT INTO app.assistant_memory_settings(wid,bot_id,updated_at,cursor_seq)
+                VALUES(app.current_wid(),'{bot}',0,90);
             INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
                 SELECT app.current_wid(),'mixed','{bot}','fact','mixed','combined text',
                    jsonb_agg(jsonb_build_object('id',id,'hash',encode(sha256(convert_to(content,'UTF8')),'hex')))::text,1,1

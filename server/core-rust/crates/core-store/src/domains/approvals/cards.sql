@@ -7,7 +7,12 @@ SELECT jsonb_build_object(
    'external_group',CASE WHEN EXISTS (SELECT FROM app.chat_external e
       WHERE e.conversation_id IN (c.conversation_id,k.root_conversation_id)) THEN 1 ELSE 0 END),
    l.body,CASE WHEN c.tool_name LIKE 'device.%' OR c.tool_name LIKE 'cli.%' THEN d.name
-               WHEN c.tool_name='connector.call' THEN m.name ELSE target.name END
+               WHEN c.tool_name='connector.call' THEN m.name ELSE target.name END,
+   CASE WHEN c.tool_name LIKE 'device.%' AND d.status<>'revoked'
+             AND pg_input_is_valid(c.arguments_json, 'jsonb')
+             AND jsonb_typeof(c.arguments_json::jsonb)='object'
+             AND NULLIF(btrim(c.arguments_json::jsonb->>'deviceId'),'') IS NOT NULL
+        THEN d.name ELSE NULL END
 FROM app.approvals a JOIN app.tool_calls c ON c.id=a.tool_call_id
 JOIN app.bots b ON b.id=c.bot_id
 LEFT JOIN app.agent_topic_children k ON k.conversation_id=c.conversation_id

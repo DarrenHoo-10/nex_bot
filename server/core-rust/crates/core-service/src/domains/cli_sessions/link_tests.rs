@@ -681,6 +681,8 @@ async fn legacy_suggestions_are_ignored_without_persisting_or_forwarding() {
 async fn seen_route_validates_origin_and_publishes_attention() {
     async fn run(db: Database) {
         let (h, _) = linked(&db).await;
+        // Attention frames are only broadcast while a session list is being viewed.
+        h.listing_subscribed();
         let mut events = h.0.events.subscribe();
         assert_eq!(
             h.change(
@@ -1647,5 +1649,7 @@ async fn failed_codex_async_answer_emits_terminal_resolution_and_closes_card() {
     .await;
 }
 
+#[path = "mobile_notify_tests.rs"]
+mod mobile_notify;
 #[path = "team_hub_tests.rs"]
 mod team_hub;

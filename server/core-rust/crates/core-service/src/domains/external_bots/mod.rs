@@ -137,6 +137,49 @@ impl Run<'_> {
         let Principal::ExternalBot(bot) = self.ctx.principal() else {
             return Err(CoreError::Forbidden);
         };
+        #[cfg(feature = "site")]
+        if crate::compose::memory_admin::dedicated(self.ctx.wid(), bot) {
+            self.state
+                .store()?
+                .read(self.ctx)
+                .await?
+                .verify_muse_worker(hash, true)
+                .await?;
+            external.signals.seen(self.ctx, hash, true);
+            let wait = clamp(&v["wait"], 0, 0, 25);
+            let after = v["after"]
+                .as_str()
+                .filter(|s| s.len() <= 64)
+                .unwrap_or_default();
+            let until = Instant::now() + Duration::from_secs(wait as u64);
+            let mut slot = None;
+            let mut ended = false;
+            loop {
+                let changed = crate::compose::platform_jobs::changed();
+                let signal =
+                    crate::compose::platform_jobs::poll(self.ctx.wid(), bot, Op::Signal, "", v)
+                        .await?;
+                if ended || wait == 0 || signal["wake"] == true && signal["token"] != after {
+                    return Ok(signal);
+                }
+                if slot.is_none() {
+                    slot = Some(external.signals.enter((self.ctx.wid(), bot.clone()))?);
+                }
+                let current = slot.as_ref().ok_or(CoreError::Internal)?;
+                ended = tokio::select! {
+                    _=self.state.shutdown.cancelled()=>return Err(CoreError::StaleFence),
+                    _=current.2.notified()=>true,
+                    _=changed=>false,
+                    _=tokio::time::sleep_until(until)=>true
+                };
+                self.state
+                    .store()?
+                    .read(self.ctx)
+                    .await?
+                    .verify_muse_worker(hash, true)
+                    .await?;
+            }
+        }
         let mut rx = self.state.store()?.subscribe();
         let first = self
             .state
@@ -406,6 +449,33 @@ impl Run<'_> {
         })))
     }
     async fn execute(&self, r: &Request, hash: Option<&str>) -> Result<ext::Response> {
+        #[cfg(feature = "site")]
+        if let Principal::ExternalBot(bot) = self.ctx.principal()
+            && crate::compose::memory_admin::dedicated(self.ctx.wid(), bot)
+        {
+            let token = hash.ok_or(CoreError::Forbidden)?;
+            self.state
+                .store()?
+                .read(self.ctx)
+                .await?
+                .verify_muse_worker(token, false)
+                .await?;
+            self.external.signals.seen(self.ctx, token, false);
+            // Authenticate the MCP envelope. The handler dispatches each inner
+            // tool via execute again and enforces the same task-only scope.
+            if r.op == Op::Mcp {
+                return Ok(ext::Response::Json(Value::Null));
+            }
+            return crate::compose::platform_jobs::poll(
+                self.ctx.wid(),
+                bot,
+                r.op,
+                &r.object,
+                &r.data,
+            )
+            .await
+            .map(ext::Response::Json);
+        }
         if matches!(r.op, Op::GroupUpload | Op::GroupRead | Op::GroupDownload) {
             let groups = self
                 .external
@@ -762,7 +832,26 @@ async fn handle(
     let output = run.execute(&r, hash.as_deref()).await?;
     if op == Op::Mcp {
         let result = match mcp::request(&r.data) {
-            Ok(Rpc::Immediate(Some(reply))) => return Ok(ok(reply)),
+            Ok(Rpc::Immediate(Some(reply))) => {
+                #[cfg(feature = "site")]
+                if let Principal::ExternalBot(bot) = ctx.principal()
+                    && crate::compose::memory_admin::dedicated(ctx.wid(), bot)
+                    && r.data["method"] == "tools/list"
+                {
+                    let mut reply = reply;
+                    let tools = reply["result"]["tools"]
+                        .as_array_mut()
+                        .ok_or(CoreError::Internal)?;
+                    tools.retain(|t| {
+                        matches!(
+                            t["name"].as_str(),
+                            Some("nex_inbox" | "nex_chat_read" | "nex_chat_send")
+                        )
+                    });
+                    return Ok(ok(reply));
+                }
+                return Ok(ok(reply));
+            }
             Ok(Rpc::Immediate(None)) => {
                 return Ok((
                     axum::http::StatusCode::ACCEPTED,

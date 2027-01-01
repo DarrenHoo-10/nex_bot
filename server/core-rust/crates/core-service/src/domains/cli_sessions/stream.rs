@@ -17,11 +17,15 @@ struct Viewer {
     id: Uuid,
     hub: Hub,
     _permit: OwnedSemaphorePermit,
+    listing: bool,
     sub: HashMap<String, bool>,
     sync_v2: std::collections::HashSet<String>,
 }
 impl Drop for Viewer {
     fn drop(&mut self) {
+        if self.listing {
+            self.hub.listing_unsubscribed();
+        }
         self.hub.close_terms(self.id);
         for key in self.sub.keys() {
             self.hub.unwatch(key)
@@ -194,6 +198,7 @@ pub(super) async fn connect(
 ) -> http::Reply {
     let hub = app.service::<Hub>()?.as_ref().clone();
     hub.bind_sync_from_state(&app);
+    hub.bind_vault_from_state(&app);
     hub.owner(&ctx, &stream.operation()).await?;
     let session = &ctx.session().ok_or(CoreError::Forbidden)?.id;
     let permit = {
@@ -211,6 +216,7 @@ pub(super) async fn connect(
         id: Uuid::new_v4(),
         hub,
         _permit: permit,
+        listing: false,
         sub: HashMap::new(),
         sync_v2: Default::default(),
     };
@@ -332,7 +338,7 @@ impl Viewer {
         let page = tx.cli_page(key, None, compact, c).await?;
         let mut frames = partition(initial(key, page, None)?)?;
         frames.extend(partition(
-            json!({"type":"requests","key":key,"requests":tx.cli_requests(Some(key),c).await?}),
+            json!({"type":"requests","key":key,"requests":self.hub.requests_for_client(&mut tx, Some(key)).await?}),
         )?);
         if let Ok(q) = tx.cli_queue(key, c).await {
             frames.extend(partition(json!({"type":"queue","queue":q}))?);
@@ -447,7 +453,13 @@ impl Viewer {
                 Ok(vec![])
             }
             "sub.list" => {
-                *listing = true;
+                if !*listing {
+                    *listing = true;
+                    if !self.listing {
+                        self.listing = true;
+                        h.listing_subscribed();
+                    }
+                }
                 let sessions = h.sessions(ctx, None).await?;
                 let devices = h.devices(ctx).await?;
                 let mut tx = h.0.store.read(ctx).await?;
@@ -464,9 +476,9 @@ impl Viewer {
                 frames.extend(partition(
                     json!({"type":"list","sessions":sessions,"devices":devices}),
                 )?);
-                frames.extend(partition(tx.cli_attention().await?)?);
+                frames.extend(partition(h.attention_snapshot_tx(&mut tx, true).await?)?);
                 let mut groups = std::collections::BTreeMap::<String, Vec<Value>>::new();
-                for card in tx.cli_requests(None, &h.0.cipher).await? {
+                for card in h.requests_for_client(&mut tx, None).await? {
                     groups
                         .entry(string(&card, "key")?.to_owned())
                         .or_default()
@@ -521,7 +533,7 @@ impl Viewer {
                     h.watch_key(key, tx.cli_history_epoch(key).await?)?;
                 }
                 let mut frames = partition(initial(key, page, v.get("known"))?)?;
-                frames.extend(partition(json!({"type":"requests","key":key,"requests":tx.cli_requests(Some(key),&h.0.cipher).await?}))?);
+                frames.extend(partition(json!({"type":"requests","key":key,"requests":h.requests_for_client(&mut tx, Some(key)).await?}))?);
                 if let Ok(q) = tx.cli_queue(key, &h.0.cipher).await {
                     frames.extend(partition(json!({"type":"queue","queue":q}))?)
                 }
@@ -538,6 +550,7 @@ pub(super) async fn subscribe_once(hub: &Hub, key: &str, compact: bool) -> Resul
         id: Uuid::new_v4(),
         hub: hub.clone(),
         _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        listing: false,
         sub: Default::default(),
         sync_v2: Default::default(),
     };
@@ -561,6 +574,7 @@ pub(super) async fn stream_input(
         id: Uuid::new_v4(),
         hub: hub.clone(),
         _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        listing: false,
         sub: Default::default(),
         sync_v2: Default::default(),
     };

@@ -72,16 +72,16 @@ fn rule_label(action: &str, target: &str, operation: &str, name: Option<&str>) -
 }
 
 impl PgRead {
-    pub async fn state_approval_cards(&mut self, key: &VaultKey) -> Result<Vec<Value>> {
+    pub async fn state_approval_cards(&mut self, key: &VaultKey) -> Result<Vec<(Value, Option<String>)>> {
         owner(self.context())?;
         let cards =
-            sqlx::query_as::<_, (Value, Option<String>, Option<String>)>(include_str!("cards.sql"))
+            sqlx::query_as::<_, (Value, Option<String>, Option<String>, Option<String>)>(include_str!("cards.sql"))
                 .fetch_all(self.connection())
                 .await
                 .map_err(db_error)?;
         cards
             .into_iter()
-            .map(|(mut card, hint, name)| {
+            .map(|(mut card, hint, name, device_name)| {
                 if let Some(raw) = hint
                     && let Some(reason) = review::review_reason(key, &raw)?
                 {
@@ -130,7 +130,7 @@ impl PgRead {
                 };
                 card["remember_label"] = json!(label);
                 card["remember_disabled"] = json!(disabled);
-                Ok(card)
+                Ok((card, device_name))
             })
             .collect()
     }

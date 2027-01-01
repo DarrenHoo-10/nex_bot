@@ -6,6 +6,8 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 mod approval;
+mod attention;
+pub use attention::*;
 mod auto_context;
 pub use auto_context::{
     AutoContextSession, ClaimAutoContext, FirstSendPrefix, QueueAutoContextCandidate,
@@ -537,6 +539,8 @@ mod pastes;
 mod proofs;
 pub use pastes::paste_layout;
 
+#[cfg(all(test, feature = "test-support"))]
+mod mobile_notify_tests;
 #[cfg(all(test, feature = "test-support"))]
 mod permission_lookup_tests;
 #[cfg(all(test, feature = "test-support"))]

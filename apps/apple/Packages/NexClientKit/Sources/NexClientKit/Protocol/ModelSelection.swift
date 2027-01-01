@@ -34,7 +34,14 @@ public struct ModelVisibility: Sendable, Hashable, Codable {
 /// `memory/summary` and `memory/settings`: the account-wide long-term memory switch, the memory model
 /// (empty follows the account default model), the backup model (empty: none) and lifetime memory token usage.
 public struct MemorySummary: Sendable, Hashable, Codable {
+    public struct KnowledgeQueue: Sendable, Hashable, Codable {
+        public let pending, running, received, unknown: Int
+        public let lastFinished: Int64?
+    }
+    public var knowledgeQueue: KnowledgeQueue?
+    public var allowPlatformMuse = false
     public struct PlatformMemory: Sendable, Hashable, Codable {
+        public var muse: Bool? = nil
         public let available: Bool
         public let label: String?
         public let model: String?
@@ -78,6 +85,8 @@ public struct MemorySummary: Sendable, Hashable, Codable {
         incomplete = c.lenient(.init("incomplete"))?.boolValue ?? false
         botLatency = c.lenient(.init("botLatency"))
         memoryModelSource = c.lenient(.init("memoryModelSource"))?.stringValue ?? "custom"
+        knowledgeQueue = try? c.decodeIfPresent(KnowledgeQueue.self, forKey: .init("knowledgeQueue"))
+        allowPlatformMuse = (try? c.decode(Bool.self, forKey: .init("allowPlatformMuse"))) ?? false
         platformMemory = try? c.decodeIfPresent(PlatformMemory.self, forKey: .init("platformMemory"))
     }
     public func encode(to encoder: Encoder) throws {
@@ -90,6 +99,8 @@ public struct MemorySummary: Sendable, Hashable, Codable {
         try c.encode(totalTokens, forKey: .init("totalTokens")); try c.encode(incomplete, forKey: .init("incomplete"))
         try c.encodeIfPresent(botLatency, forKey: .init("botLatency"))
         try c.encode(memoryModelSource, forKey: .init("memoryModelSource"))
+        try c.encodeIfPresent(knowledgeQueue, forKey: .init("knowledgeQueue"))
+        try c.encode(allowPlatformMuse, forKey: .init("allowPlatformMuse"))
         try c.encodeIfPresent(platformMemory, forKey: .init("platformMemory"))
     }
     /// "1,234" or "≥ 1,234" when ``incomplete``.
@@ -109,7 +120,7 @@ struct ModelVisibilityBody: Encodable {
         try c.encode(version, forKey: .init("version"))
     }
 }
-struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let organizerBotId: String?; let memoryModelSource: String?; let version: Int }
+struct MemorySettingsBody: Encodable { let enabled: Bool; let model: String?; let modelConnectionId: String?; let fallbackModel: String?; let fallbackConnectionId: String?; let organizerBotId: String?; let memoryModelSource: String?; let allowPlatformMuse: Bool?; let version: Int }
 
 extension CoreClient {
     /// `POST /api/bots/model`. An empty model follows the selected provider's default for new tasks.
@@ -128,7 +139,7 @@ extension CoreClient {
     public func memorySummary() async throws -> MemorySummary { try await post("/api/memory/summary", body: EmptyBody()) }
     /// `POST /api/memory/settings` (owner only). `model == nil` keeps the stored memory model; `""` follows the default model.
     /// `fallbackModel == nil` keeps the stored backup model; `""` removes it. The same goes for `organizerBotId`.
-    public func saveMemorySettings(enabled: Bool, model: String?, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, memoryModelSource: String? = nil, version: Int) async throws -> MemorySummary {
-        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId, memoryModelSource: memoryModelSource, version: version))
+    public func saveMemorySettings(enabled: Bool, model: String?, modelConnectionId: String? = nil, fallbackModel: String? = nil, fallbackConnectionId: String? = nil, organizerBotId: String? = nil, memoryModelSource: String? = nil, allowPlatformMuse: Bool? = nil, version: Int) async throws -> MemorySummary {
+        try await post("/api/memory/settings", body: MemorySettingsBody(enabled: enabled, model: model, modelConnectionId: modelConnectionId, fallbackModel: fallbackModel, fallbackConnectionId: fallbackConnectionId, organizerBotId: organizerBotId, memoryModelSource: memoryModelSource, allowPlatformMuse: allowPlatformMuse, version: version))
     }
 }

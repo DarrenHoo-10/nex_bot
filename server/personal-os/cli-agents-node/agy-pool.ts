@@ -430,14 +430,18 @@ export async function registerAgyPool(
   return { gatewayUrl: base, machineId: row.machine_id, machineToken: row.machine_token };
 }
 
+function stripUtf8Bom(text: string): string {
+  return text.replace(/^\uFEFF/, "");
+}
+
 /** Read-only inspection of `~/.config/agy-rotate-client/` on this machine. Never mutates it. */
 export async function readImportedAgyPool(home: string): Promise<AgyPoolRegistration | null> {
   const root = path.join(home, ".config", "agy-rotate-client");
   try {
-    const raw = JSON.parse(await readFile(path.join(root, "config.json"), "utf8")) as Record<string, unknown>;
+    const raw = JSON.parse(stripUtf8Bom(await readFile(path.join(root, "config.json"), "utf8"))) as Record<string, unknown>;
     const gatewayUrl = validateAgyPoolGatewayUrl(typeof raw.server === "string" ? raw.server : "");
     const machineId = typeof raw.machine_id === "string" ? raw.machine_id.trim() : "";
-    const machineToken = (await readFile(path.join(root, "machine.token"), "utf8")).trim();
+    const machineToken = stripUtf8Bom(await readFile(path.join(root, "machine.token"), "utf8")).trim();
     if (!machineId || !machineToken) return null;
     return { gatewayUrl, machineId, machineToken };
   } catch {
@@ -453,7 +457,7 @@ export async function saveAgyPoolToken(file: string, registration: AgyPoolRegist
 
 export async function loadAgyPoolToken(file: string): Promise<AgyPoolRegistration | null> {
   try {
-    const value = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+    const value = JSON.parse(stripUtf8Bom(await readFile(file, "utf8"))) as Record<string, unknown>;
     if (typeof value.gatewayUrl !== "string" || typeof value.machineId !== "string" || typeof value.machineToken !== "string") return null;
     return {
       gatewayUrl: validateAgyPoolGatewayUrl(value.gatewayUrl),

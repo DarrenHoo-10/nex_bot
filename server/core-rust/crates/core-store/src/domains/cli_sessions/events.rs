@@ -18,6 +18,70 @@ fn sanitize_turn_digest(t: &Value) -> Cow<'_, Value> {
     Cow::Owned(cleaned)
 }
 impl PgWrite {
+    async fn is_automated_turn(
+        &mut self,
+        key: &str,
+        prev_turn_ended_at: Option<i64>,
+    ) -> Result<bool> {
+        let op: Option<(String, i64, String)> = sqlx::query_as(
+            "SELECT created_by, created_at, args_json
+             FROM app.cli_agent_ops
+             WHERE wid = app.current_wid() AND session_key = $1
+               AND op IN ('send', 'steer') AND status <> 'failed'
+             ORDER BY created_at DESC, legacy_seq DESC
+             LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some((actor, created_at, args_json)) = op
+            && prev_turn_ended_at.is_none_or(|prev| created_at >= prev)
+        {
+            if let Some(run_id) = actor
+                .strip_prefix("team:")
+                .and_then(|s| s.strip_suffix(":lead"))
+                .filter(|id| !id.is_empty())
+            {
+                let lead_run: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM app.cli_team_runs
+                       WHERE wid = app.current_wid() AND id = $1 AND lead_key = $2
+                         AND (status = 'active'
+                              OR (status = 'finished'
+                                  AND COALESCE(finished_at, updated_at) >= $3))
+                     )",
+                )
+                .bind(run_id)
+                .bind(key)
+                .bind(created_at)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                if lead_run {
+                    return Ok(false);
+                }
+            }
+            return Ok(!recovery::human_op(&actor, Some(&args_json)));
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM app.cli_team_workers
+               WHERE wid = app.current_wid() AND session_key = $1
+             ) OR EXISTS (
+               SELECT 1 FROM app.cli_team_worker_pool
+               WHERE wid = app.current_wid() AND session_key = $1
+             ) OR EXISTS (
+               SELECT 1 FROM app.bot_cli_dispatches
+               WHERE wid = app.current_wid() AND session_key = $1 AND status = 'running'
+             )",
+        )
+        .bind(key)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn cli_event(
         &mut self,
         key: &str,
@@ -122,11 +186,27 @@ impl PgWrite {
  VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7) ON CONFLICT(wid,session_key,turn_id) DO UPDATE SET started_at=$3,ended_at=$4,outcome=$5,digest_json=$6,updated_at=$7 WHERE old.outcome='open' OR excluded.outcome<>'open'")
  .bind(key).bind(field(t,"turnId")?).bind(start).bind(end).bind(outcome).bind(cipher.encrypt_json(digest.as_ref())?).bind(now).execute(self.connection()).await.map_err(db_error)?;
                 }
+                let _ = self.backfill_turn_reply(key, cipher).await?;
             }
             "cli.turn" => {
                 let reason = field(v, "reason")?;
                 if !matches!(reason, "end" | "error" | "interrupted") {
                     return Err(CoreError::Invalid);
+                }
+                let ended_at = counter(&v["endedAt"])?;
+                let existing: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+                    "SELECT turn_ended_at, turn_device_ended_at
+                     FROM app.cli_session_attention
+                     WHERE wid = app.current_wid() AND session_key = $1",
+                )
+                .bind(key)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?;
+                let prev_turn_ended_at = existing.and_then(|(t, _)| t);
+                let prev_device_end = existing.and_then(|(_, d)| d);
+                if prev_device_end == Some(ended_at) {
+                    return Ok(None);
                 }
                 let error = v["error"].as_str().filter(|s| !s.is_empty()).map(|s| {
                     let mut len = 0;
@@ -137,15 +217,25 @@ impl PgWrite {
                         })
                         .collect::<String>()
                 });
-                // Only positively attributed human turns are mobile-eligible.
-                let human=sqlx::query_scalar::<_,bool>("SELECT status='succeeded' AND (created_by='user' OR coalesce(args_json::jsonb->>'human','')='true')
-                    AND coalesce(args_json::jsonb->>'turn','')=$2 FROM app.cli_agent_ops
-                    WHERE wid=app.current_wid() AND session_key=$1 AND op IN ('send','steer','start','continue')
-                    ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
-                    .bind(key).bind(counter(&v["turn"])?.to_string()).fetch_optional(self.connection()).await.map_err(db_error)?.unwrap_or(false);
-                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot)
- VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8,$9) ON CONFLICT(wid,session_key) DO UPDATE SET phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8,turn_by_bot=$9 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
- .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(counter(&v["endedAt"])?).bind(reason).bind(error).bind(i64::from(!human)).execute(self.connection()).await.map_err(db_error)?;
+                // Mirror legacy `isAutomatedTurn`: terminal-initiated turns on
+                // main sessions and lead summaries notify; Bot/team/supervisor/
+                // secret-wakeup/core/worker turns do not.
+                let automated = self.is_automated_turn(key, prev_turn_ended_at).await?;
+                let (asked, reply_enc) = if reason == "end" {
+                    if let Some(extracted) = self
+                        .extract_turn_reply(key, ended_at, prev_device_end, now, cipher)
+                        .await?
+                    {
+                        (extracted.asked, Some(cipher.encrypt(&extracted.text)?))
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                };
+                sqlx::query("INSERT INTO app.cli_session_attention AS old(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,asked,reply)
+ VALUES(app.current_wid(),$1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(wid,session_key) DO UPDATE SET workspace_id=CASE WHEN old.workspace_id='' THEN excluded.workspace_id ELSE old.workspace_id END,owner_user_id=CASE WHEN old.owner_user_id='' THEN excluded.owner_user_id ELSE old.owner_user_id END,phase=$4,phase_since=$5,turn_ended_at=$5,turn_device_ended_at=$6,turn_reason=$7,turn_error=$8,turn_by_bot=$9,asked=$10,reply=$11 WHERE old.turn_device_ended_at IS NULL OR old.turn_device_ended_at<$6")
+ .bind(key).bind(workspace).bind(owner).bind(if reason=="error"{"error"}else{"done"}).bind(now).bind(ended_at).bind(reason).bind(error).bind(i64::from(automated)).bind(asked).bind(reply_enc).execute(self.connection()).await.map_err(db_error)?;
                 self.notify_push_activity();
             }
             _ => return Err(CoreError::Invalid),
@@ -153,8 +243,22 @@ impl PgWrite {
         Ok(None)
     }
     pub async fn cli_hold_request(&mut self, key: &str, id: &str, held: bool) -> Result<()> {
-        sqlx::query("UPDATE app.cli_agent_requests SET team_held=$3 WHERE wid=app.current_wid() AND session_key=$1 AND id=$2 AND status='pending' AND team_held<>$3 AND tool NOT LIKE 'nexbot:%'")
+        let res = sqlx::query("UPDATE app.cli_agent_requests SET team_held=$3 WHERE wid=app.current_wid() AND session_key=$1 AND id=$2 AND status='pending' AND team_held<>$3 AND tool NOT LIKE 'nexbot:%'")
             .bind(key).bind(id).bind(held).execute(self.connection()).await.map_err(db_error)?;
+        if res.rows_affected() == 1 {
+            let now = now_ms();
+            if held {
+                self.queue_withdraw("request", id, now).await?;
+            } else {
+                self.queue_apple_if_enabled(
+                    &format!("card:{id}"),
+                    crate::domains::sync_push::Audience::Cli,
+                    now,
+                )
+                .await?;
+            }
+            self.notify_push_activity();
+        }
         Ok(())
     }
     pub async fn cli_held_requests(&mut self, device: &str) -> Result<Vec<(String, String)>> {
@@ -162,9 +266,13 @@ impl PgWrite {
           .bind(device).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_expire(&mut self) -> Result<Vec<(String, String)>> {
+        let now = now_ms();
         let expired: Vec<(String, String)> = sqlx::query_as("UPDATE app.cli_agent_requests SET status='expired',decided_by='timeout' WHERE wid=app.current_wid() AND id IN(SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending' AND expires_at<=$1 ORDER BY expires_at,id LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING session_key,id")
- .bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)?;
+ .bind(now).fetch_all(self.connection()).await.map_err(db_error)?;
         if !expired.is_empty() {
+            for (_, id) in &expired {
+                self.queue_withdraw("request", id, now).await?;
+            }
             self.notify_push_activity();
         }
         Ok(expired)
@@ -216,6 +324,10 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         if !closed.is_empty() {
+            let now = now_ms();
+            for (_, id, _) in &closed {
+                self.queue_withdraw("request", id, now).await?;
+            }
             self.cli_card_closed();
         }
         Ok(closed)
@@ -253,6 +365,7 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         if resolved.is_some() {
+            self.queue_withdraw("request", id, now_ms()).await?;
             self.cli_card_closed();
         }
         Ok(resolved)
@@ -296,9 +409,44 @@ impl PgWrite {
                 if all {
                     sqlx::query("UPDATE app.cli_session_attention SET seen_at=$1 WHERE wid=app.current_wid() AND seen_at<$1")
                         .bind(now).execute(self.connection()).await.map_err(db_error)?;
+                    self.queue_withdraw_all_sessions(now).await?;
                 } else {
+                    let key = field(b, "key")?;
+                    let skip_withdraw = if source == "desktop-auto" {
+                        // Mirror cli_mobile_seen: desktop-auto within the 20s grace window
+                        // does not withdraw mobile notifications for non-asked completions.
+                        let in_grace: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(
+                               SELECT 1 FROM app.cli_mobile_pending
+                               WHERE wid=app.current_wid() AND session_key=$1
+                                 AND desktop_seen AND due_at>$2
+                             ) OR EXISTS(
+                               SELECT 1 FROM app.cli_session_attention a
+                               WHERE a.wid=app.current_wid() AND a.session_key=$1
+                                 AND a.turn_ended_at IS NOT NULL
+                                 AND a.turn_ended_at + 20000 > $2
+                                 AND NOT COALESCE(a.asked, false)
+                                 AND NOT EXISTS(
+                                   SELECT 1 FROM app.cli_agent_requests r
+                                   WHERE r.wid=a.wid AND r.session_key=a.session_key
+                                     AND r.kind='question' AND r.status='pending'
+                                 )
+                             )",
+                        )
+                        .bind(key)
+                        .bind(now)
+                        .fetch_one(self.connection())
+                        .await
+                        .map_err(db_error)?;
+                        in_grace
+                    } else {
+                        false
+                    };
                     sqlx::query("UPDATE app.cli_session_attention SET seen_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND seen_at<$2")
-                        .bind(field(b,"key")?).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                        .bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+                    if !skip_withdraw {
+                        self.queue_withdraw("session", key, now).await?;
+                    }
                 }
                 self.notify_push_activity();
             }
@@ -314,9 +462,17 @@ impl PgWrite {
                 if ids.is_empty() || ids.iter().any(|k| session_key(k).is_none()) {
                     return Err(CoreError::Invalid);
                 }
-                let count=sqlx::query("UPDATE app.cli_agent_sessions SET hidden=$2 WHERE wid=app.current_wid() AND key=ANY($1)").bind(ids).bind(i64::from(b["hidden"].as_bool().ok_or(CoreError::Invalid)?)).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+                let hidden = b["hidden"].as_bool().ok_or(CoreError::Invalid)?;
+                let count=sqlx::query("UPDATE app.cli_agent_sessions SET hidden=$2 WHERE wid=app.current_wid() AND key=ANY($1)").bind(&ids).bind(i64::from(hidden)).execute(self.connection()).await.map_err(db_error)?.rows_affected();
                 if count == 0 {
                     return Err(CoreError::NotFound);
+                }
+                if hidden {
+                    sqlx::query("DELETE FROM app.cli_mobile_pending WHERE wid=app.current_wid() AND session_key=ANY($1)")
+                        .bind(&ids).execute(self.connection()).await.map_err(db_error)?;
+                    for key in &ids {
+                        self.queue_withdraw("session", key, now).await?;
+                    }
                 }
                 self.notify_push_activity();
                 if b.get("keys").is_some() {
@@ -470,6 +626,16 @@ impl<M> PgTx<M> {
         key: Option<&str>,
         cipher: &WorkspaceCipher,
     ) -> Result<Vec<Value>> {
+        self.cli_requests_with_masks(key, cipher, &core_domain::domains::vault::Masks::default())
+            .await
+    }
+
+    pub async fn cli_requests_with_masks(
+        &mut self,
+        key: Option<&str>,
+        cipher: &WorkspaceCipher,
+        masks: &core_domain::domains::vault::Masks,
+    ) -> Result<Vec<Value>> {
         let now = now_ms();
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.cli_agent_requests r WHERE wid=app.current_wid() AND status='pending' AND NOT team_held AND expires_at>$1 AND ($2::text IS NULL OR session_key=$2)
           AND NOT EXISTS(SELECT FROM app.approval_reviews a WHERE (a.wid,a.source,a.request_id)=(r.wid,split_part(r.session_key,':',2),r.id) AND a.deadline>$1) ORDER BY created_at,id LIMIT 500").bind(now).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
@@ -500,6 +666,7 @@ impl<M> PgTx<M> {
                 a_ts.cmp(&b_ts).then_with(|| a_id.cmp(b_id))
             });
         }
+        self.enrich_requests_mobile(&mut views, masks).await?;
         Ok(views)
     }
     pub async fn cli_view(&mut self, id: &str) -> Result<Value> {
@@ -581,10 +748,15 @@ impl<M> PgTx<M> {
 
 impl PgWrite {
     pub async fn cli_close_orphans(&mut self, device: &str) -> Result<Vec<(String, String)>> {
-        sqlx::query_as("UPDATE app.cli_agent_requests r SET status='resolved',decided_by='gone'
+        let closed: Vec<(String, String)> = sqlx::query_as("UPDATE app.cli_agent_requests r SET status='resolved',decided_by='gone'
             WHERE r.wid=app.current_wid() AND r.status='pending' AND split_part(r.session_key,':',1)=$1
             AND NOT EXISTS(SELECT FROM app.cli_agent_sessions s WHERE s.wid=r.wid AND s.key=r.session_key)
-            RETURNING session_key,id").bind(device).fetch_all(self.connection()).await.map_err(db_error)
+            RETURNING session_key,id").bind(device).fetch_all(self.connection()).await.map_err(db_error)?;
+        let now = now_ms();
+        for (_, id) in &closed {
+            self.queue_withdraw("request", id, now).await?;
+        }
+        Ok(closed)
     }
 }
 
@@ -596,12 +768,14 @@ impl PgWrite {
         choice: &Value,
         c: &WorkspaceCipher,
     ) -> Result<()> {
+        let now = now_ms();
         let n=sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot',decision_json=$3
             WHERE wid=app.current_wid() AND id=$1 AND session_key=$2 AND tool='nexbot:triage' AND status='pending' AND expires_at>$4")
-            .bind(id).bind(key).bind(c.encrypt_json(choice)?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            .bind(id).bind(key).bind(c.encrypt_json(choice)?).bind(now).execute(self.connection()).await.map_err(db_error)?;
         if n.rows_affected() != 1 {
             return Err(CoreError::Conflict);
         }
+        self.queue_withdraw("request", id, now).await?;
         Ok(())
     }
 }

@@ -24,6 +24,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 class NexBotApp : Application() {
     internal val phoneAccess by lazy { com.nexorai.nexbot.phone.PhoneAccess(this, repository) }
     private lateinit var cliNotificationMonitor: CliNotificationMonitor
+    internal lateinit var notifier: NotificationNotifier
+        private set
     lateinit var repository: Repository
         private set
 
@@ -32,7 +34,7 @@ class NexBotApp : Application() {
         CrashLog.install(this)
         NotificationNotifier.createChannel(this)
         val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CrashLog.handler(this, "repository"))
-        val notifier = NotificationNotifier(this)
+        notifier = NotificationNotifier(this)
         repository = Repository(
             store = PrefsConnectionStore(this, KeystoreSecretBox()),
             notifier = notifier,

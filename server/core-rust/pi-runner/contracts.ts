@@ -91,6 +91,13 @@ export interface WorkerEvent {
   segments?: SummarySegment[];
   ruleRevision?: number;
   decisionReason?: string;
+  compactTrace?: {
+    stage: "stream" | "first_text_timeout" | "idle_timeout" | "total_timeout" | "finish" | "segment" | "merge" | "coverage" | "reduction";
+    firstTextMs?: number;
+    streamMs?: number;
+    elapsedMs: number;
+    limitMs: number;
+  };
   // Staged latency metadata (monotonic ms, metadata-only).
   firstValidTextMs?: number;
   contextPrepMs?: number;

@@ -491,7 +491,13 @@ impl Hub {
                 let frame = core_store::domains::cli_sessions::PreparedDirectory::parse(d, v)?;
                 let team = self.0.teams.get().filter(|_| v["full"] == true);
                 let mut tx = self.write(job, &self.call()).await?;
-                let removes = tx.apply_directory_frame(frame, socket).await?;
+                let (workspace, owner) = self
+                    .gateway()
+                    .map(|g| (g.owner.workspace.clone(), g.owner.user.clone()))
+                    .unwrap_or_default();
+                let removes = tx
+                    .apply_directory_frame(frame, socket, &workspace, &owner)
+                    .await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
                 let mut full = None;
                 let mut repaired = vec![];
@@ -674,15 +680,12 @@ impl Hub {
                     if !initial && upserts.is_empty() && removes.is_empty() {
                         return Ok(());
                     }
-                    if !upserts.is_empty() {
-                        let _ = self.enrich_session_list(job, &mut upserts).await;
-                    }
-                    let mut delta =
-                        json!({"type":"list.delta","upserts":upserts,"removes":removes});
-                    if initial && let Ok(devices) = self.devices(job).await {
-                        delta["devices"] = json!(devices);
-                    }
-                    self.emit(delta);
+                    let devices = if initial {
+                        self.devices(job).await.ok()
+                    } else {
+                        None
+                    };
+                    self.emit_list_delta(job, upserts, removes, devices).await;
                     if initial {
                         self.send_team_config(d, socket).await?;
                     }
@@ -775,7 +778,7 @@ impl Hub {
                         // A definitive refusal can reopen an uncertain answer.
                         self.overview_mark_requests_dirty();
                         if let Ok(mut read) = self.0.store.read(job).await
-                            && let Ok(rows) = read.cli_requests(Some(&key), &self.0.cipher).await
+                            && let Ok(rows) = self.requests_for_client(&mut read, Some(&key)).await
                         {
                             if let Some(lane) = approvals.as_ref() {
                                 lane.resolved.publish(self, &key, rows, Some(&id))?;
@@ -831,9 +834,8 @@ impl Hub {
                                     Some(next)
                                 })
                         };
-                        if let Some(mut view) = updated {
-                            let _ = self.enrich_session_list(job, std::slice::from_mut(&mut view)).await;
-                            self.emit(json!({"type":"list.delta","upserts":[view],"removes":[]}));
+                        if let Some(view) = updated {
+                            self.emit_list_delta(job, vec![view], vec![], None).await;
                         }
                     }
                     if status == "succeeded"
@@ -1226,7 +1228,7 @@ impl Hub {
         let requests = if held {
             None
         } else {
-            Some(tx.cli_requests(Some(key), &self.0.cipher).await?)
+            Some(self.requests_for_client(&mut tx, Some(key)).await?)
         };
         let committed = tx.commit().await.map(|_| ());
         #[cfg(test)]
@@ -1250,12 +1252,8 @@ impl Hub {
                 // Verify an ambiguous COMMIT by id before retrying creation.
                 // A duplicate input alone must never cause a second broadcast.
                 requests = retry_connected!(self, d, socket, None, async {
-                    self.0
-                        .store
-                        .read(job)
-                        .await?
-                        .cli_requests(Some(key), &self.0.cipher)
-                        .await
+                    let mut read = self.0.store.read(job).await?;
+                    self.requests_for_client(&mut read, Some(key)).await
                 })?;
                 if !requests.iter().any(|row| row["id"] == id) {
                     return Err(error);

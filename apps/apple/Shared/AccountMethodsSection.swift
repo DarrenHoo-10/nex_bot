@@ -91,17 +91,25 @@ private struct AccountLinkSheet: View {
     @Environment(\.dismiss) private var dismiss
     private enum Step {
         case verify
+        case starting
         case sms(AccountLink)
         case browser(AccountLink)
         case ready(AccountLink, String)
     }
-    @State private var step = Step.verify
-    @State private var password = ""
+    @State private var step: Step
     @State private var phone = ""
     @State private var code = ""
     @State private var busy = false
     @State private var errorText: String?
     @State private var browser = BrowserSignIn()
+
+    init(workspace: WorkspaceStore, provider: AccountProvider, email: String, linked: @escaping () -> Void) {
+        self.workspace = workspace
+        self.provider = provider
+        self.email = email
+        self.linked = linked
+        _step = State(initialValue: provider == .phone ? .verify : .starting)
+    }
 
     var body: some View {
         #if os(iOS)
@@ -126,6 +134,9 @@ private struct AccountLinkSheet: View {
             switch step {
             case .verify:
                 verifyFields
+            case .starting:
+                ProgressView("正在准备 \(provider.title) 授权…")
+                    .frame(maxWidth: .infinity).task { await startBrowser() }
             case .sms(let link):
                 smsFields(link)
             case .browser(let link):
@@ -139,11 +150,10 @@ private struct AccountLinkSheet: View {
         }
         .padding(24).tint(Theme.brand).controlSize(.large).textFieldStyle(.roundedBorder)
         .disabled(busy)
-        .onDisappear { browser.cancel(); password = ""; code = "" }
+        .onDisappear { browser.cancel(); code = "" }
     }
 
     @ViewBuilder private var verifyFields: some View {
-        SecureField("当前账号密码", text: $password).textContentType(.password)
         if provider == .phone {
             HStack {
                 Text("+86").foregroundStyle(Theme.muted)
@@ -152,9 +162,14 @@ private struct AccountLinkSheet: View {
                     .keyboardType(.phonePad).textContentType(.telephoneNumber)
                     #endif
             }
+            primary("获取验证码", action: start)
+                .disabled(number.isEmpty)
+        } else {
+            primary("前往 \(provider.title) 授权") {
+                errorText = nil
+                step = .starting
+            }
         }
-        primary(provider == .phone ? "验证并获取验证码" : "验证并继续", action: start)
-            .disabled(password.isEmpty || (provider == .phone && number.isEmpty))
     }
 
     @ViewBuilder private func smsFields(_ link: AccountLink) -> some View {
@@ -183,20 +198,31 @@ private struct AccountLinkSheet: View {
     private var otp: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func restart(_ message: String? = nil) {
-        password = ""; code = ""; errorText = message; step = .verify
+        code = ""; errorText = message; step = .verify
     }
 
     private func start() {
-        guard !busy, !password.isEmpty else { return }
-        let secret = password, target = number
+        guard !busy, provider == .phone, !number.isEmpty else { return }
+        let target = number
         busy = true; errorText = nil
         Task {
             defer { busy = false }
             do {
-                let link = try await workspace.client.startAccountLink(provider, password: secret, phone: target)
-                password = ""
-                step = provider == .phone ? .sms(link) : .browser(link)
+                let link = try await workspace.client.startAccountLink(provider, phone: target)
+                step = .sms(link)
             } catch { report(error) }
+        }
+    }
+
+    private func startBrowser() async {
+        busy = true; errorText = nil
+        defer { busy = false }
+        do {
+            let link = try await workspace.client.startAccountLink(provider)
+            guard !Task.isCancelled else { return }
+            step = .browser(link)
+        } catch {
+            if !Task.isCancelled { restart(); report(error) }
         }
     }
 
@@ -263,9 +289,7 @@ private struct AccountLinkSheet: View {
         case 400:
             if case .sms = step { errorText = hasServerMessage ? raw : "验证码不正确，请重新输入" }
             else if case .verify = step {
-                let shown = hasServerMessage ? raw : "当前账号密码不正确，请重新输入"
-                errorText = shown
-                if failure.code == "wrong_password" || shown.contains("密码") { password = "" }
+                errorText = hasServerMessage ? raw : (provider == .phone ? "请输入正确的手机号" : "授权未完成，请重试")
             }
             else { restart(failure.message) }
         default: errorText = failure.message

@@ -25,7 +25,11 @@
 		<key>NSExtensionAttributes</key>
 		<dict>
 			<key>UNNotificationExtensionCategory</key>
-			<string>nexbot.message</string>
+			<array>
+				<string>nexbot.message</string>
+				<string>nexbot.approval</string>
+				<string>nexbot.reply</string>
+			</array>
 			<key>UNNotificationExtensionDefaultContentHidden</key>
 			<true/>
 			<key>UNNotificationExtensionInitialContentSizeRatio</key>

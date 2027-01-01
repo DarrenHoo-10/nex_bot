@@ -1,7 +1,7 @@
 // API accounts: a CLI pointed at a custom endpoint with a key instead of a sign-in.
 // The key lives in one private file on this computer. The database, Core and other devices only see the
 // endpoint, the model and the key's last characters.
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { lstat, mkdir, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { isCliModel, supportsCliApi, type CliAccountApi, type CliAccountEngine } from "../../../shared/cli-agents.ts";
@@ -17,10 +17,43 @@ export interface AccountApiSecret {
 }
 
 const SECRET_FILE = "api.json";
+const BUSY_FS_ERROR_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+/** Short backoff delays for transient Windows file locks (antivirus / search indexer). Total: 1350ms. */
+const REMOVE_RETRY_DELAYS_MS = [50, 100, 200, 400, 600] as const;
 const CHECK_TIMEOUT_MS = 6_000;
 const CHECK_BODY_LIMIT = 1024 * 1024;
 const MAX_MODELS = 100;
 const CLAUDE_MODEL_NAMES = ["FABLE", "OPUS", "SONNET", "HAIKU"] as const;
+
+export interface RemoveFileOptions {
+  /** Test seam for removing a file; defaults to `rm(file, { force: true })`. */
+  removeFile?: (file: string) => Promise<void>;
+  /** Backoff delays in ms between retries on EPERM / EBUSY / EACCES. */
+  retryDelaysMs?: readonly number[];
+}
+
+export function isBusyFsError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && BUSY_FS_ERROR_CODES.has(code);
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function removeFileWithRetry(file: string, opts?: RemoveFileOptions): Promise<void> {
+  const remove = opts?.removeFile ?? ((target: string) => rm(target, { force: true }));
+  const delays = opts?.retryDelaysMs ?? REMOVE_RETRY_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await remove(file);
+      return;
+    } catch (error) {
+      if (!isBusyFsError(error) || attempt >= delays.length) throw error;
+      await waitMs(delays[attempt]!);
+    }
+  }
+}
 
 export function accountKeyHint(key: string): string {
   return key.length >= 12 ? key.slice(-4) : "";
@@ -41,11 +74,22 @@ export async function writeApiSecret(dir: string, secret: AccountApiSecret): Pro
 }
 
 /** Removes the key and every launch file made from it. Never follows links or enters a CLI's own folder. */
-export async function removeApiFiles(dir: string): Promise<void> {
-  const info = await lstat(dir).catch(() => null);
-  if (!info?.isDirectory()) return;
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    if (entry.isFile() && entry.name.endsWith(".json")) await rm(path.join(dir, entry.name), { force: true });
+export async function removeApiFiles(dir: string, opts?: RemoveFileOptions): Promise<void> {
+  let info;
+  try {
+    info = await lstat(dir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
+    throw error;
+  }
+  if (!info.isDirectory()) return;
+  const files = (await readdir(dir, { withFileTypes: true }))
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+    .map((entry) => entry.name)
+    .sort((a, b) => Number(a === SECRET_FILE) - Number(b === SECRET_FILE));
+  for (const name of files) {
+    await removeFileWithRetry(path.join(dir, name), opts);
   }
 }
 
@@ -70,8 +114,8 @@ export function writeCodexApiKey(home: string, key: string): void {
   writeFileAtomicIfChanged(path.join(home, "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: key }), { mode: 0o600 });
 }
 
-export function removeCodexApiKey(home: string): void {
-  rmSync(path.join(home, "auth.json"), { force: true });
+export async function removeCodexApiKey(home: string, opts?: RemoveFileOptions): Promise<void> {
+  await removeFileWithRetry(path.join(home, "auth.json"), opts);
 }
 
 /** Handed to Claude Code as command-line settings: the user's own settings.json `env` wins over the process

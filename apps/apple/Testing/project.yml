@@ -72,6 +72,7 @@ targetTemplates:
       - path: ../Shared/AgentTeamViews.swift
       - path: ../Shared/AgentWorkbenchInspector.swift
       - path: ../Shared/CliAccountViews.swift
+      - path: ../Shared/CliAgyPoolViews.swift
       - path: ../Shared/ChatSkillPicker.swift
       - path: ../Shared/AgentImages.swift
       - path: ../Shared/ImageClipboard.swift

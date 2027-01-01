@@ -4,13 +4,15 @@
 //! `notification-preview.ts`: every queued `PushRef` is re-verified against the
 //! current database state and redacted with the workspace vault before render.
 use super::push::Payloads;
-use crate::domains::sync_push::apns::{self, Alert, Sounds, Target};
+use crate::domains::sync_push::apns::{self, Alert, AlertRequest, Sounds, Target};
 use core_domain::{
     CoreError, Result,
     access::{WorkspaceContext, WriteFence},
     domains::{
-        approvals, bots,
-        sync_push::{Payload, Pending, now_ms},
+        bots,
+        sync_push::{
+            NotificationRules, NotifyCategory, Payload, Pending, RuleDecision, now_ms, preview::*,
+        },
         vault::{Masks, VaultKey},
     },
     legacy_crypto::WorkspaceCipher,
@@ -21,14 +23,11 @@ use core_store::{
     postgres::{PgRead, PgStore},
 };
 use core_wire::domains::sync_push::{Channel, PushRef};
-use regress::Regex;
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
 
 const DONE_REPORT_MAX_AGE_MS: i64 = 12 * 60 * 60 * 1000;
 const ALERT_REPORT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
-const CLI_GRACE_MS: i64 = 20_000;
 
 pub(super) struct Authoritative {
     store: PgStore,
@@ -79,50 +78,69 @@ impl Payloads for Authoritative {
         call: &'a Call,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
-            use core_store::WriteTx as _;
-            call.check()?;
-            let mut read = self.store.read(job).await?;
-            let devices = read.activity_devices(topic).await?;
-            if devices.is_empty() {
-                return Ok(());
-            }
-            let at = now_ms();
-            let masks = read.vault_masks(&self.vault).await?;
-            let mut bot_items = Vec::new();
-            if devices.iter().any(|d| d.bots) {
-                self.collect_bot_activity(&mut read, &masks, at, &mut bot_items)
-                    .await?;
-            }
-            let mut cli_items = Vec::new();
-            if devices.iter().any(|d| d.cli) {
-                self.collect_cli_activity(&mut read, &masks, at, &mut cli_items)
-                    .await?;
-            }
-            drop(read);
-            let mut updates = Vec::with_capacity(devices.len());
-            for device in devices {
-                let mut candidates = Vec::new();
-                if device.bots {
-                    candidates.extend(bot_items.iter().cloned());
-                }
-                if device.cli {
-                    candidates.extend(cli_items.iter().cloned());
-                }
-                let (state, _, _) = build_activity_state(candidates, &device.theme);
-                updates.push((device, state));
-            }
-            call.check()?;
-            let mut tx = self.store.write(job, fence).await?;
-            for (device, state) in &updates {
-                tx.schedule_activity(device, state, at).await?;
-            }
-            tx.commit().await?;
-            Ok(())
+            self.refresh_activity_inner(job, fence, topic, now_ms(), call)
+                .await
         })
     }
 }
 
 impl Authoritative {
+    async fn refresh_activity_inner(
+        &self,
+        job: &WorkspaceContext,
+        fence: &WriteFence,
+        topic: &str,
+        at: i64,
+        call: &Call,
+    ) -> Result<()> {
+        use core_store::WriteTx as _;
+        call.check()?;
+        let mut read = self.store.read(job).await?;
+        let devices = read.activity_devices(topic).await?;
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let masks = read.vault_masks(&self.vault).await?;
+        let mut bot_items = Vec::new();
+        if devices.iter().any(|d| d.bots) {
+            self.collect_bot_activity(&mut read, &masks, at, &mut bot_items)
+                .await?;
+        }
+        let mut cli_items = Vec::new();
+        if devices.iter().any(|d| d.cli) {
+            self.collect_cli_activity(&mut read, &masks, at, &mut cli_items)
+                .await?;
+        }
+        drop(read);
+        let mut updates = Vec::with_capacity(devices.len());
+        for device in devices {
+            let mut candidates = Vec::new();
+            if device.bots {
+                candidates.extend(bot_items.iter().cloned());
+            }
+            if device.cli {
+                candidates.extend(cli_items.iter().cloned());
+            }
+            let (state, meta) = build_activity_state_meta(candidates, &device.theme);
+            updates.push((device, state, meta));
+        }
+        call.check()?;
+        let mut tx = self.store.write(job, fence).await?;
+        for (device, state, meta) in &updates {
+            tx.schedule_activity_with_context(
+                device,
+                &core_store::domains::sync_push::ActivityContext {
+                    state,
+                    waiting_sig: &meta.waiting_sig,
+                    has_online_active: meta.has_online_active,
+                },
+                at,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     async fn alert(
         &self,
         tx: &mut PgRead,
@@ -132,6 +150,14 @@ impl Authoritative {
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
+        if let Some(batch_str) = event.event.strip_prefix("withdraw:") {
+            let Ok(batch_id) = uuid::Uuid::parse_str(batch_str) else {
+                return Ok(None);
+            };
+            let (batched_at, items) = tx.push_withdraw_batch_items(&event.digest, batch_id).await?;
+            return Ok(apns::withdraw_payload(&items, batched_at));
+        }
+
         let Some(dev) = tx
             .push_alert_device(event.version, &event.digest, session, at)
             .await?
@@ -141,7 +167,16 @@ impl Authoritative {
 
         if let Some(approval_id) = event.event.strip_prefix("approval:") {
             return self
-                .approval_alert(tx, masks, approval_id, session, &event.event, sounds, at)
+                .approval_alert(
+                    tx,
+                    masks,
+                    approval_id,
+                    dev.rules.as_ref(),
+                    session,
+                    &event.event,
+                    sounds,
+                    at,
+                )
                 .await;
         }
         if let Some(message_id) = event.event.strip_prefix("reply:") {
@@ -153,6 +188,7 @@ impl Authoritative {
                     dev.reply_all,
                     &dev.reply_bots,
                     &dev.muted_bots,
+                    dev.rules.as_ref(),
                     session,
                     &event.event,
                     sounds,
@@ -165,11 +201,28 @@ impl Authoritative {
         }
         if let Some(card_id) = event.event.strip_prefix("card:") {
             return self
-                .cli_card_alert(tx, masks, card_id, session, &event.event, sounds, at)
+                .cli_card_alert(
+                    tx,
+                    masks,
+                    card_id,
+                    dev.rules.as_ref(),
+                    session,
+                    &event.event,
+                    sounds,
+                    at,
+                )
                 .await;
         }
-        self.cli_attention_alert(tx, masks, session, &event.event, sounds, at)
-            .await
+        self.cli_attention_alert(
+            tx,
+            masks,
+            dev.rules.as_ref(),
+            session,
+            &event.event,
+            sounds,
+            at,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -178,23 +231,45 @@ impl Authoritative {
         tx: &mut PgRead,
         masks: &Masks,
         approval_id: &str,
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
+        let quiet = match rules.map(|r| r.evaluate(NotifyCategory::Attention, None, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
+        };
         let Some(row) = tx.push_approval_alert(approval_id, at).await? else {
             return Ok(None);
         };
         let title = format_bot_title(masks, &row.bot_name, None);
-        let body = format_approval_line(&row.tool_name, "", false);
+        let assessed = assess_bot_approval(
+            masks,
+            &row.tool_name,
+            &row.arguments_json,
+            &row.authorization_snapshot_json,
+            row.device_name.as_deref(),
+        );
+        let body = assessed.preview;
         let look = bot_look(tx, &row.bot_id).await?;
         Ok(Some(sounds.payload(
             Alert {
                 title: &title,
-                subtitle: None,
+                subtitle: assessed.device_subtitle.as_deref(),
                 body: &body,
                 look: look.as_deref(),
+                stage: Some("needs_you"),
+                request: Some(AlertRequest {
+                    id: &row.id,
+                    kind: assessed.kind,
+                    quick: assessed.quick,
+                    command: assessed.command,
+                    hash: (!row.argument_hash.is_empty()).then_some(row.argument_hash.as_str()),
+                }),
+                quiet,
                 target: Target::Bot {
                     id: &row.bot_id,
                     approval: true,
@@ -218,6 +293,7 @@ impl Authoritative {
         reply_all: bool,
         reply_bots: &[String],
         muted_bots: &[String],
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
@@ -264,8 +340,8 @@ impl Authoritative {
         };
         let title = format_bot_title(masks, &bot_name, subject);
 
-        let (urgent, body) = if reminder {
-            (false, "有新的主动提醒，打开 NexBot 查看".to_owned())
+        let (urgent, stage, body) = if reminder {
+            (false, None, "有新的主动提醒，打开 NexBot 查看".to_owned())
         } else {
             let summary = if report {
                 job_summary
@@ -290,7 +366,7 @@ impl Authoritative {
                     std::borrow::Cow::Borrowed(summary)
                 };
                 let cleaned = notification_text(masks, &reason, false, false);
-                (true, format_error_line(&cleaned, fallback))
+                (true, Some("error"), format_error_line(&cleaned, fallback))
             } else if job && job_state.as_deref() == Some("question") {
                 let raw = job_question
                     .as_deref()
@@ -299,6 +375,7 @@ impl Authoritative {
                 let cleaned = notification_text(masks, raw, true, false);
                 (
                     true,
+                    Some("asked"),
                     if cleaned.is_empty() {
                         "有个问题等你确认".to_owned()
                     } else {
@@ -314,6 +391,7 @@ impl Authoritative {
                 };
                 (
                     false,
+                    report.then_some("done"),
                     if cleaned.is_empty() {
                         fallback.to_owned()
                     } else {
@@ -323,6 +401,19 @@ impl Authoritative {
             }
         };
 
+        let category = if urgent {
+            NotifyCategory::Attention
+        } else if report {
+            NotifyCategory::Completion
+        } else {
+            NotifyCategory::Reply
+        };
+        let quiet = match rules.map(|r| r.evaluate(category, row.duration_ms, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
+        };
+
         let look = bot_look(tx, &bot_id).await?;
         Ok(Some(sounds.payload(
             Alert {
@@ -330,6 +421,9 @@ impl Authoritative {
                 subtitle: None,
                 body: &body,
                 look: look.as_deref(),
+                stage,
+                request: None,
+                quiet,
                 target: Target::Bot {
                     id: &bot_id,
                     approval: false,
@@ -382,20 +476,42 @@ impl Authoritative {
         tx: &mut PgRead,
         masks: &Masks,
         card_id: &str,
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
+        let quiet = match rules.map(|r| r.evaluate(NotifyCategory::Attention, None, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
+        };
         let Some(row) = tx.push_cli_card(card_id, at).await? else {
             return Ok(None);
         };
-        let summary_val: Value = self.cipher.decrypt_json(&row.summary_enc)?;
+        let summary_val: Value = match row.summary_enc.as_deref() {
+            Some(raw) => self.cipher.decrypt_json(raw)?,
+            None => Value::Null,
+        };
         let extra: Value = match row.options_enc.as_deref() {
             Some(raw) => self.cipher.decrypt_json(raw)?,
             None => Value::Null,
         };
-        let body = request_preview(masks, &row.kind, &row.tool, &summary_val, &extra);
+        let base = assess_cli_request(
+            masks,
+            &row.kind,
+            &row.tool,
+            &summary_val,
+            &extra,
+            Some(row.session_cwd.as_str()),
+        );
+        let assessed = if row.worker_name.is_some() {
+            assess_worker_request(masks, row.worker_name.as_deref(), &base)
+        } else {
+            base
+        };
+        let body = assessed.preview;
         let title = mobile_session_title(masks, row.session_title.as_deref().unwrap_or(""));
         let subtitle = row
             .device_name
@@ -407,6 +523,15 @@ impl Authoritative {
                 subtitle: subtitle.as_deref(),
                 body: &body,
                 look: None,
+                stage: Some("needs_you"),
+                request: Some(AlertRequest {
+                    id: card_id,
+                    kind: assessed.kind,
+                    quick: assessed.quick,
+                    command: assessed.command,
+                    hash: None,
+                }),
+                quiet,
                 target: Target::Cli {
                     session: &row.session_key,
                     completed: false,
@@ -418,10 +543,12 @@ impl Authoritative {
         )?))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn cli_attention_alert(
         &self,
         tx: &mut PgRead,
         masks: &Masks,
+        rules: Option<&NotificationRules>,
         session: &str,
         event_id: &str,
         sounds: &Sounds,
@@ -430,10 +557,25 @@ impl Authoritative {
         let Some((key, phase, decision_id, since)) = parse_cli_event(event_id) else {
             return Ok(None);
         };
+        // Never replay stale (>2 min) CLI attention events across restarts.
+        if at.saturating_sub(since) > 120_000 {
+            return Ok(None);
+        }
         let Some(row) = tx.push_cli_attention(&key, since).await? else {
             return Ok(None);
         };
+        let category = if phase == "done" {
+            NotifyCategory::Completion
+        } else {
+            NotifyCategory::Attention
+        };
+        let quiet = match rules.map(|r| r.evaluate(category, row.turn_duration_ms, at)) {
+            Some(RuleDecision::Suppress) => return Ok(None),
+            Some(RuleDecision::Deliver { quiet }) => quiet,
+            None => false,
+        };
 
+        let mut decide_reason_enc: Option<String> = None;
         let active = match phase.as_str() {
             "done" | "asked" => {
                 !matches!(row.state.as_str(), "running" | "waiting")
@@ -447,7 +589,14 @@ impl Authoritative {
                     && row.seen_at < since
                     && row.turn_reason.as_deref() == Some("error")
             }
-            "decide" => tx.push_cli_has_decide(&key, decision_id.as_deref()).await?,
+            "decide" => {
+                if let Some(reason_enc) = tx.push_cli_decide(&key, decision_id.as_deref()).await? {
+                    decide_reason_enc = reason_enc;
+                    true
+                } else {
+                    false
+                }
+            }
             "needs_you" => {
                 row.online
                     && row.state == "waiting"
@@ -460,7 +609,7 @@ impl Authoritative {
         }
 
         let decrypted_preview = row
-            .preview_enc
+            .reply_enc
             .as_deref()
             .and_then(|enc| self.cipher.decrypt(enc).ok())
             .map(|s| notification_text(masks, s.as_str(), phase == "asked", phase == "done"))
@@ -474,7 +623,18 @@ impl Authoritative {
                     .unwrap_or_default();
                 format_error_line(&err_clean, "运行出错")
             }
-            "decide" => "需要你拍板决定".to_owned(),
+            "decide" => {
+                let cleaned = decide_reason_enc
+                    .as_deref()
+                    .and_then(|enc| self.cipher.decrypt(enc).ok())
+                    .map(|raw| notification_text(masks, &raw, false, false))
+                    .unwrap_or_default();
+                if cleaned.is_empty() {
+                    "需要你拍板决定".to_owned()
+                } else {
+                    cleaned
+                }
+            }
             "asked" => {
                 if decrypted_preview.is_empty() {
                     "有个问题等你确认".to_owned()
@@ -502,6 +662,9 @@ impl Authoritative {
                 subtitle: subtitle.as_deref(),
                 body: &body,
                 look: None,
+                stage: Some(phase.as_str()),
+                request: None,
+                quiet,
                 target: Target::Cli {
                     session: &key,
                     completed: phase == "done",
@@ -521,6 +684,8 @@ impl Authoritative {
         session: &str,
         at: i64,
     ) -> Result<Option<Payload>> {
+        let is_start = event.event.starts_with("live:start:");
+        let is_urgent = event.event.starts_with("live:urgent:");
         let end = event.event.starts_with("live:end:");
         let seq = if event.event.starts_with("live:") {
             Some(
@@ -534,7 +699,7 @@ impl Authoritative {
             None
         };
         let Some(dev) = tx
-            .push_activity_device(event.version, &event.digest, session, seq)
+            .push_activity_device(event.version, &event.digest, session, seq, is_start, at)
             .await?
         else {
             return Ok(None);
@@ -549,11 +714,46 @@ impl Authoritative {
             self.collect_cli_activity(tx, masks, at, &mut candidates)
                 .await?;
         }
-        let (state, waiting, working) = build_activity_state(candidates, &dev.appearance);
-        if end && (waiting > 0 || working > 0) {
+        let (state, meta) = build_activity_state_meta(candidates, &dev.appearance);
+        if is_start {
+            if dev.rules.as_ref().is_some_and(|r| r.is_quiet_at(at)) {
+                return Ok(None);
+            }
+            if meta.waiting == 0 && meta.working == 0 {
+                return Ok(None);
+            }
+            let title = state["items"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v["title"].as_str())
+                .unwrap_or("NexBot")
+                .to_owned();
+            let status_text = {
+                let top = state["items"].as_array().and_then(|a| a.first());
+                let phase = state["phase"].as_str().unwrap_or("working");
+                let req_kind = top.and_then(|v| v["request"]["kind"].as_str());
+                apns::activity_start_status(phase, req_kind)
+            };
+            return Ok(Some(apns::activity_start(
+                state,
+                at / 1000,
+                session,
+                &title,
+                status_text,
+                &event.digest,
+            )?));
+        }
+        if end && (meta.waiting > 0 || meta.working > 0) {
             return Ok(None);
         }
-        Ok(Some(apns::activity(state, at / 1000, end, &event.digest)?))
+        let priority = if is_urgent { 10 } else { 5 };
+        Ok(Some(apns::activity_with_priority(
+            state,
+            at / 1000,
+            end,
+            &event.digest,
+            priority,
+        )?))
     }
 
     async fn collect_bot_activity(
@@ -570,6 +770,22 @@ impl Authoritative {
             if let Some(jid) = row.job_id {
                 represented_jobs.insert(jid);
             }
+            let assessed = assess_bot_approval(
+                masks,
+                &row.tool_name,
+                &row.arguments_json,
+                &row.authorization_snapshot_json,
+                row.device_name.as_deref(),
+            );
+            let mut req = json!({
+                "id": row.id,
+                "kind": assessed.kind,
+                "quick": assessed.quick,
+                "command": assessed.command,
+            });
+            if !row.argument_hash.is_empty() {
+                req["hash"] = json!(row.argument_hash);
+            }
             out.push(ActivityItem {
                 key: format!("bot:{}:approval:{}", row.bot_id, row.id),
                 phase: "needs_you",
@@ -579,10 +795,13 @@ impl Authoritative {
                     &row.bot_name,
                     row.job_title.as_deref().or(row.routine_name.as_deref()),
                 ),
-                preview: format_approval_line(&row.tool_name, "", false),
+                preview: assessed.preview,
                 since: row.created_at,
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
+                request: Some(req),
+                online: true,
             });
         }
 
@@ -615,6 +834,9 @@ impl Authoritative {
                 },
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
+                request: None,
+                online: true,
             });
         }
 
@@ -688,6 +910,9 @@ impl Authoritative {
                 since: row.reported_at,
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
+                request: None,
+                online: true,
             });
         }
 
@@ -725,6 +950,9 @@ impl Authoritative {
                 since: row.reported_at,
                 source: "bot",
                 bot_id: Some(row.bot_id),
+                team: None,
+                request: None,
+                online: true,
             });
         }
         Ok(())
@@ -737,66 +965,93 @@ impl Authoritative {
         at: i64,
         out: &mut Vec<ActivityItem>,
     ) -> Result<()> {
-        for row in tx.push_activity_cli(at).await? {
-            let title = mobile_session_title(masks, row.title.as_deref().unwrap_or(""));
-            let picked = if row.has_req {
-                Some((
-                    "needs_you",
-                    10,
-                    row.phase_since.unwrap_or(row.last_activity),
-                    "需要你确认一下".to_owned(),
-                ))
-            } else if row.has_decide {
-                Some((
-                    "decide",
-                    11,
-                    row.phase_since.unwrap_or(row.last_activity),
-                    "需要你拍板决定".to_owned(),
-                ))
-            } else if row.state == "waiting" && !row.has_any_req {
-                Some((
-                    "needs_you",
-                    10,
-                    row.last_activity,
-                    "需要你确认一下".to_owned(),
-                ))
-            } else if row.state == "running" {
-                Some(("working", 30, row.last_activity, String::new()))
-            } else if matches!(row.att_phase.as_deref(), Some("error" | "done"))
-                && row.turn_ended_at > row.seen_at
-                && row.turn_ended_at.saturating_add(CLI_GRACE_MS) <= at
-                && row.turn_reason.as_deref() != Some("interrupted")
-            {
-                if row.att_phase.as_deref() == Some("error") {
-                    let clean_err = row
-                        .turn_error
-                        .as_deref()
-                        .map(|e| notification_text(masks, e, false, false))
-                        .unwrap_or_default();
-                    Some((
-                        "error",
-                        0,
-                        row.turn_ended_at,
-                        format_error_line(&clean_err, "运行出错"),
-                    ))
-                } else {
-                    Some(("done", 20, row.turn_ended_at, "查看最新回复".to_owned()))
-                }
-            } else {
-                None
-            };
-            if let Some((phase, rank, since, preview)) = picked {
-                out.push(ActivityItem {
-                    key: row.key,
-                    phase,
-                    rank,
-                    title,
-                    preview,
-                    since,
-                    source: "agent",
-                    bot_id: None,
-                });
+        let empty_live = HashMap::new();
+        let empty_watched = HashSet::new();
+        let output = tx
+            .compute_cli_attention(&core_store::domains::cli_sessions::AttentionInput {
+                now_ms: at,
+                boot_ms: 0,
+                online_devices: None,
+                live_sessions: &empty_live,
+                watched_keys: Some(&empty_watched),
+                cipher: Some(&self.cipher),
+                masks: Some(masks),
+            })
+            .await?;
+        let Some(sessions) = output.frame["sessions"].as_array() else {
+            return Ok(());
+        };
+        for v in sessions {
+            if v.get("dispatch").is_some() {
+                continue;
             }
+            // Only mobile-eligible main sessions receive `mobileTitle` from compute_cli_attention.
+            let Some(title) = v["mobileTitle"].as_str() else {
+                continue;
+            };
+            let Some(key) = v["key"].as_str() else {
+                continue;
+            };
+            let (phase, rank) = match v["phase"].as_str().unwrap_or("") {
+                "error" => ("error", 0),
+                "needs_you" => ("needs_you", 10),
+                "decide" => ("decide", 11),
+                "asked" => ("asked", 15),
+                "done" => ("done", 20),
+                "working" => ("working", 30),
+                _ => continue,
+            };
+            let since = v["since"].as_i64().unwrap_or(at);
+            let raw_preview = v["mobilePreview"].as_str().unwrap_or("");
+            let preview = match phase {
+                "working" => String::new(),
+                "error" => format_error_line(raw_preview, "运行出错"),
+                "decide" => {
+                    if raw_preview.is_empty() {
+                        "需要你拍板决定".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+                "asked" => {
+                    if raw_preview.is_empty() {
+                        "有个问题等你确认".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+                "done" => {
+                    if raw_preview.is_empty() {
+                        "查看最新回复".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+                _ => {
+                    if raw_preview.is_empty() {
+                        "需要你确认一下".to_owned()
+                    } else {
+                        raw_preview.to_owned()
+                    }
+                }
+            };
+            let device_id = key.split(':').next().unwrap_or("");
+            let is_online = output.online_devices.contains(device_id);
+            out.push(ActivityItem {
+                key: key.to_owned(),
+                phase,
+                rank,
+                title: title.to_owned(),
+                preview,
+                since,
+                source: "agent",
+                bot_id: None,
+                team: v.get("mobileTeam").cloned(),
+                request: (phase == "needs_you")
+                    .then(|| v.get("request").cloned())
+                    .flatten(),
+                online: is_online,
+            });
         }
         Ok(())
     }
@@ -812,12 +1067,22 @@ struct ActivityItem {
     since: i64,
     source: &'static str,
     bot_id: Option<String>,
+    team: Option<Value>,
+    request: Option<Value>,
+    online: bool,
 }
 
-fn build_activity_state(
+struct ActivityStateMeta {
+    waiting: usize,
+    working: usize,
+    waiting_sig: String,
+    has_online_active: bool,
+}
+
+fn build_activity_state_meta(
     mut candidates: Vec<ActivityItem>,
     appearance: &str,
-) -> (Value, usize, usize) {
+) -> (Value, ActivityStateMeta) {
     candidates.sort_by(|a, b| {
         a.rank
             .cmp(&b.rank)
@@ -828,14 +1093,34 @@ fn build_activity_state(
     let mut working: usize = 0;
     let mut unread: usize = 0;
     let mut waiting: usize = 0;
+    let mut has_online_active = false;
+    let mut waiting_parts: Vec<String> = Vec::new();
     for item in &candidates {
         match item.phase {
-            "working" => working += 1,
+            "working" => {
+                working += 1;
+                if item.online {
+                    has_online_active = true;
+                }
+            }
             "done" => unread += 1,
-            "error" | "needs_you" | "decide" | "asked" => waiting += 1,
+            "error" | "needs_you" | "decide" | "asked" => {
+                waiting += 1;
+                if item.online {
+                    has_online_active = true;
+                }
+                let req_id = item
+                    .request
+                    .as_ref()
+                    .and_then(|r| r["id"].as_str())
+                    .unwrap_or("");
+                waiting_parts.push(format!("{}:{}:{}", item.key, item.phase, req_id));
+            }
             _ => {}
         }
     }
+    waiting_parts.sort();
+    let waiting_sig = waiting_parts.join("|");
 
     let items: Vec<Value> = candidates
         .iter()
@@ -851,6 +1136,14 @@ fn build_activity_state(
             });
             if let Some(bot_id) = &v.bot_id {
                 row["botId"] = json!(bot_id);
+            }
+            if let Some(team) = &v.team {
+                row["team"] = team.clone();
+            }
+            if v.phase == "needs_you"
+                && let Some(req) = &v.request
+            {
+                row["request"] = req.clone();
             }
             row
         })
@@ -873,7 +1166,15 @@ fn build_activity_state(
     if matches!(appearance, "light" | "dark") {
         state["theme"] = json!(appearance);
     }
-    (state, waiting, working)
+    (
+        state,
+        ActivityStateMeta {
+            waiting,
+            working,
+            waiting_sig,
+            has_online_active,
+        },
+    )
 }
 
 async fn bot_look(tx: &mut PgRead, bot_id: &str) -> Result<Option<String>> {
@@ -919,517 +1220,6 @@ fn parse_cli_event(event: &str) -> Option<(String, String, Option<String>, i64)>
         None
     };
     Some((key, phase.to_owned(), decision, since))
-}
-
-fn clip_preview(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_owned();
-    }
-    format!(
-        "{}…",
-        text.chars()
-            .take(limit.saturating_sub(1))
-            .collect::<String>()
-    )
-}
-
-fn strip_report_heading(value: &str) -> &str {
-    for prefix in ["后台任务「", "定时任务「"] {
-        if let Some(rest) = value.strip_prefix(prefix)
-            && let Some((_, tail)) = rest.split_once("」\n")
-        {
-            return tail;
-        }
-        if let Some(rest) = value.strip_prefix(prefix)
-            && let Some((_, tail)) = rest.split_once("」\r\n")
-        {
-            return tail;
-        }
-    }
-    value
-}
-
-fn routine_heading(content: &str) -> Option<&str> {
-    let rest = content.strip_prefix("定时任务「")?;
-    let end = rest.find('」')?;
-    let name = &rest[..end];
-    (!name.contains('\n') && !name.is_empty()).then_some(name)
-}
-
-fn looks_sensitive(text: &str) -> bool {
-    static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::with_flags(
-            r"(?:验证码|校验码|动态口令)\D{0,8}\d{4,8}|bearer\s+\S+|(?:token|secret|验证码|口令|密码|密钥|passw(?:or)?d|api[_ -]?key)\s*[:=：]\s*\S+|\b(?:gh[pousr]_|github_pat_|AKIA|xox[baprs]-)\w+",
-            "i",
-        )
-        .expect("sensitive regex")
-    });
-    approvals::sensitive(text)
-        || EXTRA
-            .find_from_ucs2(&text.encode_utf16().collect::<Vec<_>>(), 0)
-            .next()
-            .is_some()
-}
-
-fn notification_text(masks: &Masks, value: &str, question: bool, skip_hollow: bool) -> String {
-    static FENCE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(```|~~~)[\s\S]*?(?:\1|$)").expect("fence"));
-    static LINK: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"!?\[([^\]\n]*)\]\([^\n)]*\)").expect("md link"));
-    static INLINE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"`[^`\n]*`").expect("inline code"));
-    static URL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::with_flags(r"https?://\S+", "i").expect("url"));
-    static CODE_LINE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^(?: {4}|\t|\s*(?:\$ |>|\{|\[\{|at \S+\s*\(|[-*_]{3,}\s*$|\|?[\s:|-]+\|[\s:|-]*$))",
-        )
-        .expect("code line")
-    });
-    static PATH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:/(?:Users|home|private|var|tmp)/|[A-Za-z]:\\)\S+").expect("path")
-    });
-    static HOLLOW: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::with_flags(
-            r"^(?:已?完成|已处理|处理完毕|已结束|全部完成|好了|好的|ok|done|completed)(?:[。！!.，,：:\s]*)$",
-            "i",
-        )
-        .expect("hollow")
-    });
-    static CONCLUSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::with_flags(
-            r"^(?:结论|最终结果|处理结果|总结|结果|summary|result|conclusion)(?:[：:]|$)",
-            "i",
-        )
-        .expect("conclusion")
-    });
-    static BARE_CONCLUSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::with_flags(
-            r"^(?:结论|最终结果|处理结果|总结|结果|summary|result|conclusion)[：:]?$",
-            "i",
-        )
-        .expect("bare conclusion")
-    });
-
-    if value.is_empty() || masks.contains(value) || looks_sensitive(value) {
-        return String::new();
-    }
-    let stripped = replace_all(&FENCE, value, " ");
-    let stripped = replace_link(&LINK, &stripped);
-    let stripped = replace_all(&INLINE, &stripped, " ");
-    let stripped = replace_all(&URL, &stripped, " ");
-    let cleaned_lines: Vec<&str> = stripped
-        .lines()
-        .filter(|line| CODE_LINE.find(line).is_none())
-        .collect();
-    let prose_lines: Vec<&str> = cleaned_lines
-        .iter()
-        .copied()
-        .filter(|line| {
-            let t = line.trim();
-            !(t.starts_with('|') && t.ends_with('|'))
-        })
-        .collect();
-    let raw_lines = if prose_lines.is_empty() {
-        cleaned_lines
-    } else {
-        prose_lines
-    };
-    let lines: Vec<String> = raw_lines
-        .into_iter()
-        .filter_map(|line| {
-            let trimmed = strip_md_prefix(line);
-            let no_bold = trimmed.replace("**", "").replace("__", "");
-            let no_bidi: String = no_bold
-                .chars()
-                .filter(|c| !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-                .collect();
-            let no_path = replace_all(&PATH, &no_bidi, "…");
-            let ws = no_path.split_whitespace().collect::<Vec<_>>().join(" ");
-            let compact = compact_cjk_punct(&ws);
-            let t = compact.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        })
-        .collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    let joined = lines.join("\n");
-    if joined != value && (masks.contains(&joined) || looks_sensitive(&joined)) {
-        return String::new();
-    }
-
-    let selected = if question {
-        lines.last().cloned().unwrap_or_default()
-    } else if let Some(idx) = lines.iter().rposition(|l| CONCLUSION.find(l).is_some()) {
-        let head = &lines[idx];
-        let tail = &lines[idx + 1..];
-        let non_hollow: Vec<&str> = tail
-            .iter()
-            .filter(|l| HOLLOW.find(l).is_none())
-            .map(String::as_str)
-            .collect();
-        if BARE_CONCLUSION.find(head).is_some() {
-            if !non_hollow.is_empty() {
-                format!(
-                    "{}：{}",
-                    head.trim_end_matches(['：', ':']),
-                    non_hollow.join(" ")
-                )
-            } else if skip_hollow {
-                return String::new();
-            } else if tail.is_empty() {
-                head.clone()
-            } else {
-                format!("{head} {}", tail.join(" "))
-            }
-        } else if non_hollow.is_empty() {
-            head.clone()
-        } else {
-            format!("{head} {}", non_hollow.join(" "))
-        }
-    } else {
-        let meaningful: Vec<&str> = lines
-            .iter()
-            .filter(|l| HOLLOW.find(l).is_none())
-            .map(String::as_str)
-            .collect();
-        if meaningful.is_empty() {
-            if skip_hollow {
-                return String::new();
-            }
-            lines.join(" ")
-        } else {
-            meaningful.join(" ")
-        }
-    };
-
-    if selected != value
-        && selected != joined
-        && (masks.contains(&selected) || looks_sensitive(&selected))
-    {
-        return String::new();
-    }
-    if selected.chars().count() <= 140 {
-        return selected;
-    }
-    let head: String = selected.chars().take(140).collect();
-    if let Some(pos) = head.rfind(['。', '！', '？']) {
-        let candidate = &head[..pos + head[pos..].chars().next().map_or(0, char::len_utf8)];
-        if candidate.chars().count() >= 60 {
-            return candidate.to_owned();
-        }
-    }
-    clip_preview(&selected, 140)
-}
-
-fn replace_all(re: &Regex, input: &str, with: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut at = 0;
-    for m in re.find_iter(input) {
-        out.push_str(&input[at..m.range.start]);
-        out.push_str(with);
-        at = m.range.end;
-    }
-    out.push_str(&input[at..]);
-    out
-}
-
-fn replace_link(re: &Regex, input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut at = 0;
-    for m in re.find_iter(input) {
-        out.push_str(&input[at..m.range.start]);
-        if let Some(g) = m.group(1) {
-            out.push_str(&input[g]);
-        }
-        at = m.range.end;
-    }
-    out.push_str(&input[at..]);
-    out
-}
-
-fn strip_md_prefix(line: &str) -> &str {
-    let s = line.trim_start();
-    if let Some(rest) = s.strip_prefix('#') {
-        let after_hashes = rest.trim_start_matches('#');
-        if after_hashes.starts_with(' ') && s.len() - after_hashes.len() <= 6 {
-            return after_hashes.trim_start();
-        }
-    }
-    for prefix in ["- ", "* ", "+ "] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            return rest.trim_start();
-        }
-    }
-    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0
-        && let Some(rest) = s[digits..].strip_prefix(". ")
-    {
-        return rest.trim_start();
-    }
-    s
-}
-
-fn compact_cjk_punct(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == ' '
-            && chars.get(i + 1).is_some_and(|n| {
-                matches!(
-                    *n,
-                    '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】' | '》'
-                )
-            })
-        {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn format_bot_title(masks: &Masks, bot_name: &str, subject: Option<&str>) -> String {
-    let name = {
-        let c = notification_text(masks, bot_name, false, false);
-        if c.is_empty() {
-            "助手".to_owned()
-        } else {
-            clip_preview(&c, 18)
-        }
-    };
-    let sub = subject
-        .map(|s| notification_text(masks, s, false, false))
-        .filter(|s| !s.is_empty())
-        .map(|s| clip_preview(&s, 28));
-    match sub {
-        Some(s) if s != name => clip_preview(&format!("{name} · {s}"), 48),
-        _ => name,
-    }
-}
-
-fn mobile_session_title(masks: &Masks, title: &str) -> String {
-    let clean = notification_text(masks, title, false, false);
-    if clean.is_empty() {
-        return "Agent 会话".to_owned();
-    }
-    clip_preview(&clean, 28)
-}
-
-fn mobile_device_subtitle(masks: &Masks, raw: &str, device_id: Option<&str>) -> Option<String> {
-    static EMAIL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\S+@\S+\.\S+").expect("device email regex"));
-    static IPV4: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("device ipv4 regex"));
-    static FQDN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}$").expect("fqdn regex"));
-    static TECH_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::with_flags(
-            r"^(?:dev|device|node|inst|session|sess|machine|host|client)[_-][0-9a-f-]{6,}$",
-            "i",
-        )
-        .expect("tech prefix regex")
-    });
-
-    let raw = raw.trim();
-    if raw.is_empty()
-        || raw.contains(['/', '\\', ':'])
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || EMAIL.find(raw).is_some()
-        || IPV4.find(raw).is_some()
-    {
-        return None;
-    }
-    let without_local =
-        if raw.len() >= 6 && raw.as_bytes()[raw.len() - 6..].eq_ignore_ascii_case(b".local") {
-            raw[..raw.len() - 6].trim()
-        } else {
-            raw
-        };
-    if without_local.is_empty()
-        || FQDN.find(without_local).is_some()
-        || uuid::Uuid::parse_str(without_local).is_ok()
-    {
-        return None;
-    }
-    if without_local.len() >= 12 && without_local.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    if TECH_PREFIX.find(without_local).is_some() {
-        return None;
-    }
-    if device_id.is_some_and(|id| id == raw)
-        && raw.len() >= 12
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        && raw.bytes().any(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let cleaned = notification_text(masks, without_local, false, false);
-    if cleaned.is_empty() || cleaned == "…" {
-        return None;
-    }
-    Some(clip_preview(&cleaned, 32))
-}
-
-fn approval_label(tool: &str) -> Option<&'static str> {
-    match tool.to_ascii_lowercase().as_str() {
-        "bash" | "shell" | "device.exec" => Some("执行终端命令"),
-        "apply_patch" => Some("修改文件"),
-        "edit" => Some("编辑文件"),
-        "write" => Some("写入文件"),
-        "read" => Some("读取文件"),
-        "permissions" => Some("额外权限"),
-        "device.read" => Some("读取设备文件"),
-        "device.list" => Some("查看设备目录"),
-        "device.computer" => Some("操作电脑界面"),
-        "device.phone" => Some("操作安卓手机"),
-        "connector.call" => Some("调用连接器"),
-        "plan.propose" => Some("确认方案"),
-        "agent.delegate" => Some("联系其他助手"),
-        "agent.create" => Some("创建新的助手"),
-        "agent.update" => Some("修改助手资料"),
-        "memory.write" => Some("写入长期记忆"),
-        "memory.forget" => Some("清理相关记忆"),
-        "secret.delete" => Some("删除密钥"),
-        "user.avatar" => Some("修改账号头像"),
-        _ => None,
-    }
-}
-
-fn format_approval_line(tool_name: &str, summary: &str, allow_raw: bool) -> String {
-    if tool_name.eq_ignore_ascii_case("plan.propose") {
-        return clip_preview(
-            &if summary.is_empty() {
-                "方案已整理好，可以开始吗？".to_owned()
-            } else {
-                format!("确认方案：{summary}")
-            },
-            140,
-        );
-    }
-    if let Some(label) = approval_label(tool_name) {
-        return clip_preview(
-            &if summary.is_empty() {
-                format!("需要{label}，允许吗？")
-            } else {
-                format!("允许{label}：{summary}")
-            },
-            140,
-        );
-    }
-    if allow_raw && !tool_name.is_empty() {
-        return clip_preview(
-            &if summary.is_empty() {
-                format!("需要使用 {tool_name}，允许吗？")
-            } else {
-                format!("允许使用 {tool_name}：{summary}")
-            },
-            140,
-        );
-    }
-    clip_preview(
-        &if summary.is_empty() {
-            "有一项操作待你批准".to_owned()
-        } else {
-            format!("需要你确认：{summary}")
-        },
-        140,
-    )
-}
-
-fn format_error_line(preview: &str, fallback: &str) -> String {
-    static CUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:出错|错误|失败|异常)[：:]|(?:未完成|未能|出错|失败|异常|中断|超时|不足|无效|拒绝|断开|过期|受限|无法)")
-            .expect("error cue")
-    });
-    if preview.is_empty() {
-        return fallback.to_owned();
-    }
-    if CUE.find(preview).is_some() {
-        preview.to_owned()
-    } else {
-        clip_preview(&format!("出错：{preview}"), 140)
-    }
-}
-
-fn request_preview(
-    masks: &Masks,
-    kind: &str,
-    tool: &str,
-    summary: &Value,
-    extra: &Value,
-) -> String {
-    let has_secret_extra = match &extra["secret"] {
-        Value::Null | Value::Bool(false) => false,
-        Value::String(s) => !s.is_empty(),
-        _ => true,
-    };
-    if tool.starts_with("nexbot:secret:")
-        || kind.starts_with("secret-")
-        || tool.starts_with("secret.")
-        || has_secret_extra
-    {
-        return if kind == "secret-fill" || tool == "nexbot:secret:fill" {
-            "请填写密钥".to_owned()
-        } else {
-            "允许使用密钥吗？".to_owned()
-        };
-    }
-    if kind == "question" {
-        let q = extra["questions"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|v| v["question"].as_str())
-            .or_else(|| summary["summary"].as_str())
-            .unwrap_or("");
-        let cleaned = notification_text(masks, q, true, false);
-        return if cleaned.is_empty() {
-            "有个问题等你确认".to_owned()
-        } else {
-            cleaned
-        };
-    }
-    let tool_clean = if approval_label(tool).is_some() {
-        tool.to_owned()
-    } else if (1..=36).contains(&tool.len())
-        && tool
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    {
-        notification_text(masks, tool, false, false)
-    } else {
-        String::new()
-    };
-    let is_shell = matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "bash" | "shell" | "exec_command" | "terminal" | "powershell" | "command" | "device.exec"
-    );
-    let raw_desc = if is_shell {
-        if tool == "shell" {
-            extra["detail"]
-                .as_str()
-                .and_then(|d| d.lines().rev().find_map(|l| l.strip_prefix("原因：")))
-                .unwrap_or("")
-        } else {
-            ""
-        }
-    } else {
-        summary["summary"].as_str().unwrap_or("")
-    };
-    let has_shell_meta = raw_desc.contains(['|', ';', '&', '`'])
-        || ["sudo ", "git ", "ssh ", "curl ", "rm ", "npm ", "python"]
-            .iter()
-            .any(|p| raw_desc.trim_start().to_ascii_lowercase().starts_with(p));
-    let desc = if has_shell_meta {
-        String::new()
-    } else {
-        notification_text(masks, raw_desc, false, false)
-    };
-    format_approval_line(&tool_clean, &desc, true)
 }
 
 #[cfg(test)]
@@ -1658,7 +1448,11 @@ mod tests {
             let card_json: Value = serde_json::from_str(&card_payload.body).unwrap();
             assert_eq!(card_json["cliSessionKey"], "dev1:pi:s1");
             assert_eq!(card_json["aps"]["alert"]["title"], "修复登录页");
-            assert_eq!(card_json["aps"]["alert"]["subtitle"], "开发机");
+            assert_eq!(card_json["aps"]["alert"]["subtitle"], "等你批准 · 开发机");
+            assert_eq!(card_json["stage"], "needs_you");
+            assert_eq!(card_json["request"]["id"], "card1");
+            assert_eq!(card_json["request"]["kind"], "permission");
+            assert_eq!(card_json["aps"]["interruption-level"], "time-sensitive");
             assert_eq!(card_json["aps"]["alert"]["body"], "允许读取文件：读取配置");
 
             // 4. Live Activity aggregates bot approval + CLI session, applies theme, and skips stale end while waiting > 0.
@@ -1710,6 +1504,7 @@ mod tests {
             let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
             let vault = VaultKey::from_root(&[7; 32], None).unwrap();
             let now = now_ms();
+            let ended = now - 30_000;
             let exp = now + 600_000;
             let req_summary = cipher.encrypt_json(&json!({"summary":"读取配置"})).unwrap();
             db.seed(
@@ -1730,7 +1525,7 @@ mod tests {
                        (app.current_wid(),'dev1:pi:side','dev1','pi','side','','/src','侧会话','waiting',false,{now},1,{now}),
                        (app.current_wid(),'dev1:pi:worker','dev1','pi','worker','','/src','工人会话','waiting',false,{now},1,{now});
                      INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_reason,seen_at)
-                       VALUES(app.current_wid(),'dev1:pi:turn','personal','local-owner','done',2000,2000,'end',500);
+                       VALUES(app.current_wid(),'dev1:pi:turn','personal','local-owner','done',{ended},{ended},'end',500);
                      INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,created_at,updated_at)
                        VALUES(app.current_wid(),'wb-side','dev1:pi:side','dev1','pi','side',1,1);
                      INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
@@ -1759,7 +1554,8 @@ mod tests {
                     "environment": "sandbox",
                     "bundleId": "cn.example.app",
                     "cliEnabled": true,
-                    "replyMode": "all"
+                    "replyMode": "all",
+                    "replyBotIds": []
                 }),
                 "cn.example.app",
             )
@@ -1780,13 +1576,13 @@ mod tests {
                 expires_ms: exp,
             };
 
-            // 1. Stale turn (since=1000 != turn_ended_at=2000) is suppressed; exact turn (2000) fires while idle.
+            // 1. Stale turn (mismatched since or >2 min old) is suppressed; exact recent turn fires while idle.
             assert!(
                 reader
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:turn:done:1000".into(),
+                            event: format!("dev1:pi:turn:done:{}", ended - 10_000),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1802,7 +1598,7 @@ mod tests {
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:turn:done:2000".into(),
+                            event: format!("dev1:pi:turn:done:{ended}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1813,7 +1609,7 @@ mod tests {
                     .unwrap()
                     .is_some()
             );
-            // Once a new turn starts (state='running'), even exact turn_ended_at=2000 is suppressed.
+            // Once a new turn starts (state='running'), even exact turn_ended_at is suppressed.
             db.seed(
                 &store,
                 &job,
@@ -1826,7 +1622,7 @@ mod tests {
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:turn:done:2000".into(),
+                            event: format!("dev1:pi:turn:done:{ended}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1838,13 +1634,14 @@ mod tests {
                     .is_none()
             );
 
-            // 2. Waiting session with only a team_held request does NOT trigger needs_you alert or Live Activity waiting.
+            // 2. Waiting session with only a team_held request does NOT trigger needs_you alert;
+            // unheld worker card forwards onto the lead session in Live Activity and APNs.
             assert!(
                 reader
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev1:pi:held:needs_you:1000".into(),
+                            event: format!("dev1:pi:held:needs_you:{ended}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -1873,10 +1670,17 @@ mod tests {
                 .unwrap()
                 .expect("activity renders");
             let act_json: Value = serde_json::from_str(&act.body).unwrap();
-            assert_eq!(act_json["aps"]["content-state"]["waiting"], 0);
+            // `dev1:pi:held` is NOT waiting; `dev1:pi:turn` has 1 forwarded worker card.
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 1);
+            assert_eq!(act_json["aps"]["content-state"]["items"][0]["key"], "dev1:pi:turn");
+            assert_eq!(
+                act_json["aps"]["content-state"]["items"][0]["preview"],
+                "工人 w1：允许读取文件：读取配置"
+            );
 
-            // 3. Derived sub-session, side workbench, and team worker cards are all blocked.
-            for card in ["card:card-derived", "card:card-side", "card:card-worker"] {
+            // 3. Derived sub-session and side workbench cards are blocked, while unheld team worker
+            // card forwards onto its lead session with "工人 w1：" prefix.
+            for card in ["card:card-derived", "card:card-side"] {
                 assert!(
                     reader
                         .current(
@@ -1895,6 +1699,209 @@ mod tests {
                     "{card} must be filtered"
                 );
             }
+            let worker_card = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        event: "card:card-worker".into(),
+                        ..base.clone()
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("unheld worker card must forward to lead");
+            let worker_json: Value = serde_json::from_str(&worker_card.body).unwrap();
+            assert_eq!(worker_json["cliSessionKey"], "dev1:pi:turn");
+            assert_eq!(worker_json["aps"]["alert"]["title"], "主会话");
+            assert_eq!(
+                worker_json["aps"]["alert"]["body"],
+                "工人 w1：允许读取文件：读取配置"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn live_activity_matches_attention_and_ignores_last_activity_churn() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[17; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let stable_since = now - 45_000;
+            let reply_enc = cipher.encrypt("结论：已完成接口重构。").unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'33333333-3333-3333-3333-333333333333');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','33333333-3333-3333-3333-333333333333');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:lead','dev1','pi','lead','','/src','重构主会话','idle',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:w1','dev1','pi','w1','','/src','工人1','running',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:done','dev1','pi','done','','/src','已完成会话','idle',false,{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_reason,seen_at,asked,reply) VALUES
+                       (app.current_wid(),'dev1:pi:lead','personal','local-owner','working',{stable_since},NULL,NULL,0,false,NULL),
+                       (app.current_wid(),'dev1:pi:done','personal','local-owner','done',{stable_since},{stable_since},'end',0,false,'{reply_enc}');
+                     INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tr-live','dev1:pi:lead','dev1','协作','/src','{{}}','active',{stable_since},{stable_since});
+                     INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,parked,created_at,updated_at)
+                       VALUES(app.current_wid(),'tw-live','tr-live','w1','pi','dev1','dev1:pi:w1','/src','default','active',false,{stable_since},{stable_since});
+                     INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tt-live','tr-live','tw-live','任务','spec','running',{stable_since},{stable_since});
+                     INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'td-live','tt-live','tw-live','running',{stable_since},{stable_since});"
+                ),
+            )
+            .await;
+
+            let token = "12".repeat(32);
+            let live_token = "34".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": []
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let live_ref = PushRef {
+                channel: Channel::Activity,
+                version,
+                digest: hash(&live_token),
+                event: "live:update:0".into(),
+                expires_ms: exp,
+            };
+
+            let p1 = reader
+                .current(&job, &live_ref, "sess-live", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("activity renders");
+            let j1: Value = serde_json::from_str(&p1.body).unwrap();
+            let state1 = &j1["aps"]["content-state"];
+            assert_eq!(state1["working"], 1);
+            assert_eq!(state1["unread"], 1);
+            assert_eq!(state1["items"][0]["key"], "dev1:pi:done");
+            assert_eq!(state1["items"][0]["preview"], "结论：已完成接口重构。");
+            assert_eq!(state1["items"][0]["since"], stable_since);
+            assert_eq!(state1["items"][1]["key"], "dev1:pi:lead");
+            assert_eq!(state1["items"][1]["since"], stable_since);
+            assert_eq!(state1["items"][1]["team"], json!({"total": 1, "done": 0}));
+
+            // Advancing ONLY last_activity_at must produce the exact same content-state
+            // and schedule_activity must produce ZERO new outbox updates (activity_seq stays 1)!
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let devs = tx.activity_devices("cn.example.app").await.unwrap();
+            tx.schedule_activity(&devs[0], state1, now).await.unwrap();
+            tx.commit().await.unwrap();
+
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_agent_sessions SET last_activity_at = {} WHERE wid = app.current_wid()",
+                    now + 5_000
+                ),
+            )
+            .await;
+
+            let live_ref_seq1 = PushRef {
+                event: "live:update:1".into(),
+                ..live_ref
+            };
+            let p2 = reader
+                .current(&job, &live_ref_seq1, "sess-live", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("activity renders at seq 1");
+            let j2: Value = serde_json::from_str(&p2.body).unwrap();
+            let state2 = &j2["aps"]["content-state"];
+            assert_eq!(
+                state1, state2,
+                "last_activity_at-only change must not alter Live Activity content-state"
+            );
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let devs2 = tx.activity_devices("cn.example.app").await.unwrap();
+            tx.schedule_activity(&devs2[0], state2, now + 5_000).await.unwrap();
+            assert!(
+                tx.push_activity_device(version, &hash(&live_token), "sess-live", Some(1), false, now)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "identical content-state after last_activity_at churn must not bump activity_seq"
+            );
+            tx.commit().await.unwrap();
+
+            // Also verify APNs alert for done reads real conclusion even with empty cli_mobile_pending,
+            // and rejects >2min stale events.
+            let done_ref = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: format!("dev1:pi:done:done:{stable_since}"),
+                expires_ms: exp,
+            };
+            let done_alert = reader
+                .current(&job, &done_ref, "sess-live", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("done alert renders real conclusion");
+            let done_json: Value = serde_json::from_str(&done_alert.body).unwrap();
+            assert_eq!(done_json["aps"]["alert"]["body"], "结论：已完成接口重构。");
+
+            let stale_since = now - 180_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_session_attention SET turn_ended_at = {stale_since}, phase_since = {stale_since}
+                     WHERE wid = app.current_wid() AND session_key = 'dev1:pi:done'"
+                ),
+            )
+            .await;
+            let stale_ref = PushRef {
+                event: format!("dev1:pi:done:done:{stale_since}"),
+                ..done_ref
+            };
+            assert!(
+                reader
+                    .current(&job, &stale_ref, "sess-live", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                ">2min stale event must not deliver APNs alert on restart"
+            );
         })
         .await;
     }
@@ -2608,7 +2615,7 @@ mod tests {
                     .current(
                         &job,
                         &PushRef {
-                            event: "dev-on:pi:has-card:needs_you:1000".into(),
+                            event: format!("dev-on:pi:has-card:needs_you:{now}"),
                             ..base.clone()
                         },
                         "sess-1",
@@ -2625,7 +2632,7 @@ mod tests {
                 .current(
                     &job,
                     &PushRef {
-                        event: "dev-on:pi:bare-wait:needs_you:1000".into(),
+                        event: format!("dev-on:pi:bare-wait:needs_you:{now}"),
                         ..base.clone()
                     },
                     "sess-1",
@@ -2640,15 +2647,15 @@ mod tests {
 
             // 3. Offline device (missing cli_links) suppresses both card and needs_you.
             for event in [
-                "card:card-off",
-                "dev-off:pi:offline-wait:needs_you:1000",
+                "card:card-off".to_owned(),
+                format!("dev-off:pi:offline-wait:needs_you:{now}"),
             ] {
                 assert!(
                     reader
                         .current(
                             &job,
                             &PushRef {
-                                event: event.into(),
+                                event: event.clone(),
                                 ..base.clone()
                             },
                             "sess-1",
@@ -2732,7 +2739,8 @@ mod tests {
                     "environment": "sandbox",
                     "bundleId": "cn.example.app",
                     "cliEnabled": true,
-                    "replyMode": "all"
+                    "replyMode": "all",
+                    "replyBotIds": []
                 }),
                 "cn.example.app",
             )
@@ -2956,6 +2964,1194 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(seq_second, 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn decide_preview_uses_sanitized_reason_in_attention_apns_and_live_activity() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            store.enable_apns("cn.example.app");
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[21; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[21; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let sock = Uuid::new_v4();
+            let token = "56".repeat(32);
+            let live_token = "78".repeat(32);
+            let version = Uuid::new_v4();
+            let reason = "审查 3 轮仍有 1 个 P1 问题：需要决定是否放行合并或再改一轮？";
+            let reason_enc = cipher.encrypt(reason).unwrap();
+            let unsafe_enc = cipher
+                .encrypt("审查失败：api_key=sk_live_secret_998877 暴露在日志里")
+                .unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'fixture','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','fixture','开发机','macos','1','bound','[]',1,1,'{sock}');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','{sock}');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:lead','dev1','pi','lead','','/repo','发布主会话','idle',false,{now},1,{now});
+                     INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'run-1','dev1:pi:lead','dev1','协作','/repo','{{}}','active',{now},{now});
+                     INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'w-impl','run-1','impl','pi','dev1','dev1:pi:impl','/repo','default','active',{now},{now}),
+                             (app.current_wid(),'w-rev','run-1','rev','pi','dev1','dev1:pi:rev','/repo','default','active',{now},{now});
+                     INSERT INTO app.cli_team_reviews(wid,run_id,implementer,reviewer,phase,max_rounds,decision_id,decision_kind,decision_reason,updated_at)
+                       VALUES(app.current_wid(),'run-1','w-impl','w-rev','needs_decision',3,'dec-1','fail','{reason_enc}',{now});"
+                ),
+            )
+            .await;
+
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": []
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+
+            // 1. Safe reason appears identically in APNs alert and Live Activity.
+            let alert = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: format!("dev1:pi:lead:decide:dec-1:{now}"),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("decide APNs alert");
+            let alert_json: Value = serde_json::from_str(&alert.body).unwrap();
+            assert_eq!(alert_json["aps"]["alert"]["body"], reason);
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("decide Live Activity");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let item = &act_json["aps"]["content-state"]["items"][0];
+            assert_eq!(item["phase"], "decide");
+            assert_eq!(item["preview"], reason);
+
+            // 2. Sensitive reason (contains token/secret) falls back to generic phrase in BOTH.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_team_reviews SET decision_reason='{unsafe_enc}' WHERE wid=app.current_wid() AND implementer='w-impl'"
+                ),
+            )
+            .await;
+
+            let alert_unsafe = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: format!("dev1:pi:lead:decide:dec-1:{now}"),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("unsafe decide falls back");
+            let alert_unsafe_json: Value = serde_json::from_str(&alert_unsafe.body).unwrap();
+            assert_eq!(alert_unsafe_json["aps"]["alert"]["body"], "需要你拍板决定");
+
+            let act_unsafe = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("unsafe decide Live Activity falls back");
+            let act_unsafe_json: Value = serde_json::from_str(&act_unsafe.body).unwrap();
+            assert_eq!(
+                act_unsafe_json["aps"]["content-state"]["items"][0]["preview"],
+                "需要你拍板决定"
+            );
+
+            // 3. Empty/NULL reason also falls back to generic phrase.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.cli_team_reviews SET decision_reason=NULL WHERE wid=app.current_wid() AND implementer='w-impl'",
+            )
+            .await;
+
+            let alert_empty = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: format!("dev1:pi:lead:decide:dec-1:{now}"),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("empty decide falls back");
+            let alert_empty_json: Value = serde_json::from_str(&alert_empty.body).unwrap();
+            assert_eq!(alert_empty_json["aps"]["alert"]["body"], "需要你拍板决定");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn push_rules_and_quiet_hours_are_reevaluated_at_send_time() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[17; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let reply_enc = cipher.encrypt("部署已完成，一切正常。").unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,3);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                       VALUES(app.current_wid(),'c1','b1','local-owner','open','对话');
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+                       VALUES(app.current_wid(),'m-rep','b1','local-owner',1,'assistant','message','answer:1','你好呀',{now},'c1');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','修复任务','idle',{now},1,{now}),
+                             (app.current_wid(),'dev1:pi:err','dev1','pi','err','','/src','出错任务','idle',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error,turn_by_bot,seen_at,asked,reply)
+                       VALUES(app.current_wid(),'dev1:pi:s1','personal','local-owner','done',{now},{now},{now},'end',NULL,0,0,false,'{reply_enc}'),
+                             (app.current_wid(),'dev1:pi:err','personal','local-owner','error',{now},{now},{now},'error','构建失败',0,0,false,NULL);
+                     INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','t1',{short_start},{now},'end','{{}}',{now});",
+                    short_start = now - 60_000,
+                ),
+            )
+            .await;
+
+            let token = "aa".repeat(32);
+            let start_token = "bb".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "startToken": start_token,
+                    "activityCliEnabled": true,
+                    "features": ["withdraw"],
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": [],
+                    "rules": {
+                        "attention": true,
+                        "completion": "long",
+                        "replies": false,
+                        "quiet": false,
+                        "quietStart": 1320,
+                        "quietEnd": 480,
+                        "timeZone": "UTC"
+                    }
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[17; 32], None).unwrap(),
+                vault,
+            );
+            let sounds = Sounds::default();
+
+            // 1. Short (<300s) done turn is suppressed under completion=long; error is NOT completion so it delivers!
+            let done_ref = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: format!("dev1:pi:s1:done:{now}"),
+                expires_ms: exp,
+            };
+            assert!(
+                reader
+                    .current(&job, &done_ref, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "short 60s turn must be suppressed under completion=long"
+            );
+            let err_ref = PushRef {
+                event: format!("dev1:pi:err:error:{now}"),
+                ..done_ref.clone()
+            };
+            let err_payload = reader
+                .current(&job, &err_ref, "sess-1", &sounds, &call())
+                .await
+                .unwrap()
+                .expect("error is attention, not completion");
+            let err_json: Value = serde_json::from_str(&err_payload.body).unwrap();
+            assert_eq!(err_json["aps"]["interruption-level"], "active");
+            assert_eq!(err_json["aps"]["sound"], "default");
+
+            // 2. Ordinary Bot reply is suppressed when rules.replies=false.
+            let rep_ref = PushRef {
+                event: "reply:m-rep".into(),
+                ..done_ref.clone()
+            };
+            assert!(
+                reader
+                    .current(&job, &rep_ref, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 3. Turn >= 300s passes completion=long.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.cli_agent_turns SET started_at={} WHERE wid=app.current_wid() AND session_key='dev1:pi:s1' AND turn_id='t1'",
+                    now - 305_000
+                ),
+            )
+            .await;
+            assert!(
+                reader
+                    .current(&job, &done_ref, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "305s turn must deliver under completion=long"
+            );
+
+            // 4. Re-register with quiet hours covering the current UTC minute -> re-evaluated at send time:
+            //    completion suppressed, attention delivered as passive without sound!
+            let wall = core_domain::zone::Zone::parse("UTC")
+                .unwrap()
+                .wall(now_ms())
+                .unwrap();
+            let cur_min = (wall.hour() as u16) * 60 + (wall.minute() as u16);
+            let q_start = cur_min;
+            let q_end = (cur_min + 60) % 1440;
+            let version2 = Uuid::new_v4();
+            let reg_quiet = Registration::parse(
+                &json!({
+                    "token": token,
+                    "startToken": start_token,
+                    "activityCliEnabled": true,
+                    "features": ["withdraw"],
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all",
+                    "replyBotIds": [],
+                    "rules": {
+                        "attention": true,
+                        "completion": "always",
+                        "replies": true,
+                        "quiet": true,
+                        "quietStart": q_start,
+                        "quietEnd": q_end,
+                        "timeZone": "UTC"
+                    }
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg_quiet, &cipher, version2)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let done_ref2 = PushRef {
+                version: version2,
+                ..done_ref
+            };
+            assert!(
+                reader
+                    .current(&job, &done_ref2, "sess-1", &sounds, &call())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "quiet hours must suppress completion"
+            );
+            let err_ref2 = PushRef {
+                version: version2,
+                ..err_ref
+            };
+            let sounds_fresh = Sounds::default();
+            let quiet_err = reader
+                .current(&job, &err_ref2, "sess-1", &sounds_fresh, &call())
+                .await
+                .unwrap()
+                .expect("quiet hours must still deliver attention passively");
+            let quiet_json: Value = serde_json::from_str(&quiet_err.body).unwrap();
+            assert_eq!(quiet_json["aps"]["interruption-level"], "passive");
+            assert!(quiet_json["aps"].get("sound").is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn withdraw_tracks_deliveries_respects_grace_coalesces_rate_limits_and_treats_unknown_as_sent() {
+        use core_domain::domains::sync_push::{ApnsPushType, ProviderResult};
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[21; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[21; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "npm test"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active'),(app.current_wid(),'fixture','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','fixture','active','助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','fixture',0,2);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                       VALUES(app.current_wid(),'c1','b1','fixture','open','对话');
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+                       VALUES(app.current_wid(),'m1','b1','fixture',1,'assistant','message','answer:1','你好',{now},'c1');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','任务1','idle',{now},1,{now}),
+                             (app.current_wid(),'dev1:pi:s2','dev1','pi','s2','','/src','任务2','idle',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_by_bot,seen_at,asked)
+                       VALUES(app.current_wid(),'dev1:pi:s1','personal','local-owner','done',{now},{now},{now},'end',0,0,false),
+                             (app.current_wid(),'dev1:pi:s2','personal','local-owner','done',{old},{old},{old},'end',0,0,false);
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
+                       VALUES(app.current_wid(),'card-w1','dev1:pi:s1','permission','bash','{req_summary}','pending',{now},{exp});",
+                    old = now - 30_000,
+                ),
+            )
+            .await;
+
+            // Register two devices: dev_w supports withdraw; dev_old does not.
+            let tok_w = "11".repeat(32);
+            let tok_old = "22".repeat(32);
+            let ver_w = Uuid::new_v4();
+            let ver_old = Uuid::new_v4();
+            let reg_w = Registration::parse(
+                &json!({
+                    "token": tok_w, "platform": "ios", "environment": "sandbox",
+                    "bundleId": "cn.example.app", "cliEnabled": true, "replyMode": "all",
+                    "features": ["withdraw"]
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let reg_old = Registration::parse(
+                &json!({
+                    "token": tok_old, "platform": "ios", "environment": "sandbox",
+                    "bundleId": "cn.example.app", "cliEnabled": true, "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut c2 = client();
+            c2.device_id = Some("phone-old".into());
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-w", &client(), &reg_w, &cipher, ver_w)
+                .await
+                .unwrap();
+            tx.register_push("sess-old", &c2, &reg_old, &cipher, ver_old)
+                .await
+                .unwrap();
+
+            // Record deliveries (card Accepted, s1 Accepted, s2 Unknown, bot reply Accepted).
+            for (ver, tok, ev, res) in [
+                (ver_w, &tok_w, "card:card-w1", ProviderResult::Accepted),
+                (ver_old, &tok_old, "card:card-w1", ProviderResult::Accepted),
+                (ver_w, &tok_w, &format!("dev1:pi:s1:done:{now}"), ProviderResult::Accepted),
+                (ver_w, &tok_w, &format!("dev1:pi:s2:done:{}", now - 30_000), ProviderResult::Unknown),
+                (ver_w, &tok_w, "reply:m1", ProviderResult::Accepted),
+            ] {
+                tx.push_result(
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version: ver,
+                        digest: hash(tok),
+                        event: ev.into(),
+                        expires_ms: exp,
+                    },
+                    res,
+                )
+                .await
+                .unwrap();
+            }
+
+            // 1. desktop-auto within 20s grace on s1 must NOT enqueue a withdraw.
+            tx.cli_mark("seen", &json!({"key": "dev1:pi:s1", "source": "desktop-auto"}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let s1_queued: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1 AND kind='session' AND target_id='dev1:pi:s1'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(s1_queued, 0, "desktop-auto inside 20s grace must not withdraw");
+
+            // 2. Resolving card-w1 + desktop-auto past 20s grace on s2 + bot mark_read coalesce on tok_w only.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.cli_resolve("card-w1", "dev1", "terminal").await.unwrap();
+            tx.cli_mark("seen", &json!({"key": "dev1:pi:s2", "source": "desktop-auto"}))
+                .await
+                .unwrap();
+            tx.mark_read("b1", None, 1).await.unwrap();
+            tx.commit().await.unwrap();
+
+            // Device without withdraw feature never gets queued.
+            let old_queued: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1 AND token_hash=$2",
+            )
+            .bind(db.wid)
+            .bind(hash(&tok_old))
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(old_queued, 0);
+
+            // Within 5s coalescing window, nothing schedules yet.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.schedule_due_withdraws("cn.example.app", now + 2_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let outbox_early: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(outbox_early, 0, "must coalesce for 5s");
+
+            // At now + 6s, all three items schedule into ONE withdraw batch.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.schedule_due_withdraws("cn.example.app", now + 6_000)
+                .await
+                .unwrap();
+            let attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(attempts.len(), 1, "all items must coalesce into one silent push");
+            let p_ref: PushRef = serde_json::from_str(&attempts[0].payload_ref).unwrap();
+            assert!(p_ref.event.starts_with("withdraw:"));
+            tx.commit().await.unwrap();
+
+            // Authoritative reader produces background prio-5 silent payload with all 3 targets.
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[21; 32], None).unwrap(),
+                vault,
+            );
+            let payload = reader
+                .current(&job, &p_ref, "sess-w", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("withdraw payload");
+            assert_eq!(payload.push_type, ApnsPushType::Background);
+            assert_eq!(payload.priority, 5);
+            assert!(payload.body.len() <= 4096);
+            let body: Value = serde_json::from_str(&payload.body).unwrap();
+            assert_eq!(body["aps"]["content-available"], 1);
+            assert_eq!(body["withdraw"]["requests"], json!(["card-w1"]));
+            assert_eq!(body["withdraw"]["sessions"], json!(["dev1:pi:s2"]));
+            assert_eq!(body["withdraw"]["bots"], json!(["b1"]));
+
+            // 3. ProviderResult::Unknown on withdraw MUST be treated as sent (deletes batch, enforces 60s rate limit).
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.push_result(&p_ref, ProviderResult::Unknown).await.unwrap();
+            tx.commit().await.unwrap();
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.push_withdraw_queue WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(remaining, 0, "Unknown must mark withdraw batch as sent");
+
+            // Explicit seen on s1 now enqueues, but 1/min rate limit prevents scheduling before 60s.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.cli_mark("seen", &json!({"key": "dev1:pi:s1", "source": "explicit"}))
+                .await
+                .unwrap();
+            let check_at = now_ms();
+            tx.schedule_due_withdraws("cn.example.app", check_at + 10_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let in_cooldown: Option<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT batch_id FROM app.push_withdraw_queue WHERE wid=$1 AND target_id='dev1:pi:s1'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(in_cooldown.is_none(), "must rate-limit to at most 1 withdraw per minute");
+
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.schedule_due_withdraws("cn.example.app", check_at + 65_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let after_cooldown: Option<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT batch_id FROM app.push_withdraw_queue WHERE wid=$1 AND target_id='dev1:pi:s1'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(after_cooldown.is_some(), "must schedule once 60s window passes");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn live_activity_pacing_keepalive_and_remote_start() {
+        use core_domain::domains::sync_push::{
+            ApnsPushType, LIVE_COALESCE_MS, LIVE_KEEPALIVE_MS, LIVE_MIN_INTERVAL_MS,
+            LIVE_START_COOLDOWN_MS, LIVE_START_DELAY_MS, LIVE_TOKEN_MAX_AGE_MS, ProviderResult,
+        };
+        use core_store::domains::sync_push::ActivityContext;
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[29; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[29; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "cargo test"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','Mac','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','修复登录','running',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,seen_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','personal','local-owner','working',{now},0);"
+                ),
+            )
+            .await;
+
+            // 1. Register with startToken ONLY (no activityToken yet) -> remote push-to-start on empty -> active.
+            let dev_tok = "31".repeat(32);
+            let start_tok = "41".repeat(32);
+            let act_tok = "51".repeat(32);
+            let ver1 = Uuid::new_v4();
+            let reg_start = Registration::parse(
+                &json!({
+                    "token": dev_tok, "startToken": start_tok, "platform": "ios",
+                    "environment": "sandbox", "bundleId": "cn.example.app",
+                    "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_start, &cipher, ver1)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[29; 32], None).unwrap(),
+                vault,
+            );
+            // Active task with no card token schedules remote start with +5s due directly.
+            reader
+                .refresh_activity_inner(&job, &fence, "cn.example.app", now - LIVE_START_DELAY_MS - 500, &call())
+                .await
+                .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let start_attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(start_attempts.len(), 1);
+            let start_ref: PushRef = serde_json::from_str(&start_attempts[0].payload_ref).unwrap();
+            assert!(start_ref.event.starts_with("live:start:"));
+            assert_eq!(start_ref.digest, hash(&start_tok));
+            assert!(tx.push_address(&start_ref).await.unwrap().is_some());
+            tx.commit().await.unwrap();
+
+            let start_payload = reader
+                .current(&job, &start_ref, "sess-live-v3", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("start payload");
+            assert_eq!(start_payload.push_type, ApnsPushType::LiveActivity);
+            assert_eq!(start_payload.priority, 10);
+            let sb: Value = serde_json::from_str(&start_payload.body).unwrap();
+            assert_eq!(sb["aps"]["event"], "start");
+            assert_eq!(sb["aps"]["attributes-type"], "NexActivityAttributes");
+            assert_eq!(sb["aps"]["attributes"]["scope"], hash("sess-live-v3"));
+            assert_eq!(sb["aps"]["alert"]["title"], "修复登录");
+            assert_eq!(sb["aps"]["alert"]["body"], "正在处理");
+
+            // Mark start result as Unknown -> MUST be treated as sent (sets activity_start_at & round flag).
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.push_result(&start_ref, ProviderResult::Unknown)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            // Simulate round ending and a new round starting 15 min later WITHOUT ever receiving activityToken ->
+            // 8h no-token lockout MUST block a second remote start!
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.apns_devices SET activity_had_active=false,activity_start_round=false WHERE wid=app.current_wid()",
+            )
+            .await;
+            reader
+                .refresh_activity_inner(
+                    &job,
+                    &fence,
+                    "cn.example.app",
+                    now + LIVE_START_COOLDOWN_MS + 300_000,
+                    &call(),
+                )
+                .await
+                .unwrap();
+            let starts_locked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push' AND payload_ref LIKE '%live:start:%'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(starts_locked, 1, "8h no-token lockout must block second start");
+
+            // 2. Now phone returns activityToken -> test urgent prio-10 vs normal 2.5s/30s prio-5 + 20-min keepalive.
+            let ver2 = Uuid::new_v4();
+            let reg_live = Registration::parse(
+                &json!({
+                    "token": dev_tok, "activityToken": act_tok, "startToken": start_tok,
+                    "platform": "ios", "environment": "sandbox", "bundleId": "cn.example.app",
+                    "cliEnabled": true, "activityCliEnabled": true, "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_live, &cipher, ver2)
+                .await
+                .unwrap();
+            // Cancel prior outbox entries cleanly via UPDATE (satisfies outbox_check).
+            tx.commit().await.unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND state IN ('ready','claimed','sending')",
+            )
+            .await;
+
+            // 2a. Non-waiting update -> coalesced 2.5s, prio 5.
+            let state_work1 = json!({"working":1,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[{"key":"dev1:pi:s1","phase":"working","title":"修复登录","preview":"","since":now,"source":"agent"}]});
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_work1,
+                    waiting_sig: "",
+                    has_online_active: true,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let (ev1, due1_ms): (String, i64) = sqlx::query_as(
+                "SELECT payload_ref::jsonb->>'event', (extract(epoch FROM due_at)*1000)::bigint
+                 FROM app.outbox WHERE wid=$1 AND kind='push' ORDER BY due_at DESC LIMIT 1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(ev1.starts_with("live:update:"));
+            assert!(due1_ms >= now + LIVE_COALESCE_MS - 500);
+
+            // Simulate update sent at `now` -> next non-waiting change must wait >= 30s!
+            let sent_at = now_ms();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.push_result(
+                &PushRef {
+                    channel: Channel::Activity,
+                    version: ver2,
+                    digest: hash(&act_tok),
+                    event: ev1.clone(),
+                    expires_ms: exp,
+                },
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            let state_work2 = json!({"working":2,"waiting":0,"unread":0,"phase":"working","key":"dev1:pi:s1","items":[]});
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_work2,
+                    waiting_sig: "",
+                    has_online_active: true,
+                },
+                sent_at + 1_000,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let (ev2, due2_ms): (String, i64) = sqlx::query_as(
+                "SELECT payload_ref::jsonb->>'event', (extract(epoch FROM due_at)*1000)::bigint
+                 FROM app.outbox WHERE wid=$1 AND kind='push' AND payload_ref LIKE '%live:update:2%'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(ev2, "live:update:2");
+            assert!(
+                due2_ms >= sent_at + LIVE_MIN_INTERVAL_MS - 500,
+                "same-device non-waiting updates must be at least 30s apart"
+            );
+
+            // 2b. needs_you appears -> immediate live:urgent with priority 10!
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND state IN ('ready','claimed','sending');
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
+                       VALUES(app.current_wid(),'card-la1','dev1:pi:s1','permission','bash','{req_summary}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+            let state_wait = json!({"working":0,"waiting":1,"unread":0,"phase":"needs_you","key":"dev1:pi:s1","items":[{"key":"dev1:pi:s1","phase":"needs_you","title":"修复登录","preview":"cargo test","since":now,"source":"agent","request":{"id":"card-la1","kind":"permission","quick":true,"command":true}}]});
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_wait,
+                    waiting_sig: "dev1:pi:s1:needs_you:card-la1",
+                    has_online_active: true,
+                },
+                sent_at + 2_000,
+            )
+            .await
+            .unwrap();
+            let urgent_attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(urgent_attempts.len(), 1, "needs_you must be due immediately");
+            let urgent_ref: PushRef = serde_json::from_str(&urgent_attempts[0].payload_ref).unwrap();
+            assert!(urgent_ref.event.starts_with("live:urgent:"));
+            tx.commit().await.unwrap();
+            let urgent_payload = reader
+                .current(&job, &urgent_ref, "sess-live-v3", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("urgent payload");
+            assert_eq!(urgent_payload.priority, 10);
+
+            // 2c. 20-min keepalive: offline device -> NO keepalive; online device -> keepalive prio 5!
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE wid=app.current_wid() AND state IN ('ready','claimed','sending')",
+            )
+            .await;
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_wait,
+                    waiting_sig: "dev1:pi:s1:needs_you:card-la1",
+                    has_online_active: false,
+                },
+                sent_at + LIVE_KEEPALIVE_MS + 10_000,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let offline_ka: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='push' AND state='ready'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(offline_ka, 0, "offline device must NOT trigger 20-min keepalive");
+
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_wait,
+                    waiting_sig: "dev1:pi:s1:needs_you:card-la1",
+                    has_online_active: true,
+                },
+                sent_at + LIVE_KEEPALIVE_MS + 10_000,
+            )
+            .await
+            .unwrap();
+            let ka_attempts = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(ka_attempts.len(), 1, "online active task must keepalive at 20 min");
+            let ka_ref: PushRef = serde_json::from_str(&ka_attempts[0].payload_ref).unwrap();
+            assert!(ka_ref.event.starts_with("live:keepalive:"));
+            tx.commit().await.unwrap();
+            let ka_payload = reader
+                .current(&job, &ka_ref, "sess-live-v3", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("keepalive payload");
+            assert_eq!(ka_payload.priority, 5);
+
+            // 2d. User swipes away Live Activity (registers with activityToken=null while active) ->
+            // activity_dismissed_round=true blocks remote start in this round.
+            let ver3 = Uuid::new_v4();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_start, &cipher, ver3)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let dismissed: bool = sqlx::query_scalar(
+                "SELECT activity_dismissed_round FROM app.apns_devices WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(dismissed, "clearing activityToken during active round marks dismissed");
+
+            // 2e. Token older than 8h is treated as absent and cleared.
+            let ver4 = Uuid::new_v4();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-live-v3", &client(), &reg_live, &cipher, ver4)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let dev = tx.activity_devices("cn.example.app").await.unwrap().pop().unwrap();
+            tx.schedule_activity_with_context(
+                &dev,
+                &ActivityContext {
+                    state: &state_work1,
+                    waiting_sig: "",
+                    has_online_active: true,
+                },
+                now + LIVE_TOKEN_MAX_AGE_MS + 60_000,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let cleared_hash: Option<String> = sqlx::query_scalar(
+                "SELECT activity_hash FROM app.apns_devices WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(cleared_hash.is_none(), "activity token >8h old must be treated as absent");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn withdraw_clears_unbatched_and_batched_keys_when_newer_delivery_arrives() {
+        use core_domain::domains::sync_push::ProviderResult;
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[31; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[31; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','会话1','idle',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:s2','dev1','pi','s2','','/src','会话2','idle',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:s3','dev1','pi','s3','','/src','会话3','idle',{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_by_bot,seen_at,asked) VALUES
+                       (app.current_wid(),'dev1:pi:s1','personal','local-owner','done',{now},{now},{now},'end',0,0,false),
+                       (app.current_wid(),'dev1:pi:s2','personal','local-owner','done',{now},{now},{now},'end',0,0,false),
+                       (app.current_wid(),'dev1:pi:s3','personal','local-owner','done',{now},{now},{now},'end',0,0,false);"
+                ),
+            )
+            .await;
+
+            let tok = "a1".repeat(32);
+            let ver = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": tok, "platform": "ios", "environment": "sandbox",
+                    "bundleId": "cn.example.app", "cliEnabled": true, "replyMode": "all",
+                    "features": ["withdraw"]
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-race", &client(), &reg, &cipher, ver)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            // Pretend a withdraw was just sent so the next withdraw is rate-limited for 60s.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "UPDATE app.apns_devices SET withdraw_last_sent_at={now} WHERE wid=app.current_wid()"
+                ),
+            )
+            .await;
+            let mut tx = store.write(&job, &fence).await.unwrap();
+
+            let make_ref = |ev: String| PushRef {
+                channel: Channel::Apns,
+                version: ver,
+                digest: hash(&tok),
+                event: ev,
+                expires_ms: exp,
+            };
+
+            // Deliver initial notifications for s1, s2, s3.
+            for (s, res) in [
+                ("dev1:pi:s1", ProviderResult::Accepted),
+                ("dev1:pi:s2", ProviderResult::Accepted),
+                ("dev1:pi:s3", ProviderResult::Accepted),
+            ] {
+                tx.push_result(&make_ref(format!("{s}:done:{now}")), res)
+                    .await
+                    .unwrap();
+            }
+
+            // 1. User views s1 and s3 -> unbatched withdraws queued (delayed 60s by rate limit).
+            tx.queue_withdraw("session", "dev1:pi:s1", now + 1_000)
+                .await
+                .unwrap();
+            tx.queue_withdraw("session", "dev1:pi:s3", now + 1_000)
+                .await
+                .unwrap();
+
+            // 30s later, new results arrive for s1 (Accepted) and s3 (Unknown).
+            tx.push_result(
+                &make_ref(format!("dev1:pi:s1:done:{}", now + 30_000)),
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+            tx.push_result(
+                &make_ref(format!("dev1:pi:s3:done:{}", now + 30_000)),
+                ProviderResult::Unknown,
+            )
+            .await
+            .unwrap();
+
+            // 60s later, schedule_due_withdraws must NOT schedule s1 or s3!
+            tx.schedule_due_withdraws("cn.example.app", now + 65_000)
+                .await
+                .unwrap();
+            let attempts = tx.claim_due("push", 4).await.unwrap();
+            assert!(
+                attempts.is_empty(),
+                "unbatched withdraws for s1/s3 must be cleared when newer notifications arrive"
+            );
+
+            // 2. Post-batch race: queue withdraw for s2 and a card, batch them at t_batch,
+            // then BEFORE sending, deliver a new notification for s2 -> s2 MUST be stripped
+            // from the rendered withdraw payload, while `withdraw.at` records t_batch.
+            tx.push_result(&make_ref("card:card-keep".into()), ProviderResult::Accepted)
+                .await
+                .unwrap();
+            tx.queue_withdraw("session", "dev1:pi:s2", now + 66_000)
+                .await
+                .unwrap();
+            tx.queue_withdraw("request", "card-keep", now + 66_000)
+                .await
+                .unwrap();
+            let t_batch = now + 75_000;
+            tx.schedule_due_withdraws("cn.example.app", t_batch)
+                .await
+                .unwrap();
+            let mut batched = tx.claim_due("push", 4).await.unwrap();
+            assert_eq!(batched.len(), 1);
+            let w_ref: PushRef = serde_json::from_str(&batched.pop().unwrap().payload_ref).unwrap();
+
+            // New notification for s2 arrives AFTER batching, BEFORE payload render/send.
+            tx.push_result(
+                &make_ref(format!("dev1:pi:s2:done:{}", t_batch + 1_000)),
+                ProviderResult::Accepted,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(
+                store.clone(),
+                WorkspaceCipher::from_root(&[31; 32], None).unwrap(),
+                vault,
+            );
+            let payload = reader
+                .current(&job, &w_ref, "sess-race", &Sounds::default(), &call())
+                .await
+                .unwrap()
+                .expect("card-keep still needs withdraw");
+            let body: Value = serde_json::from_str(&payload.body).unwrap();
+            assert_eq!(body["withdraw"]["at"], t_batch);
+            assert_eq!(body["withdraw"]["requests"], json!(["card-keep"]));
+            assert_eq!(
+                body["withdraw"]["sessions"],
+                json!([]),
+                "s2 delivered after batching must be omitted from withdraw payload"
+            );
+
+            // Also verify alert payload includes top-level sentAt (ms).
+            let alert = reader
+                .current(
+                    &job,
+                    &make_ref(format!("dev1:pi:s1:done:{now}")),
+                    "sess-race",
+                    &Sounds::default(),
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("alert renders");
+            let alert_body: Value = serde_json::from_str(&alert.body).unwrap();
+            assert!(
+                alert_body["sentAt"].as_i64().is_some_and(|t| t >= now),
+                "alert payload must include top-level sentAt in ms"
+            );
         })
         .await;
     }

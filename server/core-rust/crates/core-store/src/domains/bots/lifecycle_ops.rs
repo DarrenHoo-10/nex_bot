@@ -779,8 +779,8 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
             sqlx::query(
-                "INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,model,daily_budget,updated_at)
-                 SELECT wid,$3,enabled,model,daily_budget,$4
+                "INSERT INTO app.assistant_memory_settings(wid,bot_id,model,daily_budget,updated_at)
+                 SELECT wid,$3,model,daily_budget,$4
                  FROM app.assistant_memory_settings
                  WHERE wid=$1 AND bot_id=$2",
             )
@@ -857,18 +857,7 @@ impl PgWrite {
             self.pause_bot_wecom(bot).await?;
         }
 
-        // Immediately stop D27 background memory work and disable old bot scheduling
-        // so no in-flight memory or library worker can rebuild data after retirement.
-        sqlx::query(
-            "UPDATE app.assistant_memory_settings SET enabled=0, version=version+1, updated_at=$3
-             WHERE wid=$1 AND bot_id=$2 AND enabled=1",
-        )
-        .bind(wid)
-        .bind(bot)
-        .bind(at)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
+        // The active bot check excludes retired assistants from scheduling.
         sqlx::query("DELETE FROM app.memory_work WHERE wid=$1 AND (bot_id=$2 OR organizer=$2)")
             .bind(wid)
             .bind(bot)
@@ -1165,14 +1154,12 @@ impl Cleaner<PgWrite> for DomainCleaner {
                     None
                 }
                 CleanupOwner::D17 => {
-                    sqlx::query(
-                        "DELETE FROM app.auto_event_batches WHERE wid=$1 AND bot_id=$2",
-                    )
-                    .bind(wid)
-                    .bind(bot)
-                    .execute(tx.connection())
-                    .await
-                    .map_err(db_error)?;
+                    sqlx::query("DELETE FROM app.auto_event_batches WHERE wid=$1 AND bot_id=$2")
+                        .bind(wid)
+                        .bind(bot)
+                        .execute(tx.connection())
+                        .await
+                        .map_err(db_error)?;
                     sqlx::query(
                         "DELETE FROM app.personal_connector_monitors WHERE wid=$1 AND bot_id=$2",
                     )

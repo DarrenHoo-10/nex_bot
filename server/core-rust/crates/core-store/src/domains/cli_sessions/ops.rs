@@ -527,7 +527,7 @@ impl PgWrite {
     /// decision or reopen a card already retired by the terminal.
     async fn cli_settle_answer(&mut self, op: &str, state: &str, code: Option<&str>) -> Result<()> {
         let failed = state == "failed";
-        let status: Option<String> = sqlx::query_scalar(
+        let status: Option<(String, String)> = sqlx::query_as(
             "WITH decision AS (
                 SELECT o.wid,o.id,o.session_key,o.device_id,o.created_at,o.legacy_seq,
                     a.id AS card,
@@ -552,7 +552,7 @@ impl PgWrite {
                   SELECT FROM app.cli_agent_ops newer WHERE newer.wid=o.wid AND newer.session_key=o.session_key
                   AND newer.op='answer' AND newer.args_json::jsonb->>'id'=o.card
                   AND newer.created_at>=a.created_at AND newer.legacy_seq>o.legacy_seq)
-            RETURNING a.status",
+            RETURNING a.id, a.status",
         )
         .bind(op)
         .bind(failed)
@@ -560,7 +560,10 @@ impl PgWrite {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        if matches!(status.as_deref(), Some("resolved" | "answered")) {
+        if let Some((card_id, st)) = status
+            && matches!(st.as_str(), "resolved" | "answered")
+        {
+            self.queue_withdraw("request", &card_id, now_ms()).await?;
             self.cli_card_closed();
         }
         if !failed {

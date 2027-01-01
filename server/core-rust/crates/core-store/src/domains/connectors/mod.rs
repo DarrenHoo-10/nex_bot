@@ -96,10 +96,23 @@ impl<M: Send> PgTx<M> {
 }
 impl PgWrite {
     async fn connector(&mut self, id: &str) -> Result<Value> {
-        sqlx::query_scalar("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND kind NOT IN ('feishu','wecom','stock-finance')
+        self.read_connector(id, true).await
+    }
+    // Ordinary monitor reads must not serialize unrelated monitors on a shared account.
+    async fn read_connector(&mut self, id: &str, update: bool) -> Result<Value> {
+        let mut sql = String::from("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND kind NOT IN ('feishu','wecom','stock-finance')
  AND NOT EXISTS(SELECT FROM app.stock_finance_bindings b WHERE (b.wid,b.connector_id)=(c.wid,c.id))
- AND NOT EXISTS(SELECT FROM app.feishu_shared_apps h WHERE (h.wid,h.connector_id)=(c.wid,c.id)) FOR UPDATE")
- .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("连接器不存在"))
+ AND NOT EXISTS(SELECT FROM app.feishu_shared_apps h WHERE (h.wid,h.connector_id)=(c.wid,c.id))");
+        if update {
+            sql.push_str(" FOR UPDATE");
+        }
+        sqlx::query_scalar(&sql)
+            .bind(self.context().wid())
+            .bind(id)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| invalid("连接器不存在"))
     }
 }
 impl<M: Send> crate::postgres::PgTx<M> {

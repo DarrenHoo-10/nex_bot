@@ -17,11 +17,14 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
         public let mutedBotIDs: [String]
         public let activityBotEnabled: Bool
         public let activityCliEnabled: Bool
+        public let rules: MobileNotificationRules.PushPayload
+        public let features: [String]
     }
 
     public static let storageKeyPrefix = "nexbot.notifications.v2."
     public static let legacyReplyKeyPrefix = "nexbot.apns.replies."
     public static let legacyCliNotifyKey = "nexbot.cliNotify"
+    public static let supportedFeatures = ["withdraw"]
 
     public var enabled: Bool
     public var cliEnabled: Bool
@@ -29,6 +32,7 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
     public var replyBotIDs: [String]
     public var mutedBotIDs: [String]
     public var legacyCustomScope: Bool
+    public var rules: MobileNotificationRules
 
     public init(
         enabled: Bool = true,
@@ -36,14 +40,41 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
         replyScope: ReplyScope = .all,
         replyBotIDs: [String] = [],
         mutedBotIDs: [String] = [],
-        legacyCustomScope: Bool = false
+        legacyCustomScope: Bool = false,
+        rules: MobileNotificationRules? = nil
     ) {
-        self.enabled = enabled
+        let resolvedRules = (rules ?? (enabled ? MobileNotificationRules() : .allOff)).clamped
+        self.rules = resolvedRules
+        self.enabled = rules != nil ? resolvedRules.anyEnabled : enabled
         self.cliEnabled = replyScope == .all ? true : cliEnabled
         self.replyScope = replyScope
         self.replyBotIDs = Array(Set(replyBotIDs.filter { !$0.isEmpty })).sorted()
         self.mutedBotIDs = Array(Set(mutedBotIDs.filter { !$0.isEmpty })).sorted()
         self.legacyCustomScope = replyScope == .selected && legacyCustomScope
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, cliEnabled, replyScope, replyBotIDs, mutedBotIDs, legacyCustomScope, rules
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedEnabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
+        let decodedScope = (try? c.decode(ReplyScope.self, forKey: .replyScope)) ?? .all
+        let decodedCli = (try? c.decode(Bool.self, forKey: .cliEnabled)) ?? true
+        let decodedReply = (try? c.decode([String].self, forKey: .replyBotIDs)) ?? []
+        let decodedMuted = (try? c.decode([String].self, forKey: .mutedBotIDs)) ?? []
+        let decodedLegacy = (try? c.decode(Bool.self, forKey: .legacyCustomScope)) ?? false
+        let decodedRules = try? c.decodeIfPresent(MobileNotificationRules.self, forKey: .rules)
+        // Migrate v2 `enabled=false` to all three categories off while preserving per-bot mutes.
+        let resolvedRules = (decodedRules ?? (decodedEnabled ? MobileNotificationRules() : .allOff)).clamped
+        self.rules = resolvedRules
+        self.enabled = decodedRules != nil ? resolvedRules.anyEnabled : decodedEnabled
+        self.cliEnabled = decodedScope == .all ? true : decodedCli
+        self.replyScope = decodedScope
+        self.replyBotIDs = Array(Set(decodedReply.filter { !$0.isEmpty })).sorted()
+        self.mutedBotIDs = Array(Set(decodedMuted.filter { !$0.isEmpty })).sorted()
+        self.legacyCustomScope = decodedScope == .selected && decodedLegacy
     }
 
     public static func loadOrMigrate(
@@ -107,7 +138,34 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
 
     public mutating func setEnabled(_ on: Bool) {
         enabled = on
-        if on && replyScope == .all {
+        if !on {
+            rules = MobileNotificationRules(
+                attention: false,
+                completion: .off,
+                replies: false,
+                quiet: rules.quiet,
+                quietStart: rules.quietStart,
+                quietEnd: rules.quietEnd
+            )
+        } else {
+            if !rules.anyEnabled {
+                rules.attention = true
+                rules.completion = .always
+                rules.replies = true
+            }
+            if replyScope == .all {
+                cliEnabled = true
+            }
+        }
+    }
+
+    public mutating func setRules(_ next: MobileNotificationRules) {
+        rules = next.clamped
+        enabled = rules.anyEnabled
+        if legacyCustomScope {
+            replyScope = .all
+            replyBotIDs = []
+            legacyCustomScope = false
             cliEnabled = true
         }
     }
@@ -119,6 +177,11 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
         replyBotIDs = []
         mutedBotIDs = []
         legacyCustomScope = false
+        if !rules.anyEnabled {
+            rules.attention = true
+            rules.completion = .always
+            rules.replies = true
+        }
     }
 
     public mutating func toggleBotReply(_ botID: String) {
@@ -135,7 +198,7 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
     }
 
     public var effectiveCliEnabled: Bool {
-        enabled && (replyScope == .all || cliEnabled)
+        enabled && (rules.attention || rules.completion != .off) && (replyScope == .all || cliEnabled)
     }
 
     public var allowsActivityCli: Bool {
@@ -150,8 +213,18 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
 
     public func allowsBotNotification(botID: String, kind: BotNotificationKind) -> Bool {
         guard enabled else { return false }
-        if !kind.requiresReplyOptIn { return true }
-        return isBotReplyEnabled(botID)
+        switch kind {
+        case .approval:
+            return rules.attention
+        case .urgentReply:
+            return rules.attention && isBotReplyEnabled(botID)
+        case .report:
+            return rules.completion != .off && isBotReplyEnabled(botID)
+        case .reply:
+            return rules.replies && isBotReplyEnabled(botID)
+        case .knowledgeReminder:
+            return isBotReplyEnabled(botID)
+        }
     }
 
     public var mutedBotCount: Int {
@@ -168,11 +241,16 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
         }
     }
 
-    public func registrationPayload(currentBotIDs: [String], liveActivityEnabled: Bool) -> RegistrationPayload {
-        let allMode = enabled && replyScope == .all
+    public func registrationPayload(
+        currentBotIDs: [String],
+        liveActivityEnabled: Bool,
+        timeZone: String = TimeZone.current.identifier
+    ) -> RegistrationPayload {
+        let notificationsOn = enabled && rules.anyEnabled
+        let allMode = notificationsOn && replyScope == .all
         let muted = allMode ? Array(Set(mutedBotIDs.filter { !$0.isEmpty })).sorted() : []
         let replyIDs: [String]
-        if !enabled {
+        if !notificationsOn || !rules.replies {
             replyIDs = []
         } else if allMode {
             // Also populate current non-muted bots for graceful compatibility with older Cores.
@@ -182,13 +260,15 @@ public struct MobileNotificationPreference: Codable, Equatable, Sendable {
             replyIDs = Array(Set(replyBotIDs.filter { !$0.isEmpty }).sorted().prefix(1000))
         }
         return RegistrationPayload(
-            notificationsEnabled: enabled,
+            notificationsEnabled: notificationsOn,
             cliEnabled: effectiveCliEnabled,
-            replyMode: allMode ? "all" : "selected",
+            replyMode: allMode && rules.replies ? "all" : "selected",
             replyBotIDs: replyIDs,
             mutedBotIDs: muted,
             activityBotEnabled: liveActivityEnabled,
-            activityCliEnabled: liveActivityEnabled && allowsActivityCli
+            activityCliEnabled: liveActivityEnabled && allowsActivityCli,
+            rules: rules.pushPayload(timeZone: timeZone),
+            features: Self.supportedFeatures
         )
     }
 }
@@ -603,6 +683,38 @@ public enum MobilePushReadiness: Equatable, Sendable {
              .disconnected, .confirming, .ready: .none
         }
     }
+
+    public var actionTitle: String? {
+        switch action {
+        case .openSettings: "前往设置"
+        case .requestPermission: "允许通知"
+        case .retry: "重试"
+        case .none: nil
+        }
+    }
+
+    /// Concise trailing status label for the merged 「通知」 entry row in「我的」and「设置 → 通用」.
+    public static func entryStatusText(
+        rules: MobileNotificationRules,
+        liveActivityEnabled: Bool,
+        readiness: MobilePushReadiness
+    ) -> String {
+        if !rules.anyEnabled {
+            return liveActivityEnabled ? "仅灵动岛" : "已关闭"
+        }
+        switch readiness {
+        case .permissionDenied, .alertsDisabled:
+            return "未开启"
+        case .permissionNotDetermined, .deviceTokenFailed, .uploadFailed, .deliveryIssue,
+             .serverUnconfigured, .bundleMismatch, .environmentMissing,
+             .lockScreenAndNotificationCenterDisabled, .notificationCenterDisabled, .lockScreenDisabled:
+            return "需处理"
+        case .disabled:
+            return liveActivityEnabled ? "仅灵动岛" : "已关闭"
+        case .disconnected, .confirming, .ready:
+            return rules.quiet ? "安静时段" : "已开启"
+        }
+    }
 }
 
 /// Platform-independent interruption level mirroring `UNNotificationInterruptionLevel`.
@@ -710,12 +822,15 @@ private struct PushRegistration: Encodable {
     let platform = "ios"
     let token: String
     let activityToken: String?
+    let startToken: String?
     let activityBotEnabled: Bool?
     let activityCliEnabled: Bool?
     let notificationsEnabled: Bool?
     let replyMode: String?
     let mutedBotIds: [String]?
     let appearance: String?
+    let rules: MobileNotificationRules.PushPayload?
+    let features: [String]?
     let environment: String
     let bundleId: String
     let cliEnabled: Bool
@@ -734,14 +849,20 @@ extension CoreClient {
                              notificationsEnabled: Bool? = nil,
                              replyMode: String? = nil,
                              mutedBotIDs: [String]? = nil,
-                             appearance: String? = nil) async throws -> Bool {
+                             appearance: String? = nil,
+                             rules: MobileNotificationRules.PushPayload? = nil,
+                             startToken: String? = nil,
+                             features: [String]? = nil) async throws -> Bool {
         let body = PushRegistration(token: token, activityToken: activityToken,
+                                    startToken: startToken,
                                     activityBotEnabled: activityBotEnabled,
                                     activityCliEnabled: activityCliEnabled,
                                     notificationsEnabled: notificationsEnabled,
                                     replyMode: replyMode,
                                     mutedBotIds: mutedBotIDs,
                                     appearance: appearance,
+                                    rules: rules,
+                                    features: features,
                                     environment: environment,
                                     bundleId: bundleID, cliEnabled: cliEnabled, replyBotIds: replyBotIDs)
         let status: PushStatus = try await post("/api/client/push/register", body: body)

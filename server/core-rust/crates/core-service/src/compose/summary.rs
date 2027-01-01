@@ -492,9 +492,27 @@ async fn send_once(
     request: reqwest::Request,
     anthropic: bool,
 ) -> SendOutcome {
+    send_observed(http, request, anthropic, &mut ResponseTiming::default()).await
+}
+
+#[derive(Default)]
+struct ResponseTiming {
+    headers_ms: Option<u128>,
+    http_status: Option<u16>,
+    transport_timeout: bool,
+}
+
+async fn send_observed(
+    http: reqwest::Client,
+    request: reqwest::Request,
+    anthropic: bool,
+    timing: &mut ResponseTiming,
+) -> SendOutcome {
+    let started = std::time::Instant::now();
     let response = match http.execute(request).await {
         Ok(resp) => resp,
         Err(err) => {
+            timing.transport_timeout = err.is_timeout();
             if err.is_connect() && !err.is_timeout() {
                 return SendOutcome::NotSent(models::fail("无法连接模型服务"));
             }
@@ -502,6 +520,8 @@ async fn send_once(
         }
     };
     let status = response.status();
+    timing.headers_ms = Some(started.elapsed().as_millis());
+    timing.http_status = Some(status.as_u16());
     if !status.is_success() {
         let code = status.as_u16();
         // Definite pre-billing rejections do not stay unknown; 5xx and gateway errors do.

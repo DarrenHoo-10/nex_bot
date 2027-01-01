@@ -467,6 +467,14 @@ private extension NexActivityAttributes.Item {
     var stage: Stage { Stage(phase) }
 
     var headline: String {
+        if stage == .needsYou, let request {
+            switch request.kind {
+            case "permission": return "等你批准"
+            case "question": return "等你回答"
+            case "secret": return "等你填密钥"
+            default: break
+            }
+        }
         guard stage == .working, let team, team.total > 0 else { return stage.headline }
         let left = team.total - team.done
         if team.done <= 0 { return "\(team.total) 个工人在干活" }
@@ -480,6 +488,15 @@ private extension NexActivityAttributes.Item {
         let text = stage == .error && preview.hasPrefix("出错：") ? String(preview.dropFirst(3)) : preview
         return text.isEmpty ? nil : text
     }
+
+    /// A request that can be settled with a plain yes or no, right on the card.
+    var decision: Request? {
+        guard stage == .needsYou, let request, request.quick == true, detail != nil else { return nil }
+        return request
+    }
+
+    /// Core marks a command so it reads as one. Everything else is a sentence.
+    var isCommand: Bool { stage == .needsYou && request?.command == true }
 }
 
 // MARK: - Shared pieces
@@ -537,9 +554,19 @@ private struct Story: View {
     /// The island has no glow, so the headline carries the status color there.
     let tinted: Bool
 
+    /// The expanded island is about 40 points shorter than the Lock Screen card once the camera is taken off.
+    /// With buttons on it, the headline moves up beside the session name.
+    private var inline: Bool { tinted && item.decision != nil }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
+                if inline {
+                    Text(item.headline)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(item.stage.color(palette))
+                        .fixedSize()
+                }
                 Text(verbatim: item.title)
                     .font(.system(size: 13.5, weight: .medium))
                     .lineLimit(1)
@@ -556,18 +583,20 @@ private struct Story: View {
                 }
             }
             .foregroundStyle(palette.secondary)
-            Text(item.headline)
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(tinted && item.stage != .working ? item.stage.color(palette) : palette.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.top, 2)
+            if !inline {
+                Text(item.headline)
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(tinted && item.stage != .working ? item.stage.color(palette) : palette.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.top, 2)
+            }
             if item.stage == .working, let team = item.team, team.total > 0 {
                 Crew(team: team)
                     .padding(.top, 9)
             } else if let detail = item.detail {
                 Text(verbatim: detail)
-                    .font(.system(size: 14))
+                    .font(item.isCommand ? .system(size: 13, design: .monospaced) : .system(size: 14))
                     .foregroundStyle(palette.text.opacity(0.84))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
@@ -575,8 +604,35 @@ private struct Story: View {
                     .padding(.top, 4)
                     .privacySensitive()
             }
+            if let decision = item.decision {
+                DecisionButtons(key: item.key, request: decision.id, palette: palette)
+                    .padding(.top, 10)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct DecisionButtons: View {
+    let key, request: String
+    let palette: ActivityPalette
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(intent: AllowRequestIntent(key: key, request: request)) { label("批准", palette.background) }
+                .background(palette.text, in: Capsule())
+            Button(intent: DenyRequestIntent(key: key, request: request)) { label("拒绝", palette.text) }
+                .background(palette.text.opacity(0.13), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func label(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(maxWidth: 104, minHeight: 34)
+            .contentShape(Capsule())
     }
 }
 
@@ -634,7 +690,8 @@ private struct NexLockScreenView: View {
         }
         .padding(.leading, 18)
         .padding(.trailing, ActivityMetrics.faceInset + 18)
-        .padding(.vertical, 18)
+        // The card is at most 160 points tall.
+        .padding(.vertical, !stale && state.first?.decision != nil ? 14 : 18)
         .frame(minHeight: 112)
         .background(alignment: .bottomTrailing) {
             PlushActivityFace(size: ActivityMetrics.cardFace, plush: state.plush, mood: mood)
@@ -724,7 +781,7 @@ private struct IslandExpanded: View {
         .padding(.leading, 26)
         .padding(.trailing, ActivityMetrics.faceInset + 18)
         .padding(.top, 2)
-        .padding(.bottom, 20)
+        .padding(.bottom, !stale && state.first?.decision != nil ? 14 : 20)
         .frame(minHeight: 96)
         .background(alignment: .bottomTrailing) {
             PlushActivityFace(size: ActivityMetrics.islandFace, plush: state.plush, mood: mood, islandUpdate: state.islandUpdate)

@@ -487,12 +487,10 @@ struct AgentNewSessionPage: View {
         guard let st = activeAccount?.status else { return false }
         return st == .unauth || st == .missing || st == .conflict
     }
-    private var accountError: String? {
-        guard accountUnauth, let acc = activeAccount else { return nil }
-        if acc.api != nil { return "\(agentName(engine))「\(acc.name)」\(acc.statusDetail ?? "配置不可用")" }
-        let suffix = acc.status == .unauth ? "未登录" : acc.status == .missing ? "目录缺失" : "配置冲突"
-        return "\(agentName(engine))「\(acc.name)」\(suffix)"
+    private var accountIssue: CliNewSessionAccountIssue? {
+        activeAccount.flatMap { CliAgyPool.newSessionIssue(engineLabel: agentName(engine), account: $0) }
     }
+    private var accountError: String? { accountIssue?.message }
     private var supportsAccounts: Bool {
         device?.cliAgents?.features.contains("accounts") == true
     }
@@ -925,8 +923,8 @@ struct AgentNewSessionPage: View {
                     if isReprobable(status: currentStatus) {
                         Button(probing ? "正在检测…" : "重新检测") { Task { await reprobe() } }
                             .font(.caption).buttonStyle(.bordered).controlSize(.small).disabled(probing)
-                    } else if accountUnauth, let acc = activeAccount, supportsAccounts {
-                        Button(acc.api != nil ? "编辑配置" : "前往登录") {
+                    } else if let issue = accountIssue, let acc = activeAccount, supportsAccounts {
+                        Button(issue.actionLabel) {
                             managingAuthAccountId = acc.id
                             managingAccounts = true
                         }

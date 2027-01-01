@@ -1678,9 +1678,9 @@ final class AuthTests: XCTestCase {
         }
         let methods = try await client.accountMethods()
         XCTAssertEqual(methods?.providers, [.phone, .apple]); XCTAssertTrue(core.recorded()[0].json.isEmpty)
-        let sms = try await client.startAccountLink(.phone, password: "secret", phone: "13800138000")
+        let sms = try await client.startAccountLink(.phone, phone: "13800138000")
         try await client.confirmAccountLink(sms, code: "123456")
-        let browser = try await client.startAccountLink(.apple, password: "secret")
+        let browser = try await client.startAccountLink(.apple)
         let pending = try await client.pollAccountLink(browser)
         let label = try await client.pollAccountLink(browser)
         XCTAssertNil(pending); XCTAssertEqual(label, "Apple ID")
@@ -1693,7 +1693,7 @@ final class AuthTests: XCTestCase {
         XCTAssertEqual(confirms[1].json as? [String: String], ["ticket": "browser"])
         for request in core.recorded() {
             XCTAssertEqual(request.headers["Authorization"], "Bearer tok"); XCTAssertEqual(request.method, "POST")
-            if !request.path.hasSuffix("/start") { XCTAssertNil(request.json["password"]) }
+            XCTAssertNil(request.json["password"])
         }
         core.handle { _ in .json([:], status: 404) }
         let unsupported = try await client.accountMethods()

@@ -252,7 +252,9 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(Payload {
                     body: "{}".into(),
-                    collapse_id: "event".into(),
+                    collapse_id: Some("event".into()),
+                    push_type: core_domain::domains::sync_push::ApnsPushType::Alert,
+                    priority: 10,
                 }))
             })
         }

@@ -659,17 +659,23 @@ impl Gateway {
                 if !matches!(p.as_str(), Some("phone" | "apple" | "google")) {
                     return Err(error(400, "请选择绑定方式"));
                 }
-                let pass = data["password"]
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 4096)
-                    .ok_or(error(400, "请输入当前账号密码"))?;
-                if p == "phone" {
+                let pass = match &data["password"] {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => None,
+                    Value::String(s) if s.encode_utf16().count() <= 4096 => Some(s.as_str()),
+                    _ => return Err(error(400, "请输入有效密码")),
+                };
+                let mut payload = if p == "phone" {
                     let phone =
                         text(&data["phone"], 32).map_err(|_| error(400, "请输入有效的手机号"))?;
-                    json!({"provider":p,"password":pass,"phone":phone})
+                    json!({"provider":p,"phone":phone})
                 } else {
-                    json!({"provider":p,"password":pass,"redirectUri":format!("{}/api/auth/callback",client.origin),"appReturn":data["appReturn"]==true})
+                    json!({"provider":p,"redirectUri":format!("{}/api/auth/callback",client.origin),"appReturn":data["appReturn"]==true})
+                };
+                if let Some(pass) = pass {
+                    payload["password"] = json!(pass);
                 }
+                payload
             }
             "/api/account/link/poll" | "/api/account/link/confirm" => {
                 let ticket = data["ticket"]

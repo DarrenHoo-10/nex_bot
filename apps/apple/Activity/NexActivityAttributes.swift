@@ -14,6 +14,21 @@ struct NexActivityAttributes: ActivityAttributes, Sendable {
         var source: String?
         var botId: String?
         var team: Team?
+        /// The card this session is stopped on, when it is something the user can settle.
+        var request: Request?
+
+        struct Request: Codable, Hashable, Sendable {
+            let id: String
+            /// `permission`, `question` or `secret`.
+            let kind: String
+            /// Core allows a plain yes or no: nothing to type, and `preview` is the whole request, short
+            /// enough to be read in full on the card. A longer one can only be opened.
+            var quick: Bool?
+            /// `preview` is a command line.
+            var command: Bool?
+            /// Optional Bot approval argument hash carried by Core (`activityItems[].request.hash`).
+            var hash: String?
+        }
 
         /// Workers of a collaboration. Counts only, never names.
         struct Team: Codable, Hashable, Sendable {
@@ -21,7 +36,7 @@ struct NexActivityAttributes: ActivityAttributes, Sendable {
         }
 
         init(key: String, phase: String, title: String, preview: String, since: Int,
-             source: String? = nil, botId: String? = nil, team: Team? = nil) {
+             source: String? = nil, botId: String? = nil, team: Team? = nil, request: Request? = nil) {
             self.key = key
             self.phase = phase
             self.title = title
@@ -30,6 +45,7 @@ struct NexActivityAttributes: ActivityAttributes, Sendable {
             self.source = source
             self.botId = botId
             self.team = team
+            self.request = request
         }
     }
 

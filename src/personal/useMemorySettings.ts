@@ -5,13 +5,16 @@ import { api, type State } from './api';
 type MemoryModelSource = "custom" | "platform";
 type MemoryChange =
   | { enabled: boolean }
+  | { allowPlatformMuse: boolean }
   | { memoryModelSource: MemoryModelSource; organizerBotId?: null }
   | { organizerBotId: string }
   | { model: string; modelConnectionId: string | null }
   | { fallbackModel: string; fallbackConnectionId: string | null };
 type Summary = {
   memoryModelSource?: MemoryModelSource;
-  platformMemory?: { available: boolean; label?: string; model?: string };
+  platformMemory?: { available: boolean; label?: string; model?: string; muse?: boolean };
+  allowPlatformMuse?: boolean;
+  knowledgeQueue?: { pending: number; running: number; received: number; unknown: number; lastFinished?: number | null };
   enabled: number; model: string; modelConnectionId?: string | null;
   fallbackModel?: string; fallbackConnectionId?: string | null;
   /** The external bot that does the background work, and those that could. */

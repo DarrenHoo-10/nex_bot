@@ -462,11 +462,23 @@ extension CoreClient {
         return r.accounts?.values ?? []
     }
 
-    /// What this computer's NexBot can do besides sign-ins; an older one can do neither.
-    public func cliAccountSupport(deviceId: String) async throws -> (api: Bool, shell: Bool) {
-        struct Response: Decodable, Sendable { let api: Bool?; let shell: Bool? }
+    /// What this computer's NexBot can do besides sign-ins; an older one can do none.
+    public func cliAccountSupport(deviceId: String) async throws -> (api: Bool, shell: Bool, pool: Bool) {
+        struct Response: Decodable, Sendable { let api: Bool?; let shell: Bool?; let pool: Bool? }
         let r: Response = try await get(Self.cliBase + "/accounts", query: [("deviceId", deviceId)])
-        return (r.api == true, r.shell == true)
+        return (r.api == true, r.shell == true, r.pool == true)
+    }
+
+    /// Detects an existing local `agy-rotate-client` registration on the computer (read-only, never returns tokens).
+    /// Timeout: 30 s (Core deadline 10 s; aligns with web `cliRequestTimeoutMs` default 30 s and `cliScanShellAccounts`).
+    public func cliScanAgyPool(deviceId: String) async throws -> CliAgyPoolLocalImport {
+        struct Body: Encodable { let deviceId: String }
+        let raw: CliAgyPoolLocalImport = try await post(Self.cliBase + "/accounts/pool-scan", body: Body(deviceId: deviceId), timeout: 30)
+        guard raw.available else { return CliAgyPoolLocalImport(available: false) }
+        guard let url = raw.gatewayUrl, let normalized = CliAgyPool.normalizedGatewayUrl(url) else {
+            throw CoreError(kind: .decoding, message: "账号池检测结果格式不对")
+        }
+        return CliAgyPoolLocalImport(available: true, gatewayUrl: normalized, added: raw.added)
     }
 
     /// Endpoint and key pairs in the computer's shell aliases, without the keys.
@@ -484,17 +496,20 @@ extension CoreClient {
         return r.accounts?.values ?? []
     }
 
+    /// Timeout: 30 s. Pool access-code registration on the device can take up to 15 s (`CONTROL_TIMEOUT_MS`)
+    /// plus local verification; Core enforces a 20 s deadline and web `cliRequestTimeoutMs` uses 30 s.
+    /// The previous 15 s default was shorter than Core's deadline and left no headroom over registration.
     public func cliUpsertAccount(deviceId: String, input: CliAccountUpsertInput) async throws -> CliAccountView {
         struct Body: Encodable {
             let deviceId: String; let id: String?; let engine: String; let name: String
             let sharedHome: Bool?; let configDir: String?; let mainDir: String?
-            let api: CliAccountApiInput?; let team: Bool?
+            let api: CliAccountApiInput?; let agyPool: CliAgyPoolInput?; let team: Bool?
         }
         struct Response: Decodable, Sendable { let account: CliAccountView }
         let body = Body(deviceId: deviceId, id: input.id, engine: input.engine.rawValue, name: input.name,
                         sharedHome: input.sharedHome, configDir: input.configDir, mainDir: input.mainDir,
-                        api: input.api, team: input.team)
-        let r: Response = try await post(Self.cliBase + "/accounts/upsert", body: body)
+                        api: input.api, agyPool: input.agyPool, team: input.team)
+        let r: Response = try await post(Self.cliBase + "/accounts/upsert", body: body, timeout: 30)
         return r.account
     }
 

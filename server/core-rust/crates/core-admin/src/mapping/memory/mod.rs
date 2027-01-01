@@ -126,33 +126,35 @@ pub const TABLES: &[Mapping] = &[
     Mapping::omit("assistant_memory_search_content", Disposition::Rebuild),
     Mapping::omit("assistant_memory_search_docsize", Disposition::Rebuild),
     Mapping::omit("assistant_memory_search_config", Disposition::Rebuild),
-    Mapping::copy(
-        "assistant_memory_settings",
-        "app.assistant_memory_settings",
-        &["bot_id"],
-        &[
-            Column::new("bot_id", Kind::Text),
-            Column::new("enabled", Kind::Integer),
-            Column::new("model", Kind::Text),
-            Column::new("daily_budget", Kind::Integer),
-            Column::new("cursor_seq", Kind::Integer),
-            Column::new("cursor_offset", Kind::Integer),
-            Column::new("version", Kind::Integer),
-            Column::new("updated_at", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("last_success", Kind::Integer)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("last_error", Kind::Text)
-            },
-            Column::new("next_attempt", Kind::Integer),
-            Column::new("consolidated_at", Kind::Integer),
-            Column::new("profile_at", Kind::Integer),
-            Column::new("episode_cursor", Kind::Integer),
-        ],
-    ),
+    Mapping {
+        ignored: &["enabled"],
+        ..Mapping::copy(
+            "assistant_memory_settings",
+            "app.assistant_memory_settings",
+            &["bot_id"],
+            &[
+                Column::new("bot_id", Kind::Text),
+                Column::new("model", Kind::Text),
+                Column::new("daily_budget", Kind::Integer),
+                Column::new("cursor_seq", Kind::Integer),
+                Column::new("cursor_offset", Kind::Integer),
+                Column::new("version", Kind::Integer),
+                Column::new("updated_at", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("last_success", Kind::Integer)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("last_error", Kind::Text)
+                },
+                Column::new("next_attempt", Kind::Integer),
+                Column::new("consolidated_at", Kind::Integer),
+                Column::new("profile_at", Kind::Integer),
+                Column::new("episode_cursor", Kind::Integer),
+            ],
+        )
+    },
     Mapping::copy(
         "assistant_memory_steps",
         "app.assistant_memory_steps",

@@ -587,16 +587,9 @@ impl PgWrite {
             "normal"
         };
         let digest = hash(content);
-        let duplicate: Option<String> = if create {
-            opt!(
-                self,
-                "SELECT id FROM app.workspace_memories WHERE workspace_id='personal' AND owner_user_id=$1 AND status='active' AND scope=$2 AND project_key IS NOT DISTINCT FROM $3 AND bot_id IS NOT DISTINCT FROM $4 AND content_hash=$5 ORDER BY created_at,id LIMIT 1",
-                owner,
-                scope,
-                project,
-                bot,
-                &digest
-            )
+        const NOTE_MATCH: &str = "SELECT id FROM app.workspace_memories WHERE workspace_id='personal' AND owner_user_id=$1 AND status='active' AND scope=$2 AND project_key IS NOT DISTINCT FROM $3 AND bot_id IS NOT DISTINCT FROM $4 AND content_hash=$5 ORDER BY created_at,id LIMIT 1";
+        let mut duplicate: Option<String> = if create {
+            opt!(self, NOTE_MATCH, owner, scope, project, bot, &digest)
         } else {
             None
         };
@@ -610,8 +603,17 @@ impl PgWrite {
             }
             let tags = json!(tags).to_string();
             if create || supersede {
-                exec!(self,"INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,project_key,bot_id,kind,title,content,tags_json,source_kind,source_ref,sensitivity,content_hash,created_at,updated_at)
-         VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)",&key,owner,scope,project,bot,kind,&title,content,&tags,clip(source,48),clip(source_ref,240),sensitivity,&digest,now());
+                let inserted=exec!(self,"INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,project_key,bot_id,kind,title,content,tags_json,source_kind,source_ref,sensitivity,content_hash,created_at,updated_at,dedup_create)
+         VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15)
+         ON CONFLICT (wid,workspace_id,owner_user_id,scope,project_key,bot_id,content_hash)
+            WHERE dedup_create AND version=1 AND status='active' DO NOTHING",
+         &key,owner,scope,project,bot,kind,&title,content,&tags,clip(source,48),clip(source_ref,240),sensitivity,&digest,now(),create);
+                if inserted == 0 {
+                    // The competing insert has committed. Resolve the winner
+                    // under a fresh statement snapshot without a second edit.
+                    duplicate = opt!(self, NOTE_MATCH, owner, scope, project, bot, &digest);
+                    key = duplicate.clone().ok_or(CoreError::Conflict)?;
+                }
                 if supersede {
                     if exec!(self,"UPDATE app.workspace_memories SET status='superseded',superseded_by=$2,
                         version=version+1,updated_at=$3 WHERE id=$1 AND status='active' AND version=$4",
@@ -635,19 +637,21 @@ impl PgWrite {
             {
                 return Err(CoreError::Conflict);
             }
-            exec!(
-                self,
-                "INSERT INTO app.workspace_memory_versions SELECT wid,id,version,title,content,tags_json,content_hash,$2,updated_at FROM app.workspace_memories WHERE id=$1",
-                &key,
-                if let Some(agent) = agent {
-                    agent.to_owned()
-                } else if cli {
-                    format!("cli-session:{}", string(data, "sourceRef"))
-                } else {
-                    "owner".to_owned()
-                }
-            );
-            self.notify_on_commit("memory.due");
+            if duplicate.is_none() {
+                exec!(
+                    self,
+                    "INSERT INTO app.workspace_memory_versions SELECT wid,id,version,title,content,tags_json,content_hash,$2,updated_at FROM app.workspace_memories WHERE id=$1",
+                    &key,
+                    if let Some(agent) = agent {
+                        agent.to_owned()
+                    } else if cli {
+                        format!("cli-session:{}", string(data, "sourceRef"))
+                    } else {
+                        "owner".to_owned()
+                    }
+                );
+                self.notify_on_commit("memory.due");
+            }
         }
         let reader = Reader {
             owner,
