@@ -2091,7 +2091,6 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
                       {
                         variant: branch.duplicateTitle ? "default" : "compact",
                         muted: true,
-                        showProjectName: true,
                       },
                     ),
                   )

@@ -268,16 +268,16 @@ const ENRICHMENT_CACHE_MAX_ENTRIES: usize = 16;
 #[derive(Clone)]
 struct CachedEnrichmentCatalog {
     fetched_at: Instant,
-    matter_rows: Arc<Vec<CliSessionMatterRow>>,
-    project_ctx: Arc<CliSessionProjectContext>,
+    matter_index: Arc<HashMap<String, Vec<summary::SessionMatter>>>,
+    project_resolver: Arc<summary::SessionProjectResolver>,
 }
 
 struct SessionListEnrichment {
     batch_len: usize,
     digests: Vec<(String, String)>,
     allowed_keys: Vec<String>,
-    matter_rows: Arc<Vec<CliSessionMatterRow>>,
-    project_ctx: Arc<CliSessionProjectContext>,
+    matter_index: Arc<HashMap<String, Vec<summary::SessionMatter>>>,
+    project_resolver: Arc<summary::SessionProjectResolver>,
 }
 fn err(code: CliErrorCode) -> CoreError {
     CoreError::Cli {
@@ -654,13 +654,16 @@ impl Hub {
         wid: Uuid,
         owner: &str,
         now: Instant,
-    ) -> Option<(Arc<Vec<CliSessionMatterRow>>, Arc<CliSessionProjectContext>)> {
+    ) -> Option<(
+        Arc<HashMap<String, Vec<summary::SessionMatter>>>,
+        Arc<summary::SessionProjectResolver>,
+    )> {
         let cache = self.0.enrichment_cache.lock().ok()?;
         let entry = cache.get(&(wid, owner.to_owned()))?;
         (now.saturating_duration_since(entry.fetched_at) < ENRICHMENT_CACHE_TTL).then(|| {
             (
-                Arc::clone(&entry.matter_rows),
-                Arc::clone(&entry.project_ctx),
+                Arc::clone(&entry.matter_index),
+                Arc::clone(&entry.project_resolver),
             )
         })
     }
@@ -669,8 +672,8 @@ impl Hub {
         wid: Uuid,
         owner: String,
         fetched_at: Instant,
-        matter_rows: Arc<Vec<CliSessionMatterRow>>,
-        project_ctx: Arc<CliSessionProjectContext>,
+        matter_index: Arc<HashMap<String, Vec<summary::SessionMatter>>>,
+        project_resolver: Arc<summary::SessionProjectResolver>,
     ) {
         if let Ok(mut cache) = self.0.enrichment_cache.lock() {
             cache.retain(|_, entry| {
@@ -691,8 +694,8 @@ impl Hub {
                 (wid, owner),
                 CachedEnrichmentCatalog {
                     fetched_at,
-                    matter_rows,
-                    project_ctx,
+                    matter_index,
+                    project_resolver,
                 },
             );
         }
@@ -730,12 +733,12 @@ impl Hub {
                 batch_len,
                 digests,
                 allowed_keys,
-                matter_rows: Arc::new(Vec::new()),
-                project_ctx: Arc::new(CliSessionProjectContext::default()),
+                matter_index: Arc::new(HashMap::new()),
+                project_resolver: Arc::new(summary::SessionProjectResolver::default()),
             }));
         }
         let now = Instant::now();
-        let (matter_rows, project_ctx) = if !refresh_catalog
+        let (matter_index, project_resolver) = if !refresh_catalog
             && let Some(cached) = self.cached_enrichment_catalog(ctx.wid(), &owner, now)
         {
             cached
@@ -747,20 +750,25 @@ impl Hub {
             };
             match (matter_res, project_res) {
                 (Ok(matters), Ok(project_ctx)) => {
-                    let matters = Arc::new(matters);
-                    let project_ctx = Arc::new(project_ctx);
+                    let matter_index = Arc::new(summary::index_session_matter_candidates(&matters));
+                    let project_resolver =
+                        Arc::new(summary::SessionProjectResolver::from_context(&project_ctx));
                     self.store_enrichment_catalog(
                         ctx.wid(),
                         owner,
                         now,
-                        Arc::clone(&matters),
-                        Arc::clone(&project_ctx),
+                        Arc::clone(&matter_index),
+                        Arc::clone(&project_resolver),
                     );
-                    (matters, project_ctx)
+                    (matter_index, project_resolver)
                 }
                 (matters, project_ctx) => (
-                    Arc::new(matters.unwrap_or_default()),
-                    Arc::new(project_ctx.unwrap_or_default()),
+                    Arc::new(summary::index_session_matter_candidates(
+                        &matters.unwrap_or_default(),
+                    )),
+                    Arc::new(summary::SessionProjectResolver::from_context(
+                        &project_ctx.unwrap_or_default(),
+                    )),
                 ),
             }
         };
@@ -768,8 +776,8 @@ impl Hub {
             batch_len,
             digests,
             allowed_keys,
-            matter_rows,
-            project_ctx,
+            matter_index,
+            project_resolver,
         }))
     }
     fn apply_session_enrichment(&self, list: &mut [Value], enrichment: SessionListEnrichment) {
@@ -781,10 +789,17 @@ impl Hub {
         }
         let allowed_set: std::collections::HashSet<String> =
             enrichment.allowed_keys.into_iter().collect();
-        let candidates =
-            summary::select_session_matter_candidates(&enrichment.matter_rows, &allowed_set);
-        let resolver = summary::SessionProjectResolver::from_context(&enrichment.project_ctx);
         let batch_len = list.len().min(enrichment.batch_len);
+        let mut candidates: HashMap<String, Vec<summary::SessionMatter>> = HashMap::new();
+        for s in &list[..batch_len] {
+            if let Some(k) = s["key"].as_str()
+                && allowed_set.contains(k)
+                && !candidates.contains_key(k)
+                && let Some(items) = enrichment.matter_index.get(k)
+            {
+                candidates.insert(k.to_owned(), items.clone());
+            }
+        }
         for s in &mut list[..batch_len] {
             let Some(k) = s["key"].as_str().map(str::to_owned) else {
                 continue;
@@ -803,7 +818,7 @@ impl Hub {
             &mut list[..batch_len],
             &candidates,
             &allowed_set,
-            Some(&resolver),
+            Some(enrichment.project_resolver.as_ref()),
         );
     }
     async fn enrich_session_list(&self, ctx: &WorkspaceContext, list: &mut [Value]) -> Result<()> {

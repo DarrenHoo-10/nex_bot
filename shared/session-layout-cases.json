@@ -1732,7 +1732,7 @@
       }
     },
     {
-      "name": "waiting_line_unsafe_falls_through_to_brief",
+      "name": "waiting_line_unsafe_does_not_leak_done_brief_into_remaining",
       "session": {
         "engine": "claude",
         "brief": "等待确认发布清单",
@@ -1748,7 +1748,6 @@
         "title": "发布核对",
         "engine": "claude",
         "doing": "等你处理",
-        "remaining": "等待确认发布清单",
         "subtasks": [],
         "moreSubtasks": 0
       }

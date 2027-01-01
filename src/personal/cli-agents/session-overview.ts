@@ -1293,8 +1293,6 @@ export function buildHoverCardModel(input: {
     if (candidate && (!doing || normalizeForCompare(candidate) !== normalizeForCompare(doing))) {
       remaining = candidate;
     }
-  } else if (!activeWorkerBrief && rawBrief && (!doing || normalizeForCompare(rawBrief) !== normalizeForCompare(doing))) {
-    remaining = rawBrief;
   }
 
   // 3. Top 5 subtasks & statuses (team workers first, then direct child sessions)

@@ -1345,12 +1345,29 @@ fn cmp_latest_turn(a: &SessionMatter, b: &SessionMatter) -> std::cmp::Ordering {
         .then_with(|| b.document_id.cmp(&a.document_id))
 }
 
+pub(super) fn index_session_matter_candidates(
+    rows: &[CliSessionMatterRow],
+) -> HashMap<String, Vec<SessionMatter>> {
+    index_session_matter_candidates_inner(rows, None)
+}
+
+#[cfg(test)]
 pub(super) fn select_session_matter_candidates(
     rows: &[CliSessionMatterRow],
     allowed_keys: &HashSet<String>,
 ) -> HashMap<String, Vec<SessionMatter>> {
+    if allowed_keys.is_empty() {
+        return HashMap::new();
+    }
+    index_session_matter_candidates_inner(rows, Some(allowed_keys))
+}
+
+fn index_session_matter_candidates_inner(
+    rows: &[CliSessionMatterRow],
+    allowed_keys: Option<&HashSet<String>>,
+) -> HashMap<String, Vec<SessionMatter>> {
     let mut by_session: HashMap<String, Vec<SessionMatter>> = HashMap::new();
-    if allowed_keys.is_empty() || rows.is_empty() {
+    if rows.is_empty() {
         return by_session;
     }
     for row in rows {
@@ -1396,7 +1413,9 @@ pub(super) fn select_session_matter_candidates(
             let Some(skey) = extract_session_key_from_turn_ref(turn_ref) else {
                 continue;
             };
-            if !allowed_keys.contains(&skey) {
+            if let Some(allowed) = allowed_keys
+                && !allowed.contains(&skey)
+            {
                 continue;
             }
             let entry = per_session.entry(skey).or_default();
@@ -1556,9 +1575,11 @@ impl SessionProjectResolver {
                 continue;
             }
             if !device_id.is_empty() {
-                by_device.insert((device_id.clone(), clean.clone()), repo_root.clone());
+                by_device
+                    .entry((device_id.clone(), clean.clone()))
+                    .or_insert_with(|| repo_root.clone());
             }
-            by_path.insert(clean, repo_root.clone());
+            by_path.entry(clean).or_insert_with(|| repo_root.clone());
         }
         let mut aliases = HashMap::new();
         for (key, target) in &ctx.aliases {

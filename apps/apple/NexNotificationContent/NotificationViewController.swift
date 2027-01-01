@@ -56,10 +56,24 @@ struct ExpandedNotification: View {
     let portrait: UIImage?
     var stage: NotificationStage?
 
+    private func stageContextLine(for stage: NotificationStage) -> String {
+        let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != stage.headline else { return title }
+        let prefix = "\(stage.headline) · "
+        let detail: String
+        if trimmed.hasPrefix(prefix) {
+            detail = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            detail = trimmed
+        }
+        guard !detail.isEmpty else { return title }
+        return "\(title) · \(detail)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let stage {
-                Text(verbatim: title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                Text(verbatim: stageContextLine(for: stage)).font(.subheadline.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
                 Text(stage.headline).font(.system(size: 26, weight: .semibold))
             } else {
                 Text(verbatim: title).font(.system(size: 22, weight: .bold)).lineLimit(2)
