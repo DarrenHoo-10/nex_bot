@@ -58,6 +58,7 @@ contextBridge.exposeInMainWorld("nex", {
   installUpdate: () => ipcRenderer.invoke("client:update-install"),
   cancelUpdateWait: () => ipcRenderer.invoke("client:update-cancel-wait"),
   recheckUpdate: () => ipcRenderer.invoke("client:update-recheck"),
+  verifyUpdateHistory: () => ipcRenderer.invoke("client:update-verify-history"),
   copySensitive: (text) => ipcRenderer.invoke("client:copy-sensitive", text),
   showLinkContextMenu: (target) => ipcRenderer.invoke("client:link-context-menu", target),
   copyImage: (payload) => ipcRenderer.invoke("client:copy-image", payload),

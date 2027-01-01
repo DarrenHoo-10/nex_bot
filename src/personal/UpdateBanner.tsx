@@ -28,6 +28,14 @@ export function UpdateIssue({ state, about = false }: { state: ClientUpdateState
   if (desktop?.platform !== "win32" || !issue || !Object.hasOwn(issues, issue)) return null;
   const [title, reason] = issues[issue];
   const checkFile = issue === "package" || issue === "network" || state.status !== "ready";
+  const verifyHistory = async () => {
+    setPending(true);
+    try {
+      const done = await desktop?.verifyUpdateHistory?.();
+      setFeedback(done ? "已核验一条旧记录" : "旧记录已保留");
+    } catch { setFeedback("核验失败，请稍后重试"); }
+    finally { setPending(false); }
+  };
   const retry = async () => {
     setPending(true);
     try {
@@ -55,6 +63,8 @@ export function UpdateIssue({ state, about = false }: { state: ClientUpdateState
         <span>{reason}</span>
         <button type="button" onClick={() => void copy()}>复制诊断信息</button>
         <button type="button" disabled={pending} onClick={() => void retry()}>{pending ? "核对中…" : checkFile ? "重新检查更新" : "重新核对"}</button>
+        {issue === "scope" && !checkFile && desktop.verifyUpdateHistory &&
+          <button type="button" disabled={pending} onClick={() => void verifyHistory()}>核验旧记录</button>}
         {feedback && <span>{feedback}</span>}
       </>}
     </>}

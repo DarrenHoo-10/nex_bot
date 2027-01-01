@@ -1858,21 +1858,50 @@ else {
       return updater ? { ...publicUpdateState(updater.state()), completedVersion } : unsupportedUpdate();
     });
     ipcMain.handle("client:update-cancel-wait", (event) => { validate(event); cancelUpdateWait?.(); });
-    ipcMain.handle("client:update-recheck", async (event) => {
-      validate(event);
-      if (!updater || !daemonModule || installing || activeRemoteUpgrade || updater.busy || !updater.issue) return;
-      // Read-only. Never launch a daemon or repair another profile on a recheck.
-      const offer = updater.readyOffer;
-      const issue = updater.issue;
+    let verifyingHistory = false;
+    const refreshBlockedUpdate = async (stillCurrent) => {
+      // Rechecks are read-only, including the full recheck after explicit recovery.
       const inspection = await daemonModule.inspectInstallProfilesForHandoff({
         listProfilesStrict: () => listInstallProfilesStrict({ installDir, fallbackProfileDir: effectiveUserData }),
         platform: process.platform,
       }).catch(() => ({ canProceed: false, reason: "profile_lock_unverified" }));
-      if (!installing && !activeRemoteUpgrade && !updater.busy && updater.readyOffer === offer && updater.issue === issue) {
-        if (!updater.restoreReady(undefined, inspection.canProceed ? undefined : handoffIssue(inspection.reason))) {
-          updater.set("error", { issue: "package", progress: undefined });
-        }
+      if (stillCurrent() && !updater.restoreReady(undefined, inspection.canProceed ? undefined : handoffIssue(inspection.reason))) {
+        updater.set("error", { issue: "package", progress: undefined });
       }
+    };
+    ipcMain.handle("client:update-recheck", async (event) => {
+      validate(event);
+      if (!updater || !daemonModule || installing || activeRemoteUpgrade || updater.busy || !updater.issue) return;
+      const offer = updater.readyOffer;
+      const issue = updater.issue;
+      await refreshBlockedUpdate(() => !installing && !activeRemoteUpgrade && !updater.busy &&
+        updater.readyOffer === offer && updater.issue === issue);
+    });
+    ipcMain.handle("client:update-verify-history", async (event) => {
+      validate(event);
+      if (process.platform !== "win32" || verifyingHistory || !daemonModule?.recoverRevokedHistory || !updater?.readyOffer) return false;
+      const offer = updater.readyOffer, epoch = loginEpoch;
+      const stillCurrent = () => !installing && !activeRemoteUpgrade && !updater.busy &&
+        updater.status === "ready" && updater.readyOffer === offer && updater.issue === "scope" &&
+        epoch === loginEpoch && !window?.isDestroyed() && window?.webContents === event.sender &&
+        event.senderFrame === window.webContents.mainFrame;
+      if (!stillCurrent()) return false;
+      verifyingHistory = true;
+      try {
+        const answer = await dialog.showMessageBox(window, {
+          type: "question", message: "核验已撤销连接的旧记录？",
+          detail: "请先等任务结束并重启 Windows。核验通过后仅标记旧连接已停止，不会关闭任务或删除会话。",
+          buttons: ["取消", "核验旧记录"], defaultId: 0, cancelId: 0,
+        });
+        if (answer.response !== 1 || !stillCurrent()) return false;
+        const verified = await daemonModule.recoverRevokedHistory({
+          currentProfile: effectiveUserData, stillCurrent,
+          listProfilesStrict: () => listInstallProfilesStrict({ installDir, fallbackProfileDir: effectiveUserData }),
+        });
+        if (!stillCurrent()) return false;
+        await refreshBlockedUpdate(stillCurrent);
+        return verified;
+      } finally { verifyingHistory = false; }
     });
     ipcMain.handle("client:update-check", (event) => {
       validate(event);

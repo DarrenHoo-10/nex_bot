@@ -1282,12 +1282,14 @@ export class ProfileLockManager {
       clearSessionTarget?: ClearSessionTarget | null;
       clearedSessionReceipt?: ClearedSessionReceipt | null;
       reason?: string;
+      /** Historical Windows recovery only. Revalidate the evidence synchronously under both locks. */
+      beforeVerify?: (current: DesiredStateLedger) => void;
     },
   ): Promise<{ superseded: boolean; stage: "cleanup_in_progress" | "cleanup_verified" | "cleanup_partial_unknown"; ledger: DesiredStateLedger }> {
     if (!runtimeLock.isHeld()) {
       throw new DaemonLockError("locked", "Cannot record cleanup progress without holding runtime.lock");
     }
-    return this.withControlLock(() => {
+    return this.withControlLock((control) => {
       const current = this.readDesiredState();
       if (!isStopDesired(current) || current.commandSeq > commandSeq) {
         return {
@@ -1357,6 +1359,16 @@ export class ProfileLockManager {
           updatedByPid: this.pid,
           ...(update.reason ? { reason: update.reason.slice(0, 256) } : {}),
         };
+        if (update.beforeVerify) {
+          update.beforeVerify(current);
+          for (const handle of [runtimeLock, control]) {
+            const file = handle.purpose === "runtime" ? this.runtimeLockPath : this.controlLockPath;
+            const owner = this.readLockRecord(file, handle.purpose);
+            if (!handle.isHeld() || owner?.token !== handle.token || owner.pid !== this.pid) {
+              throw new DaemonLockError("locked", "Lost cleanup lock");
+            }
+          }
+        }
         this.writeDesiredStateAtomic(next);
         return { superseded: false, stage: "cleanup_verified" as const, ledger: next };
       }
@@ -1402,7 +1414,7 @@ export class ProfileLockManager {
       };
       this.writeDesiredStateAtomic(next);
       return { superseded: false, stage: "cleanup_partial_unknown" as const, ledger: next };
-    });
+    }, update.beforeVerify ? { timeoutMs: 0 } : undefined);
   }
 
   /**

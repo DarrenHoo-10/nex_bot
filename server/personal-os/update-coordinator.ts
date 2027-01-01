@@ -159,6 +159,8 @@ export interface InstallInspectionResult {
   canProceed: boolean;
   allIdle: boolean;
   profiles: InspectedInstallProfile[];
+  /** Internal only. The renderer cannot name a profile to recover. */
+  blockedProfileDir?: string;
   reason?: string;
   error?: string;
 }
@@ -509,6 +511,7 @@ export async function inspectInstallProfilesForHandoff(options: {
         allIdle: false,
         profiles: inspected,
         // Checking installation readiness must never repair or stop another profile.
+        blockedProfileDir: profileDir,
         reason: !ledger.scopeKey && ledger.unverifiedTargets.some(
           (item) => item.kind === "scope_unverifiable" && item.reason === UNSCOPED_STOP_LEDGER_REASON,
         ) ? "profile_scope_unverified" : "profile_cleanup_pending",
