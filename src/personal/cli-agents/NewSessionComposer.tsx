@@ -31,7 +31,7 @@ import { DirectoryPicker, type DirectoryChoice } from "./DirectoryPicker";
 import { AccountPicker, HarnessPicker, STARTABLE } from "./HarnessPicker";
 import type { DirectorySource } from "./directory-source";
 import { AGENT_LABEL, canReprobe, deviceBlocker } from "./session-model";
-import { engineAccounts, resolveAccount } from "./AccountWeeklyQuota";
+import { engineAccounts, newSessionAccountIssue, resolveAccount } from "./AccountWeeklyQuota";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import { branchProblem, randomBranch, type LaunchRequest } from "./use-launches";
 import { BrandMark } from "../components/BrandMark";
@@ -427,9 +427,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
     if (selectedBranch && selectedBranch !== branchInfo?.current) setBaseBranch(selectedBranch);
   };
 
-  const accountError = accountUnauth && activeAccount
-    ? `${AGENT_LABEL[engine]}「${activeAccount.name}」${activeAccount.api ? activeAccount.statusDetail ?? "配置不可用" : activeAccount.status === "unauth" ? "未登录" : activeAccount.status === "missing" ? "目录缺失" : "配置冲突"}`
-    : null;
+  const accountIssue = newSessionAccountIssue(AGENT_LABEL[engine], activeAccount);
+  const accountError = accountIssue?.message ?? null;
   const status = deviceId ? blocker ?? accountError ?? branchError ?? (dir ? null : "先选择工作目录") : "等待电脑连接";
   const problem = probeError || (deviceId ? blocker ?? accountError ?? branchError : null);
   const reprobable = !!status && status === blocker && canReprobe(device, engine);
@@ -649,8 +648,8 @@ export function NewSessionComposer({ devices, initialDeviceId, initialCwd, resum
           {status || probeError ? <div className="na-new-status">
             <span className="na-new-path" role={problem ? "alert" : "status"} data-tone={problem ? "danger" : undefined}>{probeError || status}</span>
             {reprobable ? <button type="button" className="na-new-probe" disabled={probing} onClick={() => void reprobe()}>{probing ? "正在检测…" : "重新检测"}</button> : null}
-            {!reprobable && accountUnauth && activeAccount && deviceId && onManageAccounts ? (
-              <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>{activeAccount.api ? "编辑配置" : "前往登录"}</button>
+            {!reprobable && accountIssue && activeAccount && deviceId && onManageAccounts ? (
+              <button type="button" className="na-new-probe" onClick={() => onManageAccounts(deviceId, activeAccount.id)}>{accountIssue.actionLabel}</button>
             ) : null}
           </div> : null}
           <Composer key={draft.key} session={draft} features={features} launch={launchChoice} onLaunch={(next) => { touched.current = true; setChoice(next); }}

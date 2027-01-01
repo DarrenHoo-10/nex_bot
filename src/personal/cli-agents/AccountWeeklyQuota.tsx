@@ -1,5 +1,7 @@
 import {
+  defaultCliAccountId,
   isCliAccountEngine,
+  type CliAccountEngine,
   type CliAccountView,
   type CliAccountWeeklyWindow,
   type CliEngine,
@@ -59,6 +61,85 @@ export function accountStatusMeta({ status, statusDetail, api, agyPool }: CliAcc
     case "unknown":
       return { label: "待检测" };
   }
+}
+
+export type AgyPoolAction = "reconnect" | "loginLocal" | null;
+
+/** Shared next-action rule for AGY account-pool entries (used by list rows, new-session prompts, and initial routing). */
+export function agyPoolAccountAction(acc: Pick<CliAccountView, "agyPool" | "status" | "statusDetail">): AgyPoolAction {
+  if (!acc.agyPool) return null;
+  const detail = acc.statusDetail ?? "";
+  if (acc.status === "unauth") {
+    return /本机 Antigravity/.test(detail) ? "loginLocal" : "reconnect";
+  }
+  if (acc.status === "conflict" || acc.status === "missing") {
+    return "reconnect";
+  }
+  return null;
+}
+
+export function defaultAgyAccountFallback(): CliAccountView {
+  return {
+    id: defaultCliAccountId("agy"),
+    engine: "agy",
+    name: "默认",
+    builtIn: true,
+    isDefault: true,
+    sharedHome: false,
+    continuationKey: "",
+    dirLabel: "",
+    status: "unauth",
+  };
+}
+
+export function newSessionAccountIssue(
+  engineLabel: string,
+  acc: CliAccountView | undefined,
+): { message: string; actionLabel: string } | null {
+  if (!acc || (acc.status !== "unauth" && acc.status !== "missing" && acc.status !== "conflict")) return null;
+  if (acc.api) {
+    return {
+      message: `${engineLabel}「${acc.name}」${acc.statusDetail ?? "配置不可用"}`,
+      actionLabel: "编辑配置",
+    };
+  }
+  if (acc.agyPool) {
+    const st = accountStatusMeta(acc);
+    const action = agyPoolAccountAction(acc);
+    return {
+      message: `${engineLabel}「${acc.name}」${st?.label ?? "不可用"}`,
+      actionLabel: action === "loginLocal" ? "登录本机" : "重新接入",
+    };
+  }
+  const suffix = acc.status === "unauth" ? "未登录" : acc.status === "missing" ? "目录缺失" : "配置冲突";
+  return {
+    message: `${engineLabel}「${acc.name}」${suffix}`,
+    actionLabel: "前往登录",
+  };
+}
+
+export type InitialAccountRoute =
+  | { kind: "list" }
+  | { kind: "form"; engine: CliAccountEngine; editing: CliAccountView }
+  | { kind: "pool"; editing: CliAccountView }
+  | { kind: "auth"; account: CliAccountView };
+
+export function resolveInitialAccountRoute(
+  initialAuthAccountId: string | undefined,
+  accounts: readonly CliAccountView[] | undefined,
+): InitialAccountRoute {
+  if (!initialAuthAccountId || !accounts?.length) return { kind: "list" };
+  const found = accounts.find((a) => a.id === initialAuthAccountId);
+  if (!found) return { kind: "list" };
+  if (found.api) return { kind: "form", engine: found.engine, editing: found };
+  if (found.agyPool) {
+    if (agyPoolAccountAction(found) === "loginLocal") {
+      const builtIn = accounts.find((a) => a.id === defaultCliAccountId("agy")) ?? defaultAgyAccountFallback();
+      return { kind: "auth", account: builtIn };
+    }
+    return { kind: "pool", editing: found };
+  }
+  return { kind: "auth", account: found };
 }
 
 export function engineAccounts(accounts: readonly CliAccountView[] | undefined, engine: CliEngine): CliAccountView[] {
