@@ -1200,4 +1200,158 @@ describe("account removal ordering and busy-file retry", () => {
       expect(existsSync(path.join(outside, "target.json"))).toBe(true);
     }
   });
+
+  it("blocks resolveById and bumps accountVersion synchronously while removal awaits file deletion, then finishes cleanly", async () => {
+    seedImportedPool();
+    let releaseRemove!: () => void;
+    let notifyStarted!: () => void;
+    const removeStarted = new Promise<void>((resolve) => { notifyStarted = resolve; });
+    const removeGate = new Promise<void>((resolve) => { releaseRemove = resolve; });
+    let observedInRemoveFile: { resolvedById: ResolvedAccount | null; version: number; defaultId?: string } | null = null;
+
+    const manager = makeManager({
+      removeFile: async (target) => {
+        observedInRemoveFile = {
+          resolvedById: manager.resolveById(view.id, "agy"),
+          version: manager.accountVersion(view.id),
+          defaultId: manager.resolveById(undefined, "agy")?.row.id,
+        };
+        notifyStarted();
+        await removeGate;
+        await rm(target, { force: true });
+      },
+    });
+    const view = await manager.upsert(
+      { engine: "agy", name: "Pool InFlight", agyPool: { gatewayUrl: "https://pool.example.test", importLocal: true } },
+      { probe: false },
+    );
+    const versionBefore = manager.accountVersion(view.id);
+    const ref = "agy:00000000-0000-4000-8000-000000000099" as const;
+    store.setSessionAccount(ref, view.id);
+
+    const removePromise = manager.remove(view.id);
+    await removeStarted;
+
+    // Immediately after assertIdleBeforeCommit (before removeFile settles), resolveById is null and version bumped.
+    expect(observedInRemoveFile).toEqual({
+      resolvedById: null,
+      version: versionBefore + 1,
+      defaultId: "default:agy",
+    });
+    expect(manager.resolveById(view.id, "agy")).toBeNull();
+    expect(manager.accountVersion(view.id)).toBe(versionBefore + 1);
+    expect(manager.resolveById(undefined, "agy")?.row.id).toBe("default:agy");
+    // List views and allResolved stay intact while removing so the UI does not flicker.
+    expect(manager.allResolved("agy").some((acc) => acc.row.id === view.id)).toBe(true);
+    expect(manager.listViews().some((acc) => acc.id === view.id)).toBe(true);
+    // Resume/send paths relying on resolveById reject the account while removing.
+    const launchSpy = vi.fn(async () => "launched");
+    await expect(
+      prepareAgyResume(manager, store, process.platform, ref, "", view.id, undefined, launchSpy),
+    ).rejects.toThrow(/账号不存在/);
+    await expect(
+      prepareAgyResume(manager, store, process.platform, ref, "", undefined, undefined, launchSpy),
+    ).rejects.toThrow(/已被移除/);
+    expect(launchSpy).not.toHaveBeenCalled();
+
+    releaseRemove();
+    expect(await removePromise).toBe(true);
+    expect(store.getAccount(view.id)).toBeNull();
+    expect(manager.resolveById(view.id, "agy")).toBeNull();
+    expect(manager.listViews().some((acc) => acc.id === view.id)).toBe(false);
+    manager.dispose();
+  });
+
+  it("restores resolveById, bumps version again, refreshes probe status after partial-delete failure, and allows retry removal", async () => {
+    seedImportedPool();
+    let failRemoval = true;
+    let versionDuringRemove = -1;
+    let resolvedDuringRemove: ResolvedAccount | null = {} as ResolvedAccount;
+
+    const manager = makeManager({
+      removeRetryDelaysMs: [1],
+      removeFile: async (target) => {
+        versionDuringRemove = manager.accountVersion(view.id);
+        resolvedDuringRemove = manager.resolveById(view.id, "agy");
+        if (failRemoval) {
+          // Simulate pool.json disappearing before a busy failure aborts removal.
+          await rm(target, { force: true });
+          throw fsError("EBUSY", target);
+        }
+        await rm(target, { force: true });
+      },
+    });
+    const view = await manager.upsert(
+      { engine: "agy", name: "Pool FailRecover", agyPool: { gatewayUrl: "https://pool.example.test", importLocal: true } },
+      { probe: false },
+    );
+    // Seed a fresh cached "ok" status before removal fails.
+    manager.markStatus(view.id, "ok");
+    expect(manager.listViews().find((acc) => acc.id === view.id)?.status).toBe("ok");
+    const versionBefore = manager.accountVersion(view.id);
+
+    await expect(manager.remove(view.id)).rejects.toMatchObject({
+      code: "conflict",
+      message: "凭证文件被占用，请重试",
+    });
+    expect(resolvedDuringRemove).toBeNull();
+    expect(versionDuringRemove).toBe(versionBefore + 1);
+    // After failure, account is removed from `removing`, version bumped again, and resolveById recovers.
+    expect(manager.accountVersion(view.id)).toBe(versionBefore + 2);
+    expect(manager.resolveById(view.id, "agy")?.row.id).toBe(view.id);
+    expect(manager.listViews().some((acc) => acc.id === view.id)).toBe(true);
+
+    // Next non-forced probe must not stay stuck on cached "ok" when pool.json was already deleted.
+    const viewsAfterProbe = await manager.probeAll({ id: view.id });
+    const probed = viewsAfterProbe.find((acc) => acc.id === view.id);
+    expect(probed?.status).toBe("conflict");
+    expect(probed?.statusDetail).toBe("账号池未接入，请重新接入");
+
+    // Retrying removal now succeeds cleanly.
+    failRemoval = false;
+    expect(await manager.remove(view.id)).toBe(true);
+    expect(store.getAccount(view.id)).toBeNull();
+    expect(manager.resolveById(view.id, "agy")).toBeNull();
+    manager.dispose();
+  });
+
+  it("falls back default resolution to the built-in account while removing a non-built-in default account", async () => {
+    seedImportedPool();
+    const otherGemini = path.join(root, "agy-other-custom");
+    mkdirSync(otherGemini, { recursive: true });
+    let releaseRemove!: () => void;
+    let notifyStarted!: () => void;
+    const removeStarted = new Promise<void>((resolve) => { notifyStarted = resolve; });
+    const removeGate = new Promise<void>((resolve) => { releaseRemove = resolve; });
+
+    const manager = makeManager({
+      removeFile: async (target) => {
+        notifyStarted();
+        await removeGate;
+        await rm(target, { force: true });
+      },
+    });
+    const customOther = await manager.upsert({ engine: "agy", name: "Other AGY", configDir: otherGemini }, { probe: false });
+    const poolDefault = await manager.upsert(
+      { engine: "agy", name: "Pool Default", agyPool: { gatewayUrl: "https://pool.example.test", importLocal: true } },
+      { probe: false },
+    );
+    expect(customOther.builtIn).toBe(false);
+    await manager.setDefault(poolDefault.id);
+    expect(manager.resolveById(undefined, "agy")?.row.id).toBe(poolDefault.id);
+
+    const removePromise = manager.remove(poolDefault.id);
+    await removeStarted;
+
+    // During removal of the non-built-in default account, default resolution falls back to the built-in account.
+    expect(manager.resolveById(poolDefault.id, "agy")).toBeNull();
+    const fallback = manager.resolveById(undefined, "agy");
+    expect(fallback?.row.id).toBe("default:agy");
+    expect(fallback?.row.builtIn).toBe(true);
+
+    releaseRemove();
+    expect(await removePromise).toBe(true);
+    expect(manager.resolveById(undefined, "agy")?.row.id).toBe("default:agy");
+    manager.dispose();
+  });
 });

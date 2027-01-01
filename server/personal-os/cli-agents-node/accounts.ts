@@ -292,6 +292,7 @@ export class CliAccountManager {
   private readonly runtime = new Map<string, CachedRuntime>();
   private readonly inFlightProbes = new Map<string, { version: number; includeQuota: boolean; promise: Promise<CliAccountView> }>();
   private readonly accountVersions = new Map<string, number>();
+  private readonly removing = new Set<string>();
   private readonly probeSeq = new Map<string, number>();
   private configLock: Promise<unknown> = Promise.resolve();
   private resolvedCache: ResolvedAccount[] | null = null;
@@ -505,12 +506,13 @@ export class CliAccountManager {
   resolveById(id: string | undefined, engine: CliEngine): ResolvedAccount | null {
     if (!isCliAccountEngine(engine)) return null;
     if (id) {
+      if (this.removing.has(id)) return null;
       const row = this.options.store.getAccount(id);
       if (row && row.engine === engine) return this.resolveRow(row);
       return null;
     }
-    const rows = this.options.store.listAccounts().filter((r) => r.engine === engine);
-    const chosen = rows.find((r) => r.isDefault) ?? rows[0];
+    const rows = this.options.store.listAccounts().filter((r) => r.engine === engine && !this.removing.has(r.id));
+    const chosen = rows.find((r) => r.isDefault) ?? rows.find((r) => r.builtIn) ?? rows[0];
     return chosen ? this.resolveRow(chosen) : null;
   }
 
@@ -896,12 +898,16 @@ export class CliAccountManager {
 
   /** Prepare directory/shadow home on disk before launching or logging in. */
   async prepareForUse(resolved: ResolvedAccount): Promise<void> {
+    if (this.removing.has(resolved.row.id)) throw new AccountConfigError("not_found", "账号不存在");
     if (resolved.row.engine === "agy" && resolved.row.pool && !resolved.row.configDir.trim()) return;
     await this.assertAccountDirValid(resolved);
+    if (this.removing.has(resolved.row.id)) throw new AccountConfigError("not_found", "账号不存在");
     if (resolved.row.engine === "codex" && resolved.codexLayout) {
       await materializeCodexShadowHome(resolved.codexLayout, this.platform);
+      if (this.removing.has(resolved.row.id)) throw new AccountConfigError("not_found", "账号不存在");
       await mkdir(resolved.effectiveDir, { recursive: true });
       if (resolved.row.api) {
+        if (this.removing.has(resolved.row.id)) throw new AccountConfigError("not_found", "账号不存在");
         const secret = this.apiSecret(resolved);
         if (!secret) throw new AccountConfigError("conflict", `「${resolved.row.name}」的密钥不在这台电脑上，请重新填写`);
         writeCodexApiKey(resolved.effectiveDir, secret.key);
@@ -1185,29 +1191,45 @@ export class CliAccountManager {
       }
       await opts?.onBeforeRemove?.(id);
       opts?.assertIdleBeforeCommit?.(id);
-      const removeOpts = this.removeFileOptions();
+      this.removing.add(id);
+      this.bumpAccountVersion(id);
+      let committed = false;
       try {
-        if (existing.api) {
-          const resolvedCodex = existing.engine === "codex" ? this.resolveRow(existing) : null;
-          if (resolvedCodex) await removeCodexApiKey(resolvedCodex.effectiveDir, removeOpts);
-          await removeApiFiles(this.accountDir(existing.engine as CliAccountEngine, id), removeOpts);
+        const removeOpts = this.removeFileOptions();
+        try {
+          if (existing.api) {
+            const resolvedCodex = existing.engine === "codex" ? this.resolveRow(existing) : null;
+            if (resolvedCodex) await removeCodexApiKey(resolvedCodex.effectiveDir, removeOpts);
+            await removeApiFiles(this.accountDir(existing.engine as CliAccountEngine, id), removeOpts);
+          }
+          if (existing.pool) {
+            await removeApiFiles(this.accountDir("agy", id), removeOpts);
+          }
+        } catch (error) {
+          if (isBusyFsError(error)) {
+            throw new AccountConfigError("conflict", "凭证文件被占用，请重试");
+          }
+          if (error instanceof AccountConfigError) throw error;
+          throw new AccountConfigError("conflict", "无法移除凭证文件，请重试");
         }
-        if (existing.pool) {
-          await removeApiFiles(this.accountDir("agy", id), removeOpts);
+        const removed = this.options.store.removeAccount(id);
+        if (!removed) throw new AccountConfigError("not_found", "无法移除默认或不存在的账号");
+        committed = true;
+        this.runtime.delete(id);
+        this.invalidateCache(id);
+        this.emit();
+        return true;
+      } finally {
+        this.removing.delete(id);
+        if (!committed) {
+          this.bumpAccountVersion(id);
+          const cached = this.runtime.get(id);
+          if (cached?.probedAt !== undefined) {
+            const { probedAt: _dropped, ...rest } = cached;
+            this.runtime.set(id, rest);
+          }
         }
-      } catch (error) {
-        if (isBusyFsError(error)) {
-          throw new AccountConfigError("conflict", "凭证文件被占用，请重试");
-        }
-        if (error instanceof AccountConfigError) throw error;
-        throw new AccountConfigError("conflict", "无法移除凭证文件，请重试");
       }
-      const removed = this.options.store.removeAccount(id);
-      if (!removed) throw new AccountConfigError("not_found", "无法移除默认或不存在的账号");
-      this.runtime.delete(id);
-      this.invalidateCache(id);
-      this.emit();
-      return true;
     });
   }
 
@@ -1373,7 +1395,7 @@ export class CliAccountManager {
   }
 
   async probeOne(resolved: ResolvedAccount, includeQuota: boolean, force = false, deadlineAt?: number): Promise<CliAccountView> {
-    if (this.disposed) return this.toView(resolved);
+    if (this.disposed || this.removing.has(resolved.row.id)) return this.toView(resolved);
     const id = resolved.row.id;
     const version = this.accountVersion(id);
     const existing = this.inFlightProbes.get(id);
@@ -1386,6 +1408,7 @@ export class CliAccountManager {
         const seqAtStart = this.probeSeq.get(id) ?? 0;
         const isCurrentCache = () =>
           !this.disposed
+          && !this.removing.has(id)
           && this.accountVersion(id) === version
           && (this.probeSeq.get(id) ?? 0) === seqAtStart
           && this.runtime.get(id) === prev;
@@ -1459,7 +1482,12 @@ export class CliAccountManager {
     deadlineAt?: number,
   ): Promise<CliAccountView> {
     const id = resolved.row.id;
-    const isStale = () => this.disposed || version !== this.accountVersion(id) || seq !== this.probeSeq.get(id) || !this.options.store.getAccount(id);
+    const isStale = () =>
+      this.disposed
+      || this.removing.has(id)
+      || version !== this.accountVersion(id)
+      || seq !== this.probeSeq.get(id)
+      || !this.options.store.getAccount(id);
     const commitRuntime = (next: CachedRuntime): CliAccountView => {
       if (!isStale()) this.runtime.set(id, next);
       return this.toView(resolved);
