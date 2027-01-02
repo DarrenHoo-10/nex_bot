@@ -194,13 +194,28 @@ impl PgWrite {
         }
         require(!id.is_empty() && op["lookupOnly"] != true && expected == *a)?;
         if let Principal::Device(dev) = self.context().principal() {
-            let caller = s(&op["receipt"], "caller");
-            require(
-                session_key(caller).is_some_and(|(d, _)| d == dev)
-                    && live["sessions"][caller]["managed"] == true,
-            )?;
-            self.team_live(live, caller).await?;
             let receipt = &op["receipt"];
+            let caller = s(receipt, "caller");
+            require(session_key(caller).is_some_and(|(d, _)| d == dev))?;
+            let session = &live["sessions"][caller];
+            if let Some(stamp) = receipt.get("nativeGeneration") {
+                require(
+                    session["managed"] == false
+                        && Uuid::parse_str(s(receipt, "nativeGeneration")).is_ok()
+                        && stamp == &session["nativeGeneration"]
+                        && session["teamBindingId"].is_null(),
+                )?;
+                // The lead may have become a worker while the effect waited.
+                require(one!(
+                    self,
+                    "SELECT to_jsonb(NOT EXISTS(SELECT FROM app.cli_team_workers
+                     WHERE wid=app.current_wid() AND session_key=$1))",
+                    caller
+                ) == true)?;
+            } else {
+                require(session["managed"] == true)?;
+            }
+            self.team_live(live, caller).await?;
             let cached = self
                 .team_cache(caller, s(receipt, "command"), s(receipt, "request"))
                 .await?;

@@ -65,6 +65,7 @@ fn refresh_caller(facts: &Snapshot, current: Snapshot) -> Result<Snapshot> {
         || facts.sessions.get(&facts.key).is_none_or(|before| {
             before["generation"] != caller["generation"]
                 || before["sessionGeneration"] != caller["sessionGeneration"]
+                || before["nativeGeneration"] != caller["nativeGeneration"]
                 || before["accountId"] != caller["accountId"]
         })
     {
@@ -320,6 +321,7 @@ mod revival_tests {
         for (field, value) in [
             ("generation", json!(Uuid::new_v4())),
             ("sessionGeneration", json!(Uuid::new_v4())),
+            ("nativeGeneration", json!(Uuid::new_v4())),
             ("accountId", json!("other")),
             ("online", json!(false)),
             ("synced", json!(false)),

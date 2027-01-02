@@ -398,6 +398,7 @@ impl PgWrite {
             if receipt["caller"] != caller
                 || receipt["command"] != call.command
                 || receipt["request"] != request
+                || receipt.get("nativeGeneration").is_some() != call.native
             {
                 return Err(CoreError::Conflict);
             }

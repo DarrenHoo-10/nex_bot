@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DeviceCliMessage } from "../../../shared/cli-agents.ts";
 import { replacementGuidance } from "./regeneration.ts";
-import { CodexDaemons, DaemonError, proxyConnector, type DaemonPeer } from "./codex-daemon.ts";
+import { CodexDaemons, DaemonError, prepareCodexThread, proxyConnector, type DaemonPeer } from "./codex-daemon.ts";
 
 const THREAD = "019a1b2c-0000-7000-8000-000000000001";
 const OTHER = "019a1b2c-0000-7000-8000-000000000002";
@@ -809,12 +809,51 @@ describe("the proxy connector", () => {
     const written: string[] = [];
     child.stdout = stdout;
     child.stderr = new EventEmitter();
-    child.stdin = Object.assign(new EventEmitter(), { destroyed: false, write: (text: string) => written.push(text) });
+    child.stdin = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      write: (text: string) => written.push(text),
+      end: () => queueMicrotask(() => child.emit("close")),
+    });
     child.kill = vi.fn(() => {
       queueMicrotask(() => child.emit("close"));
     });
     return { child, stdout, written };
   }
+
+  async function coldStart() {
+    vi.useFakeTimers();
+    const { child, stdout, written } = fakeChild();
+    const spawnFn = vi.fn(() => {
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    });
+    const started = prepareCodexThread({ executable: "/bin/codex", home: HOME, cwd: "/repo" }, { platform: "darwin", spawnFn: spawnFn as never });
+    const methods = () => written.map((line) => JSON.parse(line).method);
+    const reply = (id: number, result: Rec) => stdout.emit("data", JSON.stringify({ id, result }) + "\n");
+    await vi.advanceTimersByTimeAsync(0);
+    reply(1, {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(methods()).toEqual(["initialize", "initialized", "thread/start"]);
+    return { started, methods, reply };
+  }
+
+  it("persists a slow cold start once even when Codex needs more than six seconds", async () => {
+    const { started, methods, reply } = await coldStart();
+    await vi.advanceTimersByTimeAsync(6_954);
+    reply(2, { thread: { id: THREAD } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(methods()).toEqual(["initialize", "initialized", "thread/start", "thread/name/set"]);
+    reply(3, {});
+    await expect(started).resolves.toBe(THREAD);
+  });
+
+  it("closes an unresponsive cold start without creating a second thread", async () => {
+    const { started, methods } = await coldStart();
+    const failed = expect(started).rejects.toMatchObject({ name: "DaemonError", code: "unknown" });
+    await vi.advanceTimersByTimeAsync(15_001);
+    await failed;
+    expect(methods()).toEqual(["initialize", "initialized", "thread/start"]);
+  });
 
   it("runs `codex app-server proxy` with CODEX_HOME and no socket argument", async () => {
     const { child, stdout, written } = fakeChild();

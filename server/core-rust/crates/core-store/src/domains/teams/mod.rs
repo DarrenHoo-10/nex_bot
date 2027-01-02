@@ -137,7 +137,18 @@ impl Command<'_> {
         if self.retry.is_some() {
             return V::Null;
         }
-        json!({"caller":self.key,"command":self.call.command,"request":self.request})
+        let mut receipt =
+            json!({"caller":self.key,"command":self.call.command,"request":self.request});
+        if self.call.native {
+            // Missing stamps fail closed instead of falling back to a managed call.
+            receipt["nativeGeneration"] = self
+                .facts
+                .sessions
+                .get(&self.key)
+                .map(|s| s["nativeGeneration"].clone())
+                .unwrap_or_default();
+        }
+        receipt
     }
 }
 impl<M> PgTx<M> {
