@@ -37,7 +37,6 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { SidebarToggleIcon } from "../components/SidebarToggleIcon";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { FeltTaskMark } from "../components/FeltTaskMark";
 import { UserAvatar } from "../components/UserAvatar";
@@ -48,6 +47,7 @@ import type {
 } from "../../../shared/personal-todos";
 import { GlowButton, GlassSwitch } from "./controls";
 import { SoftSelect, DatePicker } from "./pickers";
+import { pageMove } from "../ui/page-move";
 import {
   isCalendarOverdue,
   shanghaiDate,
@@ -471,7 +471,7 @@ function TodoCalendar({
         return true;
       }
       if (selected) {
-        setSelected(null);
+        pageMove("pop", () => setSelected(null));
         return true;
       }
       return false;
@@ -730,7 +730,7 @@ function TodoCalendar({
       multiMode={multiMode}
       picked={activePicked.has(item.id)}
       canMulti={canMulti}
-      onChoose={choose}
+      onChoose={id => pageMove("push", () => choose(id))}
       onToggleStatus={toggleItemStatus}
       onMoveToday={moveItemToday}
       onTogglePick={togglePick}
@@ -761,7 +761,7 @@ function TodoCalendar({
                 aria-label="打开导航"
                 onClick={onNavigation}
               >
-                <SidebarToggleIcon direction="expand" size={19} />
+                <ChevronLeft size={22} aria-hidden="true"/>
               </button>
               <label className="todo-header-search">
                 <Search size={15} />
@@ -1033,7 +1033,7 @@ function TodoCalendar({
                             <button
                               key={item.id}
                               className={`calendar-task status-${item.status} ${selected === item.id ? "is-selected" : ""}`}
-                              onClick={() => choose(item.id)}
+                              onClick={() => pageMove("push", () => choose(item.id))}
                               aria-label={`打开：${item.title}`}
                             >
                               <span className="calendar-task-heading">
@@ -1104,7 +1104,7 @@ function TodoCalendar({
                                 type="button"
                                 key={item.id}
                                 className={`month-event status-${item.status}`}
-                                onClick={() => choose(item.id)}
+                                onClick={() => pageMove("push", () => choose(item.id))}
                                 title={`${item.title} · ${labels[item.status]}`}
                                 aria-label={`打开：${item.title}`}
                               >
@@ -1307,7 +1307,7 @@ function TodoCalendar({
                 <button
                   className="icon-button"
                   aria-label="关闭详情"
-                  onClick={() => setSelected(null)}
+                  onClick={() => pageMove("pop", () => setSelected(null))}
                 >
                   <X size={18} />
                 </button>

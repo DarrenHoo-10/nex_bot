@@ -10,6 +10,7 @@ import { userErrorText } from "../../lib/http-errors";
 import { addBackStep } from "../android-back";
 import { decideCollaboration, decisionConflictMessage, isDecisionConflict } from "../bot-collaborations";
 import { useModalFocus } from "../ui/modal-layer";
+import { SheetMotion } from "./sheet-motion";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { CollaborationDecisionOptions } from "../components/BotCollaborationCard";
 import { PlushTabMark } from "../components/WorkspaceTabs";
@@ -620,6 +621,7 @@ export default function WaitingSheet({
   return (
     <div className="na-stage waiting-sheet-stage" data-dark={dark ? "1" : "0"}>
       <div className="cli-app waiting-sheet-app" data-dark={dark ? "1" : "0"}>
+        <SheetMotion key={item.id}/>
         {content}
       </div>
     </div>

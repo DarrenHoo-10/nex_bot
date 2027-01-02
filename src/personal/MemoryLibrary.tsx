@@ -8,6 +8,7 @@ import { LibraryReader } from "./LibraryReader";
 import { LibraryShelf } from "./LibraryShelf";
 import { useMemoryActions } from "./MemoryActions";
 import { MemoryPage } from "./MemoryPage";
+import { pageMove } from "./ui/page-move";
 import { PRIVACY_CHANGE } from "./workspace-sync";
 import {
   LibraryStatus, postLibrary, statusOf, useLibrarySettings, type LibraryControls, type ReadingTarget,
@@ -244,10 +245,13 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
     if (stack.length === 1 && fromReply.current) onExit();
     else setStack(current => current.slice(0, -1));
   };
+  // Leaving the library altogether moves the page itself (onExit).
+  const leaveMemory = () => fromReply.current ? closeMemory() : pageMove("pop", closeMemory);
+  const leaveBook = () => stack.length === 1 && fromReply.current ? closeBook() : pageMove("pop", closeBook);
   const back = () => {
     if (actions.back() || controls.current?.back()) return true;
-    if (target) closeBook();
-    else if (memoryId) closeMemory();
+    if (target) leaveBook();
+    else if (memoryId) leaveMemory();
     else return false;
     return true;
   };
@@ -283,19 +287,20 @@ export function MemoryLibrary({ backRef, leaveRef, account, dark, blocked, onExi
     </div> : <>
       <LibraryShelf active={!target && !editor} shelf={shelf} feed={visible} controls={controls} account={account} actions={actions}
         onExit={onExit} onSettings={onSettings} create={() => setEditor({})} checkAccess={checkAccess}
-        initialDocuments={!!target} open={next => setStack([next])} browse={id => { fromReply.current = false; browse(id); }}>
+        initialDocuments={!!target} open={next => pageMove("push", () => setStack([next]))}
+        browse={id => { const show = () => { fromReply.current = false; browse(id); }; if (id) pageMove("push", show); else show(); }}>
         {!editor && memoryId && (entry
           ? <MemoryPage key={entry.id} entry={entry} projects={visible.projects} actions={actions}
-              close={closeMemory} edit={setEditor} checkAccess={checkAccess} openCliSession={openCliSession}/>
+              close={leaveMemory} edit={setEditor} checkAccess={checkAccess} openCliSession={openCliSession}/>
           : <div className="lib-gate">
-              <button type="button" className="lib-link" onClick={closeMemory}><ArrowLeft size={17}/>返回</button>
+              <button type="button" className="lib-link" onClick={leaveMemory}><ArrowLeft size={17}/>返回</button>
               <LibraryStatus empty="记忆已失效"/>
             </div>)}
       </LibraryShelf>
       {!editor && target && !summary && <LibraryStatus/>}
       {!editor && target && summary && <LibraryReader edit={editPage} key={`${stack.length}:${target.bookId}`} target={target} summary={summary} blocked={blocked}
         controls={controls} settings={prefs} update={update} opened={opened} checkAccess={checkAccess} refresh={refresh}
-        backLabel={stack.length > 1 ? "返回文档" : "资料"} close={closeBook} related={openRelated}/>}
+        backLabel={stack.length > 1 ? "返回文档" : "资料"} close={leaveBook} related={(restore, next) => pageMove("push", () => openRelated(restore, next))}/>}
       {actions.layers}
     </>}
     {editor && <LibraryEditor {...editor} checkAccess={checkAccess} controls={controls} leaveRef={leaveRef} settings={prefs}

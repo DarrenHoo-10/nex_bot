@@ -54,6 +54,8 @@ export interface WorkbenchActions {
 export interface SessionListProps extends Pick<DispatchActions, "onCancelDispatch"> {
   groups: readonly DeviceGroup[];
   onReadAll?(): void;
+  /** Phone: the search button lives in the shared bottom bar. */
+  searchRef?: MutableRefObject<(() => void) | null>;
   /** Session state and open dispatches, without changing the user’s tree order. */
   attention?: AttentionSnapshot;
   onVisibleOrder?(keys: CliSessionKey[]): void;
@@ -690,7 +692,7 @@ interface SessionListBodyProps extends SessionListProps {
   activeRef: MutableRefObject<boolean>;
   closeMenusRef: MutableRefObject<(() => void) | null>;
 }
-function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,reloadSessions,back,active,activeRef,closeMenusRef,onForkPendingChange,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListBodyProps) {
+function SessionListImpl({searchRef: openSearchRef, groups,emptyMessage,selectedKey,pending,waitingLines,timeline,tasks,workbench,teams,onWorkbenchAction,onSelect,onPeek,onPin,canSpacePeek,onNew,onHideProjectSessions,onCreate,reloadSessions,back,active,activeRef,closeMenusRef,onForkPendingChange,attention,onReadAll,onCancelDispatch,onVisibleOrder}:SessionListBodyProps) {
   const review=useReview();
   const narrow = usePhoneWidth();
   const wbActions = review ? undefined : onWorkbenchAction;
@@ -718,6 +720,12 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
   const activeFilter = !archived && attention && statusFilter ? ATTENTION_FILTERS.find(item => item.id === statusFilter) : undefined;
   const filter = !!(searchText || activeFilter);
   const [searchOpen,setSearchOpen]=useState(false);
+  useEffect(()=>{
+    if(!openSearchRef)return;
+    const open=()=>{setSearchOpen(true);setTimeout(()=>searchRef.current?.focus())};
+    openSearchRef.current=open;
+    return()=>{if(openSearchRef.current===open)openSearchRef.current=null};
+  },[openSearchRef]);
   /** sessions whose conversation matches the search, with the matching line */
   const [contentHits,setContentHits]=useState<ReadonlyMap<CliSessionKey,string>>(()=>new Map());
   /** Recent activity. Both desktop and mobile default to recent. */
@@ -1978,6 +1986,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       <ChartGantt size={15} aria-hidden/><span>时间线</span>{timeline.waiting > 0 && <small className="timeline-count" aria-label={timeline.waiting+" 个等你处理"}>{timeline.waiting}</small>}
     </button>}
     {archived && taskEntry}
+    {narrow && !searchOpen ? <h1 className="phone-title">{archived ? "已归档" : "Agent"}</h1> : null}
     {searchOpen ? (
       <div className="phone-dir-toolbar na-nav-tools is-searching">
         <label className="phone-inline-search">

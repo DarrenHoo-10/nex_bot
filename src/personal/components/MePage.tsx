@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { useSheetExit } from "../ui/sheet-exit";
 import { UserAvatar, useEditUserAvatar } from "./UserAvatar";
 import { BarChart3, ChevronRight, LogOut, Moon, Settings } from "lucide-react";
 import type { SettingsCategory } from "../panels";
@@ -41,6 +42,8 @@ export function MePage({
   onClose,
 }: MePageProps) {
   const editAvatar = useEditUserAvatar();
+  const backdrop = useRef<HTMLDivElement>(null);
+  useSheetExit(backdrop, ".me-sheet");
   const profile = <span className="account-avatar me-avatar" aria-hidden="true">
     {editAvatar ? <UserAvatar/> : Array.from(userName.trim())[0] || "?"}
     <i className={connected ? "online" : "offline"} />
@@ -123,6 +126,7 @@ export function MePage({
   if (asSheet) {
     return (
       <div
+        ref={backdrop}
         className="me-sheet-backdrop"
         onClick={(event) => {
           if (event.target === event.currentTarget) onClose?.();
