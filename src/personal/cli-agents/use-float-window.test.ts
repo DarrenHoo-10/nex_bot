@@ -11,14 +11,14 @@ afterEach(() => {
   delete document.documentElement.dataset.dark;
 });
 
-it("waits 300 ms, cancels a brief hover and respects the native permanent-strip menu", async () => {
+it("keeps the orb anchored, delays hover, bridges the gap and cancels on leave", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let receive!: (event: FloatEvent) => void;
   const unsubscribe = vi.fn();
   const bridge: FloatBridge = {
     listen(callback) { receive = callback; return unsubscribe; },
-    layout: vi.fn(), start: vi.fn(), move: vi.fn(), end: vi.fn(), menu: vi.fn(), main: vi.fn(), expired: vi.fn(),
+    layout: vi.fn(), start: vi.fn(), move: vi.fn(), end: vi.fn(), main: vi.fn(), expired: vi.fn(),
   };
   let controls!: ReturnType<typeof useFloatWindow>;
   function Dock() {
@@ -28,22 +28,22 @@ it("waits 300 ms, cancels a brief hover and respects the native permanent-strip 
   const root = createRoot(document.createElement("div"));
   try {
     await act(async () => root.render(createElement(Dock)));
-    act(() => receive({ type: "init", permanent: false, toggle: true, voice: true, dark: false }));
+    act(() => receive({ type: "init", preferences: { enabled: true, usage: true, snap: true, period: "week", scope: "local", account: "" }, toggle: true, voice: true, dark: false }));
     expect(controls.mode).toBe("orb");
-    act(() => { controls.dock.onPointerEnter(); vi.advanceTimersByTime(299); });
-    expect(controls.mode).toBe("orb");
+    act(() => { controls.dock.onPointerEnter(); vi.advanceTimersByTime(319); });
+    expect(controls.expanded).toBe(false);
     act(() => { controls.dock.onPointerLeave(); vi.advanceTimersByTime(500); });
-    expect(controls.mode).toBe("orb");
-    act(() => { controls.dock.onPointerEnter(); vi.advanceTimersByTime(300); });
-    expect(controls.mode).toBe("bar");
-    expect(bridge.layout).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "bar", barWidth: 222 }));
-    act(() => { controls.dock.onPointerLeave(); vi.advanceTimersByTime(100); });
-    expect(controls.mode).toBe("orb");
-    act(() => receive({ type: "dock", permanent: true }));
-    act(() => { controls.dock.onPointerLeave(); vi.advanceTimersByTime(500); });
-    expect(controls.mode).toBe("bar");
-    act(() => receive({ type: "dock", permanent: false }));
-    expect(controls.mode).toBe("orb");
+    expect(controls.expanded).toBe(false);
+    act(() => { controls.dock.onPointerEnter(); vi.advanceTimersByTime(320); });
+    expect(controls.expanded).toBe(true);
+    expect(bridge.layout).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "orb", cardHeight: 222 }));
+    act(() => { controls.dock.onPointerLeave(); vi.advanceTimersByTime(149); });
+    expect(controls.expanded).toBe(true);
+    act(() => { controls.dock.onPointerEnter(); vi.advanceTimersByTime(500); });
+    expect(controls.expanded).toBe(true);
+    act(() => { controls.dock.onPointerLeave(); vi.advanceTimersByTime(150); });
+    expect(controls.expanded).toBe(false);
+    expect(bridge.layout).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "orb", cardHeight: 0 }));
   } finally {
     act(() => root.unmount());
   }

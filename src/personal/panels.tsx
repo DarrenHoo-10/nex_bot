@@ -18,6 +18,7 @@ import type { ThemePreference } from "./components/WorkspaceAccount";
 import { eventOrigin, SegmentedControl } from "./ui/motion";
 import { disableNotifications, enableNotifications, notificationsEnabled, notificationsSupported } from "./cli-agents/notifications";
 
+const FloatSettings = lazy(() => import("./cli-agents/FloatSettings").then(module => ({ default: module.FloatSettings })));
 const TeamSettings = lazy(() => import("./cli-agents/TeamSettings").then(module => ({ default: module.TeamSettings })));
 const StatsDashboard = lazy(() => import("./cli-agents/StatsDashboard").then(module => ({ default: module.StatsDashboard })));
 
@@ -176,6 +177,10 @@ function GeneralSettingsPanel({ state, theme, onTheme, refresh }: { state: State
           </div>
         </div>
       </div>
+
+      {desktop?.platform === "win32" && desktop.floatSettings && (
+        <Suspense fallback={null}><FloatSettings bridge={desktop.floatSettings}/></Suspense>
+      )}
 
       {(!isAndroid || state.todoSummary) ? (
         <div className="pref-group">

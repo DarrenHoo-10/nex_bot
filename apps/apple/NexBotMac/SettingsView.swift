@@ -276,6 +276,8 @@ private struct GeneralPane: View {
                 }
             }
 
+            if let workspace { FloatingSettingsSection(workspace: workspace) }
+
             VStack(alignment: .leading, spacing: 10) {
                 Text("工作区与通知").font(Theme.font(12, weight: .semibold)).foregroundStyle(Theme.muted)
                 MBCard(padding: 0) {

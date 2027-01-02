@@ -50,8 +50,7 @@ struct MenuBarContent: View {
         if model.workspace != nil {
             let float = FloatingPanelController.shared
             Button(float.isOpen ? "关闭悬浮窗" : "显示悬浮球") {
-                if float.isOpen { float.close() }
-                else { float.open(key: nil, hideMain: false) }
+                float.setEnabled(!float.isOpen, showNow: true)
             }
         }
         Button("打开 NexBot") { show() }

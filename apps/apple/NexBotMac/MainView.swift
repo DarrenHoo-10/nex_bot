@@ -36,7 +36,9 @@ struct MainView: View {
 
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
-        _agents = State(initialValue: CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope }))
+        let floating = FloatingPanelController.shared
+        let existing = floating.workspace === workspace ? floating.agents : nil
+        _agents = State(initialValue: existing ?? CliAgentsModel(client: { workspace.client }, cacheScope: { workspace.agentWorkspaceScope }))
         _pinnedSessions = State(initialValue: AgentPinnedSessionsStore(scope: workspace.sync?.coreId))
     }
 
@@ -537,7 +539,7 @@ struct MainView: View {
                 AgentSendStore.shared.removeSession(key)
                 AgentDrafts.removeSession(key)
             }
-            FloatingPanelController.shared.attach(workspace: workspace, agents: agents, ui: ui) {
+            FloatingPanelController.shared.attach(model: model, workspace: workspace, agents: agents, ui: ui) {
                 openWindow(id: "main")
                 NSApp.activate()
             }
@@ -577,7 +579,6 @@ struct MainView: View {
             if model.workspace !== workspace {
                 if ui.activeAgents === agents { ui.activeAgents = nil }
                 FloatingPanelController.shared.detachIfMatching(workspace)
-                agents.stop()
                 if ui.page == .library { ui.page = .conversation }
             }
             AgentUI.shared.reader = nil
@@ -610,7 +611,6 @@ struct MainView: View {
             AgentUI.shared.reader = nil
             AgentUI.shared.pastedTextPreview = nil
             if old != new { ui.openTopics.removeAll() }
-            if old != nil || new != nil { agents.invalidateCachedTranscripts(waitForScope: new == nil) }
         }
         .onChange(of: workspace.managedDevices, initial: true) { _, next in
             agents.syncManagedDevices(next)
@@ -625,8 +625,7 @@ struct MainView: View {
         .onChange(of: model.credential?.token) { old, new in
             if new == nil {
                 ui.openTopics.removeAll()
-                FloatingPanelController.shared.close()
-                agents.stop()
+                FloatingPanelController.shared.detachIfMatching(workspace)
                 return
             }
             if old != nil, old != new, (ui.agentsVisible || agents.notificationsOn || agents.link != .idle) {

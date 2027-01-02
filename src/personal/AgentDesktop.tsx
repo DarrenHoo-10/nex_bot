@@ -3610,6 +3610,10 @@ export function AgentDesktop() {
     });
   }, [guardLibraryLeave]);
 
+  useEffect(() => desktop?.onFloatSession?.((key) => {
+    if (isCliKey(key)) openCliSession(key);
+  }), [openCliSession]);
+
   const placedDispatches = useMemo(() => new Set(messages.filter((m) => m.cli_dispatch_event === "start").map((m) => str(m.cli_dispatch_id))), [messages]);
   const openHere = useMemo(() => openCollaborations(collaborations.list, botId), [collaborations.list, botId]);
   const [collabFocus, setCollabFocus] = useState<{ id: string; member: string; opener?: HTMLElement | null }>();

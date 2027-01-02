@@ -14,6 +14,17 @@ private let floatHotKeyToggleID: UInt32 = 1
 /// Spaces (`.canJoinAllSpaces` + `.fullScreenAuxiliary`) without kicking the user out.
 final class FloatingNSPanel: NSPanel {
     var allowsKeyFocus = false
+    var onKeyChange: ((Bool) -> Void)?
+
+    override func becomeKey() {
+        super.becomeKey()
+        onKeyChange?(true)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        onKeyChange?(false)
+    }
 
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
@@ -41,15 +52,14 @@ final class FloatingNSPanel: NSPanel {
     }
 }
 
-/// Manages the single macOS floating orb / status bar / compact conversation panel,
-/// matching the Windows Electron floating window workflow (edge snap, hover strip,
-/// resize, Option+Q toggle, and shrinking/restoring the main window).
+/// The orb and conversation share one anchor. A separate nonactivating panel
+/// gives the hover card its own hit area without blocking the desktop around it.
 @MainActor @Observable
 final class FloatingPanelController {
     static let shared = FloatingPanelController()
 
     enum PanelKind: Equatable { case compact, list, chat }
-    enum Mode: Equatable { case orb, bar, list, chat }
+    enum Mode: Equatable { case orb, list, chat }
     enum ResizeEdge: CaseIterable, Hashable { case nw, ne, sw, se }
 
     private enum Keys {
@@ -57,52 +67,39 @@ final class FloatingPanelController {
         static let anchorY = "nexbot.macFloat.anchorY"
         static let chatWidth = "nexbot.macFloat.chatWidth"
         static let chatHeight = "nexbot.macFloat.chatHeight"
-        static let permanent = "nexbot.macFloat.permanent"
     }
 
     static let outerPad: CGFloat = 10
     static let orbSize: CGFloat = 54
-    static let barHeight: CGFloat = 48
     static let snapThreshold: CGFloat = 28
-    static let peekWidth: CGFloat = 18
     static let minChatSize = NSSize(width: 344, height: 390)
     static let defaultChatSize = NSSize(width: 408, height: 520)
     static let wideChatSize = NSSize(width: 620, height: 680)
     static let listSize = NSSize(width: 348, height: 472)
 
     private(set) weak var workspace: WorkspaceStore?
-    private(set) weak var agents: CliAgentsModel?
+    // The main SwiftUI scene may be torn down when its red close button is used.
+    // Keep its directory alive until the workspace detaches or is replaced.
+    private(set) var agents: CliAgentsModel?
+    private(set) var panelIsKey = false
     private(set) weak var ui: UIState?
     @ObservationIgnored private var openMainAction: (@MainActor () -> Void)?
 
     private(set) var isOpen = false
     private(set) var panelKind: PanelKind = .compact
-    private(set) var hoveringDock = false
-    private(set) var permanentBar: Bool
+    let preferences = FloatingPreferences.shared
+    let usage = FloatingUsage()
     var selectedKey: CliSessionKey?
     private(set) var pinned = true
     private(set) var wide = false
     private(set) var dockOnRight = true
     private(set) var edgeDocked = true
-    private(set) var tucked = false
     private(set) var isDragging = false
     private(set) var hasToggleHotKey = false
-    var hasAlert = false {
-        didSet {
-            if hasAlert != oldValue { refreshTuck() }
-        }
-    }
-    var barWidth: CGFloat = 216 {
-        didSet {
-            if abs(barWidth - oldValue) >= 2 && mode == .bar && isOpen {
-                applyFrame(makeKey: false)
-            }
-        }
-    }
 
     var mode: Mode {
         switch panelKind {
-        case .compact: (permanentBar || hoveringDock) ? .bar : .orb
+        case .compact: .orb
         case .list: .list
         case .chat: .chat
         }
@@ -114,18 +111,18 @@ final class FloatingPanelController {
     @ObservationIgnored private var anchor: NSPoint?
     @ObservationIgnored private var chatSize: NSSize
     @ObservationIgnored private var hoverTask: Task<Void, Never>?
-    @ObservationIgnored private var tuckTask: Task<Void, Never>?
+    @ObservationIgnored private var hoverPanel: FloatingNSPanel?
+    @ObservationIgnored private weak var mainWindow: NSWindow?
+    @ObservationIgnored private var mainHidden = false
+    @ObservationIgnored private var overOrb = false
+    @ObservationIgnored private var overCard = false
+    @ObservationIgnored private var workspaceWatch = 0
+    @ObservationIgnored private var activeScope: String?
     @ObservationIgnored private var hotKeyRef: EventHotKeyRef?
     @ObservationIgnored private var screenObserver: NSObjectProtocol?
     @ObservationIgnored private var windowObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var dragState: DragState?
     @ObservationIgnored private var lastDragMoved = false
-    @ObservationIgnored private var pointerInsideDock = false
-    @ObservationIgnored private var wasTuckedOnDown = false
-
-    private var canTuck: Bool {
-        isOpen && mode == .orb && edgeDocked && !permanentBar && !hasAlert && !pointerInsideDock && !isDragging
-    }
 
     private struct DragState {
         let edge: ResizeEdge?
@@ -136,7 +133,6 @@ final class FloatingPanelController {
 
     private init() {
         let defaults = UserDefaults.standard
-        permanentBar = defaults.bool(forKey: Keys.permanent)
         if defaults.object(forKey: Keys.anchorX) != nil && defaults.object(forKey: Keys.anchorY) != nil {
             anchor = NSPoint(x: defaults.double(forKey: Keys.anchorX), y: defaults.double(forKey: Keys.anchorY))
         }
@@ -152,30 +148,55 @@ final class FloatingPanelController {
     // MARK: Lifecycle
 
     func attach(
+        model: AppModel,
         workspace: WorkspaceStore,
         agents: CliAgentsModel,
         ui: UIState,
         openMain: @escaping @MainActor () -> Void
     ) {
+        if let previous = self.workspace, previous !== workspace { detachIfMatching(previous) }
+        if self.workspace !== workspace || self.agents !== agents { activeScope = workspace.agentWorkspaceScope }
         self.workspace = workspace
         self.agents = agents
         self.ui = ui
         self.openMainAction = openMain
-        if selectedKey == nil {
-            selectedKey = agents.selectedKey
-        }
-        if let panel, isOpen {
-            panel.contentView = NSHostingView(rootView: FloatingAgentView(controller: self))
-        }
+        if selectedKey == nil { selectedKey = agents.selectedKey }
+        workspaceWatch += 1
+        observeWorkspace(model, workspace, watch: workspaceWatch)
     }
 
     func detachIfMatching(_ workspace: WorkspaceStore) {
         guard self.workspace === workspace else { return }
+        workspaceWatch += 1
         close()
+        selectedKey = nil
+        activeScope = nil
+        agents?.stop()
         self.workspace = nil
         self.agents = nil
         self.ui = nil
         self.openMainAction = nil
+    }
+
+    /// The main scene can disappear while the menu, settings and panel are still
+    /// alive. Keep the observer tied to the authenticated workspace, not a view.
+    private func observeWorkspace(_ model: AppModel, _ workspace: WorkspaceStore, watch: Int) {
+        guard watch == workspaceWatch else { return }
+        let (attached, scope) = withObservationTracking {
+            (model.workspace === workspace && model.credential != nil, workspace.agentWorkspaceScope)
+        } onChange: { [weak self, weak workspace, weak model] in
+            Task { @MainActor in
+                guard let self, let workspace, let model else { return }
+                self.observeWorkspace(model, workspace, watch: watch)
+            }
+        }
+        guard attached else { detachIfMatching(workspace); return }
+        guard activeScope != scope else { return }
+        activeScope = scope
+        close()
+        selectedKey = nil
+        agents?.invalidateCachedTranscripts(waitForScope: scope == nil)
+        if mainHidden || mainWindow?.isMiniaturized == true { showWhenHidden() }
     }
 
     func rekey(from oldKey: CliSessionKey, to newKey: CliSessionKey) {
@@ -183,15 +204,14 @@ final class FloatingPanelController {
     }
 
     /// Opens the floating panel. When `key` is provided it expands directly to chat;
-    /// when `key` is nil (e.g. menu bar "显示悬浮球") it opens as the compact orb/bar.
+    /// when `key` is nil (e.g. menu bar "显示悬浮球") it opens as the compact orb.
     func open(key: CliSessionKey? = nil, hideMain: Bool = false) {
         guard let agents, workspace != nil else { return }
         agents.start()
         if let key {
             selectedKey = key
             panelKind = .chat
-            cancelHover()
-            hoveringDock = false
+            dismissHover()
         } else if !isOpen {
             if selectedKey == nil { selectedKey = preferredSessionKey() }
             panelKind = .compact
@@ -200,18 +220,16 @@ final class FloatingPanelController {
         isOpen = true
         registerHotKey()
         applyFrame(makeKey: panelKind != .compact)
-        let mainExpanded = findMainWindow().map { $0.isVisible && ($0.styleMask.contains(.fullScreen) || $0.isZoomed) } ?? false
+        let mainExpanded = mainWindow.map {
+            !$0.isMiniaturized && $0.isVisible && ($0.styleMask.contains(.fullScreen) || $0.isZoomed)
+        } ?? false
         if hideMain || mainExpanded {
             hideMainWindow()
         }
     }
 
     func close() {
-        cancelHover()
-        cancelTuck()
-        hoveringDock = false
-        pointerInsideDock = false
-        tucked = false
+        dismissHover()
         isDragging = false
         dragState = nil
         unregisterHotKey()
@@ -219,10 +237,8 @@ final class FloatingPanelController {
             NotificationCenter.default.removeObserver(obs)
             screenObserver = nil
         }
-        for obs in windowObservers {
-            NotificationCenter.default.removeObserver(obs)
-        }
-        windowObservers.removeAll()
+        usage.clear()
+        panelIsKey = false
         panel?.orderOut(nil)
         panel = nil
         isOpen = false
@@ -231,7 +247,7 @@ final class FloatingPanelController {
     func showMainWindow(closeFloat: Bool) {
         if let openMainAction {
             openMainAction()
-        } else if let main = findMainWindow() {
+        } else if let main = mainWindow {
             main.makeKeyAndOrderFront(nil)
             NSApp.activate()
         }
@@ -241,7 +257,7 @@ final class FloatingPanelController {
     }
 
     func returnToMain() {
-        if let key = selectedKey, let agents, let ui {
+        if panelKind == .chat, let key = selectedKey, activeSession(for: key) != nil, let agents, let ui {
             ui.page = .agents
             ui.agentTimeline = false
             ui.agentBoard = false
@@ -261,25 +277,67 @@ final class FloatingPanelController {
         showMainWindow(closeFloat: true)
     }
 
-    private func findMainWindow() -> NSWindow? {
-        NSApp.windows.first { win in
-            win !== panel && (win.identifier?.rawValue.contains("main") == true || win.canBecomeMain)
+    func watchMainWindow(_ window: NSWindow) {
+        guard mainWindow !== window else { return }
+        mainWindow = window
+        mainHidden = window.isMiniaturized || !window.isVisible
+        if !mainHidden && isOpen { close() }
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+        let names: [Notification.Name] = [
+            NSWindow.didMiniaturizeNotification, NSWindow.willCloseNotification,
+            NSWindow.didDeminiaturizeNotification, NSWindow.didBecomeKeyNotification,
+            NSWindow.willEnterFullScreenNotification
+        ]
+        windowObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == NSWindow.didMiniaturizeNotification || name == NSWindow.willCloseNotification {
+                        self.mainHidden = true
+                        self.showWhenHidden()
+                    } else if name != NSWindow.didBecomeKeyNotification || self.mainHidden {
+                        // Returning focus after a menu action on a visible main window
+                        // must not dismiss a manually opened orb.
+                        self.mainHidden = false
+                        if self.isOpen { self.close() }
+                    }
+                }
+            }
         }
     }
 
+    private func showWhenHidden() {
+        guard !isOpen, preferences.enabled, workspace?.agentWorkspaceScope != nil, !LaunchOptions.current.backgroundUpgrade,
+              !TerminationCoordinator.shared.hideMenuBarForQuit else { return }
+        open()
+    }
+
+    func setEnabled(_ enabled: Bool, showNow: Bool = false) {
+        preferences.enabled = enabled
+        if !enabled { close() }
+        else if showNow || mainWindow == nil || mainWindow?.isMiniaturized == true || mainWindow?.isVisible == false {
+            showWhenHidden()
+        }
+    }
+
+    func resetPosition() {
+        anchor = nil
+        UserDefaults.standard.removeObject(forKey: Keys.anchorX)
+        UserDefaults.standard.removeObject(forKey: Keys.anchorY)
+        dismissHover()
+        if isOpen { applyFrame(makeKey: false) }
+    }
+
     private func hideMainWindow() {
-        guard let main = findMainWindow() else { return }
+        guard let main = mainWindow else { return }
+        mainHidden = true
         main.orderOut(nil)
     }
 
     // MARK: Mode & Controls
 
     func openChat(_ key: CliSessionKey? = nil) {
-        cancelHover()
-        cancelTuck()
-        hoveringDock = false
-        pointerInsideDock = false
-        tucked = false
+        dismissHover()
         let target = key ?? preferredSessionKey()
         if let target {
             selectedKey = target
@@ -291,21 +349,13 @@ final class FloatingPanelController {
     }
 
     func showList() {
-        cancelHover()
-        cancelTuck()
-        hoveringDock = false
-        pointerInsideDock = false
-        tucked = false
+        dismissHover()
         panelKind = .list
         if isOpen { applyFrame(makeKey: true) }
     }
 
     func collapse() {
-        cancelHover()
-        cancelTuck()
-        hoveringDock = false
-        pointerInsideDock = false
-        tucked = false
+        dismissHover()
         panelKind = .compact
         if isOpen { applyFrame(makeKey: false) }
     }
@@ -318,14 +368,6 @@ final class FloatingPanelController {
     func toggleWide() {
         wide.toggle()
         if isOpen && panelKind == .chat { applyFrame(makeKey: true) }
-    }
-
-    func togglePermanentBar() {
-        permanentBar.toggle()
-        UserDefaults.standard.set(permanentBar, forKey: Keys.permanent)
-        cancelHover()
-        hoveringDock = false
-        if isOpen && panelKind == .compact { applyFrame(makeKey: false) }
     }
 
     func toggleFromHotKey() {
@@ -345,63 +387,74 @@ final class FloatingPanelController {
     }
 
     func handleEscape() {
-        guard isOpen else { return }
-        if panelKind == .list, let key = selectedKey, activeSession(for: key) != nil {
-            openChat(key)
-        } else if panelKind != .compact {
-            collapse()
-        }
+        if isOpen { collapse() }
     }
 
-    func revealFromEdge() {
-        cancelTuck()
-        tucked = false
-    }
-
-    func setDockHover(_ inside: Bool) {
-        cancelHover()
-        pointerInsideDock = inside
-        if inside {
-            cancelTuck()
-            tucked = false
-        }
-        guard panelKind == .compact, !permanentBar, dragState == nil else {
-            refreshTuck()
-            return
-        }
-        let delayMs: UInt64 = inside ? 320 : 140
+    func setDockHover(_ inside: Bool, card: Bool = false) {
+        guard isOpen, panelKind == .compact, dragState == nil else { return }
+        if card { overCard = inside } else { overOrb = inside }
+        hoverTask?.cancel()
+        let show = overOrb || overCard
+        guard show != (hoverPanel != nil) else { return }
         hoverTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
-            guard !Task.isCancelled, let self, self.panelKind == .compact, !self.permanentBar, self.dragState == nil else { return }
-            if self.hoveringDock != inside {
-                self.hoveringDock = inside
-                self.applyFrame(makeKey: false)
-            } else if !inside {
-                self.refreshTuck()
+            try? await Task.sleep(for: .milliseconds(show ? 320 : 150))
+            guard !Task.isCancelled, let self, self.isOpen, self.panelKind == .compact, self.dragState == nil else { return }
+            if show {
+                self.presentHover()
+            } else {
+                // AppKit can deliver the old panel's exit after the new panel's enter,
+                // or synthesize an exit when the card changes height under the cursor.
+                while let panel = self.panel, let card = self.hoverPanel {
+                    let point = NSEvent.mouseLocation
+                    if !self.bodyRect(for: panel.frame).contains(point) && !card.frame.contains(point) {
+                        self.dismissHover()
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(150))
+                    if Task.isCancelled { return }
+                }
             }
         }
     }
 
-    private func cancelHover() {
+    private func presentHover() {
+        guard let panel, hoverPanel == nil else { return }
+        let child = FloatingNSPanel()
+        child.level = panel.level
+        child.minSize = .zero
+        let host = NSHostingView(rootView: FloatingHoverCard(controller: self))
+        host.sizingOptions = []
+        child.contentView = host
+        hoverPanel = child
+        resizeHover(height: host.fittingSize.height)
+        panel.addChildWindow(child, ordered: .above)
+        child.orderFrontRegardless()
+    }
+
+    func resizeHover(height: CGFloat) {
+        guard let panel, let hoverPanel else { return }
+        let orb = bodyRect(for: panel.frame)
+        let frame = Self.hoverFrame(orb: orb, area: screenFrame(containing: orb.center), height: height)
+        if hoverPanel.frame != frame { hoverPanel.setFrame(frame, display: true) }
+    }
+
+    static func hoverFrame(orb: NSRect, area: NSRect, height: CGFloat) -> NSRect {
+        let width = min(292, area.width)
+        let h = min(area.height, max(56, ceil(height)))
+        let x = orb.midX >= area.midX ? orb.minX - width - 4 : orb.maxX + 4
+        return NSRect(x: clamp(x, area.minX, area.maxX - width),
+                      y: clamp(round(orb.midY - h / 2), area.minY, area.maxY - h), width: width, height: h)
+    }
+
+    private func dismissHover() {
         hoverTask?.cancel()
         hoverTask = nil
-    }
-
-    private func cancelTuck() {
-        tuckTask?.cancel()
-        tuckTask = nil
-    }
-
-    private func refreshTuck() {
-        cancelTuck()
-        guard canTuck else {
-            if tucked { tucked = false }
-            return
-        }
-        tuckTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 850_000_000)
-            guard !Task.isCancelled, let self, self.canTuck else { return }
-            self.tucked = true
+        overOrb = false
+        overCard = false
+        if let child = hoverPanel {
+            hoverPanel = nil
+            panel?.removeChildWindow(child)
+            child.orderOut(nil)
         }
     }
 
@@ -413,10 +466,7 @@ final class FloatingPanelController {
 
     func beginDrag(edge: ResizeEdge? = nil) {
         guard let panel else { return }
-        cancelHover()
-        cancelTuck()
-        wasTuckedOnDown = tucked
-        tucked = false
+        dismissHover()
         let body = bodyRect(for: panel.frame)
         dragState = DragState(edge: edge, startMouse: NSEvent.mouseLocation, startBody: body, moved: false)
         lastDragMoved = false
@@ -436,7 +486,7 @@ final class FloatingPanelController {
         lastDragMoved = true
         dragState = drag
 
-        let area = screenFrame(containing: drag.startBody.center)
+        let area = screenFrame(containing: drag.edge == nil ? mouse : drag.startBody.center)
         var body = drag.startBody
         if let edge = drag.edge {
             let minW = Self.minChatSize.width
@@ -477,10 +527,7 @@ final class FloatingPanelController {
         guard let drag = dragState, let panel else { return }
         dragState = nil
         isDragging = false
-        guard drag.moved else {
-            refreshTuck()
-            return
-        }
+        guard drag.moved else { return }
         let body = bodyRect(for: panel.frame)
         let area = screenFrame(containing: body.center)
         if drag.edge != nil {
@@ -490,27 +537,17 @@ final class FloatingPanelController {
             savePrefs()
             return
         }
-        let res = anchorFor(body: body, in: area, snap: panelKind == .compact)
+        let res = anchorFor(body: body, in: area, snap: preferences.snap && panelKind == .compact)
         anchor = res.point
         edgeDocked = res.edge
         dockOnRight = res.point.x >= area.midX
         savePrefs()
-        if res.edge {
-            applyFrame(makeKey: false)
-        } else {
-            refreshTuck()
-        }
+        if panelKind == .compact { applyFrame(makeKey: false) }
     }
 
     func consumeDragMoved() -> Bool {
         let was = lastDragMoved
         lastDragMoved = false
-        return was
-    }
-
-    func consumeRevealClick() -> Bool {
-        let was = wasTuckedOnDown
-        wasTuckedOnDown = false
         return was
     }
 
@@ -522,8 +559,10 @@ final class FloatingPanelController {
             return
         }
         let win = FloatingNSPanel()
+        win.onKeyChange = { [weak self] focused in self?.panelIsKey = focused }
         win.level = pinned ? .floating : .normal
         let host = NSHostingView(rootView: FloatingAgentView(controller: self))
+        host.sizingOptions = []
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         win.contentView = host
@@ -535,28 +574,8 @@ final class FloatingPanelController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.isOpen else { return }
+                self.dismissHover()
                 self.applyFrame(makeKey: false)
-            }
-        }
-        let closeNames: [Notification.Name] = [
-            NSWindow.willEnterFullScreenNotification,
-            NSWindow.didDeminiaturizeNotification,
-            NSWindow.didBecomeKeyNotification,
-        ]
-        windowObservers = closeNames.map { name in
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                let window = note.object as? NSWindow
-                MainActor.assumeIsolated {
-                    guard let self, self.isOpen, let window, window !== self.panel else { return }
-                    let isMain = window.identifier?.rawValue.contains("main") == true || window.canBecomeMain
-                    guard isMain else { return }
-                    if name == NSWindow.didBecomeKeyNotification
-                        && !window.styleMask.contains(.fullScreen)
-                        && !window.isZoomed {
-                        return
-                    }
-                    self.close()
-                }
             }
         }
     }
@@ -587,12 +606,11 @@ final class FloatingPanelController {
         if dockOnRight != right { dockOnRight = right }
         let nearLeft = abs((pt.x - Self.orbSize / 2) - targetArea.minX) <= Self.snapThreshold
         let nearRight = abs(targetArea.maxX - (pt.x + Self.orbSize / 2)) <= Self.snapThreshold
-        edgeDocked = nearLeft || nearRight
+        edgeDocked = preferences.snap && (nearLeft || nearRight)
 
         let chatBase = wide ? Self.wideChatSize : chatSize
         let size: NSSize = switch mode {
         case .orb: NSSize(width: Self.orbSize, height: Self.orbSize)
-        case .bar: NSSize(width: clamp(barWidth, 168, 336), height: Self.barHeight)
         case .list: NSSize(width: min(Self.listSize.width, targetArea.width - 24), height: min(Self.listSize.height, targetArea.height - 24))
         case .chat:
             NSSize(width: clamp(chatBase.width, Self.minChatSize.width, max(Self.minChatSize.width, targetArea.width - 24)),
@@ -605,8 +623,6 @@ final class FloatingPanelController {
         var originY = pt.y - size.height / 2
         if isFlushOrb {
             originX = right ? (targetArea.maxX - size.width) : targetArea.minX
-        } else if mode == .bar && edgeDocked {
-            originX = right ? (targetArea.maxX - 10 - size.width) : (targetArea.minX + 10)
         }
         originX = clamp(originX, targetArea.minX + margin, targetArea.maxX - size.width - margin)
         originY = clamp(originY, targetArea.minY + 10, targetArea.maxY - size.height - 10)
@@ -623,13 +639,17 @@ final class FloatingPanelController {
 
         let allowKey = mode == .chat || mode == .list
         panel.allowsKeyFocus = allowKey
+        if !allowKey && panel.isKeyWindow {
+            panel.orderOut(nil)
+            panelIsKey = false
+        }
         panel.setFrame(frame, display: true)
         if allowKey && makeKey {
             panel.makeKeyAndOrderFront(nil)
+            panelIsKey = panel.isKeyWindow
         } else {
             panel.orderFrontRegardless()
         }
-        refreshTuck()
     }
 
     private func anchorFor(body: NSRect, in area: NSRect, snap: Bool) -> (point: NSPoint, edge: Bool) {
@@ -650,7 +670,7 @@ final class FloatingPanelController {
     }
 
     private func defaultScreenFrame() -> NSRect {
-        if let main = findMainWindow(), let screen = main.screen {
+        if let main = mainWindow, let screen = main.screen {
             return screen.visibleFrame
         }
         return NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -671,7 +691,6 @@ final class FloatingPanelController {
         }
         defaults.set(Double(chatSize.width), forKey: Keys.chatWidth)
         defaults.set(Double(chatSize.height), forKey: Keys.chatHeight)
-        defaults.set(permanentBar, forKey: Keys.permanent)
     }
 
     // MARK: Global HotKey (Option+Q)
@@ -731,7 +750,11 @@ final class FloatingPanelController {
     func visibleSessions() -> [CliSession] {
         guard let agents else { return [] }
         return agents.sessions
-            .filter { !$0.hidden && !agents.isDeleted($0) && !agents.isArchived($0) }
+            .filter {
+                !$0.hidden && !agents.isDeleted($0) && !agents.isArchived($0)
+                    && !agents.isSideSession($0) && !agents.isTeamWorker($0)
+                    && agents.parentKey(of: $0) == nil && !CliLaunches.isLaunchKey($0.key)
+            }
             .sorted { $0.lastActivityAt > $1.lastActivityAt }
     }
 

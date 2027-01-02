@@ -218,6 +218,8 @@ type Bridge = {
   cancelCliRequest?(id: string): void;
   platform?: "android" | "win32";
   openFloat?(key: string): Promise<void>;
+  floatSettings?: import("./cli-agents/float-bridge").FloatSettingsBridge;
+  onFloatSession?(callback: (key: string) => void): () => void;
   floating?: import("./cli-agents/float-bridge").FloatBridge;
   saveFile?(name: string, content: string): Promise<unknown>;
   saveTranscriptPdf?(content: string): Promise<unknown>;

@@ -7,8 +7,8 @@ export function floatLayout(area, anchor, chat, view) {
   const { x, y, width, height } = area;
   const right = anchor.x >= x + width / 2;
   const bottom = anchor.y >= y + height / 2;
-  const compact = view.mode === "orb" || view.mode === "bar";
-  const size = compact ? { width: view.mode === "orb" ? 64 : view.barWidth ?? 246, height: 64 }
+  const compact = view.mode === "orb";
+  const size = compact ? { width: 64, height: 64 }
     : view.mode === "list" ? { width: 348, height: 440 }
       : view.wide ? { width: 660, height: 640 } : chat;
   const w = Math.min(size.width, width), h = Math.min(size.height, height);
@@ -17,8 +17,21 @@ export function floatLayout(area, anchor, chat, view) {
   const edge = view.mode === "orb" && (left === x || left + w === x + width);
   const body = { x: 0, y: 0, width: w, height: h };
   const bounds = { x: left, y: top, width: w, height: h };
-  let preview;
-  if (compact && view.preview && height >= 260) {
+  let preview, card;
+  // The padded orb and card touch, so the cursor can cross the gap without
+  // activating the desktop. Only their two rectangles receive mouse events.
+  if (compact && view.cardHeight && width > w) {
+    const cw = Math.min(292, right ? left - x : x + width - left - w);
+    const ch = Math.min(view.cardHeight, height);
+    const cy = clamp(top + (h - ch) / 2, y, y + height - ch);
+    bounds.x = right ? left - cw : left;
+    bounds.y = Math.min(top, cy);
+    bounds.width = w + cw;
+    bounds.height = Math.max(top + h, cy + ch) - bounds.y;
+    body.x = left - bounds.x;
+    body.y = top - bounds.y;
+    card = { x: right ? 0 : w, y: cy - bounds.y, width: cw, height: ch };
+  } else if (compact && view.preview && height >= 260) {
     const pw = Math.min(346, width), ph = 102;
     const px = clamp(right ? left + w - pw : left, x, x + width - pw);
     const py = top - y >= ph ? top - ph : top + h;
@@ -30,7 +43,7 @@ export function floatLayout(area, anchor, chat, view) {
     body.y = top - bounds.y;
     preview = { x: px - bounds.x, y: py - bounds.y, width: pw, height: ph };
   }
-  return { bounds, body, preview, right, edge };
+  return { bounds, body, preview, card, right, edge };
 }
 
 // Inverse of the layout above. Dock only when released near an edge, so a drag
