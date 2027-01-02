@@ -130,13 +130,27 @@ private final class TapEncoder: @unchecked Sendable {
     }
 
     // Construct the AVFoundation callback outside the main actor. It runs on the audio thread.
-    func install(on node: AVAudioInputNode, format: AVAudioFormat?) {
+    func install(on node: AVAudioInputNode, format: AVAudioFormat) throws {
+        #if compiler(>=6.4)
+        if #available(macOS 27, iOS 27, *) {
+            try node.installAudioTap(onBus: 0, bufferSize: 2048, format: format) { [self] buffer, _ in
+                encode(AVAudioPCMBuffer(copying: buffer))
+            }
+            return
+        }
+        #endif
         node.installTap(onBus: 0, bufferSize: 2048, format: format) { [self] buffer, _ in encode(buffer) }
     }
 }
 
 /// Manages `AVAudioEngine` off the main thread so macOS CoreAudio HAL activation never stalls click/hold tracking.
 final class DictationMicrophone: @unchecked Sendable {
+    enum StartError: String, Error {
+        case permissionDenied = "请允许使用麦克风"
+        case noInput = "未检测到可用麦克风"
+        case cannotStart = "无法启动麦克风"
+    }
+
     private let queue = DispatchQueue(label: "cn.nexorai.nexbot.dictation.audio", qos: .userInitiated)
     private let lock = NSLock()
     private var generation: UInt64 = 0
@@ -157,6 +171,23 @@ final class DictationMicrophone: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return generation == token
+    }
+
+    // A disconnected input can still advertise a 44.1 kHz stereo output bus.
+    // The legacy installTap raises an Objective-C exception for this combination.
+    static func checkedTapFormat(inputRate: Double, inputChannels: AVAudioChannelCount,
+                                 output: @autoclosure () -> AVAudioFormat) throws -> AVAudioFormat {
+        guard inputRate.isFinite, inputRate > 0, inputChannels > 0 else { throw StartError.noInput }
+        let format = output()
+        guard format.sampleRate == inputRate, format.channelCount == inputChannels,
+              format.commonFormat != .otherFormat else { throw StartError.cannotStart }
+        return format
+    }
+
+    private func tapFormat(for node: AVAudioInputNode) throws -> AVAudioFormat {
+        let hardware = node.inputFormat(forBus: 0)
+        return try Self.checkedTapFormat(inputRate: hardware.sampleRate, inputChannels: hardware.channelCount,
+                                         output: node.outputFormat(forBus: 0))
     }
 
     @MainActor
@@ -198,22 +229,19 @@ final class DictationMicrophone: @unchecked Sendable {
             }
             let engine = AVAudioEngine()
             let node = engine.inputNode
-            var outputFormat = node.outputFormat(forBus: 0)
-            if outputFormat.sampleRate <= 0 || outputFormat.channelCount == 0 {
-                engine.prepare()
-                outputFormat = node.outputFormat(forBus: 0)
+            let format = try tapFormat(for: node)
+            guard let encoder = TapEncoder(input: format, sink: sink, level: level) else {
+                throw StartError.cannotStart
             }
-            let hasValidOutput = outputFormat.sampleRate > 0 && outputFormat.channelCount > 0
-            let input = hasValidOutput ? outputFormat : node.inputFormat(forBus: 0)
-            let tapFormat: AVAudioFormat? = hasValidOutput ? outputFormat : nil
-            guard input.sampleRate > 0, input.channelCount > 0,
-                  let encoder = TapEncoder(input: input, sink: sink, level: level) else {
-                throw URLError(.cannotDecodeContentData)
-            }
-            encoder.install(on: node, format: tapFormat)
+            // The device or the active request may have changed while creating the converter.
+            guard try tapFormat(for: node).isEqual(format) else { throw StartError.cannotStart }
+            guard isCurrent(token) else { throw CancellationError() }
+            try encoder.install(on: node, format: format)
             self.engine = engine
             continuation = sink
+            guard isCurrent(token) else { throw CancellationError() }
             engine.prepare()
+            guard isCurrent(token) else { throw CancellationError() }
             try engine.start()
             guard isCurrent(token) else {
                 teardownOnQueue()

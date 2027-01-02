@@ -182,7 +182,7 @@ final class DictationController: ObservableObject {
             } else {
                 allowed = permission == .authorized
             }
-            guard allowed else { fail(id, error: "请允许使用麦克风"); return }
+            guard allowed else { fail(id, error: DictationMicrophone.StartError.permissionDenied.rawValue); return }
             audioDeadline = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
                 guard let self, self.id == id, !self.released else { return }
@@ -211,7 +211,8 @@ final class DictationController: ObservableObject {
                     }
                 }
                 guard self.id == id, !released, !Task.isCancelled else {
-                    mic.stop()
+                    // A cancelled request may resume after a new one already owns the microphone.
+                    if self.id == id { mic.stop() }
                     return
                 }
                 capturing = true
@@ -227,7 +228,11 @@ final class DictationController: ObservableObject {
                 }
             } catch is CancellationError {
                 return
-            } catch { fail(id, error: "无法启动麦克风"); return }
+            } catch {
+                let failure = error as? DictationMicrophone.StartError ?? .cannotStart
+                fail(id, error: failure.rawValue)
+                return
+            }
 
             guard let socket else { fail(id, error: "无法连接语音识别服务"); return }
             timeout(id, seconds: 15)
