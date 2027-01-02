@@ -70,6 +70,44 @@ async fn test_context(wid: Uuid, principal: Principal) -> WorkspaceContext {
         .expect("authorized")
 }
 
+#[test]
+fn native_receipt_uses_the_link_snapshot_and_ignores_caller_supplied_stamps() {
+    let key = "dev:codex:lead";
+    let stamp = Uuid::new_v4();
+    let mut facts = Snapshot::default();
+    let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+    let receipt = |facts: &Snapshot, native| {
+        let frame = TeamCall {
+            kind: "cli.team.call".into(),
+            call_id: "c".into(),
+            request_id: Some("r1".into()),
+            r#ref: Some("codex:lead".into()),
+            native,
+            command: "start".into(),
+            args: json!({"nativeGeneration":Uuid::new_v4()}),
+        };
+        Command {
+            call: &frame,
+            key: key.into(),
+            device: "dev".into(),
+            request: "r1".into(),
+            retry: None,
+            worker: V::Null,
+            run: V::Null,
+            now: 1,
+            cipher: &cipher,
+            facts,
+        }
+        .receipt()
+    };
+    assert_eq!(receipt(&facts, true).get("nativeGeneration"), Some(&V::Null));
+    facts
+        .sessions
+        .insert(key.into(), json!({"nativeGeneration":stamp}));
+    assert_eq!(receipt(&facts, true)["nativeGeneration"], json!(stamp));
+    assert!(receipt(&facts, false).get("nativeGeneration").is_none());
+}
+
 #[tokio::test]
 async fn dispatch_replay_and_late_receipt() {
     async fn scenario(db: Database) {

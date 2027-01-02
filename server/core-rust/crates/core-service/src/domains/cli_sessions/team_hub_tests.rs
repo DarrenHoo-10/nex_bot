@@ -204,7 +204,7 @@ async fn stage(db: &Database, h: &Hub, op: &Value) -> Value {
     }
     a
 }
-async fn sent(db: &Database, name: &str, by_device: bool) {
+async fn sent(db: &Database, name: &str, by_device: bool, native: bool) {
     let (h, socket) = setup(db, if name == "bot-send" { BOT } else { RUN }).await;
     let job = &h.0.job;
     let f = job.claim(&h.0.store, &call()).await.unwrap();
@@ -239,6 +239,21 @@ async fn sent(db: &Database, name: &str, by_device: bool) {
         db.seed(&h.0.store,job,&f,&format!("INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at)
             VALUES(app.current_wid(),'{LEAD}','{name}','request','in_progress',1,1)")).await;
         op["receipt"] = json!({"caller":LEAD,"command":name,"request":"request"});
+        if native {
+            {
+                let mut links = h.links().unwrap();
+                let link = links.get_mut("d").unwrap();
+                let mut session = link.sessions[LEAD].clone();
+                session["liveIn"] = json!("desktop");
+                link.observe(LEAD, &session);
+                link.sessions.insert(LEAD.into(), session);
+            }
+            let snapshot = h.team_snapshot(job).unwrap();
+            let lead = &snapshot["sessions"][LEAD];
+            assert_eq!(lead["managed"], false);
+            assert!(lead["sessionGeneration"].is_null());
+            op["receipt"]["nativeGeneration"] = lead["nativeGeneration"].clone();
+        }
     }
     let a = stage(db, &h, &op).await;
     let ctx = nex_tests::context(db.wid, Principal::Device("d".into())).await;
@@ -301,7 +316,7 @@ macro_rules! action_case {
     ($case:ident,$op:literal,$device:literal) => {
         #[tokio::test]
         async fn $case() {
-            isolated(|db| async move { sent(&db, $op, $device).await }).await;
+            isolated(|db| async move { sent(&db, $op, $device, false).await }).await;
         }
     };
 }
@@ -312,6 +327,11 @@ action_case!(job_bot_dispatch, "bot-send", false);
 action_case!(device_nex_start, "start", true);
 action_case!(device_nex_send, "send", true);
 action_case!(device_nex_approve, "approve", true);
+
+#[tokio::test]
+async fn native_lead_start_reaches_the_device_once() {
+    isolated(|db| async move { sent(&db, "start", true, true).await }).await;
+}
 
 #[tokio::test]
 async fn offline_approval_handoff_releases_the_real_card() {

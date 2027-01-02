@@ -302,7 +302,7 @@ async function connectCodexProcess(
 export async function prepareCodexThread(
   // A chat keeps the provider it starts with, so a launch that sets one has to start the chat with it too.
   input: { executable: string; home: string; cwd: string; modelProvider?: string },
-  options: Pick<ProxyConnectorOptions, "platform" | "env"> = {},
+  options: Pick<ProxyConnectorOptions, "platform" | "env" | "spawnFn"> = {},
 ): Promise<string> {
   const peer = await connectCodexProcess({ ...options, codexPath: async () => input.executable }, input.home, "stdio", input.cwd);
   const rpc = new Rpc(peer, { notification() {}, request() {}, closed() {} });
@@ -311,7 +311,9 @@ export async function prepareCodexThread(
     const timeout = 6_000;
     await rpc.request("initialize", { clientInfo: { name: "nexbot", title: "NexBot", version: "1" }, capabilities: null }, timeout);
     rpc.notify("initialized");
-    const result = await rpc.request("thread/start", { cwd: input.cwd, ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}) }, timeout);
+    // Cold starts also load models, skills and MCP servers. Give this one RPC the
+    // normal 15 s window. Keep initialize and name/set at 6 s each (30 s launch).
+    const result = await rpc.request("thread/start", { cwd: input.cwd, ...(input.modelProvider ? { modelProvider: input.modelProvider } : {}) }, RPC_TIMEOUT_MS);
     const id = rec(result.thread)?.id;
     if (!isCliNativeId(id)) throw new DaemonError("unknown", "Codex 没有返回会话 ID");
     // Codex lazily creates the rollout. Naming the blank thread persists it without submitting a turn.

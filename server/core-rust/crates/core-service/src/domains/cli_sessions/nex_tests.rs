@@ -524,9 +524,9 @@ async fn trusted_team_entry_requires_matching_device_and_both_generations() {
         let (hub, _, device, socket) = prepare(&db).await;
         let wrong = context(db.wid, Principal::Device("other".into())).await;
         recover_queue(&hub, Default::default()).await.unwrap();
-        let own = hub.team_caller(&device, socket, KEY).unwrap();
+        let own = hub.team_caller(&device, socket, KEY, None).unwrap();
         assert_eq!(
-            hub.team_caller(&wrong, socket, KEY),
+            hub.team_caller(&wrong, socket, KEY, None),
             Err(CoreError::Forbidden)
         );
         let f = hub.0.job.claim(&hub.0.store, &call()).await.unwrap();
@@ -545,11 +545,31 @@ async fn trusted_team_entry_requires_matching_device_and_both_generations() {
             Err(CoreError::MissingService)
         );
         hub.links().unwrap().insert("d".into(), link(socket));
-        assert_ne!(hub.team_caller(&device, socket, KEY).unwrap(), own);
+        assert_ne!(hub.team_caller(&device, socket, KEY, None).unwrap(), own);
+        let native = json!(hub.review_session(KEY).unwrap().1);
+        assert!(hub.team_caller(&device, socket, KEY, Some(&native)).is_err());
+        {
+            let mut links = hub.links().unwrap();
+            let l = links.get_mut("d").unwrap();
+            let mut s = session();
+            s["liveIn"] = json!("desktop");
+            l.observe(KEY, &s);
+            l.sessions.insert(KEY.into(), s);
+        }
+        assert!(hub.team_caller(&device, socket, KEY, None).is_err());
+        assert!(hub.team_caller(&device, socket, KEY, Some(&native)).is_err());
+        let current = json!(hub.review_session(KEY).unwrap().1);
+        assert!(hub.team_caller(&device, socket, KEY, Some(&current)).is_ok());
+        assert!(hub.team_caller(&wrong, socket, KEY, Some(&current)).is_err());
+        assert!(hub.nex_stamp(KEY, socket).is_none());
         hub.links()
             .unwrap()
             .insert("d".into(), link(Uuid::new_v4()));
-        assert_eq!(hub.team_caller(&device, socket, KEY), Err(CoreError::Busy));
+        assert_eq!(
+            hub.team_caller(&device, socket, KEY, None),
+            Err(CoreError::Busy)
+        );
+        assert!(hub.team_caller(&device, socket, KEY, Some(&current)).is_err());
     }
     isolated(run).await;
 }

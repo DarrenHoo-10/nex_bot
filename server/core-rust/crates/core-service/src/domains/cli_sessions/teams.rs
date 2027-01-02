@@ -169,6 +169,9 @@ impl Hub {
                 v["turn"] = json!(link.turns.get(key).copied().unwrap_or(0));
                 v["generation"] = json!(link.socket);
                 v["sessionGeneration"] = json!(link.generations.get(key));
+                // Native leads have no managed nex grant. Pin their live identity
+                // separately so it cannot be used as a managed generation.
+                v["nativeGeneration"] = json!(link.review_generations.get(key));
                 v["online"] = json!(true);
                 v["synced"] = json!(link.ready);
                 v["managed"] = json!(nex::managed(s));
@@ -414,11 +417,19 @@ impl Hub {
         ctx: &WorkspaceContext,
         socket: Uuid,
         key: &str,
+        native: Option<&Value>,
     ) -> Result<Uuid> {
         self.team_context(ctx)?;
         let (d, _) = split(key)?;
         if !matches!(ctx.principal(),Principal::Device(id) if id==d) {
             return Err(CoreError::Forbidden);
+        }
+        if let Some(expected) = native {
+            let (link, generation, session) = self.review_session(key).ok_or(CoreError::Busy)?;
+            if link != socket || nex::managed(&session) || expected != &json!(generation) {
+                return Err(CoreError::Busy);
+            }
+            return Ok(generation);
         }
         self.nex_stamp(key, socket)
             .map(|s| s.0)
@@ -464,9 +475,11 @@ impl Hub {
         let c = &self.0.cipher;
         let mut tx = self.0.store.write(ctx, fence).await?;
         let intent = tx.cli_team_intent(a, c).await?;
+        // Only the sealed command receipt can identify a native caller.
+        let native = intent["receipt"].get("nativeGeneration");
         let caller = if let Some(socket) = socket {
             let caller = string(&intent["receipt"], "caller")?;
-            let stamp = self.team_caller(ctx, socket, caller)?;
+            let stamp = self.team_caller(ctx, socket, caller, native)?;
             tx.cli_connected(split(caller)?.0, socket).await?;
             Some((socket, caller, stamp))
         } else {
@@ -474,7 +487,7 @@ impl Hub {
         };
         let recheck = || -> Result<()> {
             if let Some((s, k, g)) = caller
-                && self.team_caller(ctx, s, k)? != g
+                && self.team_caller(ctx, s, k, native)? != g
             {
                 return Err(CoreError::Busy);
             }
