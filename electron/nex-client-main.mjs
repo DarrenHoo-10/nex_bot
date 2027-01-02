@@ -113,6 +113,7 @@ const floatGate = createWorkspaceFloatReadinessGate({
   },
   onReady: () => {
     tray?.refresh();
+    if (!backgroundUpgradeMode && !shuttingDown && !quitting && !installing) floating?.workspaceReady();
   },
 });
 const floatOrigin = () => floatGate.floatOrigin();
@@ -876,7 +877,16 @@ else {
     if (process.platform === "win32") {
       floating = createClientFloat({
         owner: window, getOrigin: floatOrigin, changed: () => { tray?.refresh(); void daemon?.syncProtectedIdentities().catch(() => {}); },
-        showMain: () => tray?.show() || activateExistingWindow([window]),
+        getScope: () => saved && createHash("sha256").update(JSON.stringify([saved.origin, saved.coreId, saved.sessionId])).digest("hex"),
+        getDeviceId: () => (daemon ?? device)?.state()?.deviceId,
+        showMain: (key) => {
+          if (window.isDestroyed() || window.webContents.isDestroyed()) return;
+          const home = floatOrigin();
+          if (key && home && window.webContents.getURL().startsWith(home + "/")) {
+            window.webContents.send("nex:float-session", key);
+          }
+          if (!tray?.show()) activateExistingWindow([window]);
+        },
         hideMain: () => {
           if (window.isDestroyed()) return;
           if (!tray?.hide(window)) window.minimize();
@@ -885,7 +895,20 @@ else {
       });
       const closeFloat = () => floating?.close();
       for (const event of ["show", "restore", "maximize", "enter-full-screen"]) window.on(event, closeFloat);
+      for (const event of ["minimize", "hide"]) window.on(event, () => {
+        if (!quitting && !shuttingDown && !installing && !backgroundUpgradeMode) floating?.autoShow();
+      });
       window.once("closed", resetFloat);
+      ipcMain.handle("client:float-settings", async (event, patch) => {
+        validate(event);
+        const epoch = loginEpoch;
+        if (event.senderFrame.url === connectionPage || (!floatOrigin() && !(await ensureWorkspaceReadyForFloat()))) {
+          throw new Error("工作区尚未就绪");
+        }
+        validate(event);
+        if (epoch !== loginEpoch || !floatOrigin()) throw new Error("工作区尚未就绪");
+        return patch === undefined ? floating.preferences() : floating.configure(patch);
+      });
       ipcMain.handle("client:open-float", async (event, key) => {
         validate(event);
         if (event.senderFrame.url === connectionPage || typeof key !== "string" || key.length > 1024) throw new Error("无法打开悬浮窗");
@@ -978,7 +1001,7 @@ else {
         requireCodeSignature,
         safeStorage,
         getProtectedIdentities,
-        onState: () => tray?.refresh(),
+        onState: () => { tray?.refresh(); floating?.deviceChanged(); },
         onSessionChanged: (snap) => {
           // Serialize Cookie sync + monotonic version check BEFORE advancing version or notifying renderer (S2.34).
           // NEVER overwrite legacy `connection.bin` here; Daemon's `daemon/session.bin` is the sole atomic store (S2.17).
@@ -1064,7 +1087,7 @@ else {
         safeStorage,
         request,
         createNode: createClientNode,
-        changed: () => tray?.refresh(),
+        changed: () => { tray?.refresh(); floating?.deviceChanged(); },
         sessionRefreshed,
         machineId: clientInstanceId(),
         getProtectedIdentities,
@@ -1090,9 +1113,13 @@ else {
         getWindow: () => window,
         floatMenu: () => floating && floatOrigin() ? {
           open: floating.isOpen(),
-          toggle: () => floating.isOpen()
-            ? floating.close()
-            : floating.open(undefined, { hideMain: window.isVisible() && (window.isFullScreen() || window.isMaximized()) }),
+          toggle: () => {
+            if (!floatOrigin()) return;
+            const show = !floating.isOpen();
+            try { floating.configure({ enabled: show }); }
+            catch { if (!show) floating.close(); }
+            if (show) floating.open(undefined, { hideMain: window.isVisible() && (window.isFullScreen() || window.isMaximized()) });
+          },
         } : undefined,
         onQuit: () => {
           quitRequest ??= requestUserQuit().finally(() => { quitRequest = undefined; });

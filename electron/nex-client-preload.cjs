@@ -18,7 +18,23 @@ contextBridge.exposeInMainWorld("nex", {
   mode: "client",
   ...(process.isMainFrame ? { cancelCliRequest: id => ipcRenderer.send("client:cancel-cli-request", id), workspaceReady: () => ipcRenderer.invoke("client:workspace-ready") } : {}),
   platform: process.platform === "win32" ? "win32" : undefined,
-  ...(process.platform === "win32" && process.isMainFrame ? { openFloat: key => ipcRenderer.invoke("client:open-float", key) } : {}),
+  ...(process.platform === "win32" && process.isMainFrame ? {
+    openFloat: key => ipcRenderer.invoke("client:open-float", key),
+    floatSettings: {
+      read: () => ipcRenderer.invoke("client:float-settings"),
+      update: patch => ipcRenderer.invoke("client:float-settings", patch),
+      listen(callback) {
+        const listener = (_event, value) => callback(value);
+        ipcRenderer.on("nex:float-settings", listener);
+        return () => ipcRenderer.removeListener("nex:float-settings", listener);
+      },
+    },
+    onFloatSession(callback) {
+      const listener = (_event, key) => callback(key);
+      ipcRenderer.on("nex:float-session", listener);
+      return () => ipcRenderer.removeListener("nex:float-session", listener);
+    },
+  } : {}),
   saveTranscriptPdf: () => ipcRenderer.invoke("client:save-transcript-pdf"),
   deviceState: () => ipcRenderer.invoke("client:device-state"),
   setCliAgentsEnabled: (enabled) => ipcRenderer.invoke("client:cli-agents-enabled", enabled),

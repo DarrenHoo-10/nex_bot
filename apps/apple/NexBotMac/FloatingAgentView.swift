@@ -2,19 +2,34 @@ import AppKit
 import SwiftUI
 import NexClientKit
 
-/// Root SwiftUI view hosted inside `FloatingNSPanel`. Renders the compact orb,
-/// hover/pinned status bar, session list, or compact `AgentSessionDetail` chat.
-struct FloatingAgentView: View {
-    let controller: FloatingPanelController
-    private static let maxRecent = 10
+/// Partition only the directory and attention data. Hovering must never select a
+/// session, request its transcript or change its read state.
+@MainActor
+struct FloatingRows {
+    let waiting, running, unread, recent: [CliSession]
+    let loaded, disconnected: Bool
+    var available: Bool { loaded && !disconnected }
+    var summary: String {
+        if disconnected { return "连接已断开" }
+        if !loaded { return "连接中…" }
+        var parts: [String] = []
+        if !waiting.isEmpty { parts.append("\(waiting.count) 等你处理") }
+        if !unread.isEmpty { parts.append("\(unread.count) 未读") }
+        parts.append("\(running.count) 进行中")
+        return parts.joined(separator: "，")
+    }
 
-    var body: some View {
+    init(_ controller: FloatingPanelController) {
         let agents = controller.agents
+        loaded = agents?.loaded == true && agents?.link == .open
+        switch agents?.link {
+        case .reconnecting, .closed, .none: disconnected = true
+        default: disconnected = agents?.loadError != nil
+        }
         let countedKeys = agents?.attentionCountedKeys ?? []
         let unreadKeys = agents?.attentionUnreadKeys ?? []
         var waiting: [CliSession] = [], running: [CliSession] = []
         var unread: [CliSession] = [], recent: [CliSession] = []
-        // Partition once in recency order so the orb, bar and list use the same counts.
         for session in controller.visibleSessions() {
             let shown = CliSessions.asked(session, pending: agents?.pendingCount(for: session.key) ?? 0)
             let tone = CliSessions.tone(shown)
@@ -24,56 +39,42 @@ struct FloatingAgentView: View {
                 running.append(shown)
             } else if unreadKeys.contains(session.key) {
                 unread.append(shown)
-            } else if recent.count < Self.maxRecent {
+            } else if recent.count < 10 {
                 recent.append(shown)
             }
         }
-        return FloatingAgentContent(
-            controller: controller,
-            waiting: waiting.sorted(by: CliSessions.fixedOrderPrecedes),
-            running: running.sorted(by: CliSessions.fixedOrderPrecedes),
-            unread: unread, recent: recent
-        )
+        self.waiting = waiting.sorted(by: CliSessions.fixedOrderPrecedes)
+        self.running = running.sorted(by: CliSessions.fixedOrderPrecedes)
+        self.unread = unread
+        self.recent = recent
+    }
+}
+
+struct FloatingAgentView: View {
+    let controller: FloatingPanelController
+    var body: some View {
+        FloatingAgentContent(controller: controller, rows: FloatingRows(controller))
     }
 }
 
 private struct FloatingAgentContent: View {
     let controller: FloatingPanelController
-    let waiting, running, unread, recent: [CliSession]
+    let rows: FloatingRows
+    private var waiting: [CliSession] { rows.waiting }
+    private var running: [CliSession] { rows.running }
+    private var unread: [CliSession] { rows.unread }
+    private var recent: [CliSession] { rows.recent }
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
 
     private var colorScheme: ColorScheme? {
         (AppAppearance(rawValue: appearanceRaw) ?? .system).colorScheme
     }
 
-    private var disconnected: Bool {
-        guard let agents = controller.agents else { return true }
-        if agents.loadError != nil { return true }
-        switch agents.link {
-        case .reconnecting, .closed: return true
-        default: return false
-        }
-    }
-
-    private var loaded: Bool { controller.agents?.loaded ?? false }
+    private var disconnected: Bool { rows.disconnected }
+    private var loaded: Bool { rows.loaded }
     private var badgeCount: Int { waiting.count + unread.count }
     private var shortcutHint: String { controller.hasToggleHotKey ? " (⌥Q)" : "" }
-
-    private var summaryText: String {
-        if controller.agents?.loadError != nil { return "读取失败" }
-        if disconnected { return "正在重连" }
-        if !loaded { return "连接中…" }
-        var parts: [String] = []
-        if !waiting.isEmpty { parts.append("\(waiting.count) 等你处理") }
-        if !unread.isEmpty { parts.append("\(unread.count) 未读") }
-        parts.append("\(running.count) 进行中")
-        return parts.joined(separator: "，")
-    }
-
-    private var computedBarWidth: CGFloat {
-        if disconnected || !loaded { return 172 }
-        return 152 + (waiting.isEmpty ? 0 : 88) + (unread.isEmpty ? 0 : 68)
-    }
+    private var summaryText: String { rows.summary }
 
     private var outerInsets: EdgeInsets {
         let pad = FloatingPanelController.outerPad
@@ -91,8 +92,6 @@ private struct FloatingAgentContent: View {
             switch controller.mode {
             case .orb:
                 orbView
-            case .bar:
-                barView
             case .list, .chat:
                 expandedPanel
             }
@@ -101,151 +100,63 @@ private struct FloatingAgentContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .preferredColorScheme(colorScheme)
-        .onChange(of: computedBarWidth, initial: true) { _, next in
-            controller.barWidth = next
-        }
-        .onChange(of: badgeCount, initial: true) { _, count in
-            controller.hasAlert = count > 0
-        }
         .onKeyPress(.escape) {
             controller.handleEscape()
             return .handled
         }
     }
 
-    // MARK: Compact Orb & Bar
+    // MARK: Compact orb
 
     private var orbView: some View {
         let size = FloatingPanelController.orbSize
-        let tucked = controller.edgeDocked && controller.tucked && !controller.isDragging
-        let hideShift = size - FloatingPanelController.peekWidth
-        let offsetX: CGFloat = if tucked {
-            controller.dockOnRight ? hideShift : -hideShift
-        } else if controller.edgeDocked && !controller.isDragging {
-            controller.dockOnRight ? -6 : 6
-        } else {
-            0
-        }
-        let innerR: CGFloat = size / 2
-        let outerR: CGFloat = tucked ? 12 : size / 2
-        let pillShape = UnevenRoundedRectangle(
-            cornerRadii: .init(
-                topLeading: controller.dockOnRight ? innerR : outerR,
-                bottomLeading: controller.dockOnRight ? innerR : outerR,
-                bottomTrailing: controller.dockOnRight ? outerR : innerR,
-                topTrailing: controller.dockOnRight ? outerR : innerR
-            ),
-            style: .continuous
+        let preferences = controller.preferences
+        let source = FloatingUsage.Source(
+            workspace: controller.workspace?.agentWorkspaceScope, device: LocalDeviceController.shared.state.deviceID,
+            local: preferences.local, visible: preferences.usage && rows.available
         )
-
+        let account = preferences.selected(in: controller.usage.accounts, scope: source.workspace)
+        let ring = preferences.weekly ? account?.weekly : account?.fiveHour
         return ZStack(alignment: .topTrailing) {
-            pillShape
+            Circle()
                 .fill(.regularMaterial)
-                .overlay(pillShape.fill(Theme.nexAgentCanvas.opacity(0.62)))
-                .overlay(pillShape.strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
-                .overlay { BrandMark(size: 36) }
+                .overlay(Circle().fill(Theme.nexAgentCanvas.opacity(0.78)))
+                .overlay(Circle().strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
+                .overlay { BrandMark(size: preferences.usage ? 36 : 38, agent: true) }
+                .overlay {
+                    if preferences.usage {
+                        FloatingRing(value: rows.available && account?.live == true ? ring?.remainingPercent : nil)
+                    }
+                }
                 .frame(width: size, height: size)
-                .shadow(color: Color.black.opacity(tucked ? 0.14 : 0.22), radius: tucked ? 4 : 7, y: tucked ? 2 : 3)
+                .shadow(color: .black.opacity(0.20), radius: 5, y: 2)
 
-            if badgeCount > 0 {
-                Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
+            if rows.available && !running.isEmpty {
+                Text(running.count > 99 ? "99+" : "\(running.count)")
                     .font(Theme.font(12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(Theme.onInk)
-                    .padding(.horizontal, badgeCount > 9 ? 5 : 0)
-                    .frame(minWidth: 19, minHeight: 19)
-                    .background(Theme.approval, in: Capsule())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, running.count > 9 ? 5 : 0)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(Color(red: 0.91, green: 0.20, blue: 0.27), in: Capsule())
                     .overlay(Capsule().strokeBorder(Theme.nexAgentCanvas, lineWidth: 1.5))
-                    .offset(x: 2, y: -2)
-            } else if disconnected {
+                    .offset(y: -3)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if disconnected || (loaded && badgeCount > 0) {
                 Circle()
-                    .fill(Theme.nexAgentMuted)
-                    .frame(width: 10, height: 10)
+                    .fill(disconnected ? Theme.nexAgentMuted : !waiting.isEmpty ? Color.orange : Color.blue)
+                    .frame(width: 11, height: 11)
                     .overlay(Circle().strokeBorder(Theme.nexAgentCanvas, lineWidth: 1.5))
-                    .offset(x: 0, y: 0)
             }
         }
-        .contentShape(pillShape)
-        .opacity(tucked ? 0.84 : 1)
-        .offset(x: offsetX)
-        .animation(controller.isDragging ? nil : .spring(response: 0.30, dampingFraction: 0.80), value: tucked)
-        .animation(controller.isDragging ? nil : .spring(response: 0.30, dampingFraction: 0.80), value: controller.edgeDocked)
-        .help("打开悬浮窗\(shortcutHint) · 右键设置")
-        .onHover { controller.setDockHover($0) }
-        .gesture(dragOrTapGesture(edge: nil) {
-            if controller.consumeRevealClick() {
-                controller.revealFromEdge()
-            } else {
-                controller.openChat(waiting.first?.key ?? unread.first?.key)
-            }
-        })
-        .contextMenu { dockContextMenu }
-    }
-
-    private var barView: some View {
-        HStack(spacing: 8) {
-            if controller.dockOnRight {
-                barChevron
-                barStats
-                BrandMark(size: 26)
-            } else {
-                BrandMark(size: 26)
-                barStats
-                barChevron
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity)
-        .frame(height: FloatingPanelController.barHeight)
-        .background(.regularMaterial, in: Capsule())
-        .background(Theme.nexAgentCanvas.opacity(0.72), in: Capsule())
-        .overlay(Capsule().strokeBorder(Theme.nexAgentBorder, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.20), radius: 7, y: 3)
-        .contentShape(Capsule())
-        .help("会话列表 · 右键设置")
+        .contentShape(Rectangle())
+        .accessibilityLabel("全部会话，\(summaryText)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { controller.showList() }
         .onHover { controller.setDockHover($0) }
         .gesture(dragOrTapGesture(edge: nil) { controller.showList() })
-        .contextMenu { dockContextMenu }
-    }
-
-    private var barChevron: some View {
-        Image(systemName: controller.dockOnRight ? "chevron.left" : "chevron.right")
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Theme.nexAgentMuted)
-    }
-
-    private var barStats: some View {
-        HStack(spacing: 8) {
-            if disconnected || !loaded {
-                Text(summaryText)
-                    .font(Theme.font(12.5, weight: .medium))
-                    .foregroundStyle(Theme.nexAgentMuted)
-                    .lineLimit(1)
-            } else {
-                if !waiting.isEmpty {
-                    Text("\(waiting.count) 等你处理")
-                        .font(Theme.font(12.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(Theme.approval)
-                        .lineLimit(1)
-                    Rectangle()
-                        .fill(Theme.nexAgentBorder)
-                        .frame(width: 1, height: 13)
-                }
-                if !unread.isEmpty {
-                    Text("\(unread.count) 未读")
-                        .font(Theme.font(12.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(Theme.nexAgentAccent)
-                        .lineLimit(1)
-                    Rectangle()
-                        .fill(Theme.nexAgentBorder)
-                        .frame(width: 1, height: 13)
-                }
-                Text("\(running.count) 进行中")
-                    .font(Theme.font(12.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(Theme.nexAgentInk)
-                    .lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity)
+        .task(id: source) { await controller.usage.observe(source, workspace: controller.workspace) }
     }
 
     // MARK: Expanded Panel
@@ -266,6 +177,11 @@ private struct FloatingAgentContent: View {
                         openAssistant: { botID in controller.openAssistantInMain(botID) },
                         onKeyChange: { next in controller.selectedKey = next }
                     )
+                    // A nonactivating panel can have keyboard focus while the main
+                    // scene is inactive or viewing a different session.
+                    .onChange(of: controller.panelIsKey ? agents.attention(for: active.key) : nil, initial: true) { _, view in
+                        if let view { agents.markSeenIfNeeded(view, source: .desktopAuto) }
+                    }
                     .id(agents.logicalSessionIdentity(for: active.key))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -287,7 +203,7 @@ private struct FloatingAgentContent: View {
     }
 
     private func panelHeader(active: CliSession?) -> some View {
-        let title = active.flatMap { controller.agents?.displayTitle(for: $0) } ?? "选择会话"
+        let title = active.flatMap { controller.agents?.displayTitle(for: $0) } ?? "全部会话"
         let hasSelected = controller.selectedKey.flatMap { controller.activeSession(for: $0) } != nil
         let isListOpen = controller.panelKind == .list
         let tone = active.map { CliSessions.tone($0) }
@@ -314,8 +230,8 @@ private struct FloatingAgentContent: View {
             HStack(spacing: 6) {
                 HStack(spacing: 9) {
                     ZStack(alignment: .topTrailing) {
-                        BrandMark(size: 26)
-                        if badgeCount > 0 {
+                        BrandMark(size: 26, agent: true)
+                        if rows.available && badgeCount > 0 {
                             Circle()
                                 .fill(Theme.approval)
                                 .frame(width: 8, height: 8)
@@ -331,7 +247,7 @@ private struct FloatingAgentContent: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                                 .frame(maxWidth: controller.wide ? 360 : 170, alignment: .leading)
-                                .help(active != nil ? title : (hasSelected ? "返回会话" : "选择会话"))
+                                .help(active != nil ? title : (hasSelected ? "返回会话" : "全部会话"))
                             if active != nil || hasSelected {
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 12, weight: .semibold))
@@ -359,7 +275,7 @@ private struct FloatingAgentContent: View {
                         controller.openChat(key)
                     }
                 })
-                .help(active != nil ? title : (hasSelected ? "返回会话" : "选择会话"))
+                .help(active != nil ? title : (hasSelected ? "返回会话" : "全部会话"))
 
                 HStack(spacing: 2) {
                     if active != nil {
@@ -534,23 +450,6 @@ private struct FloatingAgentContent: View {
     }
 
     // MARK: Gestures
-
-    @ViewBuilder
-    private var dockContextMenu: some View {
-        Button {
-            controller.togglePermanentBar()
-        } label: {
-            if controller.permanentBar {
-                Label("常驻状态条", systemImage: "checkmark")
-            } else {
-                Text("常驻状态条")
-            }
-        }
-        Button("会话列表") { controller.showList() }
-        Button("打开 NexBot") { controller.showMainWindow(closeFloat: true) }
-        Divider()
-        Button("关闭悬浮窗") { controller.close() }
-    }
 
     private func dragGesture(edge: FloatingPanelController.ResizeEdge?) -> some Gesture {
         DragGesture(minimumDistance: 3, coordinateSpace: .global)

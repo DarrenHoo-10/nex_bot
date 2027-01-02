@@ -181,7 +181,7 @@ struct AgentComposerTelemetrySnapshot: Sendable {
         return matching.first { $0.scope == nil } ?? (matching.count == 1 ? matching.first : nil)
     }
 
-    private static func buildAccounts(quotas: CliStatsQuotasResponse?, deviceId: String, failed: Bool) -> [AgentQuotaAccountInfo] {
+    static func buildAccounts(quotas: CliStatsQuotasResponse?, deviceId: String, failed: Bool) -> [AgentQuotaAccountInfo] {
         guard let quotas, quotas.configured else { return [] }
         let now = Date()
         var rows: [AgentQuotaAccountInfo] = []

@@ -550,6 +550,7 @@ struct WindowSizer: NSViewRepresentable {
         let view = NSView()
         DispatchQueue.main.async {
             guard let window = view.window else { return }
+            FloatingPanelController.shared.watchMainWindow(window)
             let key = "NSWindow Frame NexBotMain"
             let fresh = UserDefaults.standard.string(forKey: key) == nil
             window.setFrameAutosaveName("NexBotMain")
