@@ -7662,12 +7662,12 @@ private enum PastedCardAction: Equatable {
 private struct AgentComposer: View {
     let client: CoreClient
     @StateObject private var dictation = DictationController(waitForFinalBeforeEditing: AgentSessionLayout.isPhone)
-    @State private var dictationFailureID: UUID?
+    @State private var dictationFailure: (id: UUID, message: String)?
     private var dictating: Bool { dictation.isActive }
 
     private func dictationFailed(_ message: String) {
         if AgentSessionLayout.isPhone {
-            dictationFailureID = UUID()
+            dictationFailure = (UUID(), DictationMicrophone.StartError.phoneMessage(message))
         } else {
             setSessionError(message, for: session.key)
         }
@@ -9388,24 +9388,23 @@ private struct AgentComposer: View {
         .messageComposerSurface(focused: composerFocused, dictation: dictation)
         .onChange(of: session.key) {
             dictation.cancel()
-            dictationFailureID = nil
+            dictationFailure = nil
         }
         #if os(iOS)
-        .onChange(of: dictating) { _, active in if active { dictationFailureID = nil } }
+        .onChange(of: dictating) { _, active in if active { dictationFailure = nil } }
         .overlay(alignment: .top) {
-            if let failure = dictationFailureID {
-                let message = "语音识别失败"
-                Text(message)
+            if let failure = dictationFailure {
+                Text(failure.message)
                     .font(Theme.font(13, weight: .medium))
                     .foregroundStyle(Theme.onInk)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(Theme.ink, in: Capsule())
                     .offset(y: -54)
                     .allowsHitTesting(false)
-                    .task(id: failure) {
-                        UIAccessibility.post(notification: .announcement, argument: message)
+                    .task(id: failure.id) {
+                        UIAccessibility.post(notification: .announcement, argument: failure.message)
                         do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                        if dictationFailureID == failure { dictationFailureID = nil }
+                        if dictationFailure?.id == failure.id { dictationFailure = nil }
                     }
             }
         }
