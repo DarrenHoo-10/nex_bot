@@ -541,6 +541,9 @@
 
   /* Deeper pages: facts, forms and choices on the page itself, without cards under them */
   .nex-app-shell .todo-page-heading { grid-template-columns: minmax(0, 1fr); width: 100%; }
+  .nex-app-shell .todo-heading-main > :first-child, .nex-app-shell .todo-heading-main h1 { flex: none; white-space: nowrap; }
+  .nex-app-shell .todo-heading-main .calendar-range { flex: 0 1 auto; min-width: 0; white-space: nowrap; }
+  @media (max-width: 360px) { .nex-app-shell .todo-heading-main .calendar-range, .nex-app-shell .todo-heading-main .calendar-range * { font-size: 11.5px; letter-spacing: -0.02em; } }
   .nex-app-shell .todo-row.is-selected:not([data-press]) { background: none; }
   .nex-app-shell .lib-result { margin-inline: calc(0px - var(--phone-gutter)); padding-inline: var(--phone-gutter); border-radius: 0; }
   .nex-app-shell .lib-result:not([data-press]) { background: none; }
@@ -665,6 +668,46 @@
     .nex-app-shell .status-switch > button > small { font-size: 11px; }
     .nex-app-shell .todo-multi-trigger { flex: none; font-size: 13px; white-space: nowrap; }
   }
+
+  /* Week: days down the page, each with the same rows as the day view */
+  .nex-app-shell .calendar-week { display: flex; flex-direction: column; gap: 18px; padding: 8px var(--phone-gutter) 24px; border: 0; background: none; }
+  .nex-app-shell .week-day, .nex-app-shell .week-day.is-today { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 14px; min-height: 48px; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .week-day-heading { display: block; padding: 0; border: 0; background: none; }
+  .nex-app-shell .week-day .week-date { display: flex; flex-direction: column; align-items: flex-start; gap: 0; width: 44px; min-height: 48px; padding: 0; background: none; }
+  .nex-app-shell .week-date > span { font-size: 12px; line-height: 16px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .week-date > strong { font-size: 20px; line-height: 26px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .week-date > i { display: none; }
+  .nex-app-shell .week-day.is-today .week-date > :is(span, strong) { color: var(--brand); background: none; }
+  .nex-app-shell .week-day { position: relative; }
+  .nex-app-shell .week-day .day-add { position: absolute; top: 6px; right: -10px; width: 36px; height: 36px; border: 0; background: none; color: var(--muted-foreground); opacity: 1; }
+  .nex-app-shell .week-events { display: flex; flex-direction: column; gap: 0; min-height: 0; padding: 0 30px 0 0; border: 0; background: none; }
+  .nex-app-shell .week-events .calendar-task { display: flex; flex-direction: row; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .calendar-task-heading { flex: none; margin: 0; }
+  .nex-app-shell .calendar-task-heading > small { display: none; }
+  .nex-app-shell .calendar-task-heading svg { width: 20px; height: 20px; }
+  .nex-app-shell .calendar-task > strong { flex: 1; min-width: 0; margin: 0; font-size: 15px; line-height: 20px; font-weight: 500; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nex-app-shell .calendar-task.status-done > strong { color: var(--muted-foreground); }
+  .nex-app-shell .calendar-task-footer { flex: none; margin: 0; }
+  .nex-app-shell .week-free { display: none; }
+
+  /* Month: numbers and dots on the page, today in a filled circle */
+  .nex-app-shell .calendar-month, .nex-app-shell .month-grid { border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .month-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-auto-rows: 64px; gap: 0; padding: 0 10px; }
+  .nex-app-shell .month-weekdays { padding: 0 10px 6px; border: 0; background: none; }
+  .nex-app-shell .month-weekdays > span { padding: 0; text-align: center; font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .month-grid .month-day { position: relative; display: flex; flex-direction: column; align-items: center; height: 64px; min-height: 64px; padding: 6px 0 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .month-day.outside-month { opacity: 0.35; }
+  .nex-app-shell .month-day-heading { display: block; padding: 0; }
+  .nex-app-shell .month-day .month-date { display: grid; place-items: center; width: 44px; height: 32px; padding: 0; background: none; border-radius: 0; }
+  .nex-app-shell .month-day .month-date > span { display: grid; place-items: center; min-width: 30px; width: auto; height: 30px; padding: 0 4px; border-radius: 15px; background: none; font-size: 15px; font-weight: 400; color: var(--foreground); white-space: nowrap; }
+  .nex-app-shell .month-day.is-today .month-date > span { background: var(--brand); color: #fff; font-weight: 600; }
+  .nex-app-shell .month-day :is(.day-add, .month-events) { display: none; }
+  .nex-app-shell .month-day .month-mobile-count { display: flex; align-items: center; justify-content: center; gap: 3px; width: 44px; height: 20px; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
+  .nex-app-shell .month-mobile-count > span { display: none; }
+  .nex-app-shell .month-mobile-count > i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted-foreground); }
+  .nex-app-shell .month-mobile-count > i[data-status="running"] { background: var(--brand); }
+  .nex-app-shell .month-mobile-count > i[data-status="review"] { background: var(--warning, #f2b54a); }
+  .nex-app-shell .month-mobile-count > i[data-status="overdue"] { background: var(--destructive); }
 
   /* A new session */
   .nex-app-shell .na-new .na-new-hero { display: none; }

@@ -1129,7 +1129,10 @@ function TodoCalendar({
                               onClick={() => openDay(day)}
                               aria-label={`查看${day}的${dayItems.length}项待办`}
                             >
-                              {dayItems.length} 项
+                              {dayItems.slice(0, 3).map((item) => (
+                                <i key={item.id} data-status={item.status !== "done" && day < today ? "overdue" : item.status} aria-hidden="true" />
+                              ))}
+                              <span>{dayItems.length} 项</span>
                             </button>
                           )}
                         </section>
