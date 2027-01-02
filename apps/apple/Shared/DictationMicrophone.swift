@@ -3,7 +3,7 @@ import Foundation
 import NexClientKit
 
 /// The engine delivers tap buffers serially. Convert and copy them before returning to AVFoundation.
-private final class TapEncoder: @unchecked Sendable {
+final class DictationTapEncoder: @unchecked Sendable {
     /// Keep each WebSocket binary frame comfortably below Core's 32 KiB limit (8,192 Int16 frames = 16 KiB).
     private static let maxFramesPerChunk = 8_192
 
@@ -17,7 +17,9 @@ private final class TapEncoder: @unchecked Sendable {
     private var energy = 0.0
 
     init?(input: AVAudioFormat, sink: AsyncThrowingStream<Data, Error>.Continuation, level: @escaping @Sendable (Double) -> Void) {
-        guard let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: DictationProtocol.sampleRate,
+        guard input.sampleRate.isFinite, input.sampleRate > 0, input.channelCount > 0,
+              input.commonFormat != .otherFormat,
+              let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: DictationProtocol.sampleRate,
                                          channels: 1, interleaved: false) else { return nil }
         let converterInput: AVAudioFormat
         let monoFormat: AVAudioFormat?
@@ -95,8 +97,10 @@ private final class TapEncoder: @unchecked Sendable {
         } else {
             inputBuffer = buffer
         }
-        let capacity = ceil(Double(inputBuffer.frameLength) * output.sampleRate / inputBuffer.format.sampleRate) + 16
-        guard let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(capacity)) else {
+        let rate = inputBuffer.format.sampleRate
+        guard rate.isFinite, rate > 0, inputBuffer.format.isEqual(converter.inputFormat),
+              let capacity = AVAudioFrameCount(exactly: ceil(Double(inputBuffer.frameLength) * output.sampleRate / rate) + 16),
+              let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else {
             sink.finish(throwing: URLError(.cannotDecodeContentData)); return
         }
         let source = Input(inputBuffer)
@@ -131,7 +135,8 @@ private final class TapEncoder: @unchecked Sendable {
 
     // Construct the AVFoundation callback outside the main actor. It runs on the audio thread.
     func install(on node: AVAudioInputNode, format: AVAudioFormat) throws {
-        #if compiler(>=6.4)
+        // The Swift overlay with the throwing tap ships in AVFAudio 794 (SDK 27).
+        #if compiler(>=6.4) && canImport(AVFAudio, _version: 794)
         if #available(macOS 27, iOS 27, *) {
             try node.installAudioTap(onBus: 0, bufferSize: 2048, format: format) { [self] buffer, _ in
                 encode(AVAudioPCMBuffer(copying: buffer))
@@ -149,9 +154,14 @@ final class DictationMicrophone: @unchecked Sendable {
         case permissionDenied = "请允许使用麦克风"
         case noInput = "未检测到可用麦克风"
         case cannotStart = "无法启动麦克风"
+
+        static func phoneMessage(_ message: String) -> String {
+            Self(rawValue: message)?.rawValue ?? "语音识别失败"
+        }
     }
 
     private let queue = DispatchQueue(label: "cn.nexorai.nexbot.dictation.audio", qos: .userInitiated)
+    private let makeEngine: @Sendable () throws -> AVAudioEngine
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var engine: AVAudioEngine?
@@ -159,6 +169,10 @@ final class DictationMicrophone: @unchecked Sendable {
     #if os(iOS)
     private var priorSession: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
     #endif
+
+    init(makeEngine: @escaping @Sendable () throws -> AVAudioEngine = { AVAudioEngine() }) {
+        self.makeEngine = makeEngine
+    }
 
     private func nextGeneration() -> UInt64 {
         lock.lock()
@@ -176,18 +190,29 @@ final class DictationMicrophone: @unchecked Sendable {
     // A disconnected input can still advertise a 44.1 kHz stereo output bus.
     // The legacy installTap raises an Objective-C exception for this combination.
     static func checkedTapFormat(inputRate: Double, inputChannels: AVAudioChannelCount,
+                                 inputLayout: @autoclosure () -> AVAudioChannelLayout? = nil,
                                  output: @autoclosure () -> AVAudioFormat) throws -> AVAudioFormat {
         guard inputRate.isFinite, inputRate > 0, inputChannels > 0 else { throw StartError.noInput }
         let format = output()
-        guard format.sampleRate == inputRate, format.channelCount == inputChannels,
-              format.commonFormat != .otherFormat else { throw StartError.cannotStart }
-        return format
+        if format.sampleRate == inputRate, format.channelCount == inputChannels,
+           format.commonFormat != .otherFormat {
+            return format
+        }
+        // This tap is the only connection on the bus. When its output still
+        // describes the old route, apply the hardware rate and channel layout.
+        if let layout = inputLayout(), layout.channelCount == inputChannels {
+            return AVAudioFormat(standardFormatWithSampleRate: inputRate, channelLayout: layout)
+        }
+        guard inputChannels <= 2,
+              let standard = AVAudioFormat(standardFormatWithSampleRate: inputRate, channels: inputChannels)
+        else { throw StartError.cannotStart }
+        return standard
     }
 
     private func tapFormat(for node: AVAudioInputNode) throws -> AVAudioFormat {
         let hardware = node.inputFormat(forBus: 0)
         return try Self.checkedTapFormat(inputRate: hardware.sampleRate, inputChannels: hardware.channelCount,
-                                         output: node.outputFormat(forBus: 0))
+                                         inputLayout: hardware.channelLayout, output: node.outputFormat(forBus: 0))
     }
 
     @MainActor
@@ -220,6 +245,7 @@ final class DictationMicrophone: @unchecked Sendable {
             priorSession = (session.category, session.mode, session.categoryOptions)
             try session.setCategory(.record, mode: .default)
             try session.setActive(true)
+            guard session.isInputAvailable else { throw StartError.noInput }
             #endif
             guard isCurrent(token) else {
                 sink.finish()
@@ -227,10 +253,10 @@ final class DictationMicrophone: @unchecked Sendable {
                 done.resume(throwing: CancellationError())
                 return
             }
-            let engine = AVAudioEngine()
+            let engine = try makeEngine()
             let node = engine.inputNode
             let format = try tapFormat(for: node)
-            guard let encoder = TapEncoder(input: format, sink: sink, level: level) else {
+            guard let encoder = DictationTapEncoder(input: format, sink: sink, level: level) else {
                 throw StartError.cannotStart
             }
             // The device or the active request may have changed while creating the converter.

@@ -8,6 +8,19 @@ import AppKit
 #endif
 
 @MainActor
+protocol DictationCapture: AnyObject {
+    var permission: AVAuthorizationStatus { get }
+    func requestPermission() async -> Bool
+    func start(level: @escaping @Sendable (Double) -> Void) async throws -> AsyncThrowingStream<Data, Error>
+    func stop()
+}
+
+extension DictationMicrophone: DictationCapture {
+    var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
+    func requestPermission() async -> Bool { await AVCaptureDevice.requestAccess(for: .audio) }
+}
+
+@MainActor
 final class DictationController: ObservableObject {
     enum Phase: Equatable { case idle, recording, finishing, editing }
     enum InputMode: Equatable { case hold, tap, keyboard, accessible }
@@ -57,7 +70,7 @@ final class DictationController: ObservableObject {
 
     private var id: UUID?
     private var socket: URLSessionCliSocket?
-    private let mic = DictationMicrophone()
+    private let mic: any DictationCapture
     private var capturing = false
     private var ready = false
     private var released: Bool { isFinishing || isEditing }
@@ -88,8 +101,9 @@ final class DictationController: ObservableObject {
     /// Hold off presenting the editor until recognition succeeds when failures are handled by the composer.
     private let waitForFinalBeforeEditing: Bool
 
-    init(waitForFinalBeforeEditing: Bool = false) {
+    init(waitForFinalBeforeEditing: Bool = false, mic: any DictationCapture = DictationMicrophone()) {
         self.waitForFinalBeforeEditing = waitForFinalBeforeEditing
+        self.mic = mic
     }
 
     func begin(
@@ -139,7 +153,7 @@ final class DictationController: ObservableObject {
         self.heardSpeech = false
         self.waitingMic = false
         self.slowConnect = false
-        let initialPermission = AVCaptureDevice.authorizationStatus(for: .audio)
+        let initialPermission = mic.permission
         self.awaitingPermission = initialPermission == .notDetermined
         self.level = 0
         self.preview = ""
@@ -172,11 +186,11 @@ final class DictationController: ObservableObject {
 
         reader = Task { [self] in
             guard self.id == id, !released, !Task.isCancelled else { return }
-            let permission = AVCaptureDevice.authorizationStatus(for: .audio)
+            let permission = mic.permission
             let allowed: Bool
             if permission == .notDetermined {
                 awaitingPermission = true
-                allowed = await AVCaptureDevice.requestAccess(for: .audio)
+                allowed = await mic.requestPermission()
                 guard self.id == id, !released, !Task.isCancelled else { return }
                 awaitingPermission = false
             } else {

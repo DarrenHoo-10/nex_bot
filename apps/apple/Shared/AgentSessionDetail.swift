@@ -7667,8 +7667,7 @@ private struct AgentComposer: View {
 
     private func dictationFailed(_ message: String) {
         if AgentSessionLayout.isPhone {
-            let localError = DictationMicrophone.StartError(rawValue: message)
-            dictationFailure = (UUID(), localError?.rawValue ?? "语音识别失败")
+            dictationFailure = (UUID(), DictationMicrophone.StartError.phoneMessage(message))
         } else {
             setSessionError(message, for: session.key)
         }
