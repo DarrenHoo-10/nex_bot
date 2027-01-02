@@ -1,0 +1,744 @@
+/* Phone look and motion, after the system's own rules (2027-01-01). Loaded last in the `plush` layer.
+   - Glass is the navigation layer only: tab bar, accessory, search, round bar buttons. Content stays flat.
+   - System type and system greys. One accent, for the unread badge, the primary action and your own words.
+   - Frequent actions do not perform. Motion answers a finger, or shows where something came from.
+   - One curve, no overshoot: --settle. */
+
+.phone-title, .workspace-top-inline { display: none; }
+
+@media (max-width: 720px) {
+  .phone-title, .workspace-top-inline { display: block; }
+  :root {
+    --settle: cubic-bezier(.32, .72, 0, 1);
+    --phone-gutter: 20px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Inter Variable", "MiSans VF", system-ui, sans-serif;
+    --top-bar: calc(52px + env(safe-area-inset-top, 0px));
+  }
+  .nex-app-shell, .nex-app-shell :is(.rk-workspace, button, input, textarea) { font-family: var(--font-sans); }
+
+  /* ---------- 1. Colour: the system's greys ---------- */
+  :root[data-dark="0"],
+  :root[data-dark="0"] :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="0"] {
+    --background: #fff; --sidebar: #fff; --drawer-surface: #f2f2f7; --card: #fff;
+    --fill: rgb(118 118 128 / 0.12); --fill-strong: rgb(118 118 128 / 0.2); --tile: #f2f2f7; --separator: rgb(60 60 67 / 0.18);
+    --foreground: #000; --sidebar-foreground: #000; --muted-foreground: #6d6d72;
+    --chat-user: #3569e8; --chat-user-foreground: #fff; --chat-assistant: #e9e9eb;
+    --bar-glass: rgb(255 255 255 / 0.72); --bar-rim: rgb(255 255 255 / 0.9); --bar-shade: 0 8px 32px rgb(0 0 0 / 0.12), 0 0 0 0.5px rgb(0 0 0 / 0.07);
+    --bar-thumb: rgb(120 120 128 / 0.16); --menu-glass: rgb(250 250 252 / 0.86);
+  }
+  :root[data-dark="1"],
+  :root[data-dark="1"] :is(.nex-app-shell, .workspace-stage, .rk-workspace)[data-dark="1"] {
+    --background: #000; --sidebar: #000; --drawer-surface: #1c1c1e; --atmosphere-base: #000; --atmosphere-blue: #000; --atmosphere-blush: #000; --atmosphere-light: #000;
+    --card: #1c1c1e; --popover: #2c2c2e; --glass: #000; --glass-strong: #2c2c2e; --secondary: #2c2c2e; --muted: #2c2c2e; --sidebar-accent: #2c2c2e; --accent: #3a3a3c;
+    --fill: rgb(118 118 128 / 0.24); --fill-strong: rgb(118 118 128 / 0.36); --tile: #1c1c1e; --separator: rgb(84 84 88 / 0.5);
+    --foreground: #fff; --card-foreground: #fff; --sidebar-foreground: #fff; --muted-foreground: #98989f;
+    --chat-user: #3a6cf0; --chat-user-foreground: #fff; --chat-assistant: #262628;
+    --warning: #ffb340; --destructive: #ff6961; --success: #30d158;
+    --bar-glass: rgb(40 40 43 / 0.66); --bar-rim: rgb(255 255 255 / 0.16); --bar-shade: 0 10px 36px rgb(0 0 0 / 0.5);
+    --bar-thumb: rgb(255 255 255 / 0.13); --menu-glass: rgb(38 38 41 / 0.86);
+  }
+  :root[data-dark="0"] .na-stage .app.rk-workspace.cli-app { --na-nav: #fff; --na-canvas: #fff; --na-ink: #000; --na-muted: #6d6d72; --na-inset: #f2f2f7; }
+  :root[data-dark="1"] .workspace-stage.na-stage[data-dark="1"],
+  :root[data-dark="1"] .na-stage .app.rk-workspace.cli-app[data-dark="1"] {
+    --na-nav: #000; --na-canvas: #000; --na-paper: #1c1c1e; --na-inset: #2c2c2e; --na-selected: #2c2c2e; --na-control: #2c2c2e;
+    --na-ink: #fff; --na-muted: #98989f; --na-line: rgb(84 84 88 / 0.5); --na-warn: #ffb340; --na-danger: #ff6961;
+  }
+
+  /* ---------- 2. Top bar: clear at rest, a soft edge once content moves under it ---------- */
+  .nex-app-shell { background: var(--background); }
+  .nex-app-shell > .workspace-tabs-top[hidden] { display: none; }
+  .nex-app-shell > .workspace-tabs-top, .nex-app-shell[data-mode="agent"] > .workspace-tabs-top {
+    position: absolute; inset: 0 0 auto; min-height: 0; height: var(--top-bar); padding: env(safe-area-inset-top, 0px) 12px 0 14px; background: none; color: var(--foreground); pointer-events: none;
+  }
+  .workspace-tabs-top > * { pointer-events: auto; }
+  .workspace-tabs-top::before {
+    content: ""; position: absolute; z-index: -1; inset: 0 0 -18px; pointer-events: none; opacity: 0; transition: opacity 240ms linear;
+    background: linear-gradient(var(--background) 30%, transparent);
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    -webkit-mask-image: linear-gradient(#000 52%, transparent); mask-image: linear-gradient(#000 52%, transparent);
+  }
+  [data-scrolled] > .workspace-tabs-top::before { opacity: 0.94; }
+  .workspace-tabs-top :is(.workspace-top-nickname, .workspace-top-action) { display: none !important; }
+  .workspace-tabs-top :is(.workspace-top-avatar, .workspace-top-action) { width: 40px; height: 40px; background: none; }
+  .workspace-tabs-top .workspace-top-avatar-disc { width: 30px; height: 30px; font-size: 13px; }
+  .workspace-top-avatar-disc > i { width: 8px; height: 8px; }
+  .workspace-top-inline { position: absolute; left: 50%; bottom: 13px; font-size: 16px; line-height: 22px; font-weight: 600; transform: translate(-50%, 8px); opacity: 0; transition: opacity 200ms linear, transform 360ms var(--settle); pointer-events: none; }
+  [data-titled] > .workspace-tabs-top .workspace-top-inline { opacity: 1; transform: translate(-50%, 0); }
+  :is(.workspace-top-avatar, .phone-create) { transition: opacity 300ms; }
+  :is(.workspace-top-avatar)[data-press] { opacity: 0.45; transition-duration: 0ms; }
+
+  /* ---------- 3. Lists: one scroll from the title to the last row, held together by alignment, not by lines or fills ---------- */
+  .nex-app-shell > .nex-app-body { position: absolute; inset: 0; }
+  .nex-app-shell .rk-workspace > .contact-sidebar.is-open, .nex-app-shell .cli-app[data-mobile="list"] .cli-side {
+    inset: 0; display: block; width: 100%; height: 100%; max-height: none; margin: 0; padding: var(--top-bar) 0 calc(150px + env(safe-area-inset-bottom, 0px)); border: 0; border-radius: 0;
+    background: var(--background) !important; box-shadow: none; overflow: hidden auto; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  /* The conversation under an open list steps aside, so nothing shows through while pages move. */
+  .nex-app-shell .rk-workspace:has(> .contact-sidebar.is-open) > main { visibility: hidden; }
+  .nex-app-shell :is(.contact-sidebar.is-open, .cli-app[data-mobile="list"] .cli-side) { touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+  .nex-app-shell .contact-sidebar.is-open .contact-groups, .nex-app-shell .cli-app[data-mobile="list"] .cli-list { overflow: visible; height: auto; margin: 0; padding: 0; }
+  .nex-app-shell .contact-sidebar.is-open::-webkit-scrollbar, .nex-app-shell .cli-side::-webkit-scrollbar { display: none; }
+  .phone-title {
+    margin: 0; padding: 0 var(--phone-gutter) 8px; font-size: 28px; line-height: 34px; font-weight: 700; color: var(--foreground);
+    transform-origin: 20px 100%; scale: calc(1 + var(--pull, 0) / 700); opacity: 1; transition: opacity 200ms linear;
+  }
+  [data-titled] .phone-title { opacity: 0; }
+
+  /* Every row shares one grid: a 40px mark, 14px, then text. Shortcuts are simply the first rows. */
+  .nex-app-shell .phone-dir-toolbar:not(:has(.phone-inline-search)) { display: flex; gap: 28px; min-height: 0; margin: 0; padding: 0 var(--phone-gutter) 8px; }
+  .nex-app-shell .phone-dir-toolbar :is(.phone-dir-spacer, .phone-dir-search-btn, .phone-dir-chev), .na-stage .cli-app .cli-list .na-tasks-entry > svg { display: none; }
+  .nex-app-shell .phone-dir-toolbar .phone-dir-pill, .nex-app-shell .na-stage .cli-app .cli-list .na-nav-tools .na-tasks-entry {
+    display: flex !important; align-items: center; justify-content: flex-start; gap: 14px !important; width: 100% !important; height: 42px; min-height: 42px !important; margin: 0; padding: 0 var(--phone-gutter) !important;
+    border: 0; border-radius: 0 !important; background: none !important; box-shadow: none; color: var(--foreground); font-size: 15px !important; font-weight: 500; transition: background-color 420ms;
+  }
+  .nex-app-shell .phone-dir-toolbar .phone-dir-pill { width: auto !important; gap: 8px !important; padding: 0 !important; }
+  .nex-app-shell .phone-dir-toolbar .phone-dir-pill[data-press] { background: none !important; opacity: 0.5; }
+  .nex-app-shell .phone-dir-toolbar .phone-dir-pill > :first-child { margin: 0; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-tasks-entry > :first-child { flex: none; margin: 0 7px; }
+  .nex-app-shell :is(.phone-dir-pill, .na-tasks-entry)[data-press] { background: var(--fill) !important; transition-duration: 0ms !important; }
+  .nex-app-shell .phone-dir-pill .todo-count { padding: 0; background: none; color: var(--muted-foreground); font-size: 13px; font-weight: 400; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-tasks-entry .na-tasks-count { margin-left: auto; padding: 0; background: none; color: var(--muted-foreground); font-size: 13px; font-weight: 400; }
+
+  .na-stage .cli-app .cli-list .na-nav-tools { position: relative; display: block; margin: 0; padding: 0 0 2px; }
+  .na-stage .cli-app .cli-list .na-nav-icons { position: absolute; right: calc(var(--phone-gutter) - 8px); bottom: calc(100% + 6px); }
+  .na-stage .cli-app .cli-list .na-nav-icons > .na-nav-icon:not(.na-read-all) { display: none; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-mode-seg { gap: 2px; padding: 0; background: none; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-mode-seg button { min-height: 32px; padding: 0 8px; background: none !important; box-shadow: none !important; font-size: 14px; font-weight: 500; color: var(--muted-foreground); transition: color 240ms linear; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-mode-seg button[aria-pressed="true"] { color: var(--foreground); font-weight: 600; }
+
+  .nex-app-shell .contact-item, .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] { border: 0; border-radius: 0; background: none; box-shadow: none; transition: background-color 420ms; }
+  .nex-app-shell .contact-item { display: flex; align-items: center; gap: 14px; width: 100%; height: 62px; padding: 0 var(--phone-gutter); }
+  .nex-app-shell .contact-item[data-press], .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level][data-press] { background: var(--fill) !important; transition-duration: 0ms !important; }
+  .nex-app-shell .assistant-contact-row { position: relative; margin: 0; }
+  .nex-app-shell .contact-item .agent-glyph { width: 40px !important; height: 40px !important; flex: none; }
+  .nex-app-shell .contact-item-heading { align-items: baseline; }
+  .rk-workspace .contact-item-heading strong { font-size: 15px; line-height: 20px; font-weight: 600; }
+  .nex-app-shell .contact-item-heading time { font-size: 12px; color: var(--muted-foreground); }
+  .rk-workspace .contact-item-preview { margin-top: 1px; font-size: 13px; line-height: 18px; color: var(--muted-foreground); }
+  .nex-app-shell .contact-unread { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--primary); color: #fff; font-size: 12px; line-height: 18px; font-weight: 600; }
+
+  .na-stage .cli-app .cli-list .na-section-label { padding: 22px var(--phone-gutter) 4px; font-size: 15px; line-height: 20px; font-weight: 600; color: var(--foreground); }
+  .na-stage .cli-app .cli-list .na-section-label > small { font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+  .na-stage .cli-app .cli-list .na-flat > .na-node, .nex-app-shell .na-stage .cli-app .cli-list .na-branch > .na-node { position: relative; margin: 0; border: 0 !important; border-radius: 0; }
+
+  /* Layout D (Now / Project groups / Other): flat rows, no grey cards, 34px icon at x=20 and text at x=68. */
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-now { background: none; border: 0; border-radius: 0; padding: 0; margin: 0; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-now-head { padding: 22px var(--phone-gutter) 4px; font-size: 15px; line-height: 20px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-group, .nex-app-shell .na-stage .cli-app .cli-list .na-d-group + .na-d-group { margin: 0; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-group-head { padding: 22px var(--phone-gutter) 4px; gap: 12px; align-items: baseline; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-group-name { font-size: 15px; line-height: 20px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-group-open { font-size: 12px; line-height: 16px; font-weight: 500; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-rows { gap: 0; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-other > .na-d-rows { margin-top: 0; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-fold-toggle {
+    min-height: 44px; height: 44px; margin: 0; padding: 0 var(--phone-gutter); gap: 14px; border: 0; border-radius: 0;
+    background: none; font-size: 13px; line-height: 18px; font-weight: 400; color: var(--muted-foreground); transition: background-color 420ms linear;
+  }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-fold-toggle:not(.na-d-other-toggle) > svg { flex: none; margin: 0 10.5px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-fold-toggle.na-d-other-toggle {
+    height: auto; min-height: 44px; padding: 22px var(--phone-gutter) 4px; gap: 6px;
+    font-size: 15px; line-height: 20px; font-weight: 600; color: var(--foreground);
+  }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-fold-toggle:not([data-press]):hover { background: none; color: var(--muted-foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-fold-toggle.na-d-other-toggle:not([data-press]):hover { background: none; color: var(--foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-d-fold-toggle[data-press] { background: var(--fill) !important; scale: 1; opacity: 1; transition-duration: 0ms !important; }
+
+  /* Main rows across Recent (Layout D), Directory, Search, and Archive share one grid: icon 34x34 at x=20, text at x=68. */
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"],
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant],
+  .nex-app-shell .na-stage .cli-app .cli-list .na-branch > .na-node > .cli-row:not([data-level]),
+  .nex-app-shell .na-stage .cli-app .cli-list .na-branch > .na-node > .cli-row[data-level="0"] {
+    gap: 14px; min-height: 54px; margin: 0; padding: 10px var(--phone-gutter); border: 0; border-radius: 0; align-items: center;
+  }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant]:not([data-d-variant="compact"]) { align-items: flex-start; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant]:not([data-d-variant="compact"]):not(:has(.na-d-progress, .na-d-brief, .na-d-brief-line, .na-d-tail-row, .na-d-flow-wrap:not([data-flow="title"]))) { align-items: center; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"]:is(.is-selected, [data-parent], [data-parent][data-end]):not([data-press]) { margin: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .cli-row-main,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant] .cli-row-main.na-d-main { min-height: 0; padding: 0; gap: 2px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .cli-row-title,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant] .cli-row-title { font-size: 15px; line-height: 20px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-row-sub { margin-top: 1px; font-size: 13px; line-height: 18px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-row-time { font-size: 12px; color: var(--muted-foreground); opacity: 1; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant] .na-more {
+    position: relative; width: 34px; min-width: 34px; height: 34px; margin-top: 0; align-self: center; border-radius: 9px; padding: 0;
+  }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant]:not([data-d-variant="compact"]) .na-more { margin-top: 3px; align-self: flex-start; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant]:not([data-d-variant="compact"]):not(:has(.na-d-progress, .na-d-brief, .na-d-brief-line, .na-d-tail-row, .na-d-flow-wrap:not([data-flow="title"]))) .na-more { margin-top: 0; align-self: center; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more::before,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant] .na-more::before { content: ""; position: absolute; inset: -5px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more .na-engine,
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-more .na-engine .harness-mark,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant] .na-more .na-engine,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant] .na-more .na-engine .harness-mark { width: 34px; height: 34px; border-radius: 9px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-engine .harness-mark svg,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant] .na-more .harness-mark svg { width: 22px; height: 22px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level="0"] .na-engine[data-tone]::after { width: 9px; height: 9px; box-shadow: 0 0 0 2px var(--background); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-stack { gap: 2px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-progress,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-brief,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-brief-line,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-flow-wrap { --d-flow-lh: 18px; font-size: 13px; line-height: 18px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-flow-wrap[data-flow="title"] { --d-flow-lh: 20px; font-size: 15px; line-height: 20px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-flow-wrap[data-flow="title"] .na-d-flow-meta { display: inline-flex; align-items: baseline; height: 20px; line-height: 20px; font-weight: 400; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-now-project { font-size: 12px; line-height: 16px; color: var(--muted-foreground); opacity: 1; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-tail-right .na-row-time { font-size: 12px; line-height: 16px; color: var(--muted-foreground); opacity: 1; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-child-count { inset-inline-end: var(--phone-gutter); bottom: 6px; padding: 0 0 4px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-child-count span { font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-child-waiting] .na-child-count span { color: var(--na-warn); font-weight: 600; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .na-d-tail-right .na-child-count { position: relative; inset: auto; min-width: 24px; min-height: 18px; height: 18px; padding: 0 2px; display: inline-flex; align-items: center; justify-content: center; }
+
+  /* Expanded compact rows: 24px icon centered in the 34px icon column, text stays at x=68, 14/20 title, min 44px tall. */
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"] { min-height: 44px; padding: 8px var(--phone-gutter); gap: 14px; align-items: center; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"]:has(.na-d-stack) { align-items: flex-start; padding: 10px var(--phone-gutter); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"] .na-more { width: 34px; min-width: 34px; height: 24px; margin-top: 0; align-self: center; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"]:has(.na-d-stack) .na-more { margin-top: 1px; align-self: flex-start; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"] .na-more .na-engine,
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"] .na-more .na-engine .harness-mark { width: 24px; height: 24px; border-radius: 6px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"] .na-more .harness-mark svg { width: 16px; height: 16px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row[data-d-variant="compact"] .cli-row-title { font-size: 14px; line-height: 20px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat .cli-row.is-d-muted[data-d-variant="default"] .cli-row-title { font-weight: 500; color: color-mix(in srgb, var(--foreground) 78%, var(--muted-foreground)); }
+  .na-stage .cli-app .cli-list .na-archive-toggle { margin: 14px var(--phone-gutter); font-size: 13px; color: var(--na-muted); }
+
+  /* Workers keep dev's drawing; shift only enough so the connector line starts directly under the 34px main icon center (x=37). */
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row[data-level]:not([data-level="0"]) { margin-inline: 12px 12px; }
+  /* A worker row says who is on it and how far along; its title belongs to the lead and comes back only for search hits. */
+  .nex-app-shell .na-stage .cli-app .cli-side:not(:has(.phone-inline-search input:not(:placeholder-shown))) .cli-list .cli-row.is-worker .na-row-copy:has(.na-worker-line, .na-row-bottom) > .cli-row-title { display: none; }
+  .nex-app-shell .na-stage .cli-app .cli-side:not(:has(.phone-inline-search input:not(:placeholder-shown))) .cli-list .cli-row.is-worker .na-row-copy:has(.na-worker-line, .na-row-bottom) { position: relative; top: 3px; }
+
+  /* Touch screens keep :hover on the last thing tapped. Only a finger that is down counts (keep normal origin so WAAPI releaseRow works). */
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row:not([data-press]),
+  .nex-app-shell .na-stage .cli-app .cli-list .cli-row:not([data-press]):is(:hover, :active, .is-selected, [aria-current="true"], [aria-selected="true"]),
+  .nex-app-shell .contact-item:not([data-press]),
+  .nex-app-shell .contact-item:not([data-press]):is(:hover, :active, .is-selected, [aria-current="true"]) { background: none; }
+
+  .nex-app-shell .na-stage .cli-app .cli-list .na-team-history-runs { translate: 12px 0; margin-inline-end: 32px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-team-history-run-head:not([data-press], :focus-visible) { background: none; }
+  .nex-app-shell .na-stage .cli-app .cli-list > .na-tasks-entry { display: none !important; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-flat { padding: 0; }
+
+  /* By project: the same flat rows under a project heading. */
+  .nex-app-shell .na-stage .cli-app .cli-list .na-project { margin: 0 0 8px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-folder { min-height: 40px; padding-left: calc(var(--phone-gutter) - 15px); padding-right: 10px; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-folder > strong { margin-left: -6px; font-size: 15px; line-height: 20px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-branch { margin: 0; border: 0 !important; border-radius: 0; background: none !important; }
+  .nex-app-shell .na-stage .cli-app .cli-list .na-older { padding-inline: var(--phone-gutter); }
+
+  /* Search replaces the title; the field opens from the button's side. */
+  .nex-app-shell .na-stage .cli-app .cli-list .na-nav-tools > strong { display: none; }
+  .nex-app-shell .phone-dir-toolbar:has(.phone-inline-search), .nex-app-shell .na-stage .cli-app .cli-list .phone-dir-toolbar.na-nav-tools.is-searching { position: sticky; top: calc(-1 * var(--top-bar)); z-index: 3; display: flex; gap: 12px; margin: -52px 0 8px; padding: 7px var(--phone-gutter); min-height: 52px; background: var(--background); }
+  .nex-app-shell:has(.phone-inline-search) > .workspace-tabs-top > :not(.workspace-bottom-dock) { visibility: hidden; }
+  .nex-app-shell .phone-inline-search { flex: 1; min-width: 0; height: 38px; border: 0; border-radius: 19px; background: var(--fill); animation: phone-field 380ms var(--settle) both; }
+  .nex-app-shell .phone-inline-search input { font-size: 16px; }
+  .nex-app-shell .phone-inline-search-cancel { font-size: 15px; color: var(--brand); animation: phone-fade 260ms 80ms both; }
+
+  /* ---------- 4. Navigation layer ---------- */
+  .workspace-bottom-dock, .nex-app-shell[data-mode="agent"] .workspace-bottom-dock { display: block; padding: 0; background: none; }
+  .nex-app-shell:is([data-keyboard], :has(.phone-inline-search)) .workspace-bottom-dock { display: none !important; }
+  .workspace-bottom-dock::before {
+    content: ""; position: absolute; inset: auto 0 0; height: calc(190px + env(safe-area-inset-bottom, 0px)); pointer-events: none;
+    background: linear-gradient(to top, var(--background) 22%, transparent 62%); transition: opacity 360ms linear;
+  }
+  :is([data-waiting-tray], [data-activity]):not([data-folded]) .workspace-bottom-dock::before { background: linear-gradient(to top, var(--background) 50%, transparent); }
+  .phone-dock { --h: 54px; --fold: 44px; --gap: 8px; position: relative; height: calc(var(--h) + 54px); margin: 0 var(--phone-gutter) calc(max(env(safe-area-inset-bottom, 0px) - 6px, 14px)); }
+  .phone-dock > * { position: absolute; }
+  .phone-tabbar, .phone-create, .phone-accessory {
+    pointer-events: auto; border: 0; border-radius: 99px; color: var(--foreground); background: var(--bar-glass); box-shadow: var(--bar-shade);
+    -webkit-backdrop-filter: blur(28px) saturate(180%); backdrop-filter: blur(28px) saturate(180%);
+    transition: left 480ms var(--settle), right 480ms var(--settle), bottom 480ms var(--settle), width 480ms var(--settle), height 480ms var(--settle), opacity 260ms linear, transform 480ms var(--settle);
+  }
+  .phone-tabbar { left: 0; bottom: 0; width: 176px; height: var(--h); overflow: hidden; touch-action: pan-y; }
+  .phone-tabbar-row { position: absolute; left: 4px; top: 4px; display: flex; transition: transform 480ms var(--settle); }
+  .phone-tabbar-thumb { position: absolute; left: 0; top: 0; width: 84px; height: 46px; border-radius: 99px; background: var(--bar-thumb); will-change: transform; transition: opacity 220ms linear, scale 360ms var(--settle); }
+  [data-dragging] .phone-tabbar-thumb { scale: 1.05; }
+  .phone-tab { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; width: 84px; height: 46px; padding: 0; border: 0; background: none; color: var(--foreground); transition: opacity 220ms linear; }
+  .phone-tab-icon { position: relative; height: 24px; transition: transform 480ms var(--settle); }
+  .phone-tab .workspace-tab-plush { --tab-plush-size: 24px; display: block; transform: none; transition: opacity 260ms linear, filter 260ms linear; }
+  .phone-tab .workspace-tab-plush-body { filter: none; }
+  .phone-tab:not(.is-active) .workspace-tab-plush { opacity: 0.5; filter: grayscale(0.8); }
+  .phone-tab-label { font-size: 12px; line-height: 14px; font-weight: 500; transition: opacity 180ms linear, color 260ms linear; }
+  .phone-tab:not(.is-active) .phone-tab-label { color: var(--muted-foreground); }
+  .phone-tab-badge { position: absolute; left: 62%; top: -4px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #ff3b30; color: #fff; font-size: 12px; line-height: 16px; font-weight: 600; text-align: center; animation: phone-appear 300ms var(--settle) both; }
+  .phone-create { position: absolute; right: 0; bottom: 0; display: grid; place-items: center; width: var(--h); height: var(--h); padding: 0; touch-action: none; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+  .phone-create > svg { transition: rotate 340ms var(--settle); }
+  .phone-create[aria-expanded="true"] { opacity: 0; }
+  .phone-create[data-press] { background-color: var(--bar-thumb); }
+  .phone-dock:has(.quick-menu-panel) > :is(.phone-accessory, .phone-tabbar) { opacity: 0.35; }
+  .quick-menu { right: 0; bottom: 0; pointer-events: auto; }
+  .quick-menu-away { position: fixed; inset: 0; z-index: 1; }
+  .quick-menu-panel {
+    position: absolute; z-index: 2; right: 0; bottom: 0; width: 226px; padding: 7px; border-radius: 24px; color: var(--foreground); background: var(--menu-glass); box-shadow: var(--bar-shade);
+    -webkit-backdrop-filter: blur(34px) saturate(180%); backdrop-filter: blur(34px) saturate(180%); transform-origin: 100% 100%;
+  }
+  .quick-menu-panel > button { display: flex; align-items: center; gap: 12px; width: 100%; height: 42px; padding: 0 12px; border: 0; border-radius: 17px; background: none; color: inherit; font-size: 15px; font-weight: 400; text-align: left; justify-content: flex-start; transition: background-color 240ms; }
+  .quick-menu-panel > button > svg { flex: none; }
+  .quick-menu-panel > button > span { flex: 1; }
+  .quick-menu-panel > button:is([data-press], [data-hot], :focus-visible) { background: var(--bar-thumb); outline: 0; transition-duration: 0ms; }
+  .quick-menu-panel > .is-quiet { gap: 6px; height: 38px; font-size: 13px; }
+  .quick-menu-panel > .is-quiet > :is(small, svg) { color: var(--muted-foreground); font-size: 13px; }
+  .quick-menu-panel > .is-head { color: var(--foreground); font-weight: 600; }
+  .quick-menu-panel > i { display: block; height: 7px; }
+
+  /* One line about the thing that matters most. It sits above the tabs; folded, it takes the space between them. */
+  .phone-accessory { left: 0; right: 0; bottom: calc(var(--h) + var(--gap)); height: 44px; overflow: hidden; }
+  .phone-accessory:not(:has(> :not(.is-exiting))) { opacity: 0; transform: translateY(10px) scale(0.97); pointer-events: none; }
+  .phone-accessory > :is(.waiting-tray, .waiting-tray[data-press], .phone-activity) { position: absolute; inset: 0; display: flex; align-items: center; width: 100%; height: 100%; gap: 10px; padding: 0 16px 0 11px; border: 0; border-radius: inherit; background: none; box-shadow: none; color: var(--foreground); text-align: left; transform: none; animation: phone-swap 320ms var(--settle) both; transition: background-color 360ms; }
+  .phone-accessory > :is(.waiting-tray, .phone-activity)[data-press] { background: var(--bar-thumb); transition-duration: 0ms; }
+  .phone-accessory > .waiting-tray.is-exiting { opacity: 0; animation: none; transition: opacity 180ms linear; }
+  .phone-accessory:has(> .waiting-tray:not(.is-exiting)) > .phone-activity { display: none; }
+  .phone-accessory .waiting-tray-avatar, .phone-accessory .waiting-tray-avatar > * { --tab-plush-size: 26px; width: 26px !important; height: 26px !important; }
+  .phone-accessory .waiting-tray-copy, .phone-activity-copy { display: flex; flex: 1; flex-direction: column; gap: 0; min-width: 0; }
+  .phone-accessory .waiting-tray-line, .phone-activity-copy > strong { order: -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 18px; font-weight: 600; }
+  .phone-accessory .waiting-tray-who, .phone-activity-copy > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 15px; color: var(--muted-foreground); }
+  .phone-accessory .waiting-tray-count { min-width: 0; height: auto; padding: 0; background: none; color: var(--warning); font-size: 13px; line-height: 18px; font-weight: 500; }
+  .phone-accessory .waiting-tray-say { height: 100%; animation: phone-swap 320ms var(--settle) both; font-size: 14px; font-weight: 500; color: var(--foreground); }
+  .phone-activity .workspace-tab-plush { flex: none; }
+  .phone-activity-copy { animation: phone-swap 320ms var(--settle) both; }
+  .phone-activity-progress { font-size: 13px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+  .phone-activity[data-kind="result"] .phone-activity-mark { color: var(--success); }
+  .phone-activity[data-kind="failed"] .phone-activity-mark { color: var(--destructive); }
+  .phone-activity-spinner { width: 14px; height: 14px; border-radius: 50%; background: conic-gradient(transparent 12%, var(--muted-foreground)); -webkit-mask: radial-gradient(closest-side, transparent 72%, #000 76%); mask: radial-gradient(closest-side, transparent 72%, #000 76%); animation: phone-spin 1s linear infinite; }
+  /* On the Agent page the running sessions are already at the top of the list. The bar takes over once they scroll away. */
+  .nex-app-shell[data-mode="agent"]:not([data-folded]) .phone-accessory:has(> .phone-activity[data-kind="running"]):not(:has(> .waiting-tray, > .waiting-tray-say)) { opacity: 0; transform: translateY(10px) scale(0.97); pointer-events: none; }
+  .nex-app-shell[data-mode="agent"][data-activity="running"]:not([data-folded], [data-waiting-tray]) .workspace-bottom-dock::before { background: linear-gradient(to top, var(--background) 22%, transparent 62%); }
+
+  [data-folded] .phone-tabbar, [data-folded] .phone-create { width: var(--fold); height: var(--fold); }
+  [data-folded] .phone-accessory { left: calc(var(--fold) + var(--gap)); right: calc(var(--fold) + var(--gap)); bottom: 0; }
+  [data-folded] .phone-tabbar-row { transform: translate(-24px, -1px); }
+  [data-folded] .phone-tabbar[data-index="1"] .phone-tabbar-row { transform: translate(-108px, -1px); }
+  [data-folded] .phone-tab:not(.is-active), [data-folded] .phone-tab-label, [data-folded] .phone-tabbar-thumb { opacity: 0; }
+  [data-folded] .phone-tab-icon { transform: translateY(3px); }
+
+  /* ---------- 5. Sheet ---------- */
+  :root[data-dark="1"] .na-stage .cli-app .is-mobile-sheet { --sheet-surface: #1c1c1e; --sheet-inset: #2c2c2e; --sheet-grabber: rgb(235 235 245 / 0.3); }
+  .na-stage .cli-app .cli-request.na-island.is-modal.is-mobile-sheet {
+    width: calc(100% - 16px); max-width: 480px; margin: 0 auto calc(max(env(safe-area-inset-bottom, 0px) - 14px, 8px)); padding: 6px 18px 10px; border-radius: 34px;
+    box-shadow: none; animation: none; transition: transform 380ms var(--settle);
+  }
+  .na-stage .cli-app .na-request-modal-overlay:has(.is-mobile-sheet) { animation: none; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-act.is-yes { transition: opacity 260ms; }
+  .na-stage .cli-app .is-mobile-sheet .na-request-grabber { width: 36px; height: 5px; margin-bottom: 16px; border-radius: 3px; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-who { gap: 12px; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-avatar, .na-stage .cli-app .is-mobile-sheet .na-sheet-avatar > * { --tab-plush-size: 34px; width: 34px !important; height: 34px !important; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-who-copy strong { font-size: 15px; line-height: 20px; font-weight: 600; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-who-copy small { font-size: 12px; line-height: 16px; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-more { font-size: 13px; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-title { margin: 16px 0 10px; font-size: 18px; line-height: 24px; font-weight: 600; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap { border-radius: 16px; background: var(--sheet-inset); }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap .code-block { border: 0; border-radius: 16px; background: none; box-shadow: none; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap .code-head { border: 0; background: none; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-diff-wrap .diff-lines { border: 0; background: none; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-two { gap: 10px; margin-top: 18px; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-act { height: 46px; border: 0; border-radius: 23px; font-size: 15px; font-weight: 600; transition: opacity 260ms; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-act.is-no { background: var(--fill); color: var(--destructive); }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-act[data-press] { opacity: 0.6; scale: 1; transition-duration: 0ms; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-links { justify-content: space-around; margin: 4px 0 0; padding: 0; }
+  .na-stage .cli-app .is-mobile-sheet .na-sheet-links button { color: var(--brand); font-size: 14px; font-weight: 400; }
+
+  /* ---------- 6. Conversation ---------- */
+  .nex-app-shell .rk-workspace[data-page="agent"] > main > header { height: 52px; min-height: 52px; padding: 0 12px; background: var(--background); border: 0; }
+  .nex-app-shell main > header .assistant-switch-trigger { height: 40px; padding: 0 12px 0 6px; border: 0; background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .nex-app-shell main > header .assistant-switch-trigger strong { font-size: 16px; font-weight: 600; }
+  .nex-app-shell main > header :is(.mobile-menu, .assistant-inspector-toggle) { width: 36px; height: 36px; border: 0; border-radius: 50%; background: none; box-shadow: none; color: var(--foreground); }
+  .nex-app-shell main > header :is(.mobile-menu, .assistant-inspector-toggle)[data-press] { opacity: 0.55; }
+  .nex-app-shell .message .bubble { font-size: 15px; line-height: 1.5; }
+  .nex-app-shell .message.user .bubble { background: var(--chat-user); color: var(--chat-user-foreground); }
+  .nex-app-shell .message-meta, .nex-app-shell .day-divider { font-size: 12px; }
+
+  .nex-app-shell .na-stage .cli-app .cli-pane-head { min-height: 52px; height: 52px; padding: 0 12px; border: 0; background: var(--background); }
+  .nex-app-shell .na-stage .cli-app .cli-pane-head .cli-back { width: 36px; height: 36px; border-radius: 50%; background: none; color: var(--foreground); }
+  .nex-app-shell .na-stage .cli-app .cli-pane-title strong { font-size: 16px; font-weight: 600; }
+  .nex-app-shell .na-stage .cli-app .cli-pane-head .seg { background: var(--fill); box-shadow: none; }
+  .nex-app-shell .na-stage .cli-app .na-team-card { border: 0 !important; border-radius: 18px; background: var(--tile) !important; }
+  .nex-app-shell .na-stage .cli-app .na-team-card > * { border-color: var(--separator); }
+  .nex-app-shell .na-stage .cli-app .cli-bubble { border: 0; border-radius: 20px; background: var(--chat-user) !important; color: var(--chat-user-foreground) !important; font-size: 15px; }
+
+  /* iOS Safari zooms the page into any field below 16px. */
+  @supports not (-webkit-touch-callout: none) { .nex-app-shell .message-composer textarea { font-size: 15px !important; } }
+  /* The field is one line until you write. */
+  .nex-app-shell .rk-workspace form.message-composer, .nex-app-shell .rk-workspace form.message-composer:focus-within { border: 0 !important; border-radius: 26px; background: var(--tile); box-shadow: none !important; outline: 0; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .nex-app-shell .message-composer textarea { font-size: 16px; line-height: 22px; }
+  .nex-app-shell .message-composer:has(> textarea:placeholder-shown):not(:focus-within, :has(.composer-attachments, .attachment-strip, [role="listitem"])) { display: flex; flex-flow: row nowrap; align-items: center; gap: 2px; min-height: 0; height: 50px; padding: 0 7px; }
+  .nex-app-shell .message-composer:has(> textarea:placeholder-shown):not(:focus-within, :has(.composer-attachments, .attachment-strip, [role="listitem"])) > textarea { order: 1; flex: 1; min-height: 0; height: 22px !important; margin: 0; padding: 0; overflow: hidden; }
+  .nex-app-shell .message-composer:has(> textarea:placeholder-shown):not(:focus-within, :has(.composer-attachments, .attachment-strip, [role="listitem"])) > .composer-toolbar { display: contents; }
+  .nex-app-shell .message-composer:has(> textarea:placeholder-shown):not(:focus-within, :has(.composer-attachments, .attachment-strip, [role="listitem"])) .dictation-control { order: 2; }
+  .nex-app-shell .message-composer:has(> textarea:placeholder-shown):not(:focus-within, :has(.composer-attachments, .attachment-strip, [role="listitem"])) > .composer-toolbar > :is(.model-menu-root, .composer-toolbar-spacer, .composer-photo-trigger, .composer-context-trigger, .send:disabled) { display: none; }
+  .na-stage .cli-app .na-message-box:has(> .na-input-wrap > textarea:placeholder-shown):not(:focus-within, :has([role="listitem"])) { display: flex; flex-flow: row nowrap; align-items: center; gap: 2px; min-height: 0; height: 50px; padding: 0 7px; }
+  .na-stage .cli-app .na-message-box:has(> .na-input-wrap > textarea:placeholder-shown):not(:focus-within, :has([role="listitem"])) > .na-input-wrap { order: 1; flex: 1; min-width: 0; margin: 0; padding: 0; }
+  .na-stage .cli-app .na-message-box:has(> .na-input-wrap > textarea:placeholder-shown):not(:focus-within, :has([role="listitem"])) > .na-input-wrap > textarea { text-overflow: ellipsis; min-height: 0; height: 22px !important; padding: 0; white-space: nowrap; overflow: hidden; }
+  .na-stage .cli-app .na-message-box:has(> .na-input-wrap > textarea:placeholder-shown):not(:focus-within, :has([role="listitem"])) > .cli-composer-actions { display: contents; }
+  .na-stage .cli-app .na-message-box:has(> .na-input-wrap > textarea:placeholder-shown):not(:focus-within, :has([role="listitem"])) :is(.na-context, .dictation-control) { order: 2; }
+  .na-stage .cli-app .na-message-box:has(> .na-input-wrap > textarea:placeholder-shown):not(:focus-within, :has([role="listitem"])) > .cli-composer-actions > :is(.model-menu-root, .na-grow, .na-photo-trigger, .primary:not(.stop)) { display: none; }
+  .nex-app-shell .message-composer:focus-within > .composer-toolbar, .nex-app-shell .na-message-box:focus-within > .cli-composer-actions { animation: phone-fade 220ms both; }
+  .nex-app-shell .message-composer button.send { border-radius: 50%; }
+  .nex-app-shell .message-composer button[data-press] { opacity: 0.5; }
+
+  /* ---------- 7. Account sheet: grouped list ---------- */
+  .nex-app-shell .me-sheet, .nex-app-shell .me-page { background: var(--drawer-surface); }
+  .nex-app-shell .me-sheet-backdrop { background: rgb(0 0 0 / 0.3); }
+  .nex-app-shell[data-dark="1"] .me-sheet-backdrop { background: rgb(0 0 0 / 0.56); }
+  .nex-app-shell .me-sheet { width: calc(100% - 16px); margin: 0 auto calc(max(env(safe-area-inset-bottom, 0px) - 14px, 8px)); padding: 6px 14px 14px; border: 0; border-radius: 34px; box-shadow: none; animation: phone-sheet-in 440ms var(--settle) both; }
+  .nex-app-shell .me-sheet-grabber { width: 36px; height: 5px; }
+  :root[data-dark="1"] .nex-app-shell { --group: #2c2c2e; }
+  :root[data-dark="0"] .nex-app-shell { --group: #fff; }
+  .nex-app-shell :is(.me-profile-card, .me-menu-card) { border: 0; border-radius: 26px; background: var(--group); box-shadow: none; }
+  .nex-app-shell .me-menu-label { font-size: 15px; font-weight: 400; }
+  .nex-app-shell .me-menu-icon { border: 0; background: none; color: var(--foreground); }
+  .nex-app-shell .me-profile-meta strong { font-size: 16px; font-weight: 600; }
+  .nex-app-shell .me-profile-meta span { font-size: 13px; }
+
+  @keyframes phone-sheet-in { from { transform: translateY(calc(100% + 20px)); } }
+  /* ---------- 8. Pressing: small things give, rows light up, everything lets go on the same curve ---------- */
+  :root :is(.nex-app-shell, dialog, .quick-menu-panel) :is(button, summary, [role="button"]):not(.phone-create, .seg-thumb) {
+    transition: scale 360ms var(--settle), opacity 300ms linear, background-color 380ms linear, color 240ms linear !important; -webkit-tap-highlight-color: transparent;
+  }
+  :root :is(button, summary, [role="button"])[data-press] { scale: 0.95; opacity: 0.72; transition-duration: 90ms !important; }
+  :root :is(.icon-button, .bt-round, .lib-icon, .workspace-top-avatar, .mobile-menu, .todo-check, .composer-add, .composer-photo-trigger, .dictation-key, .create-hub-nav-btn, .cli-back)[data-press] { scale: 0.86; opacity: 0.5; }
+  .phone-create[data-press] { scale: 0.92; }
+  .phone-create { transition: left 480ms var(--settle), right 480ms var(--settle), width 480ms var(--settle), height 480ms var(--settle), scale 360ms var(--settle), opacity 240ms linear, background-color 380ms linear; }
+  :root :is(.contact-item, .cli-row, .na-tasks-entry, .todo-row, .me-menu-row, .preferences-nav > button, .waiting-tray, .phone-activity, .phone-tab, [role^="menuitem"], .lib-result, .tb-run-card)[data-press] { scale: 1; opacity: 1; }
+  :root .nex-app-shell :is(.todo-row, .cli-row) { transition: background-color 420ms linear; }
+  /* Row content leans back a hair while the highlight is on. */
+  /* A tap is over in a blink: the colour is there at once and only its leaving fades */
+  :root :is(.nex-app-shell, dialog, .me-sheet, .quick-menu-panel) :is(.contact-item, .cli-row, .na-tasks-entry, .todo-row, .me-menu-row, .preferences-nav > button, .lib-result, .tb-run-card, [role^="menuitem"])[data-press] { transition-duration: 0ms !important; }
+  :root .contact-item > *, :root .cli-row > *, :root .todo-row > * { transition: scale 380ms var(--settle); }
+  :root .contact-item[data-press] > .agent-glyph, :root .cli-row[data-press] .na-engine { scale: 0.92; }
+  :root .cli-row .na-engine { transition: scale 380ms var(--settle); }
+  .phone-tab[data-press] .phone-tab-icon { scale: 0.86; }
+  .phone-tab-icon { transition: transform 480ms var(--settle), scale 360ms var(--settle); }
+
+  /* ---------- 9. The other pages: same bar, same title, same grid, nothing boxed ---------- */
+  .nex-app-shell :is(.task-board, .todo-main, .todo-content, .todo-header-band, .todo-header-inner, .todo-quick-wrap, .todo-list-scroll, .memory-library), .nex-app-shell main:has(> .memory-library), .nex-app-shell main:has(> .preferences-page) { background: var(--background) !important; }
+  /* Choices written as words: the chosen one is bright. */
+  .nex-app-shell :is(.period-switch, .status-switch) { gap: 18px; width: auto; height: 34px; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; overflow: visible; }
+  .nex-app-shell :is(.period-switch, .status-switch) > .glass-switch-indicator { display: none; }
+  .nex-app-shell :is(.period-switch, .status-switch) > button { flex: none; min-width: 0; height: 34px; padding: 0; gap: 4px; border: 0; background: none; color: var(--muted-foreground); font-size: 14px; }
+  .nex-app-shell :is(.period-switch, .status-switch) > button > * { font-size: 14px; font-weight: 500; }
+  .nex-app-shell .status-switch > button > small { padding: 0; background: none; font-size: 12px; font-weight: 400; color: inherit; opacity: 0.7; }
+  .nex-app-shell :is(.period-switch, .status-switch) > button:is([aria-pressed="true"], [aria-selected="true"], [aria-checked="true"], .is-active, .selected) { color: var(--foreground); }
+  .nex-app-shell :is(.period-switch, .status-switch) > button:is([aria-pressed="true"], [aria-selected="true"], [aria-checked="true"], .is-active, .selected) > span { font-weight: 600; }
+
+  /* To-dos */
+  .nex-app-shell .todo-main > header { height: 52px; min-height: 52px; padding: 0 12px; border: 0; }
+  .nex-app-shell .todo-main .header-side { flex: 1; min-width: 0; gap: 0; }
+  .nex-app-shell .todo-mobile-nav { width: 36px; height: 36px; border: 0; background: none; box-shadow: none; color: var(--foreground); }
+  .nex-app-shell .todo-header-search { flex: none; width: 36px; height: 36px; margin-left: auto; padding: 0 9px; border: 0; border-radius: 18px; background: transparent; box-shadow: none; overflow: hidden; transition: width 380ms var(--settle), background-color 240ms linear; }
+  .nex-app-shell .todo-header-search > svg { flex: none; width: 18px; height: 18px; color: var(--foreground); }
+  .nex-app-shell .todo-header-search > input { opacity: 0; font-size: 16px; transition: opacity 200ms linear; }
+  .nex-app-shell .todo-header-search:is(:focus-within, :has(input:not(:placeholder-shown))) { width: calc(100% - 44px); background: var(--fill); }
+  .nex-app-shell .todo-header-search:is(:focus-within, :has(input:not(:placeholder-shown))) > input { opacity: 1; }
+  .nex-app-shell .todo-main > header .glow-button { width: 36px; height: 36px; padding: 0; border: 0; border-radius: 50%; background: none; box-shadow: none; color: var(--foreground); }
+  .nex-app-shell .todo-main > header .glow-button .glow-button-content > span { display: none; }
+  .nex-app-shell .todo-main > header .glow-button svg { width: 21px; height: 21px; }
+  .nex-app-shell .todo-content { border: 0; border-radius: 0; box-shadow: none; }
+  .nex-app-shell .todo-header-band { padding: 0; border: 0; }
+  .nex-app-shell .todo-header-inner { padding: 0 var(--phone-gutter); }
+  .nex-app-shell .todo-page-heading { display: grid; gap: 2px; margin: 0; }
+  .nex-app-shell .todo-page-heading .todo-heading-main { display: flex !important; flex-flow: row nowrap; align-items: baseline; justify-content: space-between; gap: 10px; width: 100%; }
+  .nex-app-shell .todo-heading-main > h1 { gap: 8px; font-size: 28px; line-height: 34px; font-weight: 700; align-items: baseline; }
+  .nex-app-shell .todo-heading-main > h1 .felt-task-mark { display: none; }
+  .nex-app-shell .todo-heading-main > h1 > span:last-child { min-width: 0; padding: 0; background: none; color: var(--muted-foreground); font-size: 15px; font-weight: 400; }
+  .nex-app-shell .calendar-range { flex: none; width: auto; margin: 0; align-items: center; }
+  .nex-app-shell .calendar-range > h2 { font-size: 13px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .calendar-range .picker-trigger { border: 0; background: none; box-shadow: none; color: var(--muted-foreground); }
+  .nex-app-shell .todo-page-heading .todo-heading-controls { display: flex !important; flex-flow: row nowrap; justify-content: space-between; align-items: center; width: 100%; height: 36px; margin: 0; }
+  .nex-app-shell .calendar-navigation { gap: 4px; margin-left: -8px; }
+  .nex-app-shell .calendar-navigation > button { height: 34px; border: 0; background: none; box-shadow: none; color: var(--foreground); font-size: 14px; font-weight: 500; }
+  .nex-app-shell .calendar-navigation > .calendar-today { width: auto; padding: 0 4px; }
+  .nex-app-shell .todo-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0; }
+  .nex-app-shell .todo-multi-trigger { height: 34px; padding: 0; border: 0; background: none; box-shadow: none; color: var(--brand); font-size: 14px; font-weight: 400; }
+  .nex-app-shell .todo-list-scroll { padding: 8px 0 110px; }
+  .nex-app-shell .todo-list-scroll .day-agenda { width: auto; margin: 0; padding: 0; }
+  .nex-app-shell .todo-group { margin: 0 0 10px; }
+  .nex-app-shell .todo-group-heading { min-height: 32px; margin: 0; padding: 0 var(--phone-gutter); gap: 6px; }
+  .nex-app-shell .todo-group-heading > svg { display: none; }
+  .nex-app-shell .todo-group-heading > h2 { font-size: 15px; font-weight: 600; }
+  .nex-app-shell .todo-group-heading > span { min-width: 0; padding: 0; background: none; color: var(--muted-foreground); font-size: 13px; font-weight: 400; }
+  .nex-app-shell .todo-group-heading > .text-button { margin-left: auto; padding: 0; font-size: 13px; color: var(--brand); }
+  .nex-app-shell .todo-group-list { border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .todo-row { min-height: 56px; padding: 7px var(--phone-gutter) 7px 14px; gap: 10px; border: 0; align-items: center; }
+  .nex-app-shell .todo-row[data-press] { background: var(--fill); transition-duration: 0ms; }
+  .nex-app-shell .todo-row .todo-check { width: 32px; height: 32px; background: none; }
+  .nex-app-shell .todo-row .todo-check svg { width: 21px; height: 21px; }
+  .nex-app-shell .todo-row-title { font-size: 15px; line-height: 20px; font-weight: 500; }
+  .nex-app-shell .todo-row-meta { margin-top: 1px; }
+  .nex-app-shell .todo-row-owner { width: 24px; height: 24px; border: 0; background: none; }
+  .nex-app-shell .todo-row > .text-button { font-size: 12px; color: var(--muted-foreground); }
+  .nex-app-shell .todo-quick-wrap { position: absolute; inset: auto 0 0; z-index: 3; padding: 24px 14px calc(12px + env(safe-area-inset-bottom, 0px)); border: 0; background: linear-gradient(to top, var(--background) 62%, transparent) !important; }
+  .nex-app-shell .todo-quick { height: 50px; padding: 0 7px 0 9px; border: 0; border-radius: 25px; background: var(--tile); box-shadow: none; }
+  .nex-app-shell .todo-quick input { font-size: 15px; }
+  .nex-app-shell .todo-quick > .icon-button { background: none; border: 0; }
+  .nex-app-shell .todo-quick .picker-trigger { height: 36px; border: 0; background: none; box-shadow: none; color: var(--muted-foreground); }
+  .nex-app-shell .todo-quick .todo-send { width: 34px; height: 34px; border-radius: 50%; }
+
+  /* Library */
+  .nex-app-shell .lib-topbar { grid-template-columns: 36px 1fr 36px; }
+  .nex-app-shell .lib-topbar > h1 { font-size: 28px; line-height: 34px; font-weight: 700; }
+  .nex-app-shell .lib-topbar .lib-icon { border: 0; background: none; }
+  .nex-app-shell .lib-search { height: 38px; border: 0; border-radius: 19px; background: var(--fill); }
+  .nex-app-shell .lib-search input { height: 38px; font-size: 15px; }
+  .nex-app-shell .lib-tile { border: 0; background: none !important; box-shadow: none; }
+  .nex-app-shell .lib-projects:has(.lib-tile:nth-child(2)) .lib-tile:not([aria-pressed="true"], [aria-selected="true"], [aria-current="true"], .is-selected) { opacity: 0.5; }
+  .nex-app-shell .lib-tabs { border: 0; border-radius: 99px; background: var(--bar-glass); box-shadow: var(--bar-shade); -webkit-backdrop-filter: blur(28px) saturate(180%); backdrop-filter: blur(28px) saturate(180%); }
+  .nex-app-shell .lib-tabs > button { border-radius: 99px; font-size: 14px; }
+
+  /* Tasks */
+  .nex-app-shell .task-board .tb-head { padding: 0 12px; border: 0; }
+  .nex-app-shell .task-board .tb-title > :not(h2) { display: none; }
+  .nex-app-shell .task-board .tb-title h2 { font-size: 16px; font-weight: 600; }
+
+  .nex-app-shell .task-board .tb-tabs { gap: 20px; padding: 0 var(--phone-gutter); border: 0; }
+  .nex-app-shell .task-board .tb-tabs button { padding: 0; border: 0; background: none; box-shadow: none; color: var(--muted-foreground); font-size: 14px; font-weight: 500; }
+  .nex-app-shell .task-board .tb-tabs button:is([aria-selected="true"], [aria-pressed="true"]) { color: var(--foreground); font-weight: 600; }
+  .nex-app-shell .task-board .tb-tabs button::after { display: none; }
+  .nex-app-shell .task-board .tb-scroll { padding-inline: var(--phone-gutter); }
+  .nex-app-shell .task-board .tb-scroll :is(section, article, li, .tb-dispatch-item, .tb-run, .tb-run-item, .tb-dispatch-row) { border: 0 !important; background: none !important; box-shadow: none !important; }
+  .nex-app-shell .task-board .tb-run-status { padding: 0; border: 0; background: none; font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .task-board :is(.tb-section-title, .tb-section-head, h3) { font-size: 15px; font-weight: 600; color: var(--foreground); }
+
+  /* Settings */
+  .nex-app-shell main:has(> .preferences-page) > header { height: 52px; min-height: 52px; padding: 0 12px; border: 0; background: var(--background); }
+  .nex-app-shell main:has(> .preferences-page) > header .who { border: 0; background: none; }
+  .nex-app-shell main:has(> .preferences-page) > header strong { font-size: 16px; font-weight: 600; }
+  .nex-app-shell main:has(> .preferences-page) > header :is(.settings-exit-button, .settings-back-button) { width: 36px; height: 36px; border: 0; background: none; box-shadow: none; color: var(--foreground); }
+  .nex-app-shell .preferences-page { padding: 4px 0 40px; scrollbar-gutter: auto; }
+  .nex-app-shell .preferences-page .preferences-layout { width: 100%; max-width: none; margin: 0; }
+  .nex-app-shell .preferences-nav { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .preferences-nav > button { height: 48px; min-height: 48px; padding: 0 var(--phone-gutter); gap: 14px; border: 0; border-radius: 0; background: none; }
+  .nex-app-shell .preferences-nav > button::before, .nex-app-shell .preferences-nav > button::after { display: none; }
+  .nex-app-shell .preferences-nav > button[data-press] { background: var(--fill); }
+  .nex-app-shell .preferences-nav > button, .nex-app-shell .preferences-nav > button .preferences-nav-icon { color: var(--foreground) !important; }
+  .nex-app-shell .preferences-nav .preferences-nav-icon { width: 24px; height: 24px; border: 0; background: none; color: var(--foreground); }
+  .nex-app-shell .preferences-nav .preferences-nav-label { font-size: 15px; font-weight: 400; }
+  .nex-app-shell .preferences-content { padding: 0 var(--phone-gutter); }
+  .nex-app-shell .preferences-page :is(.pref-card, .settings-card, .connector-surface) { padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .preferences-page .pref-row { min-height: 50px; padding: 6px 0; border: 0; }
+  .nex-app-shell .preferences-page .pref-row::before, .nex-app-shell .preferences-page .pref-row::after { display: none; }
+  .nex-app-shell .preferences-page .pref-group-label { padding: 0; font-size: 15px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .preferences-page .pref-copy { font-weight: 400; }
+  .nex-app-shell .preferences-page .pref-copy > * { font-weight: 400; }
+  .nex-app-shell .preferences-page .pref-groups { gap: 18px; }
+  .nex-app-shell .preferences-page .seg { background: var(--fill); box-shadow: none; }
+
+  /* Creating: a sheet from the bottom, like every other sheet */
+  .create-hub-dialog:not(.is-entry) { width: calc(100% - 16px); max-width: 480px; margin: auto auto calc(max(env(safe-area-inset-bottom, 0px) - 14px, 8px)); animation: phone-sheet-in 440ms var(--settle) both; }
+  .create-hub-dialog:not(.is-entry) .create-hub-vessel { border: 0; border-radius: 34px; background: var(--drawer-surface); box-shadow: none; animation: none; }
+  .create-hub-dialog .create-hub-aura { display: none; }
+  .create-hub-dialog .create-hub-head { height: 60px; padding: 8px 14px 0 20px; border: 0; }
+  .create-hub-dialog .create-hub-head > h2 { font-size: 16px; font-weight: 600; }
+  .create-hub-dialog .create-hub-nav-btn { border: 0; background: none; box-shadow: none; }
+  .create-hub-dialog .create-hub-dock { border: 0; background: none; box-shadow: none; }
+  .create-hub-dialog .create-hub-chip, .create-hub-dialog .create-hub-upload-chip { border: 0; background: none; box-shadow: none; }
+  .create-hub-dialog .create-hub-chip.is-active { background: var(--fill-strong); }
+  .create-hub-dialog :is(.create-hub-input, .create-hub-textarea) { border: 0; border-radius: 14px; background: var(--fill); box-shadow: none; font-size: 16px; }
+  .create-hub-dialog .create-hub-foot { padding: 8px 20px 18px; border: 0; }
+  .create-hub-dialog .create-hub-foot > .create-hub-btn:not(.is-primary) { display: none; }
+  .create-hub-dialog .create-hub-foot > .is-primary { flex: 1; width: 100%; height: 46px; border: 0; border-radius: 23px; background: var(--primary); color: #fff; font-size: 15px; font-weight: 600; }
+  .create-hub-dialog .create-hub-foot > .is-primary:disabled { background: var(--fill); color: var(--muted-foreground); }
+  .create-hub-dialog::backdrop { background: rgb(0 0 0 / 0.5); -webkit-backdrop-filter: none; backdrop-filter: none; animation: phone-fade 300ms both; }
+
+  .nex-app-shell .memory-library :is(.lib-group-title, .lib-feed h2, .lib-section h2) { font-size: 15px; font-weight: 600; }
+
+  /* Deeper pages: facts, forms and choices on the page itself, without cards under them */
+  .nex-app-shell .todo-page-heading { grid-template-columns: minmax(0, 1fr); width: 100%; }
+  .nex-app-shell .todo-heading-main > :first-child, .nex-app-shell .todo-heading-main h1 { flex: none; white-space: nowrap; }
+  .nex-app-shell .todo-heading-main .calendar-range { flex: 0 1 auto; min-width: 0; white-space: nowrap; }
+  @media (max-width: 360px) { .nex-app-shell .todo-heading-main .calendar-range, .nex-app-shell .todo-heading-main .calendar-range * { font-size: 11.5px; letter-spacing: -0.02em; } }
+  .nex-app-shell .todo-row.is-selected:not([data-press]) { background: none; }
+  .nex-app-shell .lib-result { margin-inline: calc(0px - var(--phone-gutter)); padding-inline: var(--phone-gutter); border-radius: 0; }
+  .nex-app-shell .lib-result:not([data-press]) { background: none; }
+  .nex-app-shell :is(.lib-result, .task-board .tb-run-card)[data-press] { background: var(--fill) !important; transition-duration: 0ms; }
+  .nex-app-shell .todo-detail { border: 0; border-radius: 0; background: var(--background); box-shadow: none; }
+  .nex-app-shell .todo-detail-top { height: 52px; min-height: 52px; padding: 0 12px 0 var(--phone-gutter); border: 0; }
+  .nex-app-shell .todo-detail .todo-status-pill { padding: 0; background: none; font-size: 13px; font-weight: 500; color: var(--muted-foreground); }
+  .nex-app-shell .todo-detail-scroll { padding: 4px var(--phone-gutter) 24px; }
+  .nex-app-shell .todo-detail .todo-edit-title h2 { font-size: 22px; line-height: 30px; font-weight: 700; }
+  .nex-app-shell .todo-detail .todo-properties { margin: 8px 0 0; padding: 0; border: 0; border-radius: 0; background: none; }
+  .nex-app-shell .todo-detail .todo-properties > div { min-height: 42px; border: 0; }
+  .nex-app-shell .todo-detail .todo-properties > div > span { font-size: 14px; color: var(--muted-foreground); }
+  .nex-app-shell .todo-detail .picker-trigger { border: 0; background: none; box-shadow: none; font-size: 15px; }
+  .nex-app-shell .todo-detail .todo-section-title h3 { font-size: 15px; font-weight: 600; }
+  .nex-app-shell .todo-detail .todo-section-title .text-button { color: var(--brand); font-size: 13px; }
+  .nex-app-shell .todo-detail .todo-activity-fold { border: 0; }
+  .nex-app-shell .todo-detail .todo-activity-fold small { background: none; }
+  .nex-app-shell .todo-detail-footer { padding: 10px var(--phone-gutter) calc(14px + env(safe-area-inset-bottom, 0px)); gap: 10px; border: 0; background: var(--background); }
+  .nex-app-shell .todo-detail-footer > button { height: 46px; border: 0; border-radius: 23px; font-size: 15px; font-weight: 600; }
+  .nex-app-shell .todo-detail-footer .glow-button-content > span { font-size: 15px; font-weight: 600; }
+  .nex-app-shell .todo-detail-footer > .todo-secondary { background: var(--fill); }
+
+  .todo-modal { width: calc(100% - 16px) !important; max-width: 480px; margin: auto auto calc(max(env(safe-area-inset-bottom, 0px) - 14px, 8px)) !important; border: 0 !important; border-radius: 34px !important; background: var(--drawer-surface) !important; box-shadow: none !important; animation: phone-sheet-in 440ms var(--settle) both !important; }
+  .todo-modal::backdrop, .external-bot-dialog::backdrop { background: rgb(0 0 0 / 0.5); -webkit-backdrop-filter: none; backdrop-filter: none; animation: phone-fade 300ms both; }
+  .todo-modal .todo-modal-heading { height: 56px; padding: 6px 14px 0 20px; border: 0; }
+  .todo-modal .todo-modal-heading h2 { font-size: 16px; font-weight: 600; }
+  .todo-modal .todo-modal-heading .icon-button { border: 0; background: none; }
+  .todo-modal .todo-modal-body { padding: 4px 20px 18px; }
+  .todo-modal .todo-form-field, .todo-modal .todo-form-field > span { font-size: 13px; font-weight: 400; color: var(--muted-foreground); }
+  .todo-modal :is(input, textarea, .picker-trigger) { border: 0 !important; border-radius: 14px; background: var(--fill) !important; box-shadow: none !important; font-size: 15px; color: var(--foreground); }
+  .todo-modal form > footer, .todo-modal .todo-modal-actions, .todo-modal .todo-form-actions { border: 0; }
+  .todo-modal .glow-button { height: 46px; border: 0; border-radius: 23px; }
+
+  .external-bot-dialog { width: calc(100% - 16px) !important; max-width: 480px !important; height: auto !important; min-height: 0 !important; margin: auto auto calc(max(env(safe-area-inset-bottom, 0px) - 14px, 8px)) !important; border: 0; border-radius: 34px !important; background: var(--drawer-surface) !important; animation: phone-sheet-in 440ms var(--settle) both; }
+  .external-bot-dialog > :first-child { border: 0; padding-top: 8px; }
+  .external-bot-dialog h2 { font-size: 16px; font-weight: 600; }
+  .external-bot-dialog > :first-child button { border: 0; background: none; }
+  .external-bot-dialog .create-bot-body { padding: 0 0 18px; }
+  .external-bot-dialog .ext-bot-grid { display: flex; flex-direction: column; gap: 0; padding: 0; }
+  .external-bot-dialog .ext-bot-card { display: grid; grid-template-columns: 40px 1fr; grid-template-rows: auto auto; column-gap: 14px; align-items: center; justify-items: start; width: 100%; min-height: 62px; padding: 8px 20px; border: 0; border-radius: 0; background: none; box-shadow: none; text-align: left; }
+  .external-bot-dialog .ext-bot-card .ext-bot-avatar { grid-row: 1 / 3; width: 40px; height: 40px; border: 0; }
+  .external-bot-dialog .ext-bot-card img { width: 100%; height: 100%; }
+  .external-bot-dialog .ext-bot-card-name { align-self: end; font-size: 15px; }
+  .external-bot-dialog .ext-bot-card-sub { align-self: start; font-size: 13px; text-align: left; }
+
+  .rk-workspace .inspector.ds-drawer { transition: transform 440ms var(--settle), visibility 440ms; }
+  .nex-app-shell .inspector { width: 100%; max-width: none; border: 0; border-radius: 0; background: var(--background); box-shadow: none; }
+  .nex-app-shell .inspector .inspector-tabs { gap: 24px; justify-content: center; width: 100%; margin: 4px 0 0; border: 0; background: none; box-shadow: none; }
+  .nex-app-shell .inspector .inspector-tabs > button { flex: none; width: auto; padding: 0; background: none; box-shadow: none; font-size: 14px; color: var(--muted-foreground); }
+  .nex-app-shell .inspector .inspector-tabs > button.selected { color: var(--foreground); font-weight: 600; }
+
+  .nex-app-shell .preferences-page :is(.preferences-account, .ms-card, .connector-group-card, .pref-choice, .account-delete-button, .na-stats-card, .na-kpi-card, .na-insight-card) { border: 0 !important; border-radius: 0; background: none !important; box-shadow: none !important; }
+  .nex-app-shell .preferences-page :is(.preferences-account, .ms-card, .connector-group-card, .na-stats-card) { padding: 0; }
+  .nex-app-shell .preferences-page .ms-card > * { padding-inline: 0; border-color: transparent; }
+  .nex-app-shell .preferences-page .ms-card > *::before, .nex-app-shell .preferences-page .ms-card > *::after, .nex-app-shell .preferences-page .connector-group-card > *::before, .nex-app-shell .preferences-page .connector-group-card > *::after { display: none; }
+  .nex-app-shell .preferences-page .connector-group-card > * { padding-inline: 0; border-color: transparent; }
+  .nex-app-shell .preferences-page .preferences-facts { border-color: transparent; }
+  .nex-app-shell .preferences-page .connector-search { border: 0; border-radius: 19px; height: 38px; background: var(--fill); }
+  .nex-app-shell .preferences-page .connector-add-btn { height: 46px; border: 0; border-radius: 23px; font-size: 15px; }
+  .nex-app-shell .preferences-page .account-delete-button { height: 44px; justify-content: flex-start; padding: 0; text-align: left; font-size: 15px; }
+  .nex-app-shell .preferences-page .pref-choice { padding: 6px 0; }
+  .nex-app-shell .preferences-page .pref-choice:not([aria-pressed="true"], [aria-checked="true"], .is-selected, .selected, [data-selected]) { opacity: 0.5; }
+  .nex-app-shell .preferences-page .team-script-input { border: 0; border-radius: 16px; background: var(--fill); box-shadow: none; }
+  .nex-app-shell .preferences-page .about-hero { border: 0; box-shadow: none; }
+  .nex-app-shell .preferences-page .na-kpi-card { padding: 8px 0; }
+  .nex-app-shell .na-stats :is(.na-stats-seg, .na-stats-refresh, .na-stats-filter-toggle) { border: 0; background: none; box-shadow: none; }
+  .nex-app-shell .na-stats :is(.na-stats-tabs, .na-stats-seg) { gap: 20px; }
+  .nex-app-shell .na-stats :is(.na-stats-tabs, .na-stats-seg) > button { width: auto; min-width: 0; padding: 0; background: none; box-shadow: none; font-size: 14px; color: var(--muted-foreground); }
+  .nex-app-shell .na-stats :is(.na-stats-tabs, .na-stats-seg) > button:is([aria-pressed="true"], [aria-selected="true"], [aria-current], .is-active, .selected) { color: var(--foreground); font-weight: 600; }
+  .nex-app-shell .preferences-page .na-insights-track > * { border: 0 !important; background: var(--tile) !important; box-shadow: none !important; }
+  .nex-app-shell .preferences-page .preferences-panel-stats { padding-inline: 0; }
+
+  .nex-app-shell .task-board .tb-run-card, .nex-app-shell .task-board .tb-run-card .tb-row-main { border: 0 !important; border-radius: 0; background: none !important; box-shadow: none !important; }
+  .nex-app-shell .task-board .tb-run-card .tb-dispatch-body { padding-inline: 0; }
+  .nex-app-shell .task-board [role="tablist"] { gap: 20px; padding: 0 8px; border: 0 !important; }
+  .nex-app-shell .task-board [role="tab"] { padding: 0 !important; border: 0 !important; background: none !important; box-shadow: none !important; color: var(--muted-foreground); font-size: 14px; }
+  .nex-app-shell .task-board [role="tab"][aria-selected="true"] { color: var(--foreground); font-weight: 600; }
+  .nex-app-shell .task-board [role="tab"]::after { display: none !important; }
+  .nex-app-shell .task-board, .nex-app-shell .task-board .tb-head { border: 0 !important; background: var(--background) !important; }
+  .nex-app-shell .task-board .tb-run-status { background: none !important; padding: 0 !important; }
+
+  /* Back is the same chevron everywhere: the arrow's shaft goes */
+  .nex-app-shell :is(.cli-back, .tb-back, .tl-back, .na-stats-back, .lib-link, .lib-path > button:first-child, .na-execution-head > .icon-button) > svg.lucide-arrow-left { width: 24px; height: 24px; transform: translateX(3px); }
+  .nex-app-shell svg.lucide-arrow-left > path:nth-child(2) { display: none; }
+
+  .nex-app-shell .lib-reader .lib-reading-viewport { padding-inline: 0; }
+  .nex-app-shell .lib-reader { --left: 12px; --right: 12px; background: var(--background); }
+  .nex-app-shell .lib-reader .lib-toolbar { border: 0; }
+  .nex-app-shell .lib-reader .lib-manuscript > footer { border: 0; }
+  .nex-app-shell .lib-reader .lib-manuscript { padding-inline: var(--phone-gutter); width: 100%; max-width: none; margin-inline: 0; }
+
+  .external-bot-dialog { top: auto !important; bottom: 0 !important; height: fit-content !important; max-height: calc(100dvh - 60px) !important; }
+  .external-bot-dialog .create-bot-body { flex: none; height: auto; min-height: 0; }
+  .external-bot-dialog > :first-child h2 { font-size: 16px; }
+
+  .nex-app-shell.nex-app-shell .inspector .inspector-tabs { display: flex; gap: 28px; justify-content: center; }
+  .nex-app-shell.nex-app-shell .inspector .inspector-tabs > button { flex: none; width: auto; padding: 6px 0; background: none !important; box-shadow: none !important; font-size: 15px; }
+
+  .todo-modal .todo-modal-actions { display: flex; gap: 10px; margin: 0; padding: 16px 0 2px; border: 0; background: none; }
+  .todo-modal .todo-modal-actions > button { flex: 1; width: auto; height: 46px; margin: 0; border: 0; border-radius: 23px; font-size: 15px; font-weight: 600; }
+  .todo-modal .todo-modal-actions > .todo-secondary { background: var(--fill); }
+
+  .nex-app-shell .preferences-page .ms-card .ms-row { padding-inline: 0; margin-inline: 0; }
+  .nex-app-shell .preferences-page .ms-card .ms-row::before, .nex-app-shell .preferences-page .ms-card .ms-row::after { display: none; }
+  .nex-app-shell .preferences-page .ms-group-head { padding-inline: 0; }
+  .nex-app-shell .preferences-page .ms-row-ico { border: 0; background: none; box-shadow: none; width: 24px; }
+  .nex-app-shell .preferences-page .connector-row { padding-inline: 0; margin-inline: 0; border: 0; }
+  .nex-app-shell .preferences-page .connector-row > .connector-row-main { padding-inline-start: 0; }
+  .nex-app-shell .preferences-page .connector-row > .connector-row-end { padding-inline-end: 0; margin-inline-end: 0; }
+  .nex-app-shell .preferences-page .secrets-search-input { height: 38px; border: 0; border-radius: 19px; background: var(--fill); box-shadow: none; }
+
+  .nex-app-shell .task-board { --tb-gutter: 16px; }
+  .nex-app-shell .task-board .tb-scroll { padding-inline: 0 !important; }
+  .nex-app-shell .task-board .tb-body { width: 100%; max-width: none; margin: 0; padding-inline: 16px !important; }
+  .nex-app-shell .task-board [role="tablist"] { padding-inline: 4px !important; }
+
+  @media (max-width: 360px) {
+    .nex-app-shell .todo-toolbar { gap: 8px; flex-wrap: nowrap; }
+    .nex-app-shell .status-switch { gap: 9px; flex-wrap: nowrap; }
+    .nex-app-shell .status-switch > button { gap: 2px; font-size: 13px; white-space: nowrap; }
+    .nex-app-shell .status-switch > button > * { font-size: 13px; }
+    .nex-app-shell .status-switch > button > small { font-size: 11px; }
+    .nex-app-shell .todo-multi-trigger { flex: none; font-size: 13px; white-space: nowrap; }
+  }
+
+  /* Week: days down the page, each with the same rows as the day view */
+  .nex-app-shell .calendar-week { display: flex; flex-direction: column; gap: 18px; padding: 8px var(--phone-gutter) 24px; border: 0; background: none; }
+  .nex-app-shell .week-day, .nex-app-shell .week-day.is-today { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 14px; min-height: 48px; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .week-day-heading { display: block; padding: 0; border: 0; background: none; }
+  .nex-app-shell .week-day .week-date { display: flex; flex-direction: column; align-items: flex-start; gap: 0; width: 44px; min-height: 48px; padding: 0; background: none; }
+  .nex-app-shell .week-date > span { font-size: 12px; line-height: 16px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .week-date > strong { font-size: 20px; line-height: 26px; font-weight: 600; color: var(--foreground); }
+  .nex-app-shell .week-date > i { display: none; }
+  .nex-app-shell .week-day.is-today .week-date > :is(span, strong) { color: var(--brand); background: none; }
+  .nex-app-shell .week-day { position: relative; }
+  .nex-app-shell .week-day .day-add { position: absolute; top: 6px; right: -10px; width: 36px; height: 36px; border: 0; background: none; color: var(--muted-foreground); opacity: 1; }
+  .nex-app-shell .week-events { display: flex; flex-direction: column; gap: 0; min-height: 0; padding: 0 30px 0 0; border: 0; background: none; }
+  .nex-app-shell .week-events .calendar-task { display: flex; flex-direction: row; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .calendar-task-heading { flex: none; margin: 0; }
+  .nex-app-shell .calendar-task-heading > small { display: none; }
+  .nex-app-shell .calendar-task-heading svg { width: 20px; height: 20px; }
+  .nex-app-shell .calendar-task > strong { flex: 1; min-width: 0; margin: 0; font-size: 15px; line-height: 20px; font-weight: 500; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nex-app-shell .calendar-task.status-done > strong { color: var(--muted-foreground); }
+  .nex-app-shell .calendar-task-footer { flex: none; margin: 0; }
+  .nex-app-shell .week-free { display: none; }
+
+  /* Month: numbers and dots on the page, today in a filled circle */
+  .nex-app-shell .calendar-month, .nex-app-shell .month-grid { border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .month-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-auto-rows: 64px; gap: 0; padding: 0 10px; }
+  .nex-app-shell .month-weekdays { padding: 0 10px 6px; border: 0; background: none; }
+  .nex-app-shell .month-weekdays > span { padding: 0; text-align: center; font-size: 12px; font-weight: 400; color: var(--muted-foreground); }
+  .nex-app-shell .month-grid .month-day { position: relative; display: flex; flex-direction: column; align-items: center; height: 64px; min-height: 64px; padding: 6px 0 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+  .nex-app-shell .month-day.outside-month { opacity: 0.35; }
+  .nex-app-shell .month-day-heading { display: block; padding: 0; }
+  .nex-app-shell .month-day .month-date { display: grid; place-items: center; width: 44px; height: 32px; padding: 0; background: none; border-radius: 0; }
+  .nex-app-shell .month-day .month-date > span { display: grid; place-items: center; min-width: 30px; width: auto; height: 30px; padding: 0 4px; border-radius: 15px; background: none; font-size: 15px; font-weight: 400; color: var(--foreground); white-space: nowrap; }
+  .nex-app-shell .month-day.is-today .month-date > span { background: var(--brand); color: #fff; font-weight: 600; }
+  .nex-app-shell .month-day :is(.day-add, .month-events) { display: none; }
+  .nex-app-shell .month-day .month-mobile-count { display: flex; align-items: center; justify-content: center; gap: 3px; width: 44px; height: 20px; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
+  .nex-app-shell .month-mobile-count > span { display: none; }
+  .nex-app-shell .month-mobile-count > i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted-foreground); }
+  .nex-app-shell .month-mobile-count > i[data-status="running"] { background: var(--brand); }
+  .nex-app-shell .month-mobile-count > i[data-status="review"] { background: var(--warning, #f2b54a); }
+  .nex-app-shell .month-mobile-count > i[data-status="overdue"] { background: var(--destructive); }
+
+  /* A new session */
+  .nex-app-shell .na-new .na-new-hero { display: none; }
+  .nex-app-shell .na-new .na-tcal { padding: 4px 10px; border: 0; background: none; box-shadow: none; }
+  .nex-app-shell .na-new .na-tcal-footer { border: 0; }
+  .nex-app-shell .na-new .na-tcal-cell:not(.has-usage) { border-color: transparent; background: var(--fill); }
+  .nex-app-shell .na-new .na-new-card { padding-inline: 12px; border: 0; background: none; box-shadow: none; }
+
+  /* Your words rise from the field you wrote them in. */
+  .nex-app-shell :is(.selectable-message, div):has(> .selectable-message .message.user, > .selectable-message-content > .message.user):has(+ .processing-message, + * .processing-message) { transform-origin: 100% 100%; animation: phone-send 420ms var(--settle) both; }
+  .nex-app-shell .message.processing-message { animation: phone-fade 260ms 140ms both; }
+  @keyframes phone-send { from { transform: translateY(44px) scale(0.96); opacity: 0; } }
+  @keyframes phone-swap { from { transform: translateY(7px); opacity: 0; } }
+  @keyframes phone-appear { from { scale: 0.5; opacity: 0; } }
+  @keyframes phone-field { from { clip-path: inset(0 0 0 78% round 19px); opacity: 0.3; } to { clip-path: inset(0 0 0 0 round 19px); } }
+  @keyframes phone-spin { to { transform: rotate(1turn); } }
+  @keyframes phone-fade { from { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) {
+    :is(.phone-tabbar, .phone-tabbar-row, .phone-create, .phone-accessory, .workspace-top-inline, .workspace-tabs-top::before, .phone-title, .phone-tab-icon, .is-mobile-sheet, .inspector.ds-drawer) { transition-duration: 1ms !important; }
+    :is(.phone-accessory *, .phone-inline-search, .phone-inline-search-cancel, .phone-tab-badge, .me-sheet, .create-hub-dialog:not(.is-entry), .todo-modal, .external-bot-dialog, .selectable-message, .message.processing-message) { animation-duration: 1ms !important; animation-delay: 0ms !important; }
+  }
+}
+
+/* ---------- 8. Page moves (ui/page-move.ts) ---------- */
+:root[data-page-move]::view-transition-image-pair(root) { isolation: auto; }
+:root[data-page-move]::view-transition-old(root), :root[data-page-move]::view-transition-new(root) { mix-blend-mode: normal; animation-duration: 440ms; animation-timing-function: cubic-bezier(.32, .72, 0, 1); animation-fill-mode: both; }
+:root[data-page-move="push"]::view-transition-old(root) { animation-name: page-under-out; }
+:root[data-page-move="push"]::view-transition-new(root) { animation-name: page-over-in; }
+:root[data-page-move="pop"]::view-transition-old(root) { z-index: 2; animation-name: page-over-out; }
+:root[data-page-move="pop"]::view-transition-new(root) { animation-name: page-under-in; }
+@keyframes page-over-in { from { transform: translateX(100%); } }
+@keyframes page-over-out { to { transform: translateX(100%); } }
+@keyframes page-under-out { to { transform: translateX(-30%); filter: brightness(0.8); } }
+@keyframes page-under-in { from { transform: translateX(-30%); filter: brightness(0.8); } }

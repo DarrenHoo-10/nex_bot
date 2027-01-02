@@ -57,6 +57,10 @@ import { CliStream } from "./stream";
 import { usePendingRequestKeys } from "./use-requests";
 import type { PastedTextCard } from "../paste-cards";
 import { PastedTextPreviewPane } from "../components/PastedTextCards";
+import { pageMove } from "../ui/page-move";
+import { syncPhoneChrome } from "../ui/phone-chrome";
+import { releaseRow } from "../ui/list-motion";
+import { useAgentActivity, type AgentActivity } from "./phone-activity";
 
 const SELECTED_KEY = "nexbot.cliSelected";
 const SIDE_WIDTH_KEY = "nexagent.sideWidth";
@@ -463,6 +467,7 @@ export interface CliAgentsWorkspaceProps {
   stream?: CliStream;
   /** Optional handle letting the outer mobile top bar trigger 新建会话. */
   createRef?: MutableRefObject<(() => void) | null>;
+  searchRef?: MutableRefObject<(() => void) | null>;
   /** Opens the shared mobile action sheet when tapping a waiting row in TaskBoard. */
   onOpenWaitingItem?(item: CliBoardWaitingItem, request: CliRequestView | undefined, opener: HTMLElement): void;
   /** Opens the shared mobile action sheet for a live permission request (e.g. from TeamPanel). */
@@ -471,6 +476,7 @@ export interface CliAgentsWorkspaceProps {
   fallbackWaitingLines?: ReadonlyMap<CliSessionKey, string>;
   /** Publishes live WebSocket waiting state to the mobile shell (avoids HTTP fetches on Agent tab). */
   onLiveWaitingChange?(feed: LiveAgentWaitingFeed | null): void;
+  onActivity?(activity: AgentActivity): void;
 }
 
 function SideDraftComposer(props: ComposerProps) {
@@ -484,7 +490,7 @@ function SideDraftComposer(props: ComposerProps) {
 export const CliAgentsWorkspace = memo(function CliAgentsWorkspace(props: CliAgentsWorkspaceProps) {
   return <WorkbenchProvider><Workspace {...props}/></WorkbenchProvider>;
 }, (prev, next) => prev.active === false && next.active === false && prev.stream === next.stream && prev.keepAlive === next.keepAlive && prev.prefetch === next.prefetch && prev.accountScope === next.accountScope && prev.mobileNavigation?.[0] === next.mobileNavigation?.[0]);
-function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef, onOpenWaitingItem, onOpenWaitingRequest, fallbackWaitingLines, onLiveWaitingChange }: CliAgentsWorkspaceProps) {
+function Workspace({ active = true, prefetch = false, keepAlive = prefetch, accountScope, sidebar, sidebarList = true, directoryFooter, mobileNavigation, overlay, dark, collapsed, canViewTimeline = false, onModelSettings, onDeviceSettings, onOpenStatsDate, bots, onOpenBot, settingsView, readOnlyBanner, onExitSettings, openSession, stream: provided, createRef, searchRef, onOpenWaitingItem, onOpenWaitingRequest, fallbackWaitingLines, onLiveWaitingChange, onActivity }: CliAgentsWorkspaceProps) {
   const review=useReview();
   const workspaceTelemetry = useWorkspaceTelemetry(active && !review && !settingsView);
   const didSelect=useRef(false);
@@ -651,7 +657,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
     (key) => requestsRef.current.store.get(key)?.some((record) => cardState(record, requestsRef.current.now) === "pending") ?? false,
   );
   const localNavigation = useState<"list" | "pane">("list");
-  const [mobileView, setMobileView] = mobileNavigation ?? localNavigation;
+  const [mobileView, commitMobileView] = mobileNavigation ?? localNavigation;
   const [creating, setCreating] = useState<{ id: number; deviceId?: string; cwd?: string; resume?: NewSessionForm } | null>(null);
   // An unsent new-session form survives looking at another session, so its folder and options stay as chosen.
   const newSessionForm = useRef<NewSessionForm | null>(null);
@@ -681,6 +687,12 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   activeRef.current = active;
   const selectedKeyRef = useRef(selectedKey);
   selectedKeyRef.current = selectedKey;
+  // On phones the directory and the open session are two pages.
+  const setMobileView = useCallback((next: "list" | "pane") => {
+    if (sidebarList || next === mobileViewRef.current) commitMobileView(next);
+    else pageMove(next === "pane" ? "push" : "pop", () => commitMobileView(next),
+      next === "list" ? () => releaseRow(`.cli-list [data-session-key="${CSS.escape(selectedKeyRef.current ?? "")}"]`) : undefined);
+  }, [commitMobileView, sidebarList]);
   const mobileViewRef = useRef(mobileView);
   mobileViewRef.current = mobileView;
   const sideTabIdRef = useRef<string | undefined>(undefined);
@@ -744,13 +756,19 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const listVisibleRef = useRef(listVisible);
   listVisibleRef.current = listVisible;
   useLayoutEffect(() => {
-    if (!listVisible) return;
+    if (!listVisible) {
+      if (!sidebarList) syncPhoneChrome(true);
+      return;
+    }
     const side = sideRef.current;
+    if (!side) return;
     const saved = sideScrollTopRef.current;
-    if (side && saved > 0 && side.scrollTop !== saved) {
+    if (saved > 0 && side.scrollTop !== saved) {
       side.scrollTop = saved;
     }
-  }, [listVisible]);
+    sideScrollTopRef.current = side.scrollTop;
+    if (!sidebarList) syncPhoneChrome(true);
+  }, [listVisible, sidebarList]);
   useEffect(() => {
     if (!active || !listMounted) return;
     const mac = /Mac/i.test(navigator.platform || navigator.userAgent);
@@ -1210,6 +1228,11 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const {pendingKeys, retry: retryWaiting} = usePendingRequestKeys(stream, requests.replacePending);
   const waitingSynced = status === "open" && serverLoaded && pendingKeys !== null;
   const lastSentLiveFeedSigRef = useRef("");
+  useAgentActivity({
+    enabled: active && !sidebarList && loaded, sessions, runByLead: teams.index.activeRunByLead,
+    isWorker: (key) => teams.index.workerBySession.has(key), viewing: mobileView === "pane" ? selectedKey as CliSessionKey | null : null,
+    titleOf: sessionDisplayTitle, failed: (key) => attention?.byKey.get(key)?.phase === "error", publish: onActivity,
+  });
   const onLiveWaitingChangeRef = useRef(onLiveWaitingChange);
   onLiveWaitingChangeRef.current = onLiveWaitingChange;
   useEffect(() => {
@@ -1414,6 +1437,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
   const reading = !loaded && !hasGroups && !error ? (status === "connecting" ? "正在连接" : "正在读取…") : undefined;
   const list = (
       <SessionList
+        searchRef={searchRef}
         active={listVisible}
         syncWhileHidden={listForkPending}
         onForkPendingChange={setListForkPending}
@@ -1501,7 +1525,7 @@ function Workspace({ active = true, prefetch = false, keepAlive = prefetch, acco
           <div className="cli-body" ref={bodyRef} data-side={sideOpen?(showPastePreview||sideFile?"file":"open"):undefined}
             data-side-sized={sideOpen && sideWidth ? "1" : undefined} data-resizing={resizing || undefined}
             style={sideWidth ? {"--na-side-w":sideWidth+"px"} as import("react").CSSProperties : undefined}>
-            {slotted ? null : <aside ref={sideRef} className="cli-side glass" aria-label="会话目录" aria-busy={!loaded} inert={!sidebarList && mobileView === "pane"} onScroll={(event) => { if (listVisibleRef.current) sideScrollTopRef.current = event.currentTarget.scrollTop; }}>{list}</aside>}
+            {slotted ? null : <aside ref={sideRef} className="cli-side glass" aria-label="会话目录" aria-busy={!loaded} inert={!sidebarList && mobileView === "pane"} onScroll={(event) => { if (listVisibleRef.current && event.currentTarget.clientHeight > 0) sideScrollTopRef.current = event.currentTarget.scrollTop; }}>{list}</aside>}
             <div className="cli-content glass" inert={mobileExecution}>
               {!review && !creating && (selection === "tasks" || fromBoard) && (
                 <TaskBoard key={accountScope} suspended={fromBoard || (!sidebarList && mobileView === "list")}

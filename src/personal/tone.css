@@ -120,11 +120,6 @@
 .rk-workspace .contact-unread { font-size: 12px; box-shadow: none; }
 
 /* ---------- Main rail tabs: neutral selection, blue badge ---------- */
-.rk-workspace .workspace-tab.is-active,
-.rk-workspace .workspace-tab[aria-current="page"],
-.rk-workspace .workspace-tab[aria-selected="true"] {
-  color: var(--foreground);
-}
 
 /* ---------- Chat header: flat pills ---------- */
 .rk-workspace .contact-heading.who {
@@ -304,8 +299,6 @@
   --rail-active-fg: #eff0f2;
   --rail-active-bar: transparent;
 }
-.workspace-tab-label { font-size: 12px; }
-.workspace-tab.is-active .workspace-tab-label { font-weight: 600; }
 .workspace-tabs-bottom,
 .na-stage .workspace-tabs-bottom {
   background: var(--sidebar, var(--background));
@@ -313,16 +306,8 @@
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-.workspace-tabs-bottom .workspace-tab-badge,
 .workspace-tabs-bottom .workspace-tab-avatar i {
   border-color: var(--sidebar, var(--background));
-}
-.workspace-tabs-bottom .workspace-tab.is-active,
-[data-dark="1"] .workspace-tabs-bottom .workspace-tab.is-active,
-.na-stage .workspace-tabs-bottom .workspace-tab.is-active {
-  color: var(--foreground);
-  background: var(--card);
-  box-shadow: var(--shadow-raised);
 }
 
 /* ---------- Main area: white sheet for library/todo/settings; chat & Me stay on canvas ---------- */

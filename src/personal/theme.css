@@ -65,6 +65,7 @@
 @import "./cli-agents/phone-sessions.css" layer(plush);
 @import "./components/waiting-tray.css" layer(plush);
 @import "./cli-agents/waiting-sheet.css" layer(plush);
+@import "./phone.css" layer(plush);
 
 @custom-variant dark (&:where([data-dark="1"], [data-dark="1"] *));
 

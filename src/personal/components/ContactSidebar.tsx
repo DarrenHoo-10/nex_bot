@@ -1,7 +1,7 @@
 import { messagePreviewText } from "../../../shared/public-errors";
 import { GroupContacts } from "../GroupContacts";
 import { AssistantActions } from "./AssistantActions";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FocusEvent, type PointerEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type MutableRefObject, type PointerEvent, type ReactNode } from "react";
 import { FeltLibraryMark } from "./FeltLibraryMark";
 import { FeltTaskMark } from "./FeltTaskMark";
 import { ChevronRight, Plus, Search, X } from "lucide-react";
@@ -14,6 +14,7 @@ import { messagePreview } from "../message-media";
 
 import { ConversationSearch, SEARCH_LIST_ID, type ConversationMatch, type SearchKeys } from "./ConversationSearch";
 import { useHoverLens } from "../ui/motion";
+import { syncPhoneChrome } from "../ui/phone-chrome";
 
 interface Props {
   onAction:(id:string,action:"delete"|"reset_memory")=>void;
@@ -33,6 +34,8 @@ interface Props {
   onCreate(): void; onClose(): void; onToggle(): void;
   /** NexAgent mode: the session list and "new session" take the place of the contacts */
   agent?: AgentSidebarSlot;
+  /** Phone: persists scroll position across tab switches and page navigations. */
+  scrollTopRef?: MutableRefObject<number>;
 }
 export interface AgentSidebarSlot { list: ReactNode; compactList?: ReactNode; onCreate(): void; }
 const modes = agentModeAvailable;
@@ -99,6 +102,21 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
   const aside = useRef<HTMLElement>(null), lens = useRef<HTMLSpanElement>(null);
   useHoverLens(aside, lens, ".contact-item, .cli-row, .conversation-search-result");
   useEffect(() => { if (unifiedToolbar && searchOpen) searchInput.current?.focus(); }, [unifiedToolbar, searchOpen]);
+  const contacts = state.bots;
+  const summary = state.todoSummary;
+  const agentMode = modes && (page === "cli" || Boolean(props.agent));
+  useLayoutEffect(() => {
+    const savedRef = props.scrollTopRef;
+    if (!savedRef || !props.open || agentMode || searchOpen) return;
+    const el = aside.current;
+    if (!el) return;
+    const saved = savedRef.current;
+    if (saved > 0) {
+      el.scrollTop = saved;
+      savedRef.current = el.scrollTop;
+    }
+    syncPhoneChrome(true);
+  }, [props.open, agentMode, searchOpen, props.scrollTopRef]);
   const closeSearch = () => props.onSearch(null);
   const handleToggle = () => {
     clearPeekTimers();
@@ -147,9 +165,6 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
       }, 180);
     });
   };
-  const contacts = state.bots;
-  const summary = state.todoSummary;
-  const agentMode = modes && (page === "cli" || Boolean(props.agent));
   const create = agentMode && props.agent ? { label: "新建会话", run: props.agent.onCreate } : { label: props.onCreateMenu ? "新建" : "添加助手", run: props.onCreateMenu ?? props.onCreate };
   const appearances = useMemo(() => {
     const firstId = firstCreatedBotId(contacts);
@@ -177,6 +192,11 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
       onBlur={handleBlur}
+      onScroll={(event) => {
+        if (props.scrollTopRef && props.open && !agentMode && !searchOpen && event.currentTarget.clientHeight > 0) {
+          props.scrollTopRef.current = event.currentTarget.scrollTop;
+        }
+      }}
     >
       <span ref={lens} className="hover-lens" aria-hidden="true"/>
       {props.modeSwitch ? <div className="workspace-brand side-switch">
@@ -189,6 +209,7 @@ export const ContactSidebar = memo(function ContactSidebar(props: Props) {
       <div className="contact-groups agent-session-groups" hidden={railCollapsed || undefined}>{props.agent?.list}</div>
       {railCollapsed ? <div className="contact-groups rail-session-groups">{props.agent?.compactList}</div> : null}
       </> : <>
+      {unifiedToolbar && !searchOpen ? <h1 className="phone-title">Bot</h1> : null}
       {unifiedToolbar ? (
         <div className="phone-dir-toolbar">
           {searchOpen ? <>

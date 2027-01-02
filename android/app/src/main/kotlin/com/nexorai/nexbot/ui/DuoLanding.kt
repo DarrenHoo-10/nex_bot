@@ -41,7 +41,7 @@ private const val LandingGeometry = """
       r.bottom > 0 && r.top < innerHeight ? [r.left+r.width/2, r.top+r.height/2, r.width] : null;
   };
   return [0, visible('.assistant-contact-row .contact-item > .agent-glyph'),
-    visible('.workspace-tab[data-tab="agent"] .workspace-tab-plush'), 0, innerWidth];
+    visible('.phone-tab[data-tab="agent"] .workspace-tab-plush'), 0, innerWidth];
 })()
 """
 

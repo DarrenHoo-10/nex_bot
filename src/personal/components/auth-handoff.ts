@@ -124,7 +124,7 @@ export function leaveStage(scene: HTMLElement) {
       return jump.finished.then(() => {
         const target = blue
           ? visibleTarget(fromNickname ? ".assistant-switch-trigger .agent-glyph" : ".assistant-contact-row .contact-item > .agent-glyph")
-          : !fromNickname && visibleTarget('.workspace-tab[data-tab="agent"] .workspace-tab-plush');
+          : !fromNickname && visibleTarget('.phone-tab[data-tab="agent"] .workspace-tab-plush');
         const x = target ? target.left + target.width / 2 - origin.left : origin.width * .78;
         const y = target ? target.top + target.height / 2 - origin.top : 20;
         const scale = target ? target.width / (blue ? 160 : 152) : .3;

@@ -100,65 +100,7 @@
   background: transparent;
 }
 
-.workspace-tabs-bottom .workspace-tab {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  min-height: 46px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: 12px;
-  background: transparent;
-  color: var(--muted-foreground, #647287);
-  cursor: pointer;
-  font: inherit;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.workspace-tabs-bottom .workspace-tab:hover {
-  background: var(--wash, var(--secondary));
-  color: var(--foreground);
-}
-
-.workspace-tabs-bottom .workspace-tab.is-active {
-  color: #2858cd;
-  background: color-mix(in srgb, #3569e8 10%, transparent);
-}
-
-[data-dark="1"] .workspace-tabs-bottom .workspace-tab.is-active {
-  color: #8fb4ff;
-  background: color-mix(in srgb, #5285ff 16%, transparent);
-}
-
-.na-stage .workspace-tabs-bottom .workspace-tab.is-active {
-  color: var(--na-accent);
-  background: var(--na-soft);
-}
-
 /* ---------- Shared tab internals ---------- */
-.workspace-tab-icon {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  line-height: 1;
-  opacity: 0.8;
-  filter: saturate(0.84);
-  transition: opacity 140ms ease, transform 160ms ease, filter 140ms ease;
-}
-
-.workspace-tab:hover .workspace-tab-icon,
-.workspace-tab.is-active .workspace-tab-icon {
-  opacity: 1;
-  filter: none;
-}
-
-.workspace-tab.is-active .workspace-tab-plush {
-  transform: scale(1.06);
-}
 
 .workspace-tab-plush {
   position: relative;
@@ -183,49 +125,6 @@
   height: auto;
   pointer-events: none;
   user-select: none;
-}
-
-.workspace-tab-label {
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.15;
-  white-space: nowrap;
-}
-
-.workspace-tab.is-active .workspace-tab-label {
-  font-weight: 600;
-}
-
-.workspace-tab-badge {
-  position: absolute;
-  bottom: -3px;
-  right: -8px;
-  min-width: 17px;
-  height: 17px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: #3569e8;
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 14px;
-  text-align: center;
-  box-sizing: border-box;
-  border: 1.5px solid var(--rail-bg, var(--card, #ffffff));
-  box-shadow: 0 1px 4px #00000024;
-}
-
-.workspace-tabs-bottom .workspace-tab-badge {
-  border-color: var(--card, #ffffff);
-}
-
-.workspace-tab[data-tab="agent"] .workspace-tab-badge {
-  background: var(--warning);
-  color: #ffffff;
-}
-:root[data-dark="1"] .workspace-tab[data-tab="agent"] .workspace-tab-badge,
-.nex-app-shell[data-dark="1"] .workspace-tab[data-tab="agent"] .workspace-tab-badge {
-  color: #101014;
 }
 
 .workspace-tab-avatar {
@@ -837,54 +736,6 @@
     font-weight: 600;
     letter-spacing: -0.02em;
   }
-  .workspace-top-switch {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 3px;
-    border-radius: 999px;
-    background: color-mix(in srgb, currentColor 7%, transparent);
-    border: 1px solid color-mix(in srgb, currentColor 5%, transparent);
-  }
-  .workspace-top-switch .workspace-tab {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    min-height: 37px;
-    padding: 0 13px 0 10px;
-    border: 0;
-    border-radius: 999px;
-    background: transparent;
-    color: color-mix(in srgb, currentColor 62%, transparent);
-    font-size: 15px;
-    font-weight: 500;
-    line-height: 1;
-    cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-  .workspace-top-switch .workspace-tab-label {
-    font-size: 15px;
-    font-weight: 500;
-    line-height: 1.15;
-  }
-  .workspace-top-switch .workspace-tab.is-active {
-    background: var(--card, #ffffff);
-    color: var(--foreground);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-  }
-  .workspace-top-switch .workspace-tab.is-active .workspace-tab-label {
-    font-weight: 600;
-  }
-  [data-dark="1"] .workspace-top-switch {
-    border-color: rgba(255, 255, 255, 0.05);
-  }
-  [data-dark="1"] .workspace-top-switch .workspace-tab.is-active {
-    background: #2b2d2c;
-    color: #f4f5f7;
-    box-shadow: none;
-  }
   .workspace-bottom-dock {
     position: fixed;
     left: 0;
@@ -913,36 +764,8 @@
   .nex-app-shell:has(.is-searching, .phone-inline-search) .workspace-bottom-dock {
     display: none;
   }
-  .workspace-bottom-dock .workspace-top-switch {
-    pointer-events: auto;
-    padding: 4px;
-    background: color-mix(in srgb, var(--card, #ffffff) 82%, transparent);
-    -webkit-backdrop-filter: blur(20px) saturate(160%);
-    backdrop-filter: blur(20px) saturate(160%);
-    border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
-    box-shadow: 0 8px 28px rgba(15, 15, 14, 0.14), 0 1px 3px rgba(15, 15, 14, 0.06);
-  }
-  [data-dark="1"] .workspace-bottom-dock .workspace-top-switch {
-    background: rgba(28, 29, 28, 0.8);
-    border-color: rgba(255, 255, 255, 0.09);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
-  }
-  .workspace-bottom-dock .workspace-top-switch .workspace-tab {
-    min-height: 40px;
-    padding: 0 18px 0 13px;
-    gap: 7px;
-  }
   .nex-app-shell .contact-sidebar .contact-groups {
     padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
-  }
-  .workspace-top-switch .workspace-tab-badge {
-    position: static;
-    transform: none;
-    margin-inline-start: 2px;
-    min-width: 17px;
-    height: 17px;
-    padding: 0 5px;
-    font-size: 12px;
   }
 
   /* Hide redundant per-page mobile headers now that WorkspaceTabs sits on top */
